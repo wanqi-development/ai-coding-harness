@@ -4,6 +4,8 @@ import {
   cancelChat,
   consumeStream,
   createSession,
+  archiveAndContinue,
+  archiveDownloadUrl,
   destroySession,
   ensureWorkspace,
   getRecords,
@@ -599,10 +601,13 @@ function partsOf(r: { content: string | null; summary: string | null; extra: any
 }
 
 const sessions = ref<SessionItem[]>([])
+const archivedSessionId = ref('')
+const viewingArchive = computed(() => Boolean(currentId.value && currentId.value === archivedSessionId.value))
 const readOnlySessionId = ref('')
 const viewingOtherUser = computed(() => Boolean(currentId.value && currentId.value === readOnlySessionId.value))
+const readOnlyChat = computed(() => viewingArchive.value || viewingOtherUser.value)
 const showAllSessions = ref(false)
-const readOnlyChat = computed(() => viewingOtherUser.value)
+const archivingId = ref('')
 const currentId = ref<string>('')
 const messages = ref<Message[]>([])
 /**
@@ -657,7 +662,7 @@ async function loadOlder() {
   const previousTop = box?.scrollTop ?? 0
   loadingOlder.value = true
   try {
-    const page = await getRecords(id, before, 20)
+    const page = await getRecords(id, before, 20, viewingArchive.value)
     if (currentId.value !== id) return
     const older = page.items
       .map(recordToMessage)
@@ -1239,6 +1244,7 @@ async function openSession(id: string) {
   writePref(NEW_CHAT_KEY, '')
   currentId.value = id
   readOnlySessionId.value = sessions.value.some((s) => s.session_id === id && s.read_only) ? id : ''
+  archivedSessionId.value = sessions.value.some((s) => s.session_id === id && s.status === 'archived') ? id : ''
   pendingRepo.value = false
   // 上一条提示说的是上一个动作，切会话后就过期了（复用流程在 openSession 之后自己再设）
   notice.value = ''
@@ -1258,10 +1264,11 @@ async function openSession(id: string) {
   // 会话详情拉不到不该挡住历史消息，故单独兜住
   const detail = await getSession(id).catch(() => null)
   if (currentId.value !== id) return
+  if (detail?.status === 'archived') archivedSessionId.value = id
   if (detail?.read_only) readOnlySessionId.value = id
   let page
   try {
-    page = await getRecords(id)
+    page = await getRecords(id, null, 20, viewingArchive.value)
   } catch (err) {
     if (currentId.value === id) setNotice(err instanceof Error ? err.message : String(err))
     return
@@ -1275,6 +1282,7 @@ async function openSession(id: string) {
   fillElapsedFromUser(messages.value)
   visibleTail.value = VISIBLE_TAIL
   scrollToBottom()
+  if (viewingArchive.value) return
   if (viewingOtherUser.value) {
     if (detail?.running) void attachRunning(id, detail.run_id)
     return
@@ -1298,6 +1306,21 @@ async function openSession(id: string) {
     workspaceStatus.value = detail.workspace_status
   } else {
     void prepareWorkspace(id)
+  }
+}
+
+async function archiveSession(id: string) {
+  if (archivingId.value) return
+  archivingId.value = id
+  try {
+    const successorId = await archiveAndContinue(id)
+    await reloadSessions()
+    await openSession(successorId)
+    setNotice('已归档，已切换到新会话')
+  } catch (err) {
+    setNotice(err instanceof Error ? err.message : String(err))
+  } finally {
+    archivingId.value = ''
   }
 }
 
@@ -2087,7 +2110,27 @@ onUnmounted(() => {
                 {{ copiedId === s.session_id ? '已复制 ✓' : repoLabel(s) }}
               </span>
             </div>
-            <button v-if="!s.read_only" class="session-btn session-del" title="删除" @click.stop="removeSession(s.session_id)">
+            <span v-if="s.status === 'archived'" class="session-archive-label">已归档</span>
+            <button
+              v-if="s.status === 'active' && !s.read_only"
+              class="session-btn session-archive-btn"
+              type="button"
+              :title="archivingId === s.session_id ? '归档中…' : '归档'"
+              :aria-label="archivingId === s.session_id ? '归档中' : '归档'"
+              :disabled="Boolean(archivingId) || (currentId === s.session_id && loading)"
+              @click.stop="archiveSession(s.session_id)"
+            >
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+                <path
+                  d="M3 5h18v4H3zM5 9v11h14V9m-9 4h4"
+                  stroke="currentColor"
+                  stroke-width="1.7"
+                  stroke-linecap="round"
+                  stroke-linejoin="round"
+                />
+              </svg>
+            </button>
+            <button v-if="s.status !== 'archived' && !s.read_only" class="session-btn session-del" title="删除" @click.stop="removeSession(s.session_id)">
               ×
             </button>
           </div>
@@ -2166,7 +2209,11 @@ onUnmounted(() => {
     ></div>
 
     <main v-show="view === 'chat'" class="main">
-      <div v-if="viewingOtherUser" class="workspace-bar">管理员只读查看</div>
+      <div v-if="viewingArchive" class="workspace-bar session-archive-bar">
+        <span>已归档 · 只读</span>
+        <a class="ws-retry" :href="archiveDownloadUrl(currentId)">下载 ZIP</a>
+      </div>
+      <div v-else-if="viewingOtherUser" class="workspace-bar">管理员只读查看</div>
       <!-- 新建对话：输入仓库地址 -->
       <div v-if="pendingRepo" class="repo-setup">
         <h2>新建对话</h2>
@@ -2184,8 +2231,9 @@ onUnmounted(() => {
 
       <!-- 空状态 -->
       <div v-else-if="!messages.length" class="welcome">
-        <h1>有什么可以帮你的？</h1>
-        <p class="hint">选中或新建一个对话，然后输入消息</p>
+        <h1>{{ viewingArchive ? '没有可显示的消息' : '有什么可以帮你的？' }}</h1>
+        <p v-if="!viewingArchive" class="hint">选中或新建一个对话，然后输入消息</p>
+        <button v-else-if="hasMoreHistory" class="btn" type="button" @click="showEarlier">加载更早的记录</button>
       </div>
 
       <!-- 消息区：外面这层只做「回到最新」的定位锚点，不参与滚动 -->

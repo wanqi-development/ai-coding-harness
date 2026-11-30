@@ -430,6 +430,15 @@ class RunHub:
             return False
         return True
 
+    async def is_busy_for_archive(self, session_id: str, *, distributed: bool) -> bool:
+        if await self.is_running(session_id):
+            return True
+        # In multi mode, an unavailable Redis lock must fail closed. A worker
+        # can still own the workspace even when the gateway cannot see its buffer.
+        return distributed and (
+            not self._lock.cross_process or await self._lock.held(session_id)
+        )
+
     async def wait(self, session_id: str) -> None:
         """Wait for a locally started worker run to finish."""
         local = self._runs.get(session_id)
