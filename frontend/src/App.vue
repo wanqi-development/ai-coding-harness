@@ -599,6 +599,10 @@ function partsOf(r: { content: string | null; summary: string | null; extra: any
 }
 
 const sessions = ref<SessionItem[]>([])
+const readOnlySessionId = ref('')
+const viewingOtherUser = computed(() => Boolean(currentId.value && currentId.value === readOnlySessionId.value))
+const showAllSessions = ref(false)
+const readOnlyChat = computed(() => viewingOtherUser.value)
 const currentId = ref<string>('')
 const messages = ref<Message[]>([])
 /**
@@ -1018,10 +1022,15 @@ const msgBox = ref<HTMLElement | null>(null)
 
 async function reloadSessions() {
   try {
-    sessions.value = await listSessions()
+    sessions.value = await listSessions(showAllSessions.value && authUser.value?.role === 'admin')
   } catch (e) {
     console.error(e)
   }
+}
+
+async function toggleAllSessions() {
+  showAllSessions.value = !showAllSessions.value
+  await reloadSessions()
 }
 
 /** 离底部多少像素以内算「还贴着底」：用户往上翻之后，流式内容就不要再把他拽回来。 */
@@ -1229,6 +1238,7 @@ async function openSession(id: string) {
   writePref(LAST_SESSION_KEY, id)
   writePref(NEW_CHAT_KEY, '')
   currentId.value = id
+  readOnlySessionId.value = sessions.value.some((s) => s.session_id === id && s.read_only) ? id : ''
   pendingRepo.value = false
   // 上一条提示说的是上一个动作，切会话后就过期了（复用流程在 openSession 之后自己再设）
   notice.value = ''
@@ -1242,55 +1252,33 @@ async function openSession(id: string) {
   // 上一个会话的流若还在收尾，它的 finally 不会再碰 loading（会话号对不上了）；这里复位，
   // 下面若发现本轮真在跑会重新置回 true
   loading.value = false
+  messages.value = []
+  hasMoreHistory.value = false
+  nextBeforeId.value = null
   // 会话详情拉不到不该挡住历史消息，故单独兜住
-  const [page, detail] = await Promise.all([
-    getRecords(id),
-    getSession(id).catch(() => null),
-  ])
-  const records = page.items
+  const detail = await getSession(id).catch(() => null)
+  if (currentId.value !== id) return
+  if (detail?.read_only) readOnlySessionId.value = id
+  let page
+  try {
+    page = await getRecords(id)
+  } catch (err) {
+    if (currentId.value === id) setNotice(err instanceof Error ? err.message : String(err))
+    return
+  }
+  if (currentId.value !== id) return
   hasMoreHistory.value = page.has_more
   nextBeforeId.value = page.next_before_id
   // 用户 / 助手 / 方案 / 审查都进聊天流；方案与审查以链接卡片出现。
-  messages.value = records
-    .filter(
-      (r) =>
-        r.type === 'user' ||
-        r.type === 'assistant' ||
-        r.type === 'plan' ||
-        r.type === 'review',
-    )
-    .map((r) => {
-      if (r.type === 'plan') {
-        const plan = planFromRecord(r)
-        return {
-          role: 'assistant' as const,
-          parts: plan ? [{ kind: 'plan' as const, plan }] : [],
-          at: r.created_at,
-        }
-      }
-      if (r.type === 'review') {
-        const review = r.extra?.review as ReviewInfo | undefined
-        return {
-          role: 'assistant' as const,
-          parts: review ? [{ kind: 'review' as const, review }] : [],
-          at: r.created_at,
-        }
-      }
-      return {
-        role: r.type === 'user' ? ('user' as const) : ('assistant' as const),
-        parts: partsOf(r),
-        at: r.created_at,
-        // 这一轮的账（老记录没有 → undefined，角标不显示）
-        usage: r.usage ?? undefined,
-        // 这一轮改了哪些文件（只有建成 PR 的轮次才有；老记录同样没有）
-        changes: (r.extra?.changes as ChangesInfo | undefined) ?? undefined,
-      }
-    })
-    // 方案 / 审查记录缺结构化载荷时映射成空块：丢掉它，别留空消息。
-    .filter((m) => m.parts.length)
+  messages.value = page.items.map(recordToMessage)
+    .filter((m): m is Message => m !== null && m.parts.length > 0)
   fillElapsedFromUser(messages.value)
   visibleTail.value = VISIBLE_TAIL
   scrollToBottom()
+  if (viewingOtherUser.value) {
+    if (detail?.running) void attachRunning(id)
+    return
+  }
   try {
     clarification.value = await getClarification(id)
   } catch {
@@ -1779,6 +1767,7 @@ function quickAct(text: string) {
 }
 
 async function sendTurn(choice?: { info: ClarificationInfo; answers: ClarificationAnswer[] }) {
+  if (readOnlyChat.value) return
   const pickedLabels = choice
     ? clarificationAnswerLabels(choice.info, choice.answers)
     : []
@@ -2067,6 +2056,15 @@ onUnmounted(() => {
           <button class="panel-toggle-btn" title="收起会话栏" @click="toggleSidebar">‹</button>
         </div>
         <button class="new-chat" @click="startNewChat">＋ 新对话</button>
+        <button
+          v-if="authUser.role === 'admin'"
+          class="new-chat"
+          type="button"
+          :aria-pressed="showAllSessions"
+          @click="toggleAllSessions"
+        >
+          {{ showAllSessions ? '切回我的会话' : '查看全部会话' }}
+        </button>
         <div class="session-list">
           <div
             v-for="s in sessions"
@@ -2076,7 +2074,7 @@ onUnmounted(() => {
             @click="openSession(s.session_id)"
           >
             <div class="session-main">
-              <span class="session-title">{{ sessionTitle(s) }}</span>
+              <span class="session-title">{{ sessionTitle(s) }}<template v-if="showAllSessions && s.read_only && s.user_id"> · 用户 {{ s.user_id }}</template></span>
               <span
                 class="session-repo"
                 :title="s.repo_url ? `点击复制：${s.repo_url}` : ''"
@@ -2085,7 +2083,7 @@ onUnmounted(() => {
                 {{ copiedId === s.session_id ? '已复制 ✓' : repoLabel(s) }}
               </span>
             </div>
-            <button class="session-btn session-del" title="删除" @click.stop="removeSession(s.session_id)">
+            <button v-if="!s.read_only" class="session-btn session-del" title="删除" @click.stop="removeSession(s.session_id)">
               ×
             </button>
           </div>
@@ -2164,6 +2162,7 @@ onUnmounted(() => {
     ></div>
 
     <main v-show="view === 'chat'" class="main">
+      <div v-if="viewingOtherUser" class="workspace-bar">管理员只读查看</div>
       <!-- 新建对话：输入仓库地址 -->
       <div v-if="pendingRepo" class="repo-setup">
         <h2>新建对话</h2>
@@ -2240,6 +2239,7 @@ onUnmounted(() => {
               v-for="(review, ri) in reviewParts(m)"
               :key="`review:${review.review_id}:${ri}`"
               :review="review"
+              :read-only="readOnlyChat"
               @create-pr="requestCreatePr"
             />
             <!-- 待办树固定画在正文下面：它表示「现在什么状态」，不是「说到哪儿了」。
@@ -2345,7 +2345,7 @@ onUnmounted(() => {
           <!-- 本轮消耗：贴在时间那一行上面。默认显示（藏起来等于没做），可在右栏关掉。
                展开态用**绝对**下标（hiddenCount + i）—— 窗口往前滑时下标不能跟着变 -->
           <div
-            v-if="m.changes"
+            v-if="m.changes && !readOnlyChat"
             class="msg-changes"
             :class="{ open: changesPage === m.changes }"
           >
@@ -2427,7 +2427,7 @@ onUnmounted(() => {
 
       <!-- 代码工作区状态条：非就绪时占位，就绪后整条消失 -->
       <div
-        v-if="!pendingRepo && currentId && !workspaceReady"
+        v-if="!readOnlyChat && !pendingRepo && currentId && !workspaceReady"
         class="workspace-bar"
         :class="workspaceStatus"
       >
@@ -2445,7 +2445,7 @@ onUnmounted(() => {
       <!-- 快捷动作：只留两个**无参数、点了就该发生**的。默认收起 —— 常驻一行会占掉
            输入的注意力，需要时点一下展开。动作就是替你发一句话（命中关键字层那一关，
            判定确定，不依赖分类模型）。 -->
-      <div v-if="!pendingRepo && currentId" class="quickbar">
+      <div v-if="!readOnlyChat && !pendingRepo && currentId" class="quickbar">
         <button
           class="quick-toggle"
           :aria-expanded="quickOpen"
@@ -2464,7 +2464,7 @@ onUnmounted(() => {
         </template>
       </div>
       <!-- 输入区 -->
-      <div v-if="!pendingRepo" class="composer">
+      <div v-if="!readOnlyChat && !pendingRepo" class="composer">
         <button
           v-if="gitApproval && !gitApprovalOpen"
           class="git-approval-reopen"
@@ -2531,7 +2531,7 @@ onUnmounted(() => {
 
     <!-- 右侧拖拽热区（收起了就没有可拖的宽度，热区一并隐藏） -->
     <div
-      v-if="currentId && !pendingRepo && !panelCollapsed && !panelFullscreen && view === 'chat'"
+      v-if="currentId && !readOnlyChat && !pendingRepo && !panelCollapsed && !panelFullscreen && view === 'chat'"
       class="grip"
       role="separator"
       aria-orientation="vertical"
@@ -2550,7 +2550,7 @@ onUnmounted(() => {
 
     <!-- 右侧栏：**竖排标签条** + 内容。收起＝收内容，标签留着（点一下就展开到那个标签） -->
     <aside
-      v-if="currentId && !pendingRepo"
+      v-if="currentId && !readOnlyChat && !pendingRepo"
       v-show="view === 'chat'"
       class="right-panel"
       :class="{ collapsed: panelCollapsed, fullscreen: panelFullscreen }"
@@ -2648,7 +2648,7 @@ onUnmounted(() => {
     />
 
     <ClarificationDialog
-      v-if="clarification"
+      v-if="clarification && !readOnlyChat"
       :info="clarification"
       :busy="clarificationBusy"
       @submit="submitClarification"
@@ -2657,7 +2657,7 @@ onUnmounted(() => {
     />
 
     <GitApprovalDialog
-      v-if="gitApproval && gitApprovalOpen"
+      v-if="gitApproval && gitApprovalOpen && !readOnlyChat"
       :info="gitApproval"
       :busy="gitApprovalBusy"
       @resolve="submitGitApproval"

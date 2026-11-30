@@ -83,6 +83,6 @@ async def stream(
 
     本轮已结束（缓冲还在）也能用 —— 拿到的是完整重放，前端据此把这一轮补全。
     """
-    await resolve_session(request, session_id)
+    session = await resolve_session(request, session_id, allow_admin_read=True)
     runs: RunHub = request.app.state.runs
-    return EventSourceResponse(_stream(runs, session_id, after))
+    return EventSourceResponse(_stream(runs, session.public_id, after))

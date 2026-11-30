@@ -141,6 +141,7 @@ class SessionDetail(BaseModel):
     status: str
     workspace_status: str
     running: bool = False
+    read_only: bool = False
     created_at: datetime
 
 
@@ -151,6 +152,8 @@ class SessionListItem(BaseModel):
     repo: str | None = None
     repo_url: str | None = None
     status: str
+    read_only: bool = False
+    user_id: int | None = None
     created_at: datetime
 
 

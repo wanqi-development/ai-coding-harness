@@ -33,7 +33,12 @@ from ai_coding_harness.api.schemas import (
     UsageActor,
     UsageSnapshot,
 )
-from ai_coding_harness.api.session_lookup import current_user_id, resolve_session
+from ai_coding_harness.api.session_lookup import (
+    can_read_session,
+    current_user_id,
+    is_session_admin,
+    resolve_session,
+)
 from ai_coding_harness.backends.composite import (
     memory_path,
     read_memory,
@@ -108,12 +113,17 @@ async def create_session(
 
 
 @router.get("", response_model=list[SessionListItem])
-async def list_sessions(request: Request, limit: int = 50) -> list[SessionListItem]:
+async def list_sessions(
+    request: Request, limit: int = 50, all_users: bool = False
+) -> list[SessionListItem]:
     """会话列表（供前端历史侧栏）。"""
     db = request.app.state.database
+    viewer_id = current_user_id(request)
+    if all_users and not is_session_admin(request):
+        raise HTTPException(status_code=403, detail="只有管理员可以查看全部会话")
     async with db.session() as s:
         rows = await dao.list_sessions_with_repo(
-            s, limit=limit, user_id=current_user_id(request)
+            s, limit=limit, user_id=None if all_users else viewer_id
         )
     return [
         SessionListItem(
@@ -123,6 +133,8 @@ async def list_sessions(request: Request, limit: int = 50) -> list[SessionListIt
             repo=(repo.name if repo else None),
             repo_url=(repo.url if repo else None),
             status=sess.status,
+            read_only=viewer_id is not None and getattr(sess, "user_id", None) != viewer_id,
+            user_id=getattr(sess, "user_id", None) if all_users else None,
             created_at=sess.created_at,
         )
         for sess, repo in rows
@@ -147,8 +159,11 @@ async def get_session_detail(session_id: str, request: Request) -> SessionDetail
         raise HTTPException(status_code=404, detail="session not found")
     row, repo = found
     user_id = current_user_id(request)
-    if user_id is not None and getattr(row, "user_id", None) != user_id:
+    owner_id = getattr(row, "user_id", None)
+    if not can_read_session(request, owner_id, allow_admin=True):
         raise HTTPException(status_code=404, detail="session not found")
+    runs = request.app.state.runs
+    canonical_id = str(row.public_id)
     return SessionDetail(
         session_id=str(row.public_id),
         title=row.title,
@@ -157,7 +172,8 @@ async def get_session_detail(session_id: str, request: Request) -> SessionDetail
         repo_url=(repo.url if repo else None),
         status=row.status,
         workspace_status=row.workspace_status,
-        running=await request.app.state.runs.is_running(session_id),
+        running=row.status == "active" and await runs.is_running(canonical_id),
+        read_only=user_id is not None and owner_id != user_id,
         created_at=row.created_at,
     )
 
@@ -188,7 +204,7 @@ async def get_records(
     before_id: int | None = None,
 ) -> RecordPage:
     """会话时间线的一页（默认最近 20 条），``before_id`` 向前翻。"""
-    session = await resolve_session(request, session_id)
+    session = await resolve_session(request, session_id, allow_admin_read=True)
     db = request.app.state.database
     async with db.session() as s:
         rows, has_more, next_before_id = await dao.list_records_page(
