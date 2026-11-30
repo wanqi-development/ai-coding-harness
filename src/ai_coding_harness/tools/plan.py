@@ -19,10 +19,14 @@ import re
 from dataclasses import dataclass
 
 from langchain_core.tools import BaseTool, tool
+from sqlalchemy import select
 
 from ai_coding_harness.agent.turn_state import TurnState
 from ai_coding_harness.db import Database, dao
+from ai_coding_harness.db.dao import structured_plans as structured
+from ai_coding_harness.db.models import PlanStep
 from ai_coding_harness.tools.context import get_configurable
+from ai_coding_harness.tools.structured_plan import build_structured_plan_tools, format_manifest
 
 
 @dataclass(frozen=True)
@@ -241,6 +245,9 @@ def build_plan_tools(database: Database, ctx: PlanContext) -> list[BaseTool]:
                 plan = await dao.get_plan(
                     db, session_id=ctx.session_db_id, plan_id=plan_id
                 )
+            if getattr(plan, "format_version", 1) == structured.STRUCTURED_FORMAT:
+                rows = await structured.list_plan_steps(db, plan.id)
+                return structured.plan_document(plan, rows)
         if plan is None:
             if plan_id is None:
                 return "本会话还没有方案。"
@@ -286,6 +293,8 @@ def build_plan_tools(database: Database, ctx: PlanContext) -> list[BaseTool]:
             plan = await dao.get_plan(db, session_id=ctx.session_db_id, plan_id=plan_id)
             if plan is None:
                 return f"未找到方案 {plan_id}（或它不属于本会话）。"
+            if getattr(plan, "format_version", 1) == structured.STRUCTURED_FORMAT:
+                return "修改分步方案时请建立新草稿并重新发布。"
             if plan.status in ("closed", "superseded"):
                 return f"方案 {plan_id} 当前状态为 {plan.status}，不再修改。"
             if content is not None:
@@ -324,6 +333,8 @@ def build_plan_tools(database: Database, ctx: PlanContext) -> list[BaseTool]:
             plan = await dao.get_plan(db, session_id=ctx.session_db_id, plan_id=plan_id)
             if plan is None:
                 return f"未找到方案 {plan_id}（或它不属于本会话）。"
+            if getattr(plan, "format_version", 1) == structured.STRUCTURED_FORMAT:
+                return "修改分步方案时请建立新草稿并重新发布。"
             if plan.status in ("closed", "superseded"):
                 return f"方案 {plan_id} 当前状态为 {plan.status}，不再修改。"
             if plan.status == "executing":
@@ -353,6 +364,14 @@ def build_plan_tools(database: Database, ctx: PlanContext) -> list[BaseTool]:
                 return f"方案 {plan_id} 之前已经删过（closed）。"
             if plan.status == "superseded":
                 return f"方案 {plan_id} 已被新方案替代（superseded），无需删除。"
+            if (
+                getattr(plan, "format_version", 1) == structured.STRUCTURED_FORMAT
+                and not await structured.lock_structured_plan(
+                    db, session_id=ctx.session_db_id, plan_id=plan_id,
+                    statuses=("draft", structured.AWAITING_CONFIRMATION, "pending", "done", "failed"),
+                )
+            ):
+                return "当前方案状态不允许关闭，请先结束执行或刷新状态。"
             await dao.set_plan_status(
                 db, plan_id, "closed", session_id=ctx.session_db_id
             )
@@ -362,15 +381,22 @@ def build_plan_tools(database: Database, ctx: PlanContext) -> list[BaseTool]:
         return f"方案 {plan_id} 已删除（状态改为 closed）。"
 
     @tool
-    async def get_unexecuted_plan() -> str:
-        """取出本会话上一次未执行（pending）的方案（结果里带 plan_id）。"""
+    async def get_unexecuted_plan(plan_id: int | None = None) -> str:
+        """读取已确认方案的全局约束和步骤索引。新方案请传用户确认的 plan_id；旧方案仍返回正文。"""
         async with database.session() as db:
-            plan = await dao.get_unexecuted_plan(db, session_id=ctx.session_db_id)
-            if plan is None:
+            if plan_id is None:
+                plan = await dao.get_unexecuted_plan(db, session_id=ctx.session_db_id)
+            else:
+                plan = await dao.get_plan(db, session_id=ctx.session_db_id, plan_id=plan_id)
+            is_structured = getattr(plan, "format_version", 1) == structured.STRUCTURED_FORMAT
+            allowed = ("pending", "executing") if is_structured and plan_id else ("pending",)
+            if plan is None or plan.status not in allowed:
                 return "没有未执行的方案。"
             state = get_configurable("turn_state")
             if isinstance(state, TurnState):
                 state.plan_id = plan.id
+            if is_structured:
+                return await format_manifest(db, plan)
             return _format_plan(plan)
 
     @tool
@@ -384,7 +410,35 @@ def build_plan_tools(database: Database, ctx: PlanContext) -> list[BaseTool]:
         if status not in ("executing", "done", "failed"):
             return f"非法状态：{status}（应为 executing / done / failed）"
         async with database.session() as db:
-            await dao.set_plan_status(db, plan_id, status)
+            plan = await dao.get_plan(db, session_id=ctx.session_db_id, plan_id=plan_id)
+            if plan is None:
+                return "未找到本会话的方案。"
+            if getattr(plan, "format_version", 1) == structured.STRUCTURED_FORMAT:
+                expected = ("pending",) if status == "executing" else ("executing",)
+                if not await structured.lock_structured_plan(
+                    db, session_id=ctx.session_db_id, plan_id=plan_id, statuses=expected
+                ):
+                    return "当前方案状态不允许此操作，请先确认方案或核对执行状态。"
+                if status == "done":
+                    remaining = await db.scalar(
+                        select(PlanStep.step_id)
+                        .where(PlanStep.plan_id == plan_id, PlanStep.status != "done")
+                        .limit(1)
+                    )
+                    if remaining is not None:
+                        return f"还有步骤未验收（{remaining}），无法完成方案。"
+                if status == "failed":
+                    running = await db.scalar(
+                        select(PlanStep.step_id)
+                        .where(PlanStep.plan_id == plan_id, PlanStep.status == "running")
+                        .limit(1)
+                    )
+                    if running is not None:
+                        return f"请先记录正在执行的步骤 {running} 的结果和失败原因。"
+            await dao.set_plan_status(db, plan_id, status, session_id=ctx.session_db_id)
+        state = get_configurable("turn_state")
+        if isinstance(state, TurnState):
+            state.plan_id = plan_id
         return f"方案 {plan_id} 状态已更新为 {status}。"
 
     @tool
@@ -436,4 +490,5 @@ def build_plan_tools(database: Database, ctx: PlanContext) -> list[BaseTool]:
         get_unexecuted_plan,
         updatePlanStatus,
         updatePlanStep,
+        *build_structured_plan_tools(database, ctx),
     ]

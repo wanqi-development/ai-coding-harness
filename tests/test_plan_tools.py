@@ -672,7 +672,7 @@ class TestRoundStateCapture:
         assert seen["head_sha"] == "a" * 40
 
 
-def test_exports_all_nine_tools():
+def test_exports_legacy_and_structured_tools():
     names = [t.name for t in build_plan_tools(None, _ctx())]
     assert names == [
         "storePlan",
@@ -684,6 +684,12 @@ def test_exports_all_nine_tools():
         "get_unexecuted_plan",
         "updatePlanStatus",
         "updatePlanStep",
+        "createPlanDraft",
+        "getPlanDraft",
+        "savePlanSteps",
+        "publishPlan",
+        "readPlanStep",
+        "recordPlanStep",
     ]
 
 
@@ -703,5 +709,7 @@ def test_coder_only_writes_the_progress_not_the_plan():
         "get_unexecuted_plan",
         "updatePlanStatus",
         "updatePlanStep",
+        "readPlanStep",
+        "recordPlanStep",
         "list_pr_comments",
     ]

@@ -1349,6 +1349,7 @@ const STEP_LABEL: Record<string, string> = {
 }
 
 const PLAN_LABEL: Record<string, string> = {
+  awaiting_confirmation: '待确认',
   pending: '待实施',
   executing: '实施中',
   done: '已完成',
@@ -1368,7 +1369,13 @@ const TOOL_ACTIVITY: Record<string, string> = {
   glob: '正在查找文件',
   write_todos: '正在整理任务',
   storePlan: '正在落地方案',
+  createPlanDraft: '正在建立方案草稿',
+  getPlanDraft: '正在读取方案草稿',
+  savePlanSteps: '正在保存方案步骤',
+  publishPlan: '正在发布方案',
   get_unexecuted_plan: '正在读取方案',
+  readPlanStep: '正在读取方案步骤',
+  recordPlanStep: '正在更新步骤验收',
   updatePlanStep: '正在更新进度',
   updatePlanStatus: '正在更新方案状态',
   web_search_tool: '正在联网检索',

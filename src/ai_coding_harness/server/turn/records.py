@@ -22,6 +22,7 @@ from ai_coding_harness.core.stream import (
     V3Translator,
 )
 from ai_coding_harness.db import dao
+from ai_coding_harness.db.dao import structured_plans as structured
 from ai_coding_harness.safety.redact import (
     redact,
 )
@@ -45,10 +46,13 @@ from .common import (
     INTERRUPTED_PARTIAL,
     _redacted_parts,
     _title_from,
-    plan_payload,
+    load_plan_payload,
 )
 
 _FENCE = re.compile(r"^```(?:json)?\s*|\s*```$", re.IGNORECASE)
+_CONFIRM_PLAN = re.compile(
+    r"(?:确认实施|开始实施|按方案实施|按方案执行)(?:[ \t]*#([1-9][0-9]{0,17}))?[。！!]?"
+)
 
 
 def _parse_pr_summaries(text: str) -> dict[int, PrMemorySummary]:
@@ -130,6 +134,7 @@ class TurnRecordsMixin:
                 "plan_id": plan_id,
                 "status": plan.get("status"),
                 "steps": plan.get("steps") or [],
+                **({"format_version": plan["format_version"]} if "format_version" in plan else {}),
             },
         )
 
@@ -361,7 +366,33 @@ class TurnRecordsMixin:
         try:
             async with self._db.session() as db:
                 plan = await dao.get_latest_plan(db, session_id=session.db_id)
+                return None if plan is None else await load_plan_payload(db, plan)
         except Exception:
             logger.exception("读方案失败（不影响主流程）")
             return None
-        return None if plan is None else plan_payload(plan)
+    async def _confirm_requested_plan(self, session: Session, message: str) -> int | None:
+        """Only an explicit user message can authorize a published structured plan."""
+        match = _CONFIRM_PLAN.fullmatch(message.strip())
+        if match is None:
+            return None
+        requested = int(match[1]) if match[1] else None
+        async with self._db.session() as db:
+            if requested is None:
+                plan = await dao.get_latest_plan(db, session_id=session.db_id)
+            else:
+                plan = await dao.get_plan(db, session_id=session.db_id, plan_id=requested)
+            if plan is None:
+                if requested is not None:
+                    raise ValueError(f"没有找到本会话的方案 #{requested}。")
+                return None
+            if getattr(plan, "format_version", 1) != structured.STRUCTURED_FORMAT:
+                if requested is None:
+                    return None
+                if plan.status == "pending":
+                    return plan.id
+                raise ValueError(f"方案 #{plan.id} 当前不可实施，状态为 {plan.status}。")
+            if plan.status in ("pending", "executing"):
+                return plan.id
+            if await structured.confirm_plan(db, session_id=session.db_id, plan_id=plan.id):
+                return plan.id
+            raise ValueError(f"方案 #{plan.id} 当前不可确认或续跑，状态为 {plan.status}。")

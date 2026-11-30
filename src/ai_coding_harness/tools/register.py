@@ -23,6 +23,7 @@ from ai_coding_harness.tools.memory import (
 from ai_coding_harness.tools.plan import PlanContext, build_plan_tools
 from ai_coding_harness.tools.repo_sync import RepoSyncContext, build_repo_sync_tools
 from ai_coding_harness.tools.review import ReviewContext, build_review_tools
+from ai_coding_harness.tools.structured_plan import DRAFT_TOOLS
 from ai_coding_harness.tools.work_task import WorkTaskContext, build_work_task_tools
 
 # 形态 → 主控除联网工具外还能拿到什么。形态名与 ``agent/profiles.py`` 一一对应：
@@ -47,7 +48,7 @@ _FORM_TOOLS: dict[str, tuple[str, ...]] = {
     # **没有 save_repo_memory**：plan 严格只读，不迁移、不更新、不写正文。
     PLAN_FORM: (
         "get_pr_info",
-        "storePlan",
+        *DRAFT_TOOLS,
         "getPlan",
         # 只要判「它还在不在、还能不能实施」时用这个：不拉一万字的正文（2026-10-13 加）
         "planExists",
@@ -85,7 +86,7 @@ _FORM_TOOLS: dict[str, tuple[str, ...]] = {
 #: ``get_unexecuted_plan`` 与 ``planExists``（两个都是只读查询）。池子整口建出来，再按
 #: ``wanted`` 挑 —— 表里写什么才能拿到什么。
 _PLAN_TOOL_NAMES: frozenset[str] = frozenset(
-    {"storePlan", "get_unexecuted_plan", "planExists"}
+    {*DRAFT_TOOLS, "get_unexecuted_plan", "planExists"}
 )
 
 
@@ -270,7 +271,7 @@ def build_subagent_tools(
     if role == "planner":
         return (
             [web_search_tool, fetch_url_tool]
-            + _by_name(plan_tools, "storePlan")
+            + [plan_tool for plan_tool in plan_tools if plan_tool.name in DRAFT_TOOLS]
             + memory_reads
         )
     if role == "coder":
@@ -278,6 +279,8 @@ def build_subagent_tools(
             _by_name(plan_tools, "get_unexecuted_plan")
             + _by_name(plan_tools, "updatePlanStatus")
             + _by_name(plan_tools, "updatePlanStep")
+            + _by_name(plan_tools, "readPlanStep")
+            + _by_name(plan_tools, "recordPlanStep")
             + _by_name(pr_tools, "list_pr_comments")
             + memory_reads
         )

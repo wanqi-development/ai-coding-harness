@@ -42,8 +42,8 @@ class TestQa:
 
 class TestPlan:
     def test_plan_owns_discussion_design_and_plan_crud(self) -> None:
-        assert "你自己出方案" in PLAN_AGENT_PROMPT
-        assert "`storePlan`" in PLAN_AGENT_PROMPT
+        assert "你是方案主控" in PLAN_AGENT_PROMPT
+        assert "`createPlanDraft`" in PLAN_AGENT_PROMPT
 
     def test_plan_never_writes_memory_or_implementation_files(self) -> None:
         assert "不写仓库记忆" in PLAN_AGENT_PROMPT
@@ -54,8 +54,10 @@ class TestPlan:
         for prompt in (PLAN_AGENT_PROMPT, PLANNER_PROMPT):
             assert "先看仓库记忆" in prompt
             assert "禁止通读仓库" in prompt
-            assert "`steps` 按可验收的里程碑组织" in prompt
-            assert "说明技术依赖及原因" in prompt
+            assert "每个步骤交付一个可验收的成果" in prompt
+            assert "直接依赖 depends_on" in prompt
+            assert "`savePlanSteps`" in prompt
+            assert "`publishPlan`" in prompt
             assert "本地审查与交付准备" not in prompt
             assert "提交 PR」步骤" not in prompt
             assert "默认方案在本地审查后结束" not in prompt
@@ -146,9 +148,11 @@ class TestCoder:
         assert "A：实施已确认的技术方案" in CODER_PROMPT
         assert "B：修复已有 PR 中指定的审查问题" in CODER_PROMPT
         assert "C：执行纯文档修改" in CODER_PROMPT
-        assert "核对返回的 `plan_id` 与主控指定的编号" in CODER_PROMPT
+        assert "传入用户确认的编号调用 `get_unexecuted_plan(plan_id)`" in CODER_PROMPT
         assert "清单项可覆盖一个或多个里程碑" in CODER_PROMPT
-        assert "用 `updatePlanStep` 按验收里程碑" in CODER_PROMPT
+        assert "用 `readPlanStep` 读取正文、验收标准和直接前置产物" in CODER_PROMPT
+        assert "用 `recordPlanStep` 标记 running" in CODER_PROMPT
+        assert "用 `updatePlanStep` 按旧编号记录" in CODER_PROMPT
         assert "不跳步、不合并、不擅自改序" not in CODER_PROMPT
         assert "一项对应方案的一步" not in CODER_PROMPT
 

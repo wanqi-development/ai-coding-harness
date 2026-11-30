@@ -27,6 +27,7 @@ from ai_coding_harness.agent.middleware import (
     ToolCallIdMiddleware,
     ToolErrorGuardMiddleware,
 )
+from ai_coding_harness.agent.middleware.plan_step_context import PlanStepContextMiddleware
 from ai_coding_harness.agent.prompts import CODER_PROMPT, PLANNER_PROMPT, REVIEWER_PROMPT
 from ai_coding_harness.safety.git_approval import GitApprovalContext
 from ai_coding_harness.safety.permissions import CommandSafety
@@ -39,7 +40,7 @@ _ROLES: dict[str, dict[str, str]] = {
         "prompt": PLANNER_PROMPT,
     },
     "coder": {
-        "description": "按 planner 的方案实施代码和测试，或直接完成纯文档修改；按用户指定要修改的审查问题继续修复；commit + push 并回报结构化 submission，PR 由主控按当前交付目标创建。",
+        "description": "实施已确认的方案、修改文档或修复指定审查问题。按授权交付并回报验证结果。",
         "prompt": CODER_PROMPT,
     },
     "reviewer": {
@@ -135,6 +136,7 @@ def build_subagents(
                     ModelRedactionMiddleware(),
                     ToolErrorGuardMiddleware(agent=role),
                     HistoryRepairMiddleware(),
+                    *([PlanStepContextMiddleware()] if role == "coder" else []),
                     # 压缩（含压缩线处的应急裁剪）仍在兜底外面
                     *([summarization] if summarization is not None else []),
                     # 兜底位于主要中间件内侧：它重试时不再重跑上面这几层

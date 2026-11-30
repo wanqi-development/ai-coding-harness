@@ -162,7 +162,10 @@ def test_planner_gets_no_pr_tools():
     assert names == [
         "web_search_tool",
         "fetch_url_tool",
-        "storePlan",
+        "createPlanDraft",
+        "getPlanDraft",
+        "savePlanSteps",
+        "publishPlan",
         "read_repo_memory",
     ]
 
@@ -171,7 +174,10 @@ def test_plan_form_owns_the_plan_crud_tools():
     """方案的增删改查都在 plan 形态手里（2026-09-25 加的后四个）。"""
     names = _main_with_handoff(PLAN_FORM)
 
-    for name in ("storePlan", "getPlan", "updatePlan", "updatePlanSteps", "deletePlan"):
+    for name in (
+        "createPlanDraft", "savePlanSteps", "publishPlan",
+        "getPlan", "updatePlan", "updatePlanSteps", "deletePlan",
+    ):
         assert name in names, name
 
 
@@ -206,7 +212,10 @@ def test_orchestrate_can_look_up_an_unexecuted_plan_but_not_edit_one():
 
     assert "get_unexecuted_plan" in names
     assert not (
-        names & {"storePlan", "getPlan", "updatePlan", "updatePlanSteps", "deletePlan"}
+        names & {
+            "storePlan", "createPlanDraft", "savePlanSteps", "publishPlan",
+            "getPlan", "updatePlan", "updatePlanSteps", "deletePlan",
+        }
     )
 
 

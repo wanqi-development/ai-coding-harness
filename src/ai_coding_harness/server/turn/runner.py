@@ -44,6 +44,7 @@ from ai_coding_harness.safety.redact import (
 )
 from ai_coding_harness.server.intent import (
     SOURCE_CLARIFY_CHOICE,
+    SOURCE_KEYWORD,
     TASK_TYPES,
     IntentDecision,
     clarification_decision,
@@ -180,12 +181,24 @@ class TurnRunnerMixin:
         # 不清就会把上一轮的判定开销带到这一轮的账上。
         self._intent_usage = {}
         self._last_usage_frame = 0.0
+        try:
+            confirmed_plan_id = (
+                await self._confirm_requested_plan(session, message) if chosen is None else None
+            )
+        except ValueError as exc:
+            yield {"type": "error", "error": str(exc)}
+            yield {"type": "done"}
+            return
         if chosen is not None:
             message, chosen_intent, chosen_label = chosen
             decision = IntentDecision(
                 chosen_intent,
                 SOURCE_CLARIFY_CHOICE,
                 "用户选择了澄清候选",
+            )
+        elif confirmed_plan_id is not None:
+            decision = IntentDecision(
+                "coding", SOURCE_KEYWORD, f"用户确认实施方案 #{confirmed_plan_id}"
             )
         else:
             decision = await self._detect_intent(
@@ -258,6 +271,8 @@ class TurnRunnerMixin:
             ),
             pr_state_known=snapshot is not None,
             allowed_intents=TASK_TYPES,
+            plan_id=confirmed_plan_id,
+            confirmed_plan_id=confirmed_plan_id,
             work_task_payload=active_work,
             # 回调契约是 (message, history)：把 session 与「助手上一轮末尾」先绑进去，
             # 让重判也能看到「用户在回答哪个问题」（不绑的话它只看得到用户那几句）。

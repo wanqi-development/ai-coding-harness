@@ -6,13 +6,12 @@ from sqlalchemy import Text, cast, func, literal, select, update
 from sqlalchemy.dialects.postgresql import ARRAY
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from ai_coding_harness.db.models import (
-    Plan,
-)
+from ai_coding_harness.db.models import Plan, PlanStep
 
 from ._common import _now
+from .structured_plans import AWAITING_CONFIRMATION, STRUCTURED_FORMAT
 
-_CURRENT_PLAN_STATUSES = ("pending", "failed")
+_CURRENT_PLAN_STATUSES = ("pending", "failed", AWAITING_CONFIRMATION)
 
 
 # ---------------------------------------------------------------------------
@@ -81,7 +80,7 @@ async def get_latest_plan(db: AsyncSession, *, session_id: int) -> Plan | None:
         select(Plan)
         .where(
             Plan.session_id == session_id,
-            Plan.status.not_in(("closed", "superseded")),
+            Plan.status.not_in(("draft", "closed", "superseded")),
         )
         .order_by(Plan.id.desc())
         .limit(1)
@@ -193,6 +192,22 @@ async def reclaim_executing_plan(
     plan = await db.scalar(query.order_by(Plan.id.desc()).limit(1))
     if plan is None:
         return None
+
+    if getattr(plan, "format_version", 1) == STRUCTURED_FORMAT:
+        now = _now()
+        changed = await db.execute(
+            update(Plan)
+            .where(Plan.id == plan.id, Plan.status == "executing")
+            .values(status="pending", updated_at=now, started_at=None, finished_at=None)
+        )
+        if not changed.rowcount:
+            return None
+        await db.execute(
+            update(PlanStep)
+            .where(PlanStep.plan_id == plan.id, PlanStep.status == "running")
+            .values(status="pending")
+        )
+        return plan.id
 
     steps = [
         dict(step) if isinstance(step, dict) else step

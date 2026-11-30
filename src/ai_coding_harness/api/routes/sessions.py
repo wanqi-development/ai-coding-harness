@@ -43,7 +43,8 @@ from ai_coding_harness.db import dao
 from ai_coding_harness.observability.log_tail import read_session_logs
 from ai_coding_harness.observability.run_log import account_key
 from ai_coding_harness.safety.redact import redact, secret_terms
-from ai_coding_harness.server.service import WORKSPACE_ERROR_MESSAGE, plan_payload
+from ai_coding_harness.server.service import WORKSPACE_ERROR_MESSAGE
+from ai_coding_harness.server.turn.common import load_plan_payload
 from ai_coding_harness.session.manager import WORKSPACE_READY, Session, WorkspaceError
 from ai_coding_harness.session.session_cache import SessionSnapshot
 from ai_coding_harness.tools.git import build_git_client
@@ -247,7 +248,7 @@ async def get_plan(session_id: str, request: Request) -> PlanInfo | None:
     db = request.app.state.database
     async with db.session() as s:
         plan = await dao.get_latest_plan(s, session_id=session.db_id)
-    return None if plan is None else PlanInfo(**plan_payload(plan))
+        return None if plan is None else PlanInfo(**await load_plan_payload(s, plan))
 
 
 @router.get("/{session_id}/clarification", response_model=ClarificationInfo | None)

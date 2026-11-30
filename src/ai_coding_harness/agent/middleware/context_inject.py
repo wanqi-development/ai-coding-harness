@@ -170,10 +170,16 @@ class TurnContextMiddleware(AgentMiddleware):
         base = request.system_message
         state = get_configurable("turn_state")
         allowed = getattr(state, "allowed_intents", ()) or None
+        confirmed = getattr(state, "confirmed_plan_id", None)
         parts = (
             base.text if base else "",
             repo_state_block(state),
             work_task_block(state),
+            (
+                f"## 本轮已确认实施方案\n用户已确认 plan_id={confirmed}。"
+                "派发实施时传这个编号。提交、推送和 PR 按用户另行授权处理。"
+                if confirmed is not None else ""
+            ),
             # 澄清轮放最最后：它要压过 qa 的常规“回答问题”指令
             clarification_block(get_clarification(), allowed),
         )

@@ -58,6 +58,7 @@ class TurnState:
         pr_state_known: bool = True,
         allowed_intents: Sequence[str] = (),
         plan_id: int | None = None,
+        confirmed_plan_id: int | None = None,
         pr: int | None = None,
         work_task_payload: Mapping[str, Any] | None = None,
     ) -> None:
@@ -73,6 +74,7 @@ class TurnState:
         self.pr: int | None = pr
         #: 本轮正在处理的方案编号；由 plan 工具写入。
         self.plan_id: int | None = plan_id
+        self.confirmed_plan_id = confirmed_plan_id
         #: 最近一次持久化审查；由 ``save_review`` 写入。
         self.review_id: int | None = None
         self.review_payload: dict[str, Any] | None = None

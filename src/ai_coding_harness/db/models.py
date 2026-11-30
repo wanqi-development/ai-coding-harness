@@ -354,6 +354,9 @@ class Plan(Base):
         nullable=True,
         comment="结构化步骤数组：[{index, goal, files, done_criteria}]",
     )
+    format_version: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=1, server_default="1"
+    )
     status: Mapped[str] = mapped_column(
         Text,
         nullable=False,
@@ -379,6 +382,26 @@ class Plan(Base):
     pull_requests: Mapped[list[PullRequest]] = relationship(
         back_populates="plan", passive_deletes=True
     )
+
+
+class PlanStep(Base):
+    """One step of a versioned plan, with independently stored execution evidence."""
+
+    __tablename__ = "plan_steps"
+    __table_args__ = (UniqueConstraint("plan_id", "position"),)
+
+    plan_id: Mapped[int] = mapped_column(
+        BigInteger, ForeignKey("plans.id", ondelete="CASCADE"), primary_key=True
+    )
+    step_id: Mapped[str] = mapped_column(String(32), primary_key=True)
+    position: Mapped[int] = mapped_column(Integer, nullable=False)
+    goal: Mapped[str] = mapped_column(Text, nullable=False)
+    depends_on: Mapped[list[str]] = mapped_column(_JSON, nullable=False)
+    write_scope: Mapped[list[str]] = mapped_column(_JSON, nullable=False)
+    content_md: Mapped[str | None] = mapped_column(Text, nullable=True)
+    done_criteria: Mapped[list[str]] = mapped_column(_JSON, nullable=False)
+    status: Mapped[str] = mapped_column(String(16), nullable=False, server_default="pending")
+    evidence: Mapped[dict | None] = mapped_column(_JSON, nullable=True)
 
 
 class PullRequest(Base):

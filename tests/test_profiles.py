@@ -97,7 +97,9 @@ class TestMainTools:
         names = _main_tools(PLAN_FORM)
 
         for name in (
-            "storePlan",
+            "createPlanDraft",
+            "savePlanSteps",
+            "publishPlan",
             "getPlan",
             "planExists",
             "updatePlan",
@@ -154,7 +156,7 @@ class TestPrompts:
     def test_plan_never_writes_memory(self) -> None:
         prompt = build_main_prompt("https://gitee.com/o/r.git", form=PLAN_FORM)
 
-        assert "`storePlan`" in prompt
+        assert "`publishPlan`" in prompt
         assert "不写仓库记忆" in prompt
 
     def test_orchestrate_reviews_and_fixes_through_the_same_crew(self) -> None:

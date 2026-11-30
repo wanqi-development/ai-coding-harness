@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from sqlalchemy import and_, delete, func, or_, select
+from sqlalchemy import String, and_, case, cast, delete, func, literal, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ai_coding_harness.db.models import (
@@ -10,6 +10,8 @@ from ai_coding_harness.db.models import (
     SessionRecord,
     SessionRecordDetail,
 )
+
+from .structured_plans import STRUCTURED_FORMAT
 
 
 # ---------------------------------------------------------------------------
@@ -190,14 +192,35 @@ async def recent_dialogue(
     if not selected_user_ids:
         return []
     cutoff = min(selected_user_ids)
+    plan_ref = (
+        literal("方案 #") + cast(SessionRecord.ref_id, String)
+        + literal(" ") + func.coalesce(SessionRecord.summary, "")
+        + literal(" [") + func.coalesce(
+            Plan.status, SessionRecordDetail.extra["status"].as_string(), ""
+        ) + literal("]")
+    )
+    content = case(
+        (
+            (SessionRecord.type == "plan")
+            & (SessionRecordDetail.extra["format_version"].as_integer() == STRUCTURED_FORMAT),
+            plan_ref,
+        ),
+        else_=SessionRecordDetail.content,
+    )
     rows = (
         await db.execute(
             select(
                 SessionRecord.type,
-                SessionRecordDetail.content,
+                content,
                 SessionRecordDetail.extra,
             )
             .join(SessionRecordDetail, SessionRecordDetail.record_id == SessionRecord.id)
+            .outerjoin(
+                Plan,
+                (SessionRecord.type == "plan")
+                & (SessionRecord.ref_id == Plan.id)
+                & (SessionRecord.session_id == Plan.session_id),
+            )
             .where(
                 SessionRecord.session_id == session_id,
                 SessionRecord.id >= cutoff,
