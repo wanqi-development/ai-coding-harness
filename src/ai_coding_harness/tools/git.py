@@ -180,11 +180,11 @@ def build_pr_tools(
             async with work_task_ctx.database.session() as db:
                 current = await dao.get_work_task(
                     db,
-                    session_id=work_task_ctx.session_id,
+                    scope=work_task_ctx.scope,
                     task_id=task_id,
                 )
             if current is None:
-                return f"创建 PR 被拒绝：当前会话没有任务 #{task_id}。"
+                return f"创建 PR 被拒绝：当前仓库没有任务 #{task_id}。"
             task, submissions = current
             if not submissions:
                 return "创建 PR 被拒绝：任务还没有 coder 提交记录。"
@@ -230,7 +230,7 @@ def build_pr_tools(
                 async with work_task_ctx.database.session() as db:
                     await dao.link_work_task_pull(
                         db,
-                        session_id=work_task_ctx.session_id,
+                        scope=work_task_ctx.scope,
                         task_id=work_task_id,
                         pull_request_id=pull_id,
                     )
@@ -254,7 +254,7 @@ def build_pr_tools(
             async with work_task_ctx.database.session() as db:
                 await dao.link_work_task_pull(
                     db,
-                    session_id=work_task_ctx.session_id,
+                    scope=work_task_ctx.scope,
                     task_id=work_task_id,
                     pull_request_id=pull_id,
                 )

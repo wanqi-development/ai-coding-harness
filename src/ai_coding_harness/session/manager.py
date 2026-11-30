@@ -549,6 +549,7 @@ echo "__HARNESS_RECOVERY_SAVED__ $recovery_dir/$stamp"
             form=profile.form,
             database=self._db,
             plan_ctx=plan_ctx,
+            user_id=user_id,
             # 能力出口：所有形态都挂（形态裁掉的能力模型看不见，唯一出路是交接出去）
             handoff=HandoffContext(
                 manager=self,

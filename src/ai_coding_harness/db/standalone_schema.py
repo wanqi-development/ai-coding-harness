@@ -17,6 +17,7 @@ from pathlib import Path
 
 from sqlalchemy import create_engine
 from sqlalchemy.dialects import sqlite
+from sqlalchemy.schema import CreateIndex, CreateTable
 
 from ai_coding_harness.db import models as _models  # noqa: F401
 from ai_coding_harness.db.base import Base
@@ -37,10 +38,13 @@ class SchemaPlan:
     missing_tables: tuple[str, ...]
     column_fixes: tuple[ColumnFix, ...]
     blockers: tuple[str, ...]
+    upgrade_work_tasks: bool = False
 
     @property
     def healthy(self) -> bool:
-        return not self.missing_tables and not self.column_fixes and not self.blockers
+        return not (
+            self.missing_tables or self.column_fixes or self.blockers or self.upgrade_work_tasks
+        )
 
 
 @dataclass(frozen=True)
@@ -100,6 +104,7 @@ def inspect_standalone_schema(path: Path) -> SchemaPlan:
     missing_tables: list[str] = []
     fixes: list[ColumnFix] = []
     blockers: list[str] = []
+    upgrade_work_tasks = False
     if not path.exists():
         return SchemaPlan(
             missing_tables=tuple(sorted(Base.metadata.tables)),
@@ -125,6 +130,9 @@ def inspect_standalone_schema(path: Path) -> SchemaPlan:
                     f"PRAGMA table_info({_quote(table_name)})"
                 )
             }
+            if table_name == "work_tasks" and "session_id" in columns:
+                upgrade_work_tasks = True
+                continue
             for column in table.columns:
                 if column.name in columns:
                     continue
@@ -139,6 +147,7 @@ def inspect_standalone_schema(path: Path) -> SchemaPlan:
         missing_tables=tuple(sorted(missing_tables)),
         column_fixes=tuple(fixes),
         blockers=tuple(blockers),
+        upgrade_work_tasks=upgrade_work_tasks,
     )
 
 
@@ -205,6 +214,31 @@ def _record_version(path: Path) -> None:
         connection.close()
 
 
+def _upgrade_work_tasks(connection: sqlite3.Connection) -> None:
+    table = Base.metadata.tables["work_tasks"]
+    dialect = sqlite.dialect()
+    # Keep task_submissions pointing at work_tasks while its parent is rebuilt.
+    connection.execute("PRAGMA foreign_keys=OFF")
+    connection.execute("PRAGMA legacy_alter_table=ON")
+    connection.execute("BEGIN IMMEDIATE")
+    connection.execute("ALTER TABLE work_tasks RENAME TO work_tasks_legacy")
+    connection.execute(str(CreateTable(table).compile(dialect=dialect)))
+    columns = ", ".join(_quote(column.name) for column in table.columns)
+    values = ", ".join(
+        f"sessions.{_quote(column.name)}"
+        if column.name in {"user_id", "git_platform"}
+        else f"work_tasks_legacy.{_quote(column.name)}"
+        for column in table.columns
+    )
+    connection.execute(
+        f"INSERT INTO work_tasks ({columns}) SELECT {values} "
+        "FROM work_tasks_legacy LEFT JOIN sessions ON sessions.id = work_tasks_legacy.session_id"
+    )
+    connection.execute("DROP TABLE work_tasks_legacy")
+    for index in table.indexes:
+        connection.execute(str(CreateIndex(index).compile(dialect=dialect)))
+
+
 def repair_standalone_schema(
     path: Path,
     *,
@@ -224,8 +258,13 @@ def repair_standalone_schema(
         return SchemaReport(plan=plan)
 
     path.parent.mkdir(parents=True, exist_ok=True)
-    backup_path = backup_sqlite(path, backup_dir or path.parent / "backups") if path.exists() else None
     with _schema_lock(path):
+        plan = inspect_standalone_schema(path)
+        if plan.blockers or plan.healthy:
+            return SchemaReport(plan=plan)
+        backup_path = (
+            backup_sqlite(path, backup_dir or path.parent / "backups") if path.exists() else None
+        )
         engine = create_engine(f"sqlite:///{path.as_posix()}")
         try:
             Base.metadata.create_all(engine)
@@ -235,6 +274,8 @@ def repair_standalone_schema(
         connection = sqlite3.connect(path)
         try:
             connection.execute("PRAGMA busy_timeout=5000")
+            if plan.upgrade_work_tasks:
+                _upgrade_work_tasks(connection)
             for fix in plan.column_fixes:
                 connection.execute(fix.ddl)
             connection.commit()

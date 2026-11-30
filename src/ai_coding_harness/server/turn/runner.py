@@ -166,15 +166,21 @@ class TurnRunnerMixin:
         # 每轮实时查一次全量 PR；同一份列表用于记忆同步与意图候选。
         snapshot = await self._repo_snapshot(session)
         active_work: dict[str, Any] | None = None
-        try:
-            async with self._db.session() as db:
-                current_task = await dao.active_work_task(
-                    db, session_id=session.db_id
-                )
-                if current_task is not None:
-                    active_work = dao.work_task_payload(*current_task)
-        except Exception:
-            logger.exception("读取当前代码任务失败（本轮仍继续）")
+        user_id = getattr(session, "user_id", None)
+        if user_id is not None:
+            scope = dao.WorkTaskScope(
+                user_id=user_id,
+                git_platform=session.repo.platform.value,
+                owner=session.repo.owner,
+                repo=session.repo.repo,
+            )
+            try:
+                async with self._db.session() as db:
+                    current_task = await dao.active_work_task(db, scope=scope)
+                    if current_task is not None:
+                        active_work = dao.work_task_payload(*current_task)
+            except Exception:
+                logger.exception("读取当前代码任务失败（本轮仍继续）")
         repo_status = describe_snapshot(snapshot)
         # 每轮一份：累加器挂在服务实例上（重判要跨调用累加），所以必须逐轮清零 ——
         # 不清就会把上一轮的判定开销带到这一轮的账上。
@@ -196,7 +202,7 @@ class TurnRunnerMixin:
                 dialogue,
                 allowed_intents=TASK_TYPES,
                 repo_state=repo_status,
-                user_id=getattr(session, "user_id", None),
+                user_id=user_id,
             )
         # 低置信度：先转 qa 向用户确认，避免拿一个猜出来的形态直接干活。
         clarification: dict[str, Any] | None = None

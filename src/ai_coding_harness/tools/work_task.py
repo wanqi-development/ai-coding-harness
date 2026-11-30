@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from typing import Any, Literal
 
 from langchain_core.tools import BaseTool, tool
+from sqlalchemy import text
 
 from ai_coding_harness.agent.turn_state import TurnState
 from ai_coding_harness.db import Database, dao
@@ -18,10 +19,7 @@ TASK_RELATION = Literal["same", "new", "unclear"]
 @dataclass(frozen=True)
 class WorkTaskContext:
     database: Database
-    session_id: int
-    platform: str
-    owner: str
-    repo: str
+    scope: dao.WorkTaskScope
 
 
 def _state() -> TurnState | None:
@@ -35,7 +33,7 @@ def _json(payload: Any) -> str:
 
 async def _current(ctx: WorkTaskContext):
     async with ctx.database.session() as db:
-        return await dao.active_work_task(db, session_id=ctx.session_id)
+        return await dao.active_work_task(db, scope=ctx.scope)
 
 
 def _task_payload(current) -> dict[str, Any]:
@@ -108,7 +106,7 @@ def build_work_task_tools(ctx: WorkTaskContext) -> list[BaseTool]:
                     async with ctx.database.session() as db:
                         task = await dao.update_work_task(
                             db,
-                            session_id=ctx.session_id,
+                            scope=ctx.scope,
                             task_id=int(payload["task_id"]),
                             base_ref=repair_base,
                         )
@@ -164,9 +162,9 @@ def build_work_task_tools(ctx: WorkTaskContext) -> list[BaseTool]:
             async with ctx.database.session() as db:
                 row = await dao.get_pull_request(
                     db,
-                    platform=ctx.platform,
-                    owner=ctx.owner,
-                    repo=ctx.repo,
+                    platform=ctx.scope.git_platform,
+                    owner=ctx.scope.owner,
+                    repo=ctx.scope.repo,
                     number=number,
                 )
             if row is None:
@@ -186,11 +184,25 @@ def build_work_task_tools(ctx: WorkTaskContext) -> list[BaseTool]:
             status = "pr_open"
 
         async with ctx.database.session() as db:
+            if db.get_bind().dialect.name == "sqlite":
+                await db.execute(text("BEGIN IMMEDIATE"))
+            else:
+                await dao.lock_repo(
+                    db,
+                    user_id=ctx.scope.user_id,
+                    platform=ctx.scope.git_platform,
+                    owner=ctx.scope.owner,
+                    name=ctx.scope.repo,
+                )
+            existing = await dao.active_work_task(db, scope=ctx.scope)
+            if existing is not None:
+                return (
+                    f"当前仓库已有进行中的任务 #{existing[0].id}。"
+                    "请重新确认这次需求与该任务的关系。"
+                )
             task = await dao.create_work_task(
                 db,
-                session_id=ctx.session_id,
-                owner=ctx.owner,
-                repo=ctx.repo,
+                scope=ctx.scope,
                 title=resolved_title or requirement[:80],
                 requirement_summary=requirement,
                 base_ref=resolved_base,
@@ -237,7 +249,7 @@ def build_work_task_tools(ctx: WorkTaskContext) -> list[BaseTool]:
             async with ctx.database.session() as db:
                 result = await dao.append_task_submission(
                     db,
-                    session_id=ctx.session_id,
+                    scope=ctx.scope,
                     task_id=task_id,
                     commit_sha=values["commit_sha"],
                     head_sha=values["head_sha"],
@@ -249,7 +261,7 @@ def build_work_task_tools(ctx: WorkTaskContext) -> list[BaseTool]:
                     verification=verification or [],
                 )
                 if result is None:
-                    return f"提交记录未保存：当前会话没有任务 #{task_id}。"
+                    return f"提交记录未保存：当前仓库没有任务 #{task_id}。"
                 task, _submission = result
                 payload = dao.work_task_payload(
                     task, await dao.submissions_for(db, task.id)
@@ -276,14 +288,14 @@ def build_work_task_tools(ctx: WorkTaskContext) -> list[BaseTool]:
         async with ctx.database.session() as db:
             task = await dao.update_work_task(
                 db,
-                session_id=ctx.session_id,
+                scope=ctx.scope,
                 task_id=task_id,
                 current_summary=current_summary,
                 title=title,
                 status=status,
             )
             if task is None:
-                return f"任务未更新：当前会话没有任务 #{task_id}。"
+                return f"任务未更新：当前仓库没有任务 #{task_id}。"
             payload = dao.work_task_payload(
                 task, await dao.submissions_for(db, task.id)
             )
