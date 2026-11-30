@@ -10,8 +10,10 @@ from __future__ import annotations
 import uuid
 
 from fastapi import HTTPException, Request
+from sqlalchemy import select
 
 from ai_coding_harness.db import dao
+from ai_coding_harness.db.models import AgentSession
 from ai_coding_harness.observability.context import set_session_id
 from ai_coding_harness.session.manager import Session
 from ai_coding_harness.session.session_cache import SessionSnapshot
@@ -48,6 +50,7 @@ async def resolve_session(
     请求各自在自己的 task 里跑，所以这个 set 不会串到别的请求上。
     """
     set_session_id(session_id)
+    user_id = current_user_id(request)
     state = request.app.state
     cache = getattr(state, "session_cache", None)
     cached: Session | None = None
@@ -67,6 +70,15 @@ async def resolve_session(
                 status_code=409,
                 detail=f"会话已失效（{getattr(cached, 'status', 'unknown')}），请新建会话。",
             )
+        if user_id is not None and hasattr(state, "settings"):
+            async with state.database.session() as db:
+                status = await db.scalar(
+                    select(AgentSession.status).where(
+                        AgentSession.id == cached.db_id, AgentSession.user_id == owner_id
+                    )
+                )
+            if status != "active":
+                raise HTTPException(status_code=409, detail="会话已失效，请打开活跃会话。")
         if hasattr(state, "settings") and hasattr(state, "database"):
             cached.runtime_settings = await load_user_runtime_settings(
                 state.settings,

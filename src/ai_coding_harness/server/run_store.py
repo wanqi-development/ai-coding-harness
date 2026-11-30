@@ -34,7 +34,7 @@ import os
 import socket
 import uuid
 from dataclasses import dataclass, field
-from typing import Any, Protocol
+from typing import Any, Protocol, runtime_checkable
 
 from ai_coding_harness.infra.redis_cache import RedisBacked
 
@@ -44,8 +44,8 @@ logger = logging.getLogger(__name__)
 class RunBuffer(Protocol):
     """一轮运行的帧缓冲（跨进程可见）。"""
 
-    async def open(self, session_id: str) -> None:
-        """开始新一轮：**清掉上一轮的帧**（与原来「重建缓冲区」同一个语义）。"""
+    async def open(self, session_id: str) -> str | None:
+        """开始新一轮；支持独立回放的实现返回新轮次的 ID。"""
 
     async def append(self, session_id: str, frame: dict[str, Any]) -> int:
         """追加一帧，返回它的帧号。"""
@@ -70,6 +70,23 @@ class RunBuffer(Protocol):
 
     async def cancel_requested(self, session_id: str) -> bool:
         """有人请求过终止吗。"""
+
+
+class RunCursorExpired(ValueError):
+    """The requested run or some of its unread frames expired."""
+
+
+def run_buffer_key(session_id: str, run_id: str | None) -> str:
+    return f"{session_id}:{run_id}" if run_id is not None else session_id
+
+
+@runtime_checkable
+class ReplayRunBuffer(RunBuffer, Protocol):
+    """Output retained by run; reading never advances another subscriber."""
+
+    async def latest_run_id(self, session_id: str) -> str | None: ...
+
+    async def read_wait(self, key: str, after: int) -> list[tuple[int, dict[str, Any]]]: ...
 
 
 class RunLock(Protocol):

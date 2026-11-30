@@ -42,9 +42,10 @@ from ai_coding_harness.observability.logging import setup_logging
 from ai_coding_harness.observability.tracing import setup_tracing
 from ai_coding_harness.server.distributed_runs import DistributedRunHub
 from ai_coding_harness.server.run_queue import RedisRunQueue
-from ai_coding_harness.server.run_store import RedisRunBuffer, RedisRunLock
+from ai_coding_harness.server.run_store import RedisRunBuffer, RedisRunLock, RunBuffer
 from ai_coding_harness.server.runs import RunHub
 from ai_coding_harness.server.service import HarnessService
+from ai_coding_harness.server.stream_run_buffer import RedisStreamRunBuffer
 from ai_coding_harness.session.manager import SessionManager
 from ai_coding_harness.session.session_cache import build_session_cache
 from ai_coding_harness.session.state import (
@@ -268,6 +269,8 @@ def create_app(settings: Settings) -> FastAPI:
         # 三样旁路状态一起换 —— 只换一半（比如缓冲在 Redis、运行权在进程内）反而更危险：
         # 同一会话会被两个 worker 同时跑。
         redis = await build_redis(settings)
+        if settings.run_execution_mode == "distributed" and redis is None:
+            raise RuntimeError("分布式 Agent 输出与任务队列需要可用的 Redis")
         app.state.redis = redis
         app.state.session_cache = build_session_cache(redis, settings)
         app.state.manager = SessionManager(
@@ -309,8 +312,16 @@ def create_app(settings: Settings) -> FastAPI:
             database=database,
             intent_jev=app.state.intent_jev,
         )
-        redis_buffer = (
-            RedisRunBuffer(
+        redis_buffer: RunBuffer | None = None
+        if settings.run_execution_mode == "distributed":
+            redis_buffer = RedisStreamRunBuffer(
+                redis,
+                prefix=settings.redis_prefix,
+                ttl_seconds=settings.run_buffer_ttl_seconds,
+                max_frames=settings.run_buffer_max_frames,
+            )
+        elif redis:
+            redis_buffer = RedisRunBuffer(
                 redis,
                 prefix=settings.redis_prefix,
                 ttl_seconds=settings.run_buffer_ttl_seconds,
@@ -318,9 +329,6 @@ def create_app(settings: Settings) -> FastAPI:
                 cooldown_seconds=settings.redis_degrade_cooldown_seconds,
                 guard_seconds=command_guard_seconds(settings),
             )
-            if redis
-            else None
-        )
         redis_lock = (
             RedisRunLock(
                 redis,

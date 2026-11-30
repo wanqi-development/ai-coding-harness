@@ -2,14 +2,18 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import uuid
 from collections.abc import Iterable, Mapping
+from contextlib import nullcontext
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from fastapi import APIRouter, HTTPException, Request
-from fastapi.responses import PlainTextResponse
+from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi.responses import FileResponse, PlainTextResponse, RedirectResponse
+from pydantic import BaseModel
 
 from ai_coding_harness.agent.middleware.repo_memory_pack import document_entries
 from ai_coding_harness.api.schemas import (
@@ -33,6 +37,7 @@ from ai_coding_harness.api.schemas import (
     UsageActor,
     UsageSnapshot,
 )
+from ai_coding_harness.api.session_guard import guard_session_mutation, session_mutation
 from ai_coding_harness.api.session_lookup import (
     can_read_session,
     current_user_id,
@@ -45,10 +50,22 @@ from ai_coding_harness.backends.composite import (
     read_memory_document,
 )
 from ai_coding_harness.db import dao
+from ai_coding_harness.db.models import AgentSession, SessionArchive
 from ai_coding_harness.observability.log_tail import read_session_logs
 from ai_coding_harness.observability.run_log import account_key
 from ai_coding_harness.safety.redact import redact, secret_terms
+from ai_coding_harness.server.archive_storage import (
+    LocalArchiveStore,
+    archive_store,
+    discard_uncommitted_archive,
+)
 from ai_coding_harness.server.service import WORKSPACE_ERROR_MESSAGE, plan_payload
+from ai_coding_harness.server.session_archive import (
+    ArchiveConflict,
+    read_archive_page,
+    store_archive,
+    switch_session,
+)
 from ai_coding_harness.session.manager import WORKSPACE_READY, Session, WorkspaceError
 from ai_coding_harness.session.session_cache import SessionSnapshot
 from ai_coding_harness.tools.git import build_git_client
@@ -163,6 +180,7 @@ async def get_session_detail(session_id: str, request: Request) -> SessionDetail
     if not can_read_session(request, owner_id, allow_admin=True):
         raise HTTPException(status_code=404, detail="session not found")
     runs = request.app.state.runs
+    latest = getattr(runs, "latest_run_id", None)
     canonical_id = str(row.public_id)
     return SessionDetail(
         session_id=str(row.public_id),
@@ -173,12 +191,17 @@ async def get_session_detail(session_id: str, request: Request) -> SessionDetail
         status=row.status,
         workspace_status=row.workspace_status,
         running=row.status == "active" and await runs.is_running(canonical_id),
+        run_id=await latest(canonical_id) if latest is not None and row.status == "active" else None,
         read_only=user_id is not None and owner_id != user_id,
         created_at=row.created_at,
     )
 
 
-@router.post("/{session_id}/workspace", response_model=SessionResponse)
+@router.post(
+    "/{session_id}/workspace",
+    response_model=SessionResponse,
+    dependencies=[Depends(guard_session_mutation)],
+)
 async def ensure_workspace(session_id: str, request: Request) -> SessionResponse:
     """准备代码工作区并**等它就绪**；幂等，已就绪直接返回。
 
@@ -221,7 +244,7 @@ async def get_records(
                 summary=rec.summary,
                 content=(det.content if det else None),
                 extra=(det.extra if det else None),
-                usage=_usage_detail(det),
+                usage=_usage_detail(det.extra if det else None),
                 created_at=rec.created_at,
             )
             for rec, det in rows
@@ -231,7 +254,7 @@ async def get_records(
     )
 
 
-def _usage_detail(detail: Any) -> dict[str, Any] | None:
+def _usage_detail(extra: Any) -> dict[str, Any] | None:
     """从记录详情里取出那一轮的 token 账；没有 / 形状不对就返回 ``None``。
 
     单独提出来是因为它是**唯一**一个前端要按字段读的 ``extra`` 子结构（其余 extra 都是
@@ -240,7 +263,6 @@ def _usage_detail(detail: Any) -> dict[str, Any] | None:
     主角名顺手归一次（与聚合那条路同一个 ``account_key``）：本功能刚上线的那几轮把主控
     记在了真名下，不归的话消息角标展开后是个英文名，与面板里那行「主控」对不上。
     """
-    extra = getattr(detail, "extra", None) if detail is not None else None
     usage = extra.get("usage") if isinstance(extra, dict) else None
     if not isinstance(usage, dict):
         return None
@@ -251,6 +273,161 @@ def _usage_detail(detail: Any) -> dict[str, Any] | None:
         **usage,
         "by_actor": {account_key(str(key)): item for key, item in by_actor.items()},
     }
+
+
+class ArchiveInfo(BaseModel):
+    session_id: str
+    successor_session_id: str
+    created_at: datetime
+    record_count: int
+    size_bytes: int
+    sha256: str
+
+
+async def _archive_source(request: Request, session_id: str, *, allow_admin: bool = False):
+    user_id = current_user_id(request)
+    if user_id is None:
+        raise HTTPException(status_code=401, detail="请先登录")
+    try:
+        public_id = uuid.UUID(session_id)
+    except ValueError:
+        raise HTTPException(status_code=400, detail="invalid session_id") from None
+    async with request.app.state.database.session() as db:
+        found = await dao.get_session_with_repo(db, public_id=public_id)
+    if found is None or not can_read_session(request, found[0].user_id, allow_admin=allow_admin):
+        raise HTTPException(status_code=404, detail="session not found")
+    return found
+
+
+async def _archive_entry(request: Request, session_id: str):
+    session, _ = await _archive_source(request, session_id, allow_admin=True)
+    async with request.app.state.database.session() as db:
+        entry = await db.get(SessionArchive, session.id)
+        if entry is None or session.status != "archived":
+            raise HTTPException(status_code=404, detail="归档不存在")
+        successor = await db.get(AgentSession, entry.successor_session_id)
+        assert successor is not None  # Guaranteed by the foreign key.
+    return entry, successor
+
+
+@router.post("/{session_id}/archive-and-continue", response_model=SessionResponse)
+async def archive_and_continue(session_id: str, request: Request) -> SessionResponse:
+    state = request.app.state
+    async with session_mutation(request, session_id) as locked_db:
+        source, repo = await _archive_source(request, session_id)
+        session_id = str(source.public_id)
+        if source.status == "archived":
+            _, successor = await _archive_entry(request, session_id)
+            return SessionResponse(
+                session_id=str(successor.public_id),
+                workspace_status=successor.workspace_status,
+                reused=True,
+            )
+        if source.status != "active" or repo is None:
+            raise HTTPException(status_code=409, detail="只有活跃的仓库会话可以归档")
+        if await state.runs.is_busy_for_archive(
+            session_id, distributed=not state.settings.is_standalone
+        ):
+            raise HTTPException(status_code=409, detail="请等当前轮次结束后再归档")
+        if source.workspace_status != WORKSPACE_READY:
+            raise HTTPException(status_code=409, detail="请等代码工作区就绪后再归档")
+        try:
+            state.manager.validate_workspace_handoff(
+                workspace_id=str(source.workspace_id or source.public_id),
+                volume_name=source.workspace_volume,
+                sandbox_id=source.sandbox_id,
+            )
+        except WorkspaceError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        try:
+            store = archive_store(state.settings)
+            key, sha256, size, count = await store_archive(state.database, store, source, repo)
+        except Exception as exc:
+            logger.warning("归档存储失败：session=%s error=%s", session_id, type(exc).__name__)
+            raise HTTPException(status_code=503, detail="聊天归档保存失败，请检查归档存储") from exc
+
+        try:
+            transaction = nullcontext(locked_db) if locked_db else state.database.session()
+            async with transaction as db:
+                try:
+                    successor = await switch_session(
+                        db, session_id=source.id, key=key, sha256=sha256, size=size, count=count
+                    )
+                    await db.flush()
+                except Exception:
+                    # The transaction has yet to commit. Keep the object on an
+                    # ambiguous commit failure so a successful commit stays readable.
+                    await asyncio.to_thread(discard_uncommitted_archive, store, key)
+                    raise
+        except ArchiveConflict as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+    state.manager.forget_archived_runtime(session_id)
+    legacy = getattr(state, "sessions", None)
+    if isinstance(legacy, dict):
+        legacy.pop(session_id, None)
+    cache = getattr(state, "session_cache", None)
+    if cache is not None:
+        try:
+            await cache.invalidate(session_id)
+        except Exception:
+            logger.exception("清理已归档会话的缓存失败：session=%s", session_id)
+    return SessionResponse(
+        session_id=str(successor.public_id), workspace_status=successor.workspace_status
+    )
+
+
+@router.get("/{session_id}/archive", response_model=ArchiveInfo)
+async def get_archive(session_id: str, request: Request) -> ArchiveInfo:
+    entry, successor = await _archive_entry(request, session_id)
+    return ArchiveInfo(
+        session_id=str(uuid.UUID(session_id)),
+        successor_session_id=str(successor.public_id),
+        created_at=entry.created_at,
+        record_count=entry.record_count,
+        size_bytes=entry.size_bytes,
+        sha256=entry.sha256,
+    )
+
+
+@router.get("/{session_id}/archive/records", response_model=RecordPage)
+async def get_archived_records(
+    session_id: str, request: Request, limit: int = 20, before_id: int | None = None
+) -> RecordPage:
+    entry, _ = await _archive_entry(request, session_id)
+    try:
+        store = archive_store(request.app.state.settings)
+        items, has_more, next_before_id = await asyncio.to_thread(
+            read_archive_page, store, entry, before_id, max(1, min(limit, 100))
+        )
+    except Exception as exc:
+        logger.warning("读取归档失败：session=%s error=%s", session_id, type(exc).__name__)
+        raise HTTPException(status_code=503, detail="暂时无法读取聊天归档") from exc
+    return RecordPage(
+        items=[
+            RecordItem(**item, usage=_usage_detail(item["extra"]))
+            for item in items
+        ],
+        has_more=has_more,
+        next_before_id=next_before_id,
+    )
+
+
+@router.get("/{session_id}/archive/download")
+async def download_archive(session_id: str, request: Request):
+    entry, _ = await _archive_entry(request, session_id)
+    try:
+        store = archive_store(request.app.state.settings)
+        if isinstance(store, LocalArchiveStore):
+            path = store.path(entry.object_key)
+            if not path.is_file():
+                raise OSError("Archive file is missing")
+            return FileResponse(path, filename=path.name, media_type="application/zip")
+        url = await asyncio.to_thread(store.download_url, entry.object_key)
+    except Exception as exc:
+        logger.warning("下载归档失败：session=%s error=%s", session_id, type(exc).__name__)
+        raise HTTPException(status_code=503, detail="暂时无法下载聊天归档") from exc
+    return RedirectResponse(url, headers={"Cache-Control": "no-store"})
 
 
 @router.get("/{session_id}/plan", response_model=PlanInfo | None)
@@ -646,7 +823,7 @@ async def cancel_run(session_id: str, request: Request) -> dict[str, bool]:
     return {"cancelled": await request.app.state.runs.cancel(session_id)}
 
 
-@router.delete("/{session_id}")
+@router.delete("/{session_id}", dependencies=[Depends(guard_session_mutation)])
 async def destroy_session(session_id: str, request: Request) -> dict[str, bool]:
     """销毁会话：软取消在飞的构建、终止代码工作区、库里标记 destroyed。
 
@@ -654,6 +831,7 @@ async def destroy_session(session_id: str, request: Request) -> dict[str, bool]:
     不再像以前那样只改个状态、把容器漏在 OpenSandbox 侧。
     """
     session = await resolve_session(request, session_id)
+    session_id = session.public_id
     manager = request.app.state.manager
     cache = getattr(request.app.state, "session_cache", None)
     if cache is not None:
