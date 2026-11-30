@@ -295,6 +295,8 @@ def _print_schema_plan(settings: Settings) -> bool:
         print(f"缺表：{name}")
     for fix in plan.column_fixes:
         print(f"缺列：{fix.table}.{fix.column}")
+    if plan.upgrade_work_tasks:
+        print("待迁移：work_tasks 仓库归属")
     for blocker in plan.blockers:
         print(f"无法自动修复：{blocker}", file=sys.stderr)
     return False
@@ -332,6 +334,8 @@ def _repair_standalone(args: argparse.Namespace) -> int:
         print(f"缺表：{name}", file=sys.stderr)
     for fix in report.plan.column_fixes:
         print(f"缺列：{fix.table}.{fix.column}", file=sys.stderr)
+    if report.plan.upgrade_work_tasks:
+        print("待迁移：work_tasks 仓库归属", file=sys.stderr)
     for blocker in report.plan.blockers:
         print(f"无法自动修复：{blocker}", file=sys.stderr)
     return 1

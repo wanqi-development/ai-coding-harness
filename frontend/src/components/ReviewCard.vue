@@ -3,7 +3,7 @@ import { computed } from 'vue'
 import type { ReviewFinding, ReviewInfo } from '../lib/api'
 import MarkdownContent from './MarkdownContent.vue'
 
-const props = defineProps<{ review: ReviewInfo }>()
+const props = defineProps<{ review: ReviewInfo; readOnly?: boolean }>()
 const emit = defineEmits<{ 'create-pr': [ReviewInfo] }>()
 
 const counts = computed(() => {
@@ -12,9 +12,9 @@ const counts = computed(() => {
   return out
 })
 
-const canCreatePr = computed(() => props.review.stage === 'local')
+const canCreatePr = computed(() => !props.readOnly && props.review.stage === 'local')
 
-const canMerge = computed(() => props.review.stage === 'pr')
+const canMerge = computed(() => !props.readOnly && props.review.stage === 'pr')
 
 const reviewLabel = computed(() => (props.review.stage === 'pr' ? 'PR 审查' : '本地审查'))
 </script>

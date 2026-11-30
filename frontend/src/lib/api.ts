@@ -239,6 +239,8 @@ export interface SessionItem {
   repo: string | null
   repo_url: string | null
   status: string
+  read_only?: boolean
+  user_id?: number | null
   created_at: string
 }
 
@@ -249,6 +251,7 @@ export interface SessionDetail extends SessionItem {
   workspace_status: WorkspaceStatus
   /** 本会话有一轮对话正在跑：刷新后据它决定要不要接回直播流。 */
   running: boolean
+  run_id?: string | null
 }
 
 export interface RecordItem {
@@ -603,8 +606,8 @@ export interface ChatEvent {
   run?: RunTrace
 }
 
-export async function listSessions(): Promise<SessionItem[]> {
-  const r = await fetch('/sessions')
+export async function listSessions(allUsers = false): Promise<SessionItem[]> {
+  const r = await fetch(allUsers ? '/sessions?all_users=true' : '/sessions')
   if (!r.ok) throw new Error(`列表失败：${r.status}`)
   return r.json()
 }
@@ -628,6 +631,19 @@ export async function destroySession(id: string): Promise<void> {
   await fetch(`/sessions/${id}`, { method: 'DELETE' })
 }
 
+export async function archiveAndContinue(id: string): Promise<string> {
+  const r = await fetch(`/sessions/${encodeURIComponent(id)}/archive-and-continue`, {
+    method: 'POST',
+  })
+  if (!r.ok) throw new Error(await errorDetail(r, `归档失败：${r.status}`))
+  const data = await r.json()
+  return data.session_id
+}
+
+export function archiveDownloadUrl(id: string): string {
+  return `/sessions/${encodeURIComponent(id)}/archive/download`
+}
+
 /** 会话详情（含代码工作区状态）。只读状态，不会触发建工作区。 */
 export async function getSession(id: string): Promise<SessionDetail> {
   const r = await fetch(`/sessions/${id}`)
@@ -645,10 +661,12 @@ export async function getRecords(
   id: string,
   beforeId?: number | null,
   limit = 20,
+  archived = false,
 ): Promise<RecordPage> {
   const q = new URLSearchParams({ limit: String(limit) })
   if (beforeId) q.set('before_id', String(beforeId))
-  const r = await fetch(`/sessions/${id}/records?${q}`)
+  const path = archived ? 'archive/records' : 'records'
+  const r = await fetch(`/sessions/${encodeURIComponent(id)}/${path}?${q}`)
   if (!r.ok) throw new Error(`记录加载失败：${r.status}`)
   return r.json()
 }
@@ -1184,8 +1202,12 @@ export async function resumeChat(
   id: string,
   after: number,
   signal?: AbortSignal,
+  runId?: string | null,
 ): Promise<Response> {
-  const resp = await fetch(`/chat/${id}/stream?after=${after}`, { signal })
+  const params = new URLSearchParams({ after: String(after) })
+  if (runId) params.set('run_id', runId)
+  const resp = await fetch(`/chat/${id}/stream?${params}`, { signal })
+  if (resp.status === 410) throw new StreamExpired()
   if (!resp.ok || !resp.body) throw new Error(`接回本轮失败：${resp.status}`)
   return resp
 }
@@ -1281,6 +1303,8 @@ export async function getRepoFile(id: string, ref: string, path: string): Promis
  * 帧号取服务端下发的 `id:`，不由本地计数 —— 本地数在某帧解析失败被跳过时会错位，
  * 重连之后就会重复渲染一段正文。游标由调用方持有，中途抛错也拿得到断点。
  */
+class StreamExpired extends Error {}
+
 async function readStream(
   resp: Response,
   onEvent: (ev: ChatEvent) => void,
@@ -1308,6 +1332,8 @@ async function readStream(
           else if (line.startsWith('data:')) dataLines.push(line.slice(5).trim())
         }
         if (!dataLines.length) continue
+        if (eventName === 'stream_expired') throw new StreamExpired()
+        if (id && id <= cursor.last) continue
         if (id) cursor.last = id
         const raw = dataLines.join('\n')
         if (!raw) continue
@@ -1345,18 +1371,32 @@ export async function consumeStream(
   signal?: AbortSignal,
 ): Promise<boolean> {
   const cursor = { last: 0 }
+  const runId = first.headers.get('X-Run-ID')
   let resp = first
+  const resume = async () => {
+    try {
+      return await resumeChat(id, cursor.last, signal, runId)
+    } catch (error) {
+      if (error instanceof StreamExpired) return null
+      throw error
+    }
+  }
   for (let attempt = 0; ; attempt++) {
     try {
       if (await readStream(resp, onEvent, cursor)) return true
     } catch (e) {
+      if (e instanceof StreamExpired) return false
       // 用户自己点的终止：本地主动断的，不是传输故障 —— 再重连一次就白跑一个请求
       if (signal?.aborted) throw e
       if (attempt >= 1) throw e
-      resp = await resumeChat(id, cursor.last, signal)
+      const next = await resume()
+      if (!next) return false
+      resp = next
       continue
     }
     if (attempt >= 1) return false
-    resp = await resumeChat(id, cursor.last, signal)
+    const next = await resume()
+    if (!next) return false
+    resp = next
   }
 }

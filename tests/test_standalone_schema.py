@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import sqlite3
+from contextlib import closing
 from pathlib import Path
 
 from ai_coding_harness.db.standalone_schema import (
@@ -111,3 +112,65 @@ def test_dry_run_does_not_modify_the_database(tmp_path: Path) -> None:
 
     assert not report.plan.healthy
     assert "provider" not in _columns(path, "model_endpoints")
+
+
+def test_repair_migrates_work_task_ownership_and_keeps_submissions(tmp_path: Path) -> None:
+    path = tmp_path / "harness.sqlite3"
+    repair_standalone_schema(path)
+
+    with closing(sqlite3.connect(path)) as connection:
+        connection.executescript(
+            """
+            DROP TABLE work_tasks;
+            CREATE TABLE work_tasks (
+                id INTEGER PRIMARY KEY,
+                session_id BIGINT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+                owner TEXT NOT NULL,
+                repo TEXT NOT NULL,
+                title TEXT NOT NULL DEFAULT '',
+                requirement_summary TEXT NOT NULL,
+                current_summary TEXT NOT NULL DEFAULT '',
+                status TEXT NOT NULL DEFAULT 'active',
+                branch TEXT NOT NULL DEFAULT '',
+                base_ref TEXT NOT NULL DEFAULT '',
+                latest_commit_sha TEXT NOT NULL DEFAULT '',
+                latest_head_sha TEXT NOT NULL DEFAULT '',
+                pull_request_id BIGINT REFERENCES pull_requests(id) ON DELETE SET NULL,
+                created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                finished_at DATETIME
+            );
+            CREATE INDEX work_tasks_session_status_idx ON work_tasks(session_id, status);
+            INSERT INTO users (id, username) VALUES (7, 'owner');
+            INSERT INTO sessions (id, public_id, user_id, git_platform)
+                VALUES (10, 'old-session', 7, 'github'),
+                       (11, 'unowned-session', NULL, 'gitee');
+            INSERT INTO work_tasks (id, session_id, owner, repo, requirement_summary, branch)
+                VALUES (20, 10, 'owner', 'repo', 'build feature', 'feature'),
+                       (21, 11, 'owner', 'repo', 'legacy task', '');
+            INSERT INTO task_submissions (task_id, commit_sha, head_sha, branch, summary)
+                VALUES (20, 'sha', 'sha', 'feature', 'done');
+            """
+        )
+
+    assert repair_standalone_schema(path, dry_run=True).plan.upgrade_work_tasks
+    report = repair_standalone_schema(path)
+    assert report.plan.healthy
+    assert report.backup_path is not None
+    assert "session_id" in _columns(report.backup_path, "work_tasks")
+
+    with closing(sqlite3.connect(path)) as connection:
+        connection.execute("PRAGMA foreign_keys=ON")
+        connection.execute("DELETE FROM sessions WHERE id = 10")
+        assert connection.execute(
+            """
+            SELECT id, user_id, git_platform, status, branch
+            FROM work_tasks ORDER BY id
+            """
+        ).fetchall() == [(20, 7, "github", "active", "feature"), (21, None, "gitee", "active", "")]
+        assert connection.execute(
+            "SELECT task_id, commit_sha FROM task_submissions"
+        ).fetchall() == [(20, "sha")]
+        assert connection.execute("PRAGMA foreign_key_check").fetchall() == []
+    assert "session_id" not in _columns(path, "work_tasks")
+    assert repair_standalone_schema(path).backup_path is None

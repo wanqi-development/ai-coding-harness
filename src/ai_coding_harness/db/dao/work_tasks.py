@@ -2,15 +2,33 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.sql import ColumnElement
 
 from ai_coding_harness.db.models import PullRequest, TaskSubmission, WorkTask
 
 ACTIVE_TASK_STATUSES = frozenset({"active", "pr_open"})
+
+
+@dataclass(frozen=True)
+class WorkTaskScope:
+    user_id: int
+    git_platform: str
+    owner: str
+    repo: str
+
+    def predicates(self) -> tuple[ColumnElement[bool], ...]:
+        return (
+            WorkTask.user_id == self.user_id,
+            WorkTask.git_platform == self.git_platform,
+            func.lower(WorkTask.owner) == self.owner.lower(),
+            func.lower(WorkTask.repo) == self.repo.lower(),
+        )
 
 
 def work_task_payload(
@@ -19,7 +37,8 @@ def work_task_payload(
 ) -> dict[str, Any]:
     return {
         "task_id": task.id,
-        "session_id": task.session_id,
+        "user_id": task.user_id,
+        "git_platform": task.git_platform,
         "owner": task.owner,
         "repo": task.repo,
         "title": task.title,
@@ -66,13 +85,13 @@ async def submissions_for(
 async def get_work_task(
     db: AsyncSession,
     *,
-    session_id: int,
+    scope: WorkTaskScope,
     task_id: int,
 ) -> tuple[WorkTask, list[TaskSubmission]] | None:
     task = await db.scalar(
         select(WorkTask).where(
             WorkTask.id == task_id,
-            WorkTask.session_id == session_id,
+            *scope.predicates(),
         )
     )
     if task is None:
@@ -83,14 +102,14 @@ async def get_work_task(
 async def active_work_task(
     db: AsyncSession,
     *,
-    session_id: int,
+    scope: WorkTaskScope,
 ) -> tuple[WorkTask, list[TaskSubmission]] | None:
     """Return the newest live task, refreshing stale PR-backed states."""
     tasks = list(
         await db.scalars(
             select(WorkTask)
             .where(
-                WorkTask.session_id == session_id,
+                *scope.predicates(),
                 WorkTask.status.in_(ACTIVE_TASK_STATUSES),
             )
             .order_by(WorkTask.id.desc())
@@ -111,9 +130,7 @@ async def active_work_task(
 async def create_work_task(
     db: AsyncSession,
     *,
-    session_id: int,
-    owner: str,
-    repo: str,
+    scope: WorkTaskScope,
     title: str,
     requirement_summary: str,
     base_ref: str = "",
@@ -122,9 +139,10 @@ async def create_work_task(
     status: str = "active",
 ) -> WorkTask:
     task = WorkTask(
-        session_id=session_id,
-        owner=owner,
-        repo=repo,
+        user_id=scope.user_id,
+        git_platform=scope.git_platform,
+        owner=scope.owner,
+        repo=scope.repo,
         title=title,
         requirement_summary=requirement_summary,
         current_summary=requirement_summary,
@@ -141,7 +159,7 @@ async def create_work_task(
 async def update_work_task(
     db: AsyncSession,
     *,
-    session_id: int,
+    scope: WorkTaskScope,
     task_id: int,
     current_summary: str | None = None,
     status: str | None = None,
@@ -153,7 +171,7 @@ async def update_work_task(
     task = await db.scalar(
         select(WorkTask).where(
             WorkTask.id == task_id,
-            WorkTask.session_id == session_id,
+            *scope.predicates(),
         )
     )
     if task is None:
@@ -181,7 +199,7 @@ async def update_work_task(
 async def append_task_submission(
     db: AsyncSession,
     *,
-    session_id: int,
+    scope: WorkTaskScope,
     task_id: int,
     commit_sha: str,
     head_sha: str,
@@ -195,7 +213,7 @@ async def append_task_submission(
     task = await db.scalar(
         select(WorkTask).where(
             WorkTask.id == task_id,
-            WorkTask.session_id == session_id,
+            *scope.predicates(),
         )
     )
     if task is None:
@@ -246,13 +264,13 @@ async def append_task_submission(
 async def link_work_task_pull(
     db: AsyncSession,
     *,
-    session_id: int,
+    scope: WorkTaskScope,
     task_id: int,
     pull_request_id: int,
 ) -> WorkTask | None:
     return await update_work_task(
         db,
-        session_id=session_id,
+        scope=scope,
         task_id=task_id,
         pull_request_id=pull_request_id,
         status="pr_open",
@@ -261,6 +279,7 @@ async def link_work_task_pull(
 
 __all__ = [
     "ACTIVE_TASK_STATUSES",
+    "WorkTaskScope",
     "active_work_task",
     "append_task_submission",
     "create_work_task",
