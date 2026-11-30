@@ -139,9 +139,8 @@ def test_coder_can_read_but_not_post_pr_comments():
     assert "comment_pr" not in names
 
 
-def test_reviewer_can_read_and_post_pr_comments():
+def test_reviewer_can_read_pr_comments_and_returns_review_to_main():
     assert _subagent("reviewer") == [
-        "comment_pr",
         "list_pr_comments",
         "get_pr_info",
         "save_review",
