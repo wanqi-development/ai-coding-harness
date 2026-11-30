@@ -9,16 +9,22 @@ import pytest
 
 from ai_coding_harness.config import Settings
 from ai_coding_harness.sandbox.factory import build_sandbox_provider
-from ai_coding_harness.sandbox.wsl import WslSandboxClient, WslSandboxProvider
+from ai_coding_harness.sandbox.wsl import WslSandboxClient, WslSandboxProvider, _resolver_bind
 
 
-def _settings(tmp_path: Path, *, network: bool = True) -> Settings:
+def _settings(
+    tmp_path: Path,
+    *,
+    network: bool = True,
+    projects_root: Path | None = None,
+) -> Settings:
     return Settings(
         _env_file=None,
         deployment_mode="standalone",
         sqlite_path=str(tmp_path / "harness.sqlite3"),
         sandbox_provider="wsl",
         wsl_root=str(tmp_path / "sessions"),
+        wsl_projects_root=str(projects_root or ""),
         wsl_allow_network=network,
     )
 
@@ -67,7 +73,74 @@ def test_bwrap_command_mounts_session_rw_and_assets_ro(tmp_path: Path) -> None:
     assert args[-3:] == ["/bin/bash", "-lc", "python demo.py"]
 
 
-def test_bwrap_can_disable_network(tmp_path: Path) -> None:
+async def test_wsl_project_maps_to_the_host_runtime_directory(
+    tmp_path: Path,
+) -> None:
+    projects = tmp_path / "ai-coding-harness-runtime" / "projects"
+    settings = _settings(tmp_path, projects_root=projects)
+    root = tmp_path / "sessions" / "s1"
+    project_root = projects / "s1"
+    client = WslSandboxClient(
+        settings=settings,
+        session_id="s1",
+        root=root,
+        project_root=project_root,
+    )
+
+    await client.write_file("/ai_coding/project/demo.py", "print(1)\n")
+    await client.write_file("/ai_coding/project/nested/app.py", "print(2)\n")
+
+    assert (project_root / "demo.py").read_text(encoding="utf-8") == "print(1)\n"
+    assert (project_root / "nested" / "app.py").is_file()
+    assert not (root / "ai_coding" / "project" / "demo.py").exists()
+    assert client._virtual(project_root / "nested" / "app.py") == (
+        "/ai_coding/project/nested/app.py"
+    )
+    command = " ".join(client._bwrap_command(command="true", cwd=None))
+    assert f"--bind {project_root} /ai_coding/project" in command
+
+
+def test_provider_migrates_legacy_project_once(tmp_path: Path) -> None:
+    projects = tmp_path / "ai-coding-harness-runtime" / "projects"
+    provider = WslSandboxProvider(_settings(tmp_path, projects_root=projects))
+    client = provider._client("s1")
+    legacy = client.root / "ai_coding" / "project"
+    legacy.mkdir(parents=True)
+    (legacy / "legacy.py").write_text("print('legacy')\n", encoding="utf-8")
+
+    provider._create_layout(client)
+
+    assert client.project_root == projects.resolve() / "s1"
+    assert (client.project_root / "legacy.py").read_text(encoding="utf-8") == (
+        "print('legacy')\n"
+    )
+    assert not (client.root / "ai_coding" / "project").samefile(client.project_root)
+
+
+@pytest.mark.skipif(os.name == "nt", reason="resolver symlinks are exercised on WSL/Linux")
+def test_wsl_mounts_only_the_resolver_file_outside_existing_mounts(tmp_path: Path) -> None:
+    etc = tmp_path / "etc"
+    etc.mkdir()
+    wsl = tmp_path / "mnt" / "wsl"
+    wsl.mkdir(parents=True)
+    target = wsl / "resolv.conf"
+    target.write_text("nameserver 10.255.255.254\n", encoding="utf-8")
+    resolver = etc / "resolv.conf"
+    resolver.symlink_to("../mnt/wsl/resolv.conf")
+
+    assert _resolver_bind(resolver, [etc]) == ["--ro-bind", str(target), str(target)]
+    assert _resolver_bind(resolver, [etc, wsl]) == []
+    target.unlink()
+    assert _resolver_bind(resolver, [etc]) == []
+
+
+def test_bwrap_can_disable_network(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    def unexpected_resolver_bind(*args):
+        pytest.fail("a network-disabled sandbox must not mount the resolver")
+
+    monkeypatch.setattr(
+        "ai_coding_harness.sandbox.wsl._resolver_bind", unexpected_resolver_bind
+    )
     client = WslSandboxClient(
         settings=_settings(tmp_path, network=False),
         session_id="s1",

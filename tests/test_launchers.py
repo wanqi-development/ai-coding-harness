@@ -90,13 +90,16 @@ def test_standalone_persistent_paths_are_resolved_on_windows() -> None:
     assert "HARNESS_HOST_HOME" in helper
     assert "HARNESS_HOST_DATA_DIR" in helper
     assert "HARNESS_HOST_LOG_DIR" in helper
+    assert "HARNESS_HOST_PROJECTS_DIR" in helper
     assert "HARNESS_CREDENTIALS_DIR" in wsl_launcher
     assert "HARNESS_BACKUP_DIR" in wsl_launcher
+    assert "HARNESS_PROJECTS_DIR" in wsl_launcher
     assert "backend.stdout.log" in wsl_launcher
     assert "frontend.stdout.log" in wsl_launcher
     assert '$env:TEMP' not in wsl_launcher
     assert 'DATA_DIR="${HARNESS_DATA_DIR:-}"' in shell_launcher
     assert 'LOG_DIR="${HARNESS_LOG_DIR:-}"' in shell_launcher
+    assert 'PROJECTS_DIR="${HARNESS_PROJECTS_DIR:-${APP_HOME}/projects}"' in shell_launcher
     assert 'SQLITE_BACKUP_DIR="${BACKUP_DIR}"' in shell_launcher
     assert "prepare_host_dir" in shell_launcher
     assert 'install -d -m 700 "${DATA_DIR}"' not in shell_launcher

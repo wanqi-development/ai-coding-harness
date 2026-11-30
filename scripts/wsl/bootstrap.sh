@@ -130,6 +130,7 @@ DATA_DIR="${HARNESS_DATA_DIR:-${APP_HOME}/data}"
 LOG_DIR="${HARNESS_LOG_DIR:-${APP_HOME}/logs}"
 CREDENTIALS_DIR="${HARNESS_CREDENTIALS_DIR:-${APP_HOME}/credentials}"
 BACKUP_DIR="${HARNESS_BACKUP_DIR:-${APP_HOME}/backups}"
+PROJECTS_DIR="${HARNESS_PROJECTS_DIR:-${APP_HOME}/projects}"
 DB_PATH="${HARNESS_SQLITE_PATH:-${DATA_DIR}/harness.sqlite3}"
 ADMIN_CREDENTIALS_FILE="${ADMIN_CREDENTIALS_FILE:-${CREDENTIALS_DIR}/initial-admin.txt}"
 
@@ -153,6 +154,7 @@ prepare_host_dir "${DATA_DIR}"
 prepare_host_dir "${LOG_DIR}"
 prepare_host_dir "${CREDENTIALS_DIR}"
 prepare_host_dir "${BACKUP_DIR}"
+prepare_host_dir "${PROJECTS_DIR}"
 
 if [ ! -f "${REPO_ROOT}/.env" ]; then
   install -m 600 -o "${HARNESS_USER}" -g "${HARNESS_USER}" \
@@ -204,6 +206,7 @@ echo
 echo "standalone 初始化完成。"
 echo "  用户：${HARNESS_USER}"
 echo "  数据库：${DB_PATH}"
+echo "  项目目录：${PROJECTS_DIR}"
 echo "  虚拟环境：${VENV}"
 echo "  初始管理员凭据：${ADMIN_CREDENTIALS_FILE}"
 echo "  启动：bash ${REPO_ROOT}/scripts/wsl/start-standalone.sh"

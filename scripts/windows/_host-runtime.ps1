@@ -45,6 +45,12 @@ function Get-HarnessHostRuntime {
     else {
         Join-Path $root "backups"
     }
+    $projects = if ($env:HARNESS_HOST_PROJECTS_DIR) {
+        $env:HARNESS_HOST_PROJECTS_DIR
+    }
+    else {
+        Join-Path $root "projects"
+    }
 
     $result = [pscustomobject]@{
         Root = $root
@@ -52,12 +58,14 @@ function Get-HarnessHostRuntime {
         Logs = Resolve-AbsoluteHostPath -Path $logs -Name "HARNESS_HOST_LOG_DIR"
         Credentials = Resolve-AbsoluteHostPath -Path $credentials -Name "HARNESS_HOST_CREDENTIALS_DIR"
         Backups = Resolve-AbsoluteHostPath -Path $backups -Name "HARNESS_HOST_BACKUP_DIR"
+        Projects = Resolve-AbsoluteHostPath -Path $projects -Name "HARNESS_HOST_PROJECTS_DIR"
     }
     foreach ($path in @(
         $result.Data,
         $result.Logs,
         $result.Credentials,
-        $result.Backups
+        $result.Backups,
+        $result.Projects
     )) {
         New-Item -ItemType Directory -Path $path -Force | Out-Null
     }
