@@ -485,7 +485,14 @@ class WorkTask(Base):
 
     __tablename__ = "work_tasks"
     __table_args__ = (
-        Index("work_tasks_session_status_idx", "session_id", "status"),
+        Index(
+            "work_tasks_user_repo_status_idx",
+            "user_id",
+            "git_platform",
+            "owner",
+            "repo",
+            "status",
+        ),
         Index("work_tasks_pr_idx", "pull_request_id"),
         {"comment": "代码任务：主控维护的累计需求、分支和交付状态"},
     )
@@ -493,12 +500,12 @@ class WorkTask(Base):
     id: Mapped[int] = mapped_column(
         _AUTO_BIGINT, primary_key=True, autoincrement=True, comment="主键"
     )
-    session_id: Mapped[int] = mapped_column(
+    user_id: Mapped[int | None] = mapped_column(
         BigInteger,
-        ForeignKey("sessions.id", ondelete="CASCADE"),
-        nullable=False,
-        comment="所属会话",
+        ForeignKey("users.id", ondelete="SET NULL"),
+        comment="所属用户；没有归属的历史任务保留为 NULL",
     )
+    git_platform: Mapped[str] = mapped_column(Text, nullable=False, comment="代码平台")
     owner: Mapped[str] = mapped_column(Text, nullable=False, comment="仓库 owner")
     repo: Mapped[str] = mapped_column(Text, nullable=False, comment="仓库名")
     title: Mapped[str] = mapped_column(

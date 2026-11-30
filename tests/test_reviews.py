@@ -20,6 +20,7 @@ from ai_coding_harness.db.models import (
     PullRequest,
     SessionRecord,
     SessionRecordDetail,
+    User,
 )
 from ai_coding_harness.tools import git as git_mod
 from ai_coding_harness.tools import review as review_mod
@@ -31,6 +32,8 @@ from ai_coding_harness.tools.review import (
     current_code_version,
 )
 from ai_coding_harness.tools.work_task import WorkTaskContext
+
+TASK_SCOPE = dao.WorkTaskScope(1, "gitee", "owner", "repo")
 
 
 @asynccontextmanager
@@ -53,7 +56,8 @@ async def _database(tmp_path: Path):
 
     db = _Db()
     async with db.session() as session:
-        row = AgentSession(public_id=uuid.uuid4())
+        session.add(User(id=TASK_SCOPE.user_id, username="owner"))
+        row = AgentSession(public_id=uuid.uuid4(), user_id=TASK_SCOPE.user_id)
         session.add(row)
         await session.flush()
         session_id = row.id
@@ -270,7 +274,7 @@ async def test_current_code_version_stays_stable_across_commit(
     assert before.dirty and after.dirty
 
 
-async def test_create_pr_uses_task_and_submission_without_a_separate_gate(
+async def test_create_pr_uses_task_and_submission_from_a_previous_session(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -279,15 +283,13 @@ async def test_create_pr_uses_task_and_submission_without_a_separate_gate(
     class _Client:
         async def find_open_pull(self, *, head, base):
             calls.append("find")
-            return {"number": 8, "html_url": "https://example/pr/8"}
+            return {"number": 8, "state": "open", "html_url": "https://example/pr/8"}
 
     async with _database(tmp_path) as (db, session_id):
         async with db.session() as session:
             task = await dao.create_work_task(
                 session,
-                session_id=session_id,
-                owner="owner",
-                repo="repo",
+                scope=TASK_SCOPE,
                 title="task",
                 requirement_summary="实现功能",
                 base_ref="master",
@@ -295,7 +297,7 @@ async def test_create_pr_uses_task_and_submission_without_a_separate_gate(
             )
             await dao.append_task_submission(
                 session,
-                session_id=session_id,
+                scope=TASK_SCOPE,
                 task_id=task.id,
                 commit_sha="a" * 40,
                 head_sha="a" * 40,
@@ -305,20 +307,22 @@ async def test_create_pr_uses_task_and_submission_without_a_separate_gate(
                 merged_summary="完成实现",
             )
             task_id = task.id
+            resumed = AgentSession(public_id=uuid.uuid4(), user_id=TASK_SCOPE.user_id)
+            session.add(resumed)
+            await session.flush()
+            resumed_session_id = resumed.id
+            await dao.delete_session(session, session_id)
 
         monkeypatch.setattr(git_mod, "build_git_client", lambda *_a, **_kw: _Client())
         ctx = WorkTaskContext(
             database=db,
-            session_id=session_id,
-            platform="gitee",
-            owner="owner",
-            repo="repo",
+            scope=TASK_SCOPE,
         )
         tools = build_pr_tools(
             Settings(_env_file=None),
             GiteeRepo(owner="owner", repo="repo", token="t"),
             database=db,
-            session_id=session_id,
+            session_id=resumed_session_id,
             work_task_ctx=ctx,
         )
         create = next(item for item in tools if item.name == "create_pr")
@@ -333,6 +337,22 @@ async def test_create_pr_uses_task_and_submission_without_a_separate_gate(
             )
         finally:
             var_child_runnable_config.reset(token)
+
+        async with db.session() as session:
+            current = await dao.active_work_task(session, scope=TASK_SCOPE)
+            assert current is not None
+            task, submissions = current
+            assert task.id == task_id
+            assert task.status == "pr_open"
+            assert len(submissions) == 1
+            pull = await session.get(PullRequest, task.pull_request_id)
+            assert pull is not None and pull.session_id == resumed_session_id
+            pull.state = "merged"
+
+        async with db.session() as session:
+            assert await dao.active_work_task(session, scope=TASK_SCOPE) is None
+            stored = await dao.get_work_task(session, scope=TASK_SCOPE, task_id=task_id)
+            assert stored is not None and stored[0].status == "merged"
 
     assert "PR 已存在，直接复用" in allowed
     assert state.pr == 8
@@ -353,9 +373,7 @@ async def test_create_pr_rejects_task_and_submission_ref_mismatch_before_remote(
         async with db.session() as session:
             task = await dao.create_work_task(
                 session,
-                session_id=session_id,
-                owner="owner",
-                repo="repo",
+                scope=TASK_SCOPE,
                 title="task",
                 requirement_summary="实现功能",
                 base_ref="main",
@@ -363,7 +381,7 @@ async def test_create_pr_rejects_task_and_submission_ref_mismatch_before_remote(
             )
             await dao.append_task_submission(
                 session,
-                session_id=session_id,
+                scope=TASK_SCOPE,
                 task_id=task.id,
                 commit_sha="a" * 40,
                 head_sha="a" * 40,
@@ -375,7 +393,7 @@ async def test_create_pr_rejects_task_and_submission_ref_mismatch_before_remote(
             # 模拟旧版本留下的坏数据：base 被写成了 head。
             await dao.update_work_task(
                 session,
-                session_id=session_id,
+                scope=TASK_SCOPE,
                 task_id=task.id,
                 base_ref="feature/x",
             )
@@ -384,10 +402,7 @@ async def test_create_pr_rejects_task_and_submission_ref_mismatch_before_remote(
         monkeypatch.setattr(git_mod, "build_git_client", lambda *_a, **_kw: _Client())
         ctx = WorkTaskContext(
             database=db,
-            session_id=session_id,
-            platform="gitee",
-            owner="owner",
-            repo="repo",
+            scope=TASK_SCOPE,
         )
         create = next(
             item
