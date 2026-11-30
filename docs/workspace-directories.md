@@ -22,6 +22,11 @@
 | `/ai_coding/.m2/` | Maven 本地仓库缓存 | 不设限 | 挂在卷上跨容器重建存活，模型不用管 |
 | `/tmp`、`/dev/*` | 沙箱自带临时区与设备文件 | 不设限 | 随沙箱销毁、没有读方，逐角色计较无意义 |
 
+Standalone 下 `/ai_coding/project` 只是逻辑路径。它的物理目录是宿主机
+`%HARNESS_HOST_HOME%\projects\<session-id>`（例如
+`D:\ai-coding-harness-runtime\projects\<session-id>`），由 Windows 启动器注入并挂进
+bubblewrap。因此项目代码在会话销毁后仍保留；同一会话重建时继续挂回同一目录。
+
 ## 按智能体的读写矩阵
 
 主控按**形态**（`agent/profiles.py`）、子智能体按**角色**各取一行。

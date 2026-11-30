@@ -131,6 +131,7 @@ $wslData = Convert-HostPathToWsl $runtime.Data
 $wslLogs = Convert-HostPathToWsl $runtime.Logs
 $wslCredentials = Convert-HostPathToWsl $runtime.Credentials
 $wslBackups = Convert-HostPathToWsl $runtime.Backups
+$wslProjects = Convert-HostPathToWsl $runtime.Projects
 
 if ($Bootstrap) {
     Write-Host "[1/4] Bootstrap WSL toolchain ..."
@@ -143,6 +144,7 @@ if ($Bootstrap) {
         "HARNESS_LOG_DIR=$wslLogs",
         "HARNESS_CREDENTIALS_DIR=$wslCredentials",
         "HARNESS_BACKUP_DIR=$wslBackups",
+        "HARNESS_PROJECTS_DIR=$wslProjects",
         "bash", "$wslRepo/scripts/wsl/bootstrap.sh"
     )
 }
@@ -172,6 +174,7 @@ $backendArgs = @(
     "HARNESS_LOG_DIR=$wslLogs",
     "HARNESS_CREDENTIALS_DIR=$wslCredentials",
     "HARNESS_BACKUP_DIR=$wslBackups",
+    "HARNESS_PROJECTS_DIR=$wslProjects",
     "bash", "$wslRepo/scripts/wsl/start-standalone.sh"
 )
 $backendArgLine = ($backendArgs | ForEach-Object {
@@ -250,6 +253,7 @@ try {
     Write-Host "Standalone harness is running."
     Write-Host "Data: $($runtime.Data)"
     Write-Host "Logs: $($runtime.Logs)"
+    Write-Host "Projects: $($runtime.Projects)"
     Write-Host "Backend log: $backendOut"
     if ($frontend) {
         Write-Host "Frontend log: $frontendOut"

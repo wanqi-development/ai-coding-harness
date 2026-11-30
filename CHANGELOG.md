@@ -23,6 +23,19 @@
 
 ## 修改记录
 
+### 2026-11-24
+
+#### Standalone 项目代码映射到宿主机 runtime
+
+- Windows 启动器的 host runtime 新增 `projects/`；每个会话对应
+  `projects/<session-id>/`，作为 WSL 沙箱内 `/ai_coding/project` 的物理目录。
+- WSL 内不再把项目代码放在 session 根目录；其余 policies、skills、tmp、review、凭据等
+  仍由 WSL 临时会话承载。
+- 删除会话保留宿主机项目目录，方便直接查看和备份；旧会话首次重建且新目录为空时，会把
+  旧 WSL `ai_coding/project` 复制到宿主机映射，不删除旧目录。
+- 启动脚本新增 `HARNESS_HOST_PROJECTS_DIR` / `HARNESS_PROJECTS_DIR`，控制台会打印实际
+  Projects 路径；README、standalone 与工作区目录文档同步更新。
+
 ### 2026-11-21
 
 #### 修复 standalone 依赖缺失与 SQLite 嵌套事务

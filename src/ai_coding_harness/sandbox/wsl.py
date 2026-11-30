@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import os
 import posixpath
 import shlex
@@ -16,6 +17,14 @@ from ai_coding_harness.config import Settings
 from ai_coding_harness.sandbox.client import CommandResult
 
 _REPO_ROOT = Path(__file__).resolve().parents[3]
+logger = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True)
+class WslEntryInfo:
+    path: str
+    is_dir: bool
+    size: int = 0
 
 
 def _resolver_bind(resolver: Path, mounted_roots: list[Path]) -> list[str]:
@@ -36,13 +45,6 @@ def _resolver_bind(resolver: Path, mounted_roots: list[Path]) -> list[str]:
     return ["--ro-bind", str(source), str(target)]
 
 
-@dataclass(frozen=True)
-class WslEntryInfo:
-    path: str
-    is_dir: bool
-    size: int = 0
-
-
 class WslSandboxClient:
     """Sandbox client whose files live in one WSL session directory."""
 
@@ -52,10 +54,16 @@ class WslSandboxClient:
         settings: Settings,
         session_id: str,
         root: Path,
+        project_root: Path | None = None,
     ) -> None:
         self._settings = settings
         self._session_id = session_id
         self._root = root
+        self._project_root = (
+            project_root
+            if project_root is not None
+            else self._root / "ai_coding" / "project"
+        )
         user = settings.wsl_user.strip()
         if not user or "/" in user or user in (".", ".."):
             raise ValueError("invalid WSL sandbox user")
@@ -68,6 +76,10 @@ class WslSandboxClient:
     @property
     def root(self) -> Path:
         return self._root
+
+    @property
+    def project_root(self) -> Path:
+        return self._project_root
 
     async def run(
         self,
@@ -121,7 +133,11 @@ class WslSandboxClient:
         )
 
     async def is_healthy(self) -> bool:
-        return self._root.is_dir() and Path(self._settings.wsl_bwrap).is_file()
+        return (
+            self._root.is_dir()
+            and self._project_root.is_dir()
+            and Path(self._settings.wsl_bwrap).is_file()
+        )
 
     async def renew(self, timeout: timedelta) -> datetime:
         return datetime.now(UTC) + timeout
@@ -181,6 +197,14 @@ class WslSandboxClient:
 
     def _physical(self, virtual_path: str) -> Path:
         normalized = posixpath.normpath(virtual_path)
+        project_prefix = posixpath.normpath(self._settings.sandbox_project_dir)
+        if normalized == project_prefix or normalized.startswith(project_prefix + "/"):
+            suffix = normalized[len(project_prefix) :].lstrip("/")
+            candidate = (self._project_root / suffix).resolve()
+            allowed = self._project_root.resolve()
+            if candidate != allowed and allowed not in candidate.parents:
+                raise ValueError(f"path escapes WSL sandbox: {virtual_path}")
+            return candidate
         mappings = (
             ("/ai_coding", self._root / "ai_coding"),
             (self._home, self._root / "home"),
@@ -201,6 +225,17 @@ class WslSandboxClient:
         raise ValueError(f"unsupported WSL sandbox path: {virtual_path}")
 
     def _virtual(self, physical_path: Path) -> str:
+        project_prefix = posixpath.normpath(self._settings.sandbox_project_dir)
+        project_root = self._project_root.resolve()
+        value = physical_path.resolve()
+        if value == project_root:
+            return project_prefix
+        try:
+            relative = value.relative_to(project_root).as_posix()
+        except ValueError:
+            pass
+        else:
+            return f"{project_prefix}/{relative}"
         for subdir, prefix in (
             ("ai_coding", "/ai_coding"),
             ("home", self._home),
@@ -245,7 +280,6 @@ class WslSandboxClient:
         args.extend(["--bind", str(self._root / "home"), self._home])
         args.extend(["--dir", "/ai_coding"])
         for name in (
-            "project",
             "policies",
             "skills",
             "maven",
@@ -260,6 +294,9 @@ class WslSandboxClient:
             args.extend(["--dir", target])
             flag = "--ro-bind" if name in ("policies", "skills", "maven") else "--bind"
             args.extend([flag, str(source), target])
+        project_target = self._settings.sandbox_project_dir
+        args.extend(["--dir", project_target])
+        args.extend(["--bind", str(self._project_root), project_target])
         args.extend(["--dir", "/usr/local/sbin"])
         args.extend(["--bind", str(self._root / "sbin"), "/usr/local/sbin"])
         args.extend(["--chdir", cwd or "/ai_coding/project"])
@@ -273,6 +310,11 @@ class WslSandboxProvider:
     def __init__(self, settings: Settings) -> None:
         self._settings = settings
         self._root = Path(settings.wsl_root).expanduser().resolve()
+        self._projects_root = (
+            Path(settings.wsl_projects_root).expanduser().resolve()
+            if settings.wsl_projects_root
+            else None
+        )
 
     async def create(
         self,
@@ -284,7 +326,7 @@ class WslSandboxProvider:
         del volumes
         sid = session_id or self._session_id_from_env(env)
         client = self._client(sid)
-        self._create_layout(client.root)
+        self._create_layout(client)
         await self.initialize(client, env=env or {})
         return client
 
@@ -299,14 +341,18 @@ class WslSandboxProvider:
         client = self._client(sid)
         if not client.root.is_dir():
             return None
-        self._create_layout(client.root)
+        self._create_layout(client)
         await self.initialize(client, env=env or {})
         return client
+
+    def workspace_exists(self, workspace_id: str) -> bool:
+        client = self._client(workspace_id)
+        return client.root.is_dir() and client.project_root.is_dir()
 
     async def initialize(
         self, client: WslSandboxClient, *, env: dict[str, str] | None = None
     ) -> None:
-        self._create_layout(client.root)
+        self._create_layout(client)
         self._install_assets(client)
         await client.run(
             "git config --global user.name "
@@ -338,20 +384,26 @@ class WslSandboxProvider:
     def _client(self, session_id: str) -> WslSandboxClient:
         if not session_id or "/" in session_id or session_id in (".", ".."):
             raise ValueError("invalid WSL sandbox session id")
+        project_root = (
+            self._projects_root / session_id
+            if self._projects_root is not None
+            else self._root / session_id / "ai_coding" / "project"
+        )
         return WslSandboxClient(
             settings=self._settings,
             session_id=session_id,
             root=self._root / session_id,
+            project_root=project_root,
         )
 
-    def _create_layout(self, root: Path) -> None:
+    def _create_layout(self, client: WslSandboxClient) -> None:
+        root = client.root
         root.mkdir(parents=True, exist_ok=True)
         for name in ("home", "sbin"):
             (root / name).mkdir(parents=True, exist_ok=True)
         coding = root / "ai_coding"
         coding.mkdir(parents=True, exist_ok=True)
         for name in (
-            "project",
             "policies",
             "skills",
             "maven",
@@ -362,6 +414,24 @@ class WslSandboxProvider:
             ".m2",
         ):
             (coding / name).mkdir(parents=True, exist_ok=True)
+        legacy_project = coding / "project"
+        project_root = client.project_root
+        project_root.mkdir(parents=True, exist_ok=True)
+        if project_root != legacy_project and legacy_project.is_dir():
+            legacy_items = list(legacy_project.iterdir())
+            project_items = list(project_root.iterdir())
+            if legacy_items and not project_items:
+                logger.info(
+                    "迁移旧 WSL 项目目录到宿主机映射：%s -> %s",
+                    legacy_project,
+                    project_root,
+                )
+                shutil.copytree(
+                    legacy_project,
+                    project_root,
+                    dirs_exist_ok=True,
+                    symlinks=True,
+                )
         os.chmod(root, 0o700)
         os.chmod(coding / ".secrets", 0o700)
 

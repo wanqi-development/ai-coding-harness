@@ -33,7 +33,9 @@
 │   └── frontend.stdout.log
 ├── credentials/
 │   └── initial-admin.txt
-└── backups/
+├── backups/
+└── projects/
+    └── <session-id>/         # 映射为沙箱内 /ai_coding/project
 ```
 
 默认根目录可用绝对 Windows 路径覆盖：
@@ -43,8 +45,9 @@ $env:HARNESS_HOST_HOME = "D:\ai-coding-harness-runtime"
 ```
 
 Windows 启动器会创建目录、通过 `wslpath` 转换路径，并注入
-`SQLITE_PATH / SQLITE_BACKUP_DIR / LOG_DIR`。WSL 内只保留需要 Linux 权限和文件系统
-语义的临时 sandbox 会话：
+`SQLITE_PATH / SQLITE_BACKUP_DIR / LOG_DIR / HARNESS_PROJECTS_DIR`。项目代码按会话落在
+宿主机的 `projects/<session-id>/`，再通过 `bubblewrap --bind` 映射成沙箱内的
+`/ai_coding/project`。WSL 内只保留需要 Linux 权限和文件系统语义的临时 sandbox 会话：
 
 ```text
 /home/<WSL_USER>/.ai-coding-harness/
@@ -53,7 +56,6 @@ Windows 启动器会创建目录、通过 `wslpath` 转换路径，并注入
 │       ├── home/
 │       ├── sbin/
 │       └── ai_coding/
-│           ├── project/
 │           ├── policies/
 │           ├── skills/
 │           ├── maven/
@@ -65,9 +67,14 @@ Windows 启动器会创建目录、通过 `wslpath` 转换路径，并注入
 └── venv/
 ```
 
-每个会话的 `project`、`home`、`output`、`review`、`tmp`、`.secrets` 与 `.m2` 可写；
-`policies`、`skills`、`maven` 只读。`bubblewrap` 不暴露真实的 WSL home、`/mnt/c` 或
-`/mnt/d`，会话销毁时删除自己的 session 根目录。
+每个会话的宿主机 `projects/<session-id>` 和沙箱内 `home`、`output`、`review`、`tmp`、
+`.secrets`、`.m2` 可写；`policies`、`skills`、`maven` 只读。`bubblewrap` 只暴露当前
+会话对应的 projects 子目录，不会暴露整个 `/mnt/c`、`/mnt/d` 或真实 WSL home。
+
+删除会话时会删除 WSL 内的 session 根目录，但**不会删除**
+`projects/<session-id>/`，便于在删除会话前后直接查看、备份或手工处理代码。旧版本留在
+WSL session 根目录下的 `ai_coding/project` 在首次重建该会话、且新宿主机目录为空时会复制
+到新位置；旧目录保留，不做破坏性移动。
 
 业务库、LangGraph checkpoint 与 Store 必须共用一个 SQLite 文件。使用 Windows 启动器时
 不需要手填 `SQLITE_PATH`。手工在 WSL 内启动时，必须显式提供 `/mnt/...` 下的

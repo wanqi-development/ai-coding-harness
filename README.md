@@ -36,7 +36,10 @@
 - **装配轴**：`agent/profiles.py` 决定主形态挂哪些工具、子智能体和提示词，避免多套分支漂移。
 - **部署档位**：`standalone` 在 WSL2 内运行，使用单个 SQLite 文件、进程内运行状态和 bubblewrap 命令沙箱；`multi` 使用 PostgreSQL、Redis 与 OpenSandbox，可运行多个 worker。两套档位共用业务代码、工具和前端。
 - **执行进程**：默认 `RUN_EXECUTION_MODE=inline`，单机保持原有单进程行为。需要把 SSE 网关和 Agent 计算分开时使用 `RUN_EXECUTION_MODE=distributed`：ASGI 提交 Redis Stream job 并转发事件，独立 Agent worker 执行 LangGraph、模型、工具与沙箱命令；Gateway 仍保留工作区准备/重连接口。详见 [docs/asgi-worker-split.md](docs/asgi-worker-split.md)。
-- **沙箱**：standalone 每会话在 WSL ext4 建立隔离目录，文件工具直接操作该目录，Shell 命令经 bubblewrap 限制挂载与 namespace；multi 使用 Docker + OpenSandbox，每会话新建镜像 `opensandbox/code-interpreter:v1.1.0`。两套 provider 都使用 `/ai_coding` 虚拟根与会话资产。
+- **沙箱**：standalone 每会话在 WSL ext4 建立隔离目录，`/ai_coding/project` 单独映射到宿主机
+  runtime 的 `projects/<session-id>`，Shell 命令经 bubblewrap 限制挂载与 namespace；multi
+  使用 Docker + OpenSandbox，每会话新建镜像 `opensandbox/code-interpreter:v1.1.0`。两套
+  provider 都使用 `/ai_coding` 虚拟根与会话资产。
 - **右侧栏「代码」面板**（`infra/repo_cache.py`）：界面看代码**不经沙箱** —— 宿主机的只读缓存按平台用户隔离，默认 **`~/.ai-coding-harness/users/<user_id>/repo_cache`**，每个用户可在基本设置里改自己的路径和默认分支；读文件走 `git ls-tree` / `git cat-file`。沙箱没建好、已被回收、甚至建失败，代码照样看得到；令牌经环境里的 git 配置注入，不进 URL、也不落 `.git/config`。
 - **代码平台**：Gitee（码云）与 GitHub。**平台由仓库地址判定**（`gitee.com` / `github.com`），PR 创建 / 评论 / 关闭走同一套 `create_pr` / `comment_pr` / `close_pr` 工具，内部按平台分流。令牌与 git 用户名按用户在设置页「代码平台」配置；建会话前先用当前用户凭据验证仓库访问权，失败不落会话。用户换令牌时会重写自己的活跃会话，并在下一轮把新凭据同步进沙箱。平台登录使用本地账号密码。
 - **认证与安全**：所有业务 API 先经过数据库-backed 登录认证，写请求校验 CSRF；业务会话按用户隔离。沙箱侧另有危险命令 denylist（`rm -rf /`、`mkfs`、`dd` 写盘、`shutdown` 等）+ 按角色的边界中间件（越界工具直接不给）+ 凭据脱敏覆盖四条出口（工具返回值、模型输出、SSE、落库与日志）。
@@ -423,7 +426,8 @@ standalone 的持久数据默认放在 Windows，而不是 WSL 内部：
 ├── data\harness.sqlite3
 ├── logs\
 ├── credentials\
-└── backups\
+├── backups\
+└── projects\<session-id>\   # 映射为沙箱内 /ai_coding/project
 ```
 
 可用绝对 Windows 路径覆盖：
@@ -433,9 +437,9 @@ $env:HARNESS_HOST_HOME = "D:\ai-coding-harness-runtime"
 .\start-standalone.bat
 ```
 
-启动完成后控制台会打印实际 Data/Logs 路径。backend/frontend stdout、launcher、
-api.log、agent.log 都落在同一个 Windows 日志目录。WSL 内部只保留需要 Linux 权限和
-文件系统语义的临时 sandbox 会话。
+启动完成后控制台会打印实际 Data/Logs/Projects 路径。backend/frontend stdout、launcher、
+api.log、agent.log 都落在同一个 Windows 日志目录；项目代码在 `projects/<session-id>`，
+删除会话也不会自动删除。WSL 内部只保留需要 Linux 权限和文件系统语义的临时 sandbox 会话。
 
 分别启动：
 
