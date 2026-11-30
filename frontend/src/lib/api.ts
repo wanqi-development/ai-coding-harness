@@ -239,6 +239,8 @@ export interface SessionItem {
   repo: string | null
   repo_url: string | null
   status: string
+  read_only?: boolean
+  user_id?: number | null
   created_at: string
 }
 
@@ -603,8 +605,8 @@ export interface ChatEvent {
   run?: RunTrace
 }
 
-export async function listSessions(): Promise<SessionItem[]> {
-  const r = await fetch('/sessions')
+export async function listSessions(allUsers = false): Promise<SessionItem[]> {
+  const r = await fetch(allUsers ? '/sessions?all_users=true' : '/sessions')
   if (!r.ok) throw new Error(`列表失败：${r.status}`)
   return r.json()
 }

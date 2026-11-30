@@ -25,7 +25,18 @@ def current_user_id(request: Request) -> int | None:
     return int(user.id) if user is not None else None
 
 
-async def resolve_session(request: Request, session_id: str) -> Session:
+def is_session_admin(request: Request) -> bool:
+    return getattr(getattr(request.state, "auth_user", None), "role", None) == "admin"
+
+
+def can_read_session(request: Request, owner_id: int | None, *, allow_admin: bool) -> bool:
+    user_id = current_user_id(request)
+    return user_id is None or owner_id == user_id or (allow_admin and is_session_admin(request))
+
+
+async def resolve_session(
+    request: Request, session_id: str, *, allow_admin_read: bool = False
+) -> Session:
     """取会话描述；不存在 / 已失效 / 缺仓库信息时抛对应的 HTTP 错误。
 
     内存注册表（``app.state.sessions``）只存本进程创建的会话，后端重启后会空；库里的
@@ -37,7 +48,6 @@ async def resolve_session(request: Request, session_id: str) -> Session:
     请求各自在自己的 task 里跑，所以这个 set 不会串到别的请求上。
     """
     set_session_id(session_id)
-    user_id = current_user_id(request)
     state = request.app.state
     cache = getattr(state, "session_cache", None)
     cached: Session | None = None
@@ -49,7 +59,8 @@ async def resolve_session(request: Request, session_id: str) -> Session:
     if cached is None and isinstance(legacy, dict):
         cached = legacy.get(session_id)
     if cached is not None:
-        if user_id is not None and cached.user_id != user_id:
+        owner_id = getattr(cached, "user_id", None)
+        if not can_read_session(request, owner_id, allow_admin=allow_admin_read):
             raise HTTPException(status_code=404, detail="session not found")
         if getattr(cached, "status", "active") != "active":
             raise HTTPException(
@@ -60,7 +71,7 @@ async def resolve_session(request: Request, session_id: str) -> Session:
             cached.runtime_settings = await load_user_runtime_settings(
                 state.settings,
                 state.database,
-                cached.user_id,
+                owner_id,
             )
         return cached
 
@@ -75,7 +86,7 @@ async def resolve_session(request: Request, session_id: str) -> Session:
     if found is None:
         raise HTTPException(status_code=404, detail="session not found")
     row, repo = found
-    if user_id is not None and getattr(row, "user_id", None) != user_id:
+    if not can_read_session(request, getattr(row, "user_id", None), allow_admin=allow_admin_read):
         raise HTTPException(status_code=404, detail="session not found")
     if row.status != "active":
         raise HTTPException(
@@ -93,7 +104,7 @@ async def resolve_session(request: Request, session_id: str) -> Session:
             getattr(row, "user_id", None),
         )
     session = request.app.state.manager.session_from_row(
-        public_id=session_id,
+        public_id=str(row.public_id),
         db_id=row.id,
         repo_url=repo.url,
         owner=repo.owner,
