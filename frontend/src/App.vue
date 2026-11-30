@@ -1276,7 +1276,7 @@ async function openSession(id: string) {
   visibleTail.value = VISIBLE_TAIL
   scrollToBottom()
   if (viewingOtherUser.value) {
-    if (detail?.running) void attachRunning(id)
+    if (detail?.running) void attachRunning(id, detail.run_id)
     return
   }
   try {
@@ -1292,7 +1292,7 @@ async function openSession(id: string) {
     gitApprovalOpen.value = false
   }
   // 刷新时这一轮还在跑：库里的记录还没有它（收尾才落库），得接回直播流
-  if (detail?.running) void attachRunning(id)
+  if (detail?.running) void attachRunning(id, detail.run_id)
   // 已就绪就别再碰工作区（免得白等一次重连）；异常态只显示重试，不自动重踢
   if (detail?.workspace_status === 'ready' || detail?.workspace_status === 'failed') {
     workspaceStatus.value = detail.workspace_status
@@ -1694,13 +1694,17 @@ async function runStream(
     // 数据库是这一轮的最终事实来源：正常拿完 done 后回填持久化记录；没拿到 done
     // 时也先查一次，能查到说明后端其实已经完成，只是最后几帧没送达。
     try {
-      const page = await getRecords(id)
-      persisted =
-        [...page.items]
-          .reverse()
-          .filter((item) => item.type === 'assistant' && item.id > previousAssistantId)
-          .map(recordToMessage)
-          .find((item): item is Message => item !== null) ?? null
+      const runId = resp.headers.get('X-Run-ID')
+      const latest = runId ? (await getSession(id)).run_id : null
+      if (!latest || latest === runId) {
+        const page = await getRecords(id)
+        persisted =
+          [...page.items]
+            .reverse()
+            .filter((item) => item.type === 'assistant' && item.id > previousAssistantId)
+            .map(recordToMessage)
+            .find((item): item is Message => item !== null) ?? null
+      }
     } catch {
       persisted = null
     }
@@ -1919,7 +1923,7 @@ async function stopRun() {
  * 刷新页面断掉的是**订阅**，后端那一轮还在跑（帧也攒着），所以这里能从头发起重放。
  * 用户那条已经在 `/records` 里了，只补一条 assistant 消息接住重放的帧。
  */
-async function attachRunning(id: string) {
+async function attachRunning(id: string, runId?: string | null) {
   if (streamAbort && streamSessionId === id && !streamAbort.signal.aborted) return
   if (streamAbort) abortCurrentStream()
   // 接回来的流同样可终止：刷新断的只是订阅，后端那一轮还在跑
@@ -1929,7 +1933,7 @@ async function attachRunning(id: string) {
   const generation = ++streamGeneration
   let resp: Response
   try {
-    resp = await resumeChat(id, 0, controller.signal)
+    resp = await resumeChat(id, 0, controller.signal, runId)
   } catch {
     if (streamAbort === controller) {
       streamAbort = null

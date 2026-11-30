@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import json
+import re
 from collections.abc import AsyncIterator
 from typing import Any
 
@@ -14,6 +15,7 @@ from sse_starlette.sse import EventSourceResponse
 
 from ai_coding_harness.api.schemas import ChatRequest
 from ai_coding_harness.api.session_lookup import resolve_session
+from ai_coding_harness.server.run_store import RunCursorExpired
 from ai_coding_harness.server.runs import RunHub, RunInProgress
 
 router = APIRouter(prefix="/chat", tags=["chat"])
@@ -35,10 +37,14 @@ def _sse(seq: int, event: dict[str, Any]) -> dict[str, str]:
 
 
 async def _stream(
-    runs: RunHub, session_id: str, after: int
+    runs: RunHub, session_id: str, after: int, run_id: str | None
 ) -> AsyncIterator[dict[str, str]]:
-    async for seq, event in runs.subscribe(session_id, after):
-        yield _sse(seq, event)
+    try:
+        kwargs = {"run_id": run_id} if run_id else {}
+        async for seq, event in runs.subscribe(session_id, after, **kwargs):
+            yield _sse(seq, event)
+    except RunCursorExpired:
+        yield {"event": "stream_expired", "data": "{}"}
 
 
 @router.post("/{session_id}")
@@ -53,10 +59,11 @@ async def chat(
     本轮已在跑时返回 409 —— 运行不再挂在请求上，同一个会话并发两轮会互相踩
     （同一个 thread_id、同一个工作区）。
     """
-    session = await resolve_session(request, session_id)
     runs: RunHub = request.app.state.runs
     try:
-        await runs.start(
+        session = await resolve_session(request, session_id)
+        session_id = session.public_id
+        run_id = await runs.start(
             session_id,
             session,
             req.message,
@@ -72,12 +79,15 @@ async def chat(
         raise HTTPException(
             status_code=409, detail="本轮仍在进行中，等它结束或刷新页面接回。"
         ) from None
-    return EventSourceResponse(_stream(runs, session_id, 0))
+    return EventSourceResponse(
+        _stream(runs, session_id, 0, run_id),
+        headers={"X-Run-ID": run_id} if run_id else None,
+    )
 
 
 @router.get("/{session_id}/stream")
 async def stream(
-    session_id: str, request: Request, after: int = 0
+    session_id: str, request: Request, after: int = 0, run_id: str | None = None
 ) -> EventSourceResponse:
     """只订阅、不启动：刷新或断线后带着游标接回本轮正在跑的流。
 
@@ -85,4 +95,17 @@ async def stream(
     """
     session = await resolve_session(request, session_id, allow_admin_read=True)
     runs: RunHub = request.app.state.runs
-    return EventSourceResponse(_stream(runs, session.public_id, after))
+    if run_id is not None:
+        if not re.fullmatch(r"[0-9a-f]{32}", run_id):
+            raise HTTPException(status_code=400, detail="invalid run_id")
+        if not await runs.has_run(session.public_id, run_id):
+            raise HTTPException(status_code=410, detail="输出流已过期，请重新加载聊天记录")
+    else:
+        latest = getattr(runs, "latest_run_id", None)
+        run_id = await latest(session.public_id) if latest is not None else None
+        if run_id and after > 0:
+            raise HTTPException(status_code=409, detail="续读需要提供原轮次 run_id")
+    return EventSourceResponse(
+        _stream(runs, session.public_id, after, run_id),
+        headers={"X-Run-ID": run_id} if run_id else None,
+    )

@@ -142,6 +142,7 @@ class SessionDetail(BaseModel):
     workspace_status: str
     running: bool = False
     read_only: bool = False
+    run_id: str | None = None
     created_at: datetime
 
 

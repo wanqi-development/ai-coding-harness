@@ -163,6 +163,7 @@ async def get_session_detail(session_id: str, request: Request) -> SessionDetail
     if not can_read_session(request, owner_id, allow_admin=True):
         raise HTTPException(status_code=404, detail="session not found")
     runs = request.app.state.runs
+    latest = getattr(runs, "latest_run_id", None)
     canonical_id = str(row.public_id)
     return SessionDetail(
         session_id=str(row.public_id),
@@ -173,6 +174,7 @@ async def get_session_detail(session_id: str, request: Request) -> SessionDetail
         status=row.status,
         workspace_status=row.workspace_status,
         running=row.status == "active" and await runs.is_running(canonical_id),
+        run_id=await latest(canonical_id) if latest is not None and row.status == "active" else None,
         read_only=user_id is not None and owner_id != user_id,
         created_at=row.created_at,
     )
