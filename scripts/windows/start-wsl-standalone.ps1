@@ -274,4 +274,12 @@ finally {
             & taskkill.exe /PID $process.Id /T /F 2>$null | Out-Null
         }
     }
+    foreach ($logPath in @($backendOut, $backendErr)) {
+        try {
+            ConvertFrom-HarnessWslLog -Path $logPath
+        }
+        catch {
+            Write-Warning "Could not normalize WSL log: $logPath"
+        }
+    }
 }

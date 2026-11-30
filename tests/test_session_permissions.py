@@ -1,0 +1,75 @@
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+from uuid import uuid4
+
+import pytest
+from fastapi import FastAPI, Request
+from httpx import ASGITransport, AsyncClient
+
+from ai_coding_harness.api.routes import chat, sessions
+from ai_coding_harness.config import Settings
+from ai_coding_harness.db import Database, dao
+from ai_coding_harness.db.models import AgentSession, User
+
+
+@pytest.mark.asyncio
+async def test_session_owner_and_read_only_admin_access(tmp_path):
+    settings = Settings(
+        _env_file=None, deployment_mode="standalone",
+        sqlite_path=str(tmp_path / "harness.sqlite3"),
+    )
+    db = Database(settings)
+    await db.prepare()
+    public_id = uuid4()
+    try:
+        async with db.session() as session:
+            session.add_all([User(id=1, username="owner"), User(id=2, username="other")])
+            await session.flush()
+            row = AgentSession(public_id=public_id, user_id=1)
+            session.add(row)
+            await session.flush()
+            await dao.create_repository(
+                session, session_id=row.id, owner="owner", name="repo",
+                url="https://github.com/owner/repo", platform="github",
+            )
+
+        async def subscribe(session_id, after, **kwargs):
+            assert session_id == str(public_id)
+            yield after + 1, {"type": "done"}
+
+        app = FastAPI()
+        app.include_router(chat.router)
+        app.include_router(sessions.router)
+        app.state.database = db
+        app.state.manager = SimpleNamespace(session_from_row=SimpleNamespace)
+        app.state.runs = SimpleNamespace(is_running=AsyncMock(return_value=True), subscribe=subscribe)
+
+        @app.middleware("http")
+        async def bind_user(request: Request, call_next):
+            request.state.auth_user = SimpleNamespace(
+                id=int(request.headers["x-user"]), role=request.headers.get("x-role", "member"),
+            )
+            return await call_next(request)
+
+        owner = {"x-user": "1"}
+        other = {"x-user": "2"}
+        admin = {**other, "x-role": "admin"}
+        base = f"/sessions/{public_id}"
+        stream = f"/chat/{public_id}/stream"
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            assert (await client.get("/sessions", headers=other)).json() == []
+            assert (await client.get("/sessions?all_users=true", headers=other)).status_code == 403
+            listing = (await client.get("/sessions?all_users=true", headers=admin)).json()
+            assert listing[0]["read_only"] and listing[0]["user_id"] == 1
+            assert not (await client.get(base, headers=owner)).json()["read_only"]
+            assert (await client.get(base, headers=admin)).json()["read_only"]
+            assert (await client.get(f"{base}/records", headers=admin)).status_code == 200
+            assert (await client.get(stream, headers=other)).status_code == 404
+            assert '"type": "done"' in (await client.get(stream, headers=admin)).text
+            assert (await client.post(f"{base}/workspace", headers=admin)).status_code == 404
+            assert (await client.post(f"{base}/cancel", headers=admin)).status_code == 404
+            assert (await client.delete(base, headers=admin)).status_code == 404
+            blocked = await client.post(f"/chat/{public_id}", headers=admin, json={"message": "hi"})
+            assert blocked.status_code == 404
+    finally:
+        await db.dispose()

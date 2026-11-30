@@ -29,8 +29,11 @@ from typing import TYPE_CHECKING, Any
 from ai_coding_harness.server.run_store import (
     MemoryRunBuffer,
     MemoryRunLock,
+    ReplayRunBuffer,
     RunBuffer,
+    RunCursorExpired,
     RunLock,
+    run_buffer_key,
 )
 from ai_coding_harness.server.text_batch import TextFrameBatcher
 
@@ -58,6 +61,7 @@ class _Local:
     done: bool = False
     watcher: asyncio.Task | None = None
     session: Any = None
+    run_id: str | None = None
 
 
 class RunHub:
@@ -101,7 +105,8 @@ class RunHub:
         choice: int | str | None = None,
         answers: list[dict[str, Any]] | None = None,
         open_buffer: bool = True,
-    ) -> None:
+        run_id: str | None = None,
+    ) -> str | None:
         """起一轮；同一会话已有在跑的轮次时抛 ``RunInProgress``。
 
         两道判定：**本地注册表**（这一轮就在这个进程里，含 task 是否已经结束）与
@@ -113,9 +118,18 @@ class RunHub:
             raise RunInProgress(session_id)
         if not await self._lock.acquire(session_id):
             raise RunInProgress(session_id)
-        if open_buffer:
-            await self._buffer.open(session_id)
-        run = _Local()
+        try:
+            if open_buffer:
+                run_id = await self._buffer.open(session_id)
+            elif run_id is None:
+                run_id = await self.latest_run_id(session_id)
+            if not open_buffer and run_id and await self.is_run_finished(session_id, run_id):
+                await self._lock.release(session_id)
+                return run_id
+        except BaseException:
+            await self._lock.release(session_id)
+            raise
+        run = _Local(run_id=run_id)
         run.session = session
         self._runs[session_id] = run
         run.task = asyncio.create_task(
@@ -135,6 +149,22 @@ class RunHub:
             run.watcher = asyncio.create_task(
                 self._watch(session_id, run), name=f"watch:{session_id}"
             )
+        return run_id
+
+    async def latest_run_id(self, session_id: str) -> str | None:
+        if isinstance(self._buffer, ReplayRunBuffer):
+            return await self._buffer.latest_run_id(session_id)
+        return None
+
+    async def has_run(self, session_id: str, run_id: str) -> bool:
+        return isinstance(self._buffer, ReplayRunBuffer) and await self._buffer.exists(
+            run_buffer_key(session_id, run_id)
+        )
+
+    async def is_run_finished(self, session_id: str, run_id: str) -> bool:
+        return isinstance(self._buffer, ReplayRunBuffer) and await self._buffer.is_done(
+            run_buffer_key(session_id, run_id)
+        )
 
     async def _pump(
         self,
@@ -159,10 +189,11 @@ class RunHub:
         )
         batch_lock = asyncio.Lock()
         flush_task: asyncio.Task[None] | None = None
+        output_key = run_buffer_key(session_id, run.run_id)
 
         async def append_frames(frames: list[dict[str, Any]]) -> None:
             for frame in frames:
-                await self._buffer.append(session_id, frame)
+                await self._buffer.append(output_key, frame)
                 run.event.set()
 
         async def flush_after(delay: float) -> None:
@@ -202,6 +233,8 @@ class RunHub:
                     flush_task.cancel()
                 await append_frames(batcher.flush())
         except asyncio.CancelledError:
+            if run.run_id is not None:
+                await self._buffer.append(output_key, {"type": "done", "cancelled": True})
             raise  # 用户终止：不是故障，别吞（收尾在 finally）
         except Exception:
             # service.chat 自己接得住的地方（含 _run_agent）都会发 error 帧；走到这里说明
@@ -212,7 +245,7 @@ class RunHub:
                 await append_frames(batcher.flush())
             logger.exception("本轮运行异常：public_id=%s", session_id)
             await self._buffer.append(
-                session_id, {"type": "error", "error": RUN_ERROR_MESSAGE}
+                output_key, {"type": "error", "error": RUN_ERROR_MESSAGE}
             )
         finally:
             if flush_task is not None:
@@ -222,10 +255,11 @@ class RunHub:
             # 收尾不能再抛：这里已经是无主的异步任务，抛出去只会变成一条
             # 「Task exception was never retrieved」的噪音（缓冲/锁自己会降级，不会上抛）
             try:
-                await self._buffer.finish(session_id)
-                await self._lock.release(session_id)
+                await self._buffer.finish(output_key)
             except Exception:  # pragma: no cover —— 两个实现都自己吞了，兜个底
                 logger.exception("收尾运行时状态时出错：public_id=%s", session_id)
+            finally:
+                await self._lock.release(session_id)
             # 先让缓冲「确实结束了」再唤醒订阅者：反过来的话，醒来的订阅者可能看到
             # 「本地这轮完了、缓冲却说还在跑」，于是切回轮询 —— 白等一个周期。
             run.done = True
@@ -244,11 +278,12 @@ class RunHub:
             if run.task is None or run.task.done():
                 return
             try:
-                if await self._buffer.cancel_requested(session_id):
+                if await self._buffer.cancel_requested(run_buffer_key(session_id, run.run_id)):
                     logger.info("收到别处的终止请求，取消本轮：public_id=%s", session_id)
                     run.task.cancel()
                     # 与本地取消对齐：缓冲丢掉（订阅者据此收尾，不留半截回放）
-                    await self._buffer.clear(session_id)
+                    if run.run_id is None:
+                        await self._buffer.clear(session_id)
                     return
                 if loop.time() >= next_renew:
                     next_renew = loop.time() + self._renew_interval
@@ -271,20 +306,42 @@ class RunHub:
                                 session_id,
                             )
                             run.task.cancel()
-                            await self._buffer.clear(session_id)
+                            if run.run_id is None:
+                                await self._buffer.clear(session_id)
                             return
             except Exception:  # pragma: no cover —— 两个实现都自己吞了，兜个底
                 logger.exception("检查运行状态时出错：public_id=%s", session_id)
 
     # -- 订阅 ---------------------------------------------------------------
     async def subscribe(
-        self, session_id: str, after: int = 0
+        self, session_id: str, after: int = 0, *, run_id: str | None = None
     ) -> AsyncIterator[tuple[int, dict[str, Any]]]:
         """从帧号 ``after`` 之后开始产帧，直到本轮结束。
 
         会话没有在跑（也从没跑过）就直接返回，调用方得到一条空流。订阅者随时可以弃流
         （``aclose()`` / 被取消），**不会**影响运行本身。
         """
+        if isinstance(self._buffer, ReplayRunBuffer):
+            selected = run_id or await self._buffer.latest_run_id(session_id)
+            if selected is None:
+                return
+            key = run_buffer_key(session_id, selected)
+            cursor = max(after, 0)
+            while True:
+                finished = await self._buffer.is_done(key)
+                frames = await (
+                    self._buffer.read(key, cursor) if finished
+                    else self._buffer.read_wait(key, cursor)
+                )
+                for seq, frame in frames:
+                    cursor = seq
+                    yield seq, frame
+                    if frame.get("type") == "done":
+                        return
+                if finished and not frames:
+                    return
+        if run_id is not None:
+            raise RunCursorExpired(run_id)
         if not await self._buffer.exists(session_id):
             return
         cursor = max(after, 0)
@@ -373,6 +430,15 @@ class RunHub:
             return False
         return True
 
+    async def is_busy_for_archive(self, session_id: str, *, distributed: bool) -> bool:
+        if await self.is_running(session_id):
+            return True
+        # In multi mode, an unavailable Redis lock must fail closed. A worker
+        # can still own the workspace even when the gateway cannot see its buffer.
+        return distributed and (
+            not self._lock.cross_process or await self._lock.held(session_id)
+        )
+
     async def wait(self, session_id: str) -> None:
         """Wait for a locally started worker run to finish."""
         local = self._runs.get(session_id)
@@ -380,11 +446,16 @@ class RunHub:
             return
         await asyncio.shield(local.task)
 
-    async def fail_external_run(self, session_id: str, error: str) -> None:
+    async def fail_external_run(
+        self, session_id: str, error: str, *, run_id: str | None = None
+    ) -> None:
         """Terminate a gateway-created run that failed before a local task started."""
-        await self._buffer.append(session_id, {"type": "error", "error": error})
-        await self._buffer.append(session_id, {"type": "done"})
-        await self._buffer.finish(session_id)
+        key = run_buffer_key(session_id, run_id)
+        if run_id is not None and await self._buffer.is_done(key):
+            return
+        await self._buffer.append(key, {"type": "error", "error": error})
+        await self._buffer.append(key, {"type": "done"})
+        await self._buffer.finish(key)
 
     async def cancel(self, session_id: str) -> bool:
         """终止并丢弃某会话的运行（会话被删时、用户点「终止」时调用）。
@@ -399,7 +470,8 @@ class RunHub:
         local = self._runs.pop(session_id, None)
         if local is not None and local.task is not None and not local.task.done():
             local.task.cancel()
-            await self._buffer.clear(session_id)
+            if local.run_id is None:
+                await self._buffer.clear(session_id)
             return True
         if await self._buffer.exists(session_id) and not await self._buffer.is_done(
             session_id
@@ -421,7 +493,8 @@ class RunHub:
             if run.task is not None and not run.task.done():
                 run.task.cancel()
                 tasks.append(run.task)
-            await self._buffer.clear(session_id)
+            if run.run_id is None:
+                await self._buffer.clear(session_id)
             await self._lock.release(session_id)
         self._runs.clear()
         if tasks:

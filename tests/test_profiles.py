@@ -47,6 +47,7 @@ def _main_tools(form: str) -> list[str]:
         form=form,
         database=object(),  # type: ignore[arg-type]
         plan_ctx=PlanContext(session_db_id=1, owner="owner", repo="repo"),
+        user_id=1,
         handoff=handoff,
     )
     return [tool.name for tool in tools]

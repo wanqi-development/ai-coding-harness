@@ -549,6 +549,7 @@ echo "__HARNESS_RECOVERY_SAVED__ $recovery_dir/$stamp"
             form=profile.form,
             database=self._db,
             plan_ctx=plan_ctx,
+            user_id=user_id,
             # 能力出口：所有形态都挂（形态裁掉的能力模型看不见，唯一出路是交接出去）
             handoff=HandoffContext(
                 manager=self,
@@ -737,13 +738,22 @@ echo "__HARNESS_RECOVERY_SAVED__ $recovery_dir/$stamp"
 
     async def _provision(self, session: Session, pending: _Pending) -> SessionRuntime:
         await self._mark(session, WORKSPACE_PROVISIONING, error=None)
-        stored = await self._stored_sandbox_id(session.db_id)
-        volumes, volume_name, env = self._runtime_inputs(session)
+        async with self._db.session() as db:
+            row = await dao.get_session(db, session.db_id)
+            stored = row.sandbox_id if row is not None else None
+            inherited_id = getattr(row, "workspace_id", None)
+        workspace_id = str(inherited_id or session.public_id)
+        volumes, volume_name, env = self._runtime_inputs(session, workspace_id=workspace_id)
+        inherited_wsl = bool(
+            inherited_id and self._settings.effective_sandbox_provider == "wsl"
+        )
+        if inherited_wsl and not self._provider.workspace_exists(workspace_id):
+            raise WorkspaceError("原会话的工作区不可用")
 
         client = (
             await self._provider.reconnect(
                 stored,
-                session_id=session.public_id,
+                session_id=workspace_id,
                 env=env,
             )
             if stored
@@ -752,10 +762,12 @@ echo "__HARNESS_RECOVERY_SAVED__ $recovery_dir/$stamp"
         if client is not None:
             logger.info("工作区重连成功：public_id=%s sandbox=%s", session.public_id, client.id)
         else:
+            if inherited_wsl:
+                raise WorkspaceError("原会话的工作区不可用")
             client = await self._provider.create(
                 volumes,
                 env,
-                session_id=session.public_id,
+                session_id=workspace_id,
             )
             logger.info("工作区创建完成：public_id=%s sandbox=%s", session.public_id, client.id)
 
@@ -795,7 +807,7 @@ echo "__HARNESS_RECOVERY_SAVED__ $recovery_dir/$stamp"
         )
 
     def _runtime_inputs(
-        self, session: Session
+        self, session: Session, *, workspace_id: str | None = None
     ) -> tuple[list[Any] | None, str | None, dict[str, str]]:
         """建/重连沙箱的入参：工作区卷（挂 public_id 名下，重建可复用）+ 环境变量。
 
@@ -805,9 +817,10 @@ echo "__HARNESS_RECOVERY_SAVED__ $recovery_dir/$stamp"
         Maven 本地仓库另挂一个缓存卷（``/ai_coding/.m2``）：默认跨会话共享，让「每次构建
         都重新下依赖」变成最多只下一次（见 ``sandbox/volumes.py``）。
         """
+        workspace_id = workspace_id or session.public_id
         volumes: list[Any] = []
         volume_name = (
-            f"wsl-{session.public_id}"
+            f"wsl-{workspace_id}"
             if self._settings.effective_sandbox_provider == "wsl"
             else None
         )
@@ -815,11 +828,11 @@ echo "__HARNESS_RECOVERY_SAVED__ $recovery_dir/$stamp"
             self._settings.effective_sandbox_provider == "opensandbox"
             and self._settings.sandbox_volume_enabled
         ):
-            volume = build_workspace_volume(self._settings, session.public_id)
+            volume = build_workspace_volume(self._settings, workspace_id)
             if volume is not None:
                 volumes.append(volume)
-                volume_name = workspace_volume_name(self._settings, session.public_id)
-            cache = build_maven_cache_volume(self._settings, session.public_id)
+                volume_name = workspace_volume_name(self._settings, workspace_id)
+            cache = build_maven_cache_volume(self._settings, workspace_id)
             if cache is not None:
                 volumes.append(cache)
         env = {
@@ -828,8 +841,33 @@ echo "__HARNESS_RECOVERY_SAVED__ $recovery_dir/$stamp"
         }
         env[self._settings.sandbox_git_token_env] = session.repo.token
         env[self._settings.sandbox_git_username_env] = session.repo.git_username
-        env["HARNESS_SESSION_ID"] = session.public_id
+        env["HARNESS_SESSION_ID"] = workspace_id
         return (volumes or None), volume_name, env
+
+    def validate_workspace_handoff(
+        self, *, workspace_id: str, volume_name: str | None, sandbox_id: str | None
+    ) -> None:
+        """Check that the successor can attach the same persistent workspace."""
+        if self._settings.effective_sandbox_provider == "wsl":
+            if (
+                sandbox_id == f"wsl:{workspace_id}"
+                and volume_name == f"wsl-{workspace_id}"
+                and self._provider.workspace_exists(workspace_id)
+            ):
+                return
+            raise WorkspaceError("原会话的 WSL 工作区不可用")
+        backend = self._settings.sandbox_volume_backend.strip().lower()
+        if (
+            not self._settings.sandbox_volume_enabled
+            or backend == "none"
+            or volume_name != workspace_volume_name(self._settings, workspace_id)
+            or (backend == "pvc" and self._settings.sandbox_volume_delete_on_termination)
+        ):
+            raise WorkspaceError("当前工作区没有可续接的持久卷")
+
+    def forget_archived_runtime(self, public_id: str) -> None:
+        self._runtimes.pop(public_id, None)
+        self._pending.pop(public_id, None)
 
     async def _refresh_sandbox_credentials(
         self, session: Session, runtime: SessionRuntime
@@ -907,7 +945,7 @@ echo "__HARNESS_RECOVERY_SAVED__ $recovery_dir/$stamp"
     ) -> Any:
         """把裸沙箱包成可用性代理；重建后把新 sandbox_id 回填库。
 
-        卷名由 ``public_id`` 决定、重建时不变，故回填时原样写回 ``volume_name``。
+        重建后继续使用同一个工作区卷。
         """
 
         if self._settings.effective_sandbox_provider == "wsl":

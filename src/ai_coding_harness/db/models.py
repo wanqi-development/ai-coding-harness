@@ -90,6 +90,9 @@ class AgentSession(Base):
     sandbox_id: Mapped[str | None] = mapped_column(
         Text, nullable=True, comment="OpenSandbox 沙箱 ID"
     )
+    workspace_id: Mapped[uuid.UUID | None] = mapped_column(
+        Uuid(as_uuid=True), comment="沿用的工作区标识；默认取会话 public_id"
+    )
     workspace_volume: Mapped[str | None] = mapped_column(
         Text, nullable=True, comment="工作区卷名"
     )
@@ -508,7 +511,14 @@ class WorkTask(Base):
 
     __tablename__ = "work_tasks"
     __table_args__ = (
-        Index("work_tasks_session_status_idx", "session_id", "status"),
+        Index(
+            "work_tasks_user_repo_status_idx",
+            "user_id",
+            "git_platform",
+            "owner",
+            "repo",
+            "status",
+        ),
         Index("work_tasks_pr_idx", "pull_request_id"),
         {"comment": "代码任务：主控维护的累计需求、分支和交付状态"},
     )
@@ -516,12 +526,12 @@ class WorkTask(Base):
     id: Mapped[int] = mapped_column(
         _AUTO_BIGINT, primary_key=True, autoincrement=True, comment="主键"
     )
-    session_id: Mapped[int] = mapped_column(
+    user_id: Mapped[int | None] = mapped_column(
         BigInteger,
-        ForeignKey("sessions.id", ondelete="CASCADE"),
-        nullable=False,
-        comment="所属会话",
+        ForeignKey("users.id", ondelete="SET NULL"),
+        comment="所属用户；没有归属的历史任务保留为 NULL",
     )
+    git_platform: Mapped[str] = mapped_column(Text, nullable=False, comment="代码平台")
     owner: Mapped[str] = mapped_column(Text, nullable=False, comment="仓库 owner")
     repo: Mapped[str] = mapped_column(Text, nullable=False, comment="仓库名")
     title: Mapped[str] = mapped_column(
@@ -763,6 +773,26 @@ class ReviewFinding(Base):
         server_default=func.now(),
         onupdate=func.now(),
         comment="更新时间",
+    )
+
+
+class SessionArchive(Base):
+    """Durable reference to the archived chat and its successor session."""
+
+    __tablename__ = "session_archives"
+
+    session_id: Mapped[int] = mapped_column(
+        BigInteger, ForeignKey("sessions.id", ondelete="CASCADE"), primary_key=True
+    )
+    successor_session_id: Mapped[int] = mapped_column(
+        BigInteger, ForeignKey("sessions.id"), nullable=False
+    )
+    object_key: Mapped[str] = mapped_column(Text, nullable=False)
+    sha256: Mapped[str] = mapped_column(String(64), nullable=False)
+    size_bytes: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    record_count: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
     )
 
 

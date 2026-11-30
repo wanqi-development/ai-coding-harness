@@ -87,15 +87,6 @@ if [ ! -f "${ADMIN_CREDENTIALS_FILE}" ] && [ -f "${APP_HOME}/logs/initial-admin.
   esac
 fi
 
-needs_admin() {
-  if [ ! -f "${DB_PATH}" ]; then
-    return 0
-  fi
-  local count
-  count="$(sqlite3 "${DB_PATH}" "SELECT COUNT(*) FROM users;" 2>/dev/null || true)"
-  [ "${count:-0}" -eq 0 ]
-}
-
 export HOME="${HARNESS_HOME}"
 export PYTHONPATH="${REPO_ROOT}/src"
 export DEPLOYMENT_MODE=standalone
@@ -114,7 +105,18 @@ export LOG_DIR
 export HOST="${HOST:-127.0.0.1}"
 export PORT="${PORT:-8000}"
 
-if needs_admin; then
+admin_count=0
+if [ -f "${DB_PATH}" ]; then
+  if ! user_table="$(sqlite3 -readonly "${DB_PATH}" "SELECT name FROM sqlite_master WHERE name = 'users' AND type = 'table';")"; then
+    echo "[错误] 无法读取 standalone SQLite：${DB_PATH}" >&2
+    exit 1
+  fi
+  if [ "${user_table}" = "users" ]; then
+    admin_count="$(sqlite3 -readonly "${DB_PATH}" "SELECT COUNT(*) FROM users;")"
+  fi
+fi
+
+if [ "${admin_count}" -eq 0 ]; then
   echo "首次启动：创建 standalone 管理员（随机密码）..."
   "${PYTHON}" -m ai_coding_harness.manage \
     ensure-standalone-admin \

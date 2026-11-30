@@ -71,13 +71,17 @@ class AgentWorker:
             self._heartbeat(job.session_id),
             name=f"agent-job-heartbeat:{job.session_id}",
         )
+        run_args = {"run_id": job.run_id} if job.run_id else {}
         try:
+            if job.run_id and await self._runs.is_run_finished(job.session_id, job.run_id):
+                await self._queue.ack(session_id=job.session_id, message_id=job.message_id)
+                return
             if self._refresh_settings is not None:
                 async with self._refresh_lock:
                     await self._refresh_settings()
             session = await self._load_session(job.session_id)
             if session is None:
-                await self._runs.fail_external_run(job.session_id, WORKER_ERROR)
+                await self._runs.fail_external_run(job.session_id, WORKER_ERROR, **run_args)
                 await self._queue.ack(
                     session_id=job.session_id,
                     message_id=job.message_id,
@@ -92,6 +96,7 @@ class AgentWorker:
                     choice=job.choice,
                     answers=job.answers,
                     open_buffer=False,
+                    **run_args,
                 )
             except RunInProgress:
                 logger.warning(
@@ -121,7 +126,7 @@ class AgentWorker:
                 job.session_id,
                 job.message_id,
             )
-            await self._runs.fail_external_run(job.session_id, WORKER_ERROR)
+            await self._runs.fail_external_run(job.session_id, WORKER_ERROR, **run_args)
             await self._queue.ack(
                 session_id=job.session_id,
                 message_id=job.message_id,
