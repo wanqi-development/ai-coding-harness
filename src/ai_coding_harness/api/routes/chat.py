@@ -14,6 +14,7 @@ from fastapi import APIRouter, HTTPException, Request
 from sse_starlette.sse import EventSourceResponse
 
 from ai_coding_harness.api.schemas import ChatRequest
+from ai_coding_harness.api.session_guard import session_mutation
 from ai_coding_harness.api.session_lookup import resolve_session
 from ai_coding_harness.server.run_store import RunCursorExpired
 from ai_coding_harness.server.runs import RunHub, RunInProgress
@@ -61,20 +62,21 @@ async def chat(
     """
     runs: RunHub = request.app.state.runs
     try:
-        session = await resolve_session(request, session_id)
-        session_id = session.public_id
-        run_id = await runs.start(
-            session_id,
-            session,
-            req.message,
-            clarification_id=req.clarification_id,
-            choice=req.choice,
-            answers=(
-                [answer.model_dump() for answer in req.answers]
-                if req.answers
-                else None
-            ),
-        )
+        async with session_mutation(request, session_id):
+            session = await resolve_session(request, session_id)
+            session_id = session.public_id
+            run_id = await runs.start(
+                session_id,
+                session,
+                req.message,
+                clarification_id=req.clarification_id,
+                choice=req.choice,
+                answers=(
+                    [answer.model_dump() for answer in req.answers]
+                    if req.answers
+                    else None
+                ),
+            )
     except RunInProgress:
         raise HTTPException(
             status_code=409, detail="本轮仍在进行中，等它结束或刷新页面接回。"

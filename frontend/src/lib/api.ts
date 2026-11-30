@@ -631,6 +631,19 @@ export async function destroySession(id: string): Promise<void> {
   await fetch(`/sessions/${id}`, { method: 'DELETE' })
 }
 
+export async function archiveAndContinue(id: string): Promise<string> {
+  const r = await fetch(`/sessions/${encodeURIComponent(id)}/archive-and-continue`, {
+    method: 'POST',
+  })
+  if (!r.ok) throw new Error(await errorDetail(r, `归档失败：${r.status}`))
+  const data = await r.json()
+  return data.session_id
+}
+
+export function archiveDownloadUrl(id: string): string {
+  return `/sessions/${encodeURIComponent(id)}/archive/download`
+}
+
 /** 会话详情（含代码工作区状态）。只读状态，不会触发建工作区。 */
 export async function getSession(id: string): Promise<SessionDetail> {
   const r = await fetch(`/sessions/${id}`)
@@ -648,10 +661,12 @@ export async function getRecords(
   id: string,
   beforeId?: number | null,
   limit = 20,
+  archived = false,
 ): Promise<RecordPage> {
   const q = new URLSearchParams({ limit: String(limit) })
   if (beforeId) q.set('before_id', String(beforeId))
-  const r = await fetch(`/sessions/${id}/records?${q}`)
+  const path = archived ? 'archive/records' : 'records'
+  const r = await fetch(`/sessions/${encodeURIComponent(id)}/${path}?${q}`)
   if (!r.ok) throw new Error(`记录加载失败：${r.status}`)
   return r.json()
 }

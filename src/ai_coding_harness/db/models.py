@@ -90,6 +90,9 @@ class AgentSession(Base):
     sandbox_id: Mapped[str | None] = mapped_column(
         Text, nullable=True, comment="OpenSandbox 沙箱 ID"
     )
+    workspace_id: Mapped[uuid.UUID | None] = mapped_column(
+        Uuid(as_uuid=True), comment="沿用的工作区标识；默认取会话 public_id"
+    )
     workspace_volume: Mapped[str | None] = mapped_column(
         Text, nullable=True, comment="工作区卷名"
     )
@@ -747,6 +750,26 @@ class ReviewFinding(Base):
         server_default=func.now(),
         onupdate=func.now(),
         comment="更新时间",
+    )
+
+
+class SessionArchive(Base):
+    """Durable reference to the archived chat and its successor session."""
+
+    __tablename__ = "session_archives"
+
+    session_id: Mapped[int] = mapped_column(
+        BigInteger, ForeignKey("sessions.id", ondelete="CASCADE"), primary_key=True
+    )
+    successor_session_id: Mapped[int] = mapped_column(
+        BigInteger, ForeignKey("sessions.id"), nullable=False
+    )
+    object_key: Mapped[str] = mapped_column(Text, nullable=False)
+    sha256: Mapped[str] = mapped_column(String(64), nullable=False)
+    size_bytes: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    record_count: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
     )
 
 
