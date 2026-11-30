@@ -126,6 +126,7 @@ from .sessions import (
 )
 from .work_tasks import (
     ACTIVE_TASK_STATUSES,
+    WorkTaskScope,
     active_work_task,
     append_task_submission,
     create_work_task,
@@ -143,6 +144,7 @@ __all__ = [
     "PR_SOURCE_LEGACY_AGENT",
     "PR_SOURCE_OWNED",
     "PR_SOURCE_UNKNOWN",
+    "WorkTaskScope",
     "active_work_task",
     "add_record",
     "append_task_submission",

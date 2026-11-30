@@ -18,6 +18,7 @@ class AgentJob:
     clarification_id: str | None = None
     choice: int | str | None = None
     answers: list[dict[str, Any]] | None = None
+    run_id: str | None = None
 
 
 class RedisRunQueue:
@@ -110,6 +111,7 @@ class RedisRunQueue:
         clarification_id: str | None = None,
         choice: int | str | None = None,
         answers: list[dict[str, Any]] | None = None,
+        run_id: str | None = None,
     ) -> None:
         payload = {
             "session_id": session_id,
@@ -117,6 +119,7 @@ class RedisRunQueue:
             "clarification_id": clarification_id,
             "choice": choice,
             "answers": answers,
+            "run_id": run_id,
         }
         await self._redis.xadd(
             self._stream,
@@ -168,19 +171,20 @@ class RedisRunQueue:
             await self.activate(decoded.session_id, consumer=consumer)
         return decoded
 
-    async def _decode(self, *, message_id: str, fields: dict) -> AgentJob | None:
+    async def _decode(self, *, message_id: str | bytes, fields: dict) -> AgentJob | None:
         raw = fields.get(b"job") or fields.get("job")
         if isinstance(raw, bytes):
             raw = raw.decode()
         try:
             payload = json.loads(str(raw))
             return AgentJob(
-                message_id=str(message_id),
+                message_id=message_id.decode() if isinstance(message_id, bytes) else message_id,
                 session_id=str(payload["session_id"]),
                 message=str(payload.get("message") or ""),
                 clarification_id=payload.get("clarification_id"),
                 choice=payload.get("choice"),
                 answers=payload.get("answers"),
+                run_id=payload.get("run_id"),
             )
         except Exception:
             logger.exception("无法解析 Agent job，直接确认丢弃：%s", message_id)

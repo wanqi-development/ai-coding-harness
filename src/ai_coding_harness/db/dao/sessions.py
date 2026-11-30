@@ -67,7 +67,7 @@ async def list_sessions_with_repo(
         select(AgentSession, Repository)
         .outerjoin(Repository, Repository.session_id == AgentSession.id)
         .where(AgentSession.status != "destroyed")
-        .order_by(AgentSession.created_at.desc())
+        .order_by(AgentSession.created_at.desc(), AgentSession.id.desc())
         .limit(limit)
     )
     if user_id is not None:

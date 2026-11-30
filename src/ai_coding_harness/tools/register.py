@@ -11,7 +11,7 @@ from ai_coding_harness.agent.profiles import (
     QA_FORM,
 )
 from ai_coding_harness.config import Settings
-from ai_coding_harness.db import Database
+from ai_coding_harness.db import Database, dao
 from ai_coding_harness.tools.git import RepoSpec, build_pr_tools
 from ai_coding_harness.tools.handoff import HandoffContext, build_handoff_tools
 from ai_coding_harness.tools.memory import (
@@ -103,6 +103,7 @@ def build_main_tools(
     form: str = ORCHESTRATE_FORM,
     database: Database | None = None,
     plan_ctx: PlanContext | None = None,
+    user_id: int | None = None,
     handoff: HandoffContext | None = None,
 ) -> list[BaseTool]:
     """主智能体工具：联网 + 该形态该有的那几个（表见 ``_FORM_TOOLS``）。
@@ -136,12 +137,14 @@ def build_main_tools(
     work_task_ctx = (
         WorkTaskContext(
             database=database,
-            session_id=plan_ctx.session_db_id,
-            platform=repo.platform.value,
-            owner=repo.owner,
-            repo=repo.repo,
+            scope=dao.WorkTaskScope(
+                user_id=user_id,
+                git_platform=repo.platform.value,
+                owner=repo.owner,
+                repo=repo.repo,
+            ),
         )
-        if database is not None and plan_ctx is not None
+        if database is not None and user_id is not None
         else None
     )
 
@@ -182,6 +185,8 @@ def build_main_tools(
         pool.update({t.name: t for t in build_review_tools(review_ctx)})
     if work_task_ctx is not None:
         pool.update({t.name: t for t in build_work_task_tools(work_task_ctx)})
+    elif review_ctx is not None:
+        pool.pop("create_pr", None)
     if form == QA_FORM:
         pool.update(
             {
@@ -221,17 +226,6 @@ def build_subagent_tools(
         repo,
         database=database,
         session_id=plan_ctx.session_db_id if plan_ctx is not None else None,
-        work_task_ctx=(
-            WorkTaskContext(
-                database=database,
-                session_id=plan_ctx.session_db_id,
-                platform=repo.platform.value,
-                owner=repo.owner,
-                repo=repo.repo,
-            )
-            if database is not None and plan_ctx is not None
-            else None
-        ),
     )
     plan_tools = build_plan_tools(database, plan_ctx) if (database and plan_ctx) else []
     review_tools = (

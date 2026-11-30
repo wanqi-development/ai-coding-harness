@@ -617,6 +617,11 @@ class Settings(BaseSettings):
     # 会话运行权的 TTL（持有者进程被 kill 后的兜底）与续期间隔
     run_lock_ttl_seconds: int = int(os.getenv("RUN_LOCK_TTL_SECONDS", "120"))
     run_poll_interval_seconds: float = float(os.getenv("RUN_POLL_INTERVAL_SECONDS", "0.2"))
+    archive_minio_endpoint: str = "192.168.220.128:9000"
+    archive_minio_bucket: str = "session-archives"
+    archive_minio_access_key: str = Field(default="", repr=False)
+    archive_minio_secret_key: str = Field(default="", repr=False)
+    archive_minio_secure: bool = False
     # Agent run execution:
     # inline     = current single-process behavior (standalone and single-node multi);
     # distributed = ASGI gateway enqueues jobs, separate agent worker processes execute.
