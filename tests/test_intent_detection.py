@@ -108,6 +108,26 @@ class TestStrongKeywords:
         assert match_strong("给我出一个写文档的方案") is None
         assert match_strong("先讨论文档结构，不要写") is None
 
+    def test_explicit_git_operations_route_to_coding(self) -> None:
+        for message in (
+            "请提交并推送",
+            "把当前改动提交并推送",
+            "只提交，不要推送",
+            "帮我新建分支 feature/example",
+            "切换到分支 fix/example",
+        ):
+            assert match_strong(message) == "coding"
+        assert match_strong("请提交并推送", allowed_intents=("qa",)) is None
+
+    def test_git_questions_and_prohibitions_are_not_execution_commands(self) -> None:
+        for message in (
+            "怎么提交并推送？",
+            "要不要切换到分支 fix/example？",
+            "先别推送当前分支",
+            "「请提交并推送」是什么意思？",
+        ):
+            assert match_strong(message) is None
+
     def test_review_and_fix_requests_are_coding(self) -> None:
         for message in (
             "帮我代码审查一下",
@@ -117,8 +137,10 @@ class TestStrongKeywords:
         ):
             assert match_strong(message) == "coding"
 
-    def test_sync_is_gone_from_the_keyword_table(self) -> None:
-        assert match_strong("同步仓库") is None
+    def test_explicit_repository_sync_and_pr_close_route_to_coding(self) -> None:
+        assert match_strong("同步仓库") == "coding"
+        assert match_strong("关闭 PR #42") == "coding"
+        assert match_strong("怎么关闭 PR #42？") is None
 
     def test_strong_coding_command_is_not_rewritten_by_pr_state(self) -> None:
         import asyncio

@@ -161,13 +161,13 @@ class TestPrompts:
         prompt = build_main_prompt("https://gitee.com/o/r.git")
 
         assert "派 `reviewer`" in prompt
-        assert "派 `coder`" in prompt
-        assert "写代码/修复PR问题一律派 `coder`" in prompt
+        assert "所有工作区和 Git 写操作都用 `task` 交给 `coder`" in prompt
 
-    def test_coding_method_is_built_into_the_form_prompt(self) -> None:
+    def test_coding_responsibilities_are_built_into_the_form_prompt(self) -> None:
         prompt = build_main_prompt("https://gitee.com/o/r.git")
 
-        assert "## 编码形态工作流程" in prompt
+        assert "## 你的职责" in prompt
+        assert "## 编码形态工作流程" not in prompt
         assert "openWorkTask" in prompt
         assert "recordTaskSubmission" in prompt
         assert "本轮意图：" not in prompt

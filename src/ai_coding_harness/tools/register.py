@@ -214,7 +214,7 @@ def build_subagent_tools(
     - planner: web_search_tool + fetch_url_tool + storePlan
     - coder: get_unexecuted_plan + updatePlanStatus + updatePlanStep + list_pr_comments
       （**只读**评论；写代码、commit、push 归 coder，建 PR 归主控）
-    - reviewer: comment_pr + list_pr_comments + get_pr_info
+    - reviewer: list_pr_comments + get_pr_info + 本地审查记录工具
     """
     pr_tools = build_pr_tools(
         settings,
@@ -283,8 +283,7 @@ def build_subagent_tools(
         )
     if role == "reviewer":
         return (
-            _by_name(pr_tools, "comment_pr")
-            + _by_name(pr_tools, "list_pr_comments")
+            _by_name(pr_tools, "list_pr_comments")
             + _by_name(pr_tools, "get_pr_info")
             + review_tools
             + memory_reads

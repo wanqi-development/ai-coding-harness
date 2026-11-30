@@ -51,34 +51,43 @@ class TestPlan:
         assert "只有方案那一处" in PLAN_AGENT_PROMPT
 
     def test_planner_and_plan_share_the_method(self) -> None:
-        for marker in ("先看仓库记忆", "禁止通读仓库", "本地审查与交付准备"):
-            assert marker in PLAN_AGENT_PROMPT
-            assert marker in PLANNER_PROMPT
+        for prompt in (PLAN_AGENT_PROMPT, PLANNER_PROMPT):
+            assert "先看仓库记忆" in prompt
+            assert "禁止通读仓库" in prompt
+            assert "`steps` 按可验收的里程碑组织" in prompt
+            assert "说明技术依赖及原因" in prompt
+            assert "本地审查与交付准备" not in prompt
+            assert "提交 PR」步骤" not in prompt
+            assert "默认方案在本地审查后结束" not in prompt
+            assert "用户已明确交付边界" not in prompt
 
 
 class TestCoding:
     def test_orchestrator_dispatches_instead_of_editing(self) -> None:
-        assert "写代码/修复PR问题一律派 `coder`" in MAIN_AGENT_PROMPT
-        assert "涉及代码的审查一律派 `reviewer`" in MAIN_AGENT_PROMPT
+        assert "所有工作区和 Git 写操作都用 `task` 交给 `coder`" in MAIN_AGENT_PROMPT
+        assert "按本轮任务派 `reviewer` 审查代码" in MAIN_AGENT_PROMPT
+        assert "等用户确认最终方案并授权实施后再派发" in CODING_PROMPT
+        assert "## 你的职责" in CODING_PROMPT
+        assert "编码形态工作流程" not in CODING_PROMPT
+        assert "按 A 执行" not in CODING_PROMPT
+        assert "按 C 直做" not in CODING_PROMPT
 
     def test_pure_docs_skip_planner_but_still_get_a_local_review(self) -> None:
-        assert "纯文档直做" in CODING_PROMPT
-        assert "直接派 `coder`" in CODING_PROMPT
-        assert "不派 `planner`" in CODING_PROMPT
-        assert "派 `reviewer`" in CODING_PROMPT
-        assert "PR 仍在最后按用户授权执行" in CODING_PROMPT
+        assert "纯文档修改和目标明确的纯 Git 操作在绑定任务、写清单后直接派发" in CODING_PROMPT
+        assert "纯文档修改无需查询或制定方案" in CODING_PROMPT
+        assert "保存本地文档审查" in CODING_PROMPT
 
     def test_code_task_and_submissions_are_durable(self) -> None:
         assert "openWorkTask" in CODING_PROMPT
         assert "recordTaskSubmission" in CODING_PROMPT
         assert "合并本次和此前提交的内容" in CODING_PROMPT
 
-    def test_review_is_advisory_and_pr_is_the_last_step(self) -> None:
-        assert "reviewer 报告只作为建议" in CODING_PROMPT
-        assert "不再作为创建 PR 的硬门禁" in CODING_PROMPT
-        assert "PR 最后创建" in CODING_PROMPT
-        assert "不另做意图分类" in CODING_PROMPT
-        assert "不要依赖固定口令" in CODING_PROMPT
+    def test_review_is_advisory_and_main_owns_pr_operations(self) -> None:
+        assert "审查结果供验收和后续修改参考" in CODING_PROMPT
+        assert "创建 PR 以交付授权和任务状态为准" in CODING_PROMPT
+        assert "主控按用户授权调用 `create_pr(" in CODING_PROMPT
+        assert "`comment_pr` 或 `close_pr`" in CODING_PROMPT
+        assert "无需再次分类意图" in CODING_PROMPT
 
     def test_memory_writeback_is_limited_to_code_changing_forms(self) -> None:
         assert "save_repo_memory" in CODING_PROMPT
@@ -92,7 +101,7 @@ class TestReviewer:
     def test_reviewer_is_diff_first_and_read_only_for_code(self) -> None:
         assert "先看 diff" in REVIEWER_PROMPT
         assert "不改代码" in REVIEWER_PROMPT
-        assert "comment_pr" in REVIEWER_PROMPT
+        assert "由主控按授权决定是否发布评论" in REVIEWER_PROMPT
         assert "save_review" in REVIEWER_PROMPT
         assert "`pr`" in REVIEWER_PROMPT
 
@@ -111,7 +120,7 @@ class TestCoder:
     def test_coder_gets_the_implementation_method(self) -> None:
         assert "ai-coding-implementation" in CODER_PROMPT
         assert "测试" in CODER_PROMPT
-        assert "不创建 PR" in CODER_PROMPT
+        assert "PR 创建、评论和关闭由主控负责" in CODER_PROMPT
         assert "`create_pr` 不在你的工具里" in CODER_PROMPT
         assert "commit + push" in CODER_PROMPT
         assert "task_id" in CODER_PROMPT
@@ -125,6 +134,23 @@ class TestCoder:
         assert "不调用 `get_unexecuted_plan`" in CODER_PROMPT
         assert "不得修改源码、测试、配置、依赖或构建文件" in CODER_PROMPT
         assert "`docs/<主题>` 分支" in CODER_PROMPT
+
+    def test_git_only_operations_have_an_authorized_direct_path(self) -> None:
+        assert "其它仓库操作" in CODER_PROMPT
+        assert "无需取方案或回写方案步骤" in CODER_PROMPT
+        assert "仅在派发同时授权提交和推送时执行 commit + push" in CODER_PROMPT
+        assert "绑定任务、写清单后直接派发" in CODING_PROMPT
+
+    def test_coder_selects_the_workflow_and_reports_milestones(self) -> None:
+        assert "## 选择执行方式" in CODER_PROMPT
+        assert "A：实施已确认的技术方案" in CODER_PROMPT
+        assert "B：修复已有 PR 中指定的审查问题" in CODER_PROMPT
+        assert "C：执行纯文档修改" in CODER_PROMPT
+        assert "核对返回的 `plan_id` 与主控指定的编号" in CODER_PROMPT
+        assert "清单项可覆盖一个或多个里程碑" in CODER_PROMPT
+        assert "用 `updatePlanStep` 按验收里程碑" in CODER_PROMPT
+        assert "不跳步、不合并、不擅自改序" not in CODER_PROMPT
+        assert "一项对应方案的一步" not in CODER_PROMPT
 
 
 class TestIntentDirectives:

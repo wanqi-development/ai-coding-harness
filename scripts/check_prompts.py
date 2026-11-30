@@ -79,7 +79,7 @@ def _forms(profiles, prompts) -> dict[str, str]:
 # 冲突扫描：每条都对应一次真发生过的口径打架（改完必须全绿）
 # ---------------------------------------------------------------------------
 
-_WRITE_STEP = ("git checkout -b", "git add -A", "git push origin")
+_WRITE_STEP = ("git checkout -b", "git add -A", "git add --", "git push origin")
 _WRITABLE = re.compile(r"`/ai_coding/(project|tmp|output|review)/`")
 
 
