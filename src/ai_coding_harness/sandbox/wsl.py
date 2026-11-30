@@ -18,6 +18,24 @@ from ai_coding_harness.sandbox.client import CommandResult
 _REPO_ROOT = Path(__file__).resolve().parents[3]
 
 
+def _resolver_bind(resolver: Path, mounted_roots: list[Path]) -> list[str]:
+    """Make the first resolver link target outside the sandbox mounts visible."""
+    if not resolver.is_symlink():
+        return []
+    try:
+        source = resolver.resolve(strict=True)
+        if not source.is_file():
+            return []
+        target = resolver
+        while any(target.is_relative_to(root) for root in mounted_roots):
+            if not target.is_symlink():
+                return []
+            target = Path(os.path.normpath(target.parent / target.readlink()))
+    except (OSError, RuntimeError):
+        return []
+    return ["--ro-bind", str(source), str(target)]
+
+
 @dataclass(frozen=True)
 class WslEntryInfo:
     path: str
@@ -213,9 +231,15 @@ class WslSandboxClient:
         ]
         if not self._settings.wsl_allow_network:
             args.append("--unshare-net")
-        for path in ("/usr", "/bin", "/sbin", "/lib", "/lib64", "/etc", "/opt"):
-            if Path(path).exists():
-                args.extend(["--ro-bind", path, path])
+        system_roots = [
+            path for path in ("/usr", "/bin", "/sbin", "/lib", "/lib64", "/etc", "/opt")
+            if Path(path).exists()
+        ]
+        for path in system_roots:
+            args.extend(["--ro-bind", path, path])
+        if self._settings.wsl_allow_network:
+            # WSL often links /etc/resolv.conf to a file under /mnt/wsl.
+            args.extend(_resolver_bind(Path("/etc/resolv.conf"), list(map(Path, system_roots))))
         args.extend(["--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp"])
         args.extend(["--dir", "/home", "--dir", self._home])
         args.extend(["--bind", str(self._root / "home"), self._home])

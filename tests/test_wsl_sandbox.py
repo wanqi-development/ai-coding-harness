@@ -9,7 +9,7 @@ import pytest
 
 from ai_coding_harness.config import Settings
 from ai_coding_harness.sandbox.factory import build_sandbox_provider
-from ai_coding_harness.sandbox.wsl import WslSandboxClient, WslSandboxProvider
+from ai_coding_harness.sandbox.wsl import WslSandboxClient, WslSandboxProvider, _resolver_bind
 
 
 def _settings(tmp_path: Path, *, network: bool = True) -> Settings:
@@ -67,7 +67,30 @@ def test_bwrap_command_mounts_session_rw_and_assets_ro(tmp_path: Path) -> None:
     assert args[-3:] == ["/bin/bash", "-lc", "python demo.py"]
 
 
-def test_bwrap_can_disable_network(tmp_path: Path) -> None:
+@pytest.mark.skipif(os.name == "nt", reason="resolver symlinks are exercised on WSL/Linux")
+def test_wsl_mounts_only_the_resolver_file_outside_existing_mounts(tmp_path: Path) -> None:
+    etc = tmp_path / "etc"
+    etc.mkdir()
+    wsl = tmp_path / "mnt" / "wsl"
+    wsl.mkdir(parents=True)
+    target = wsl / "resolv.conf"
+    target.write_text("nameserver 10.255.255.254\n", encoding="utf-8")
+    resolver = etc / "resolv.conf"
+    resolver.symlink_to("../mnt/wsl/resolv.conf")
+
+    assert _resolver_bind(resolver, [etc]) == ["--ro-bind", str(target), str(target)]
+    assert _resolver_bind(resolver, [etc, wsl]) == []
+    target.unlink()
+    assert _resolver_bind(resolver, [etc]) == []
+
+
+def test_bwrap_can_disable_network(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    def unexpected_resolver_bind(*args):
+        pytest.fail("a network-disabled sandbox must not mount the resolver")
+
+    monkeypatch.setattr(
+        "ai_coding_harness.sandbox.wsl._resolver_bind", unexpected_resolver_bind
+    )
     client = WslSandboxClient(
         settings=_settings(tmp_path, network=False),
         session_id="s1",
