@@ -131,7 +131,20 @@ $wslData = Convert-HostPathToWsl $runtime.Data
 $wslLogs = Convert-HostPathToWsl $runtime.Logs
 $wslCredentials = Convert-HostPathToWsl $runtime.Credentials
 $wslBackups = Convert-HostPathToWsl $runtime.Backups
-$wslProjects = Convert-HostPathToWsl $runtime.Projects
+$legacyProjects = if (Test-Path -LiteralPath $runtime.Projects -PathType Container) {
+    Convert-HostPathToWsl $runtime.Projects
+}
+$wslProjects = $env:HARNESS_PROJECTS_DIR
+if (-not $wslProjects) {
+    $homeResult = Invoke-WslChecked -CaptureOutput -Arguments @(
+        "-d", $Distro, "-u", $HarnessUser, "--", "getent", "passwd", $HarnessUser
+    )
+    $account = (($homeResult.Output -join "`n").Trim() -split ":")
+    if ($account.Count -lt 7 -or -not $account[5].StartsWith("/")) {
+        throw "Cannot determine the WSL project directory for $HarnessUser."
+    }
+    $wslProjects = "$($account[5].TrimEnd('/'))/.ai-coding-harness/projects"
+}
 
 if ($Bootstrap) {
     Write-Host "[1/4] Bootstrap WSL toolchain ..."
@@ -175,6 +188,7 @@ $backendArgs = @(
     "HARNESS_CREDENTIALS_DIR=$wslCredentials",
     "HARNESS_BACKUP_DIR=$wslBackups",
     "HARNESS_PROJECTS_DIR=$wslProjects",
+    "HARNESS_LEGACY_PROJECTS_DIR=$legacyProjects",
     "bash", "$wslRepo/scripts/wsl/start-standalone.sh"
 )
 $backendArgLine = ($backendArgs | ForEach-Object {
@@ -253,7 +267,7 @@ try {
     Write-Host "Standalone harness is running."
     Write-Host "Data: $($runtime.Data)"
     Write-Host "Logs: $($runtime.Logs)"
-    Write-Host "Projects: $($runtime.Projects)"
+    Write-Host "Projects (WSL ${Distro}): $wslProjects"
     Write-Host "Backend log: $backendOut"
     if ($frontend) {
         Write-Host "Frontend log: $frontendOut"

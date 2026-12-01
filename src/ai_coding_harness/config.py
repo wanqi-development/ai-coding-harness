@@ -679,8 +679,7 @@ class Settings(BaseSettings):
     wsl_distro: str = os.getenv("WSL_DISTRO", "ai-coding-harness")
     wsl_user: str = os.getenv("WSL_USER", "harness")
     wsl_root: str = os.getenv("WSL_ROOT", "/home/harness/.ai-coding-harness/sessions")
-    # standalone 可选：把逻辑路径 /ai_coding/project 落到宿主机目录。
-    # 每个会话使用该根目录下以 session public_id 命名的子目录。
+    # 持久工作区根目录。默认在 WSL_ROOT 同级的 projects，按 workspace_id 隔离。
     wsl_projects_root: str = os.getenv("HARNESS_PROJECTS_DIR", "").strip()
     wsl_bwrap: str = os.getenv("WSL_BWRAP", "/usr/bin/bwrap")
     wsl_command_timeout_seconds: int = int(

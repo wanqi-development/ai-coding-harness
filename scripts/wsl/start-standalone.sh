@@ -13,6 +13,7 @@ LOG_DIR="${HARNESS_LOG_DIR:-}"
 CREDENTIALS_DIR="${HARNESS_CREDENTIALS_DIR:-}"
 BACKUP_DIR="${HARNESS_BACKUP_DIR:-}"
 PROJECTS_DIR="${HARNESS_PROJECTS_DIR:-${APP_HOME}/projects}"
+LEGACY_PROJECTS_DIR="${HARNESS_LEGACY_PROJECTS_DIR:-}"
 DB_PATH="${HARNESS_SQLITE_PATH:-${DATA_DIR:+${DATA_DIR}/harness.sqlite3}}"
 PYTHON="${VENV}/bin/python"
 ADMIN_CREDENTIALS_FILE="${ADMIN_CREDENTIALS_FILE:-${CREDENTIALS_DIR:+${CREDENTIALS_DIR}/initial-admin.txt}}"
@@ -75,6 +76,11 @@ LEGACY_DB="${APP_HOME}/harness.sqlite3"
 if [ ! -f "${DB_PATH}" ] && [ -f "${LEGACY_DB}" ]; then
   echo "迁移 WSL 旧 SQLite 到 Windows 持久目录..."
   sqlite3 "${LEGACY_DB}" ".backup '${DB_PATH}'"
+fi
+if [ -n "${LEGACY_PROJECTS_DIR}" ] && [ -f "${DB_PATH}" ]; then
+  "${PYTHON}" "${SCRIPT_DIR}/migrate-workspaces.py" \
+    --db "${DB_PATH}" --source "${LEGACY_PROJECTS_DIR}" \
+    --destination "${PROJECTS_DIR}" --check
 fi
 if [ -d "${APP_HOME}/logs" ]; then
   cp -an "${APP_HOME}/logs/." "${LOG_DIR}/" 2>/dev/null || true
