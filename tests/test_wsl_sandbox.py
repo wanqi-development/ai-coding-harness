@@ -100,6 +100,20 @@ async def test_wsl_project_maps_to_the_host_runtime_directory(
     assert f"--bind {project_root} /ai_coding/project" in command
 
 
+def test_persistent_workspace_exists_after_runtime_directory_is_lost(tmp_path: Path) -> None:
+    provider = WslSandboxProvider(_settings(tmp_path))
+    worktree = tmp_path / "projects" / "s1"
+    worktree.mkdir(parents=True)
+    (worktree / "uncommitted.txt").write_text("keep this change", encoding="utf-8")
+    client = provider._client("s1")
+
+    assert not client.root.exists()
+    assert client.project_root == worktree
+    assert provider.workspace_exists("s1")
+    provider._create_layout(client)
+    assert (client.project_root / "uncommitted.txt").read_text(encoding="utf-8") == "keep this change"
+
+
 def test_provider_migrates_legacy_project_once(tmp_path: Path) -> None:
     projects = tmp_path / "ai-coding-harness-runtime" / "projects"
     provider = WslSandboxProvider(_settings(tmp_path, projects_root=projects))
