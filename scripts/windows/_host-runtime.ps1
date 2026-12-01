@@ -64,8 +64,7 @@ function Get-HarnessHostRuntime {
         $result.Data,
         $result.Logs,
         $result.Credentials,
-        $result.Backups,
-        $result.Projects
+        $result.Backups
     )) {
         New-Item -ItemType Directory -Path $path -Force | Out-Null
     }

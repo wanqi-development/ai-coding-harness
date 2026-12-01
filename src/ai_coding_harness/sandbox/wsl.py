@@ -316,7 +316,7 @@ class WslSandboxProvider:
         self._projects_root = (
             Path(settings.wsl_projects_root).expanduser().resolve()
             if settings.wsl_projects_root
-            else None
+            else self._root.parent / "projects"
         )
 
     async def create(
@@ -350,7 +350,7 @@ class WslSandboxProvider:
 
     def workspace_exists(self, workspace_id: str) -> bool:
         client = self._client(workspace_id)
-        return client.root.is_dir() and client.project_root.is_dir()
+        return client.project_root.is_dir() or (client.root / "ai_coding" / "project").is_dir()
 
     async def initialize(
         self, client: WslSandboxClient, *, env: dict[str, str] | None = None
@@ -387,16 +387,11 @@ class WslSandboxProvider:
     def _client(self, session_id: str) -> WslSandboxClient:
         if not session_id or "/" in session_id or session_id in (".", ".."):
             raise ValueError("invalid WSL sandbox session id")
-        project_root = (
-            self._projects_root / session_id
-            if self._projects_root is not None
-            else self._root / session_id / "ai_coding" / "project"
-        )
         return WslSandboxClient(
             settings=self._settings,
             session_id=session_id,
             root=self._root / session_id,
-            project_root=project_root,
+            project_root=self._projects_root / session_id,
         )
 
     def _create_layout(self, client: WslSandboxClient) -> None:

@@ -764,8 +764,6 @@ echo "__HARNESS_RECOVERY_SAVED__ $recovery_dir/$stamp"
         if client is not None:
             logger.info("工作区重连成功：public_id=%s sandbox=%s", session.public_id, client.id)
         else:
-            if inherited_wsl:
-                raise WorkspaceError("原会话的工作区不可用")
             client = await self._provider.create(
                 volumes,
                 env,
