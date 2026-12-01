@@ -11,8 +11,6 @@ from ai_coding_harness.db.models import (
     SessionRecordDetail,
 )
 
-from .structured_plans import STRUCTURED_FORMAT
-
 
 # ---------------------------------------------------------------------------
 # session records（页面展示：轻表 + 详情表）
@@ -122,7 +120,7 @@ async def recent_dialogue(
 
     中断轮不占三个完整轮次的名额：从中断标记的 assistant 记录（``extra.partial``）
     继续向前找，直到找到三个正常收尾的完整轮次。返回该窗口内全部 user / assistant /
-    plan 正文；中断的 assistant 以 ``assistant_interrupted`` 角色返回。
+    plan 引用；中断的 assistant 以 ``assistant_interrupted`` 角色返回。
     """
     rounds = max(1, rounds)
     limit = max(12, rounds * 4)
@@ -193,18 +191,14 @@ async def recent_dialogue(
         return []
     cutoff = min(selected_user_ids)
     plan_ref = (
-        literal("方案 #") + cast(SessionRecord.ref_id, String)
-        + literal(" ") + func.coalesce(SessionRecord.summary, "")
+        literal("方案 #") + func.coalesce(cast(SessionRecord.ref_id, String), "未编号")
+        + literal(" ") + func.substr(func.coalesce(SessionRecord.summary, ""), 1, 120)
         + literal(" [") + func.coalesce(
             Plan.status, SessionRecordDetail.extra["status"].as_string(), ""
         ) + literal("]")
     )
     content = case(
-        (
-            (SessionRecord.type == "plan")
-            & (SessionRecordDetail.extra["format_version"].as_integer() == STRUCTURED_FORMAT),
-            plan_ref,
-        ),
+        (SessionRecord.type == "plan", plan_ref),
         else_=SessionRecordDetail.content,
     )
     rows = (

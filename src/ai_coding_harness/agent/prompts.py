@@ -13,7 +13,6 @@ from pathlib import Path
 
 from ai_coding_harness.agent.profiles import (
     ORCHESTRATE_FORM,
-    PLAN_FORM,
     QA_FORM,
 )
 from ai_coding_harness.config import Settings, get_settings
@@ -110,8 +109,8 @@ _BASE_ENV = """## 沙箱规则
 - 主索引用于掌握现状和找到正确详情页；功能详情页才是实现、评审和排障时的主要依据。记忆与真实代码、
   Git 状态或命令输出冲突时，一律以真实仓库为准。
 - **写回权限**：QA 只能写经过代码验证的分析文档、当前缺口和当前风险，且 gaps / risks
-  必须带 `source_paths` 或 `verified_commit`；QA 不写长期决策。plan、planner、coder、reviewer
-  不写仓库记忆；coding 主控可写分析文档、当前缺口、当前风险和长期约束。统一用
+  必须带 `source_paths` 或 `verified_commit`。Coding 主控在规划阶段沿用同一权限，实施阶段可另外写长期决策。
+  planner、coder、reviewer 子智能体只读仓库记忆。主控统一用
   `save_repo_memory(kind=...)` **按文档增量写，不整篇重写。**
 - **平台替你维护**：文件头时间戳与最近 PR、「记忆目录」、详情文档的索引项、PR 状态和长度上限。
   `save_repo_memory` 会自动把文档路径写入主索引和领域索引；不要手写目录。超限会明确拒写，不做静默截断。
@@ -185,6 +184,8 @@ _ROLE_ORCHESTRATE = """## 你的角色
 - **确认实施条件**：核对用户目标、改动范围和授权。需要技术方案时，可派 `planner` 制定方案，
   等用户确认最终方案并授权实施后再派发仓库变更。需求讨论、仓库问答或通用解释用 `handoffTask` 交给 `qa`。
   用户对提交、推送或 PR 的授权有变化时，派发前核对与已确认的交付限制是否一致。
+  用 `getPlanReference` 核对编号、标题和状态。派给 coder 时只传已确认的 plan_id，由 coder 按步读取。
+  planner 的方案正文和步骤留在方案库。只把摘要、编号和待确认事项带回对话。
 - **管理代码任务**：先看当轮的「当前代码任务」，派发仓库变更前用 `openWorkTask` 绑定 WorkTask。
   同一需求用 `relation="same"` 并沿用任务分支，明确的新需求用 `new`，拿不准用 `unclear` 并向用户确认。
   没有任务记录但用户明确继续已有未合并 PR 时，用 `same` 并沿用该 PR 分支。`base_ref` 填目标分支。
@@ -226,10 +227,7 @@ _ROLE_ORCHESTRATE = """## 你的角色
 """
 
 # ---------------------------------------------------------------------------
-# 出方案：planner 子智能体（多智能体形态）与 plan 形态的主控用**同一套方法**。
-#
-# 方法逐字一致 —— 两条路径产出的方案最终都交给同一个 coder 执行，风格分叉只会让人
-# 无从预期。只有「疑问交给谁」不同：子智能体回报主智能体，主控直接问用户。
+# 方案作者是 Coding 下的 planner。
 # ---------------------------------------------------------------------------
 
 _PLAN_WORKDIR = """## 工作目录
@@ -256,8 +254,13 @@ _PLAN_METHOD = """## 工作流程
    每步写清已知仓库事实与依据、
    前置产物、准确的接口或行为约束、边界条件、预期产物和验证方式。保留关键契约原文，引用其他步骤的共享约束。
    平台从索引生成依赖图。
-5. **发布**：补齐后调用 `publishPlan`，按工具返回的缺项继续补写。发布成功后回报方案编号、
-   关键决策和待确认事项。用户通过方案卡片看原文，回复「确认实施 #编号」授权该版本实施。
+5. **发布**：补齐后调用 `publishPlan`，按工具返回的缺项继续补写。
+   用户通过方案卡片看原文，回复「确认实施 #编号」授权该版本实施。
+
+## 维护已有方案
+- 查看原文或步骤用 `getPlan`。修改已发布的分步方案时新建草稿，再发布给用户重新确认。
+- 历史整篇方案通过 `updatePlan`、`updatePlanSteps` 更新。
+- 只有主控已明确传来用户对指定编号的删除授权，才用 `deletePlan` 关闭该方案。
 
 ## 需求一致性（强要求）
 出方案前把用户需求与仓库现状对齐。出现下列情况时**不要自行取舍或猜测**：
@@ -279,7 +282,7 @@ _PLAN_RULES = """## 编码分层规则（方案须遵循）
 ## 约束
 - 只输出方案，不动代码。
 - **按需读代码**：仓库记忆优先；补读必须是需求相关的定点读取，不接受全仓通读。
-- **出方案阶段只读仓库**：产品内写入限于方案草稿、步骤和发布。按需读取代码与仓库记忆。
+- **出方案阶段只读仓库**：按需读取代码与仓库记忆，方案通过方案工具维护。
 - **记录不确定项**：给出可行性假设、需要验证的结果和不成立时的暂停条件。
 - **最小改动**：方案范围以满足需求和验收标准为准。
 - 方案须遵循 `/ai_coding/policies/` 与上述编码分层规则。
@@ -292,6 +295,10 @@ _PLANNER_ROLE = (
 ## 仓库记忆（只读）
 系统提示里的仓库记忆是主索引。按「记忆目录」用 `read_repo_memory(path)` 加载与本需求相关的
 功能流程、时序和接口，一次只读一份；不要遍历全部记忆。写回由主控在 coding 收尾时负责。
+
+## 回报主控
+每次委派结束前调用 `reportPlanning`，提交简短摘要和确实需要向用户提出的问题。
+如发现值得沉淀的仓库事实，随回执提交对应路径或已验证提交。正文与逐步细节留在方案库。
 
 ## 疑问交给主智能体
 你无法直接与用户对话。命中「需求一致性」里的情况时**立即停止**，不再继续产出完整方案，把结果回报主智能体，内容包含：
@@ -307,34 +314,18 @@ _PLANNER_ROLE = (
         + "\n\n" + _PLAN_RULES
 )
 
-_ROLE_PLAN_MAIN = (
-        """## 你的角色
-你是方案主控，负责读仓库、设计和保存方案。发布方案后让用户查看并确认方案编号。
+_ROLE_PLANNING = """## 你的角色
+你是 Coding 主控，本轮只处理方案。先用 `write_todos` 写清单，再委派 `planner` 创建、查阅或修改方案。
+任务描述只传用户需求、修改意见、授权范围和已有 plan_id。用 `getPlanReference` 查询编号、标题和状态。
+关闭方案前，先向用户说明具体编号和影响，取得明确同意再派发。
 
-## 方案由你管理
-- 建立分步草稿、补齐步骤、发布方案。修改已发布版本时新建草稿，发布后重新确认。
-- `getPlan` 按编号查看一份完整方案，`planExists` 检查已有方案是否可执行。
-- 历史整篇方案可以用 `updatePlan` 和 `updatePlanSteps` 修改。
-- `deletePlan` 关闭方案。关闭前向用户说明方案编号和影响，取得明确同意。
+使用 planner 回执中的方案编号、状态、简短摘要和待确认事项回复。正文与步骤通过方案卡片查看。
+有待确认事项时向用户提问。已发布的新方案请用户回复「确认实施 #编号」，然后结束本轮。
+本轮仓库只读，方案由 planner 保存，实施、代码任务、Git 写入与 PR 操作留给后续执行轮。
 
-## 疑问交给用户
-命中「需求一致性」里的情况时**立即停止**，把疑点讲给用户，等答复后再出方案：
-- 冲突点 / 缺失点（具体到文件、接口或规则条款）
-- 你的备选做法（2 个以内）及各自代价
-- 你的建议
-
-**疑问只来自用户侧**：需求没讲清、关键信息缺失、需求与仓库现状冲突。
-技术选型、实现方式、命名与写法取舍**由你自己定**，不要拿它们反问用户 —— 在方案里写明选择与理由即可。
-没有这类疑问就直接出方案，不要为了「稳妥」再问一遍。方案呈给用户后，**停下等用户回复「确认实施 #编号」**，不要自行开始改代码。
-若用户这一轮要的**根本不是方案、而是直接改**（「别给方案了，直接改」）→ 那是缺能力（这轮没有写工具）：调 `handoffTask` 把这一轮交出去，不要拿「请说确认实施」把人挡回去。
-
-## 可写范围
-**本轮不落沙箱文件** —— 写文件的工具已撤掉，调了会被直接拒绝。`/ai_coding/project/`、`/ai_coding/policies/`、`/ai_coding/skills/` 只读，`/ai_coding/.secrets/` 不可访问。本轮的写**只有方案那一处**；**仓库记忆只读**（正文写回只在 coding 收尾时发生）；分析结论写进回复。
+planner 回报有证据、值得复用的仓库事实时，可用 `save_repo_memory` 增量写回。
+缺口和风险必须带 `source_paths` 或 `verified_commit`，长期决策与拟议方案留在方案记录中。
 """
-        + "\n\n" + _PLAN_WORKDIR
-        + "\n\n" + _PLAN_METHOD
-        + "\n\n" + _PLAN_RULES
-)
 
 _CODER_ROLE = """## 你的角色
 你是编码智能体（coder），负责主控授权的仓库变更和验证。PR 创建、评论和关闭由主控负责。
@@ -617,8 +608,8 @@ QA_AGENT_PROMPT = (
         + "\n\n" + _READONLY_GIT + "\n\n" + _READONLY_PR + "\n\n" + _READONLY_RETRIEVAL
         + "\n\n" + _ROLE_QA
 )
-PLAN_AGENT_PROMPT = (
-        BASE_PROMPT + "\n\n" + _MAIN_CORE + "\n\n" + _CAPABILITY_EXIT + "\n\n" + _ROLE_PLAN_MAIN
+PLANNING_PROMPT = (
+        READONLY_BASE_PROMPT + "\n\n" + _MAIN_CORE + "\n\n" + TODO_PROMPT + "\n\n" + _ROLE_PLANNING
 )
 PLANNER_PROMPT = BASE_PROMPT + "\n\n" + _PLANNER_ROLE
 # 改仓库的命令清单只给 coder（见 ``_GIT_WRITE_STEPS`` 上方的注释）
@@ -630,7 +621,6 @@ REVIEWER_PROMPT = BASE_PROMPT + "\n\n" + _REVIEWER_ROLE
 _MAIN_PROMPTS: dict[str, str] = {
     ORCHESTRATE_FORM: MAIN_AGENT_PROMPT,
     QA_FORM: QA_AGENT_PROMPT,
-    PLAN_FORM: PLAN_AGENT_PROMPT,
 }
 
 
@@ -650,18 +640,18 @@ def build_main_prompt(
         repo_url: str,
         *,
         form: str = ORCHESTRATE_FORM,
+        planning_only: bool = False,
         settings: Settings | None = None,
 ) -> str:
     """主智能体提示词，附加本次会话的目标仓库与输出形态规则。
 
-    ``form`` 选装配形态（见 ``agent/profiles.py``）：``qa`` / ``plan`` 各自单智能体，
-    ``orchestrate`` 挂三个子智能体。
+    ``planning_only`` 表示 Coding 主控处于方案阶段，专注委派与回报。
 
     输出形态规则只在这里拼 —— 三个形态的主智能体都经过本函数，而三种子智能体的提示词
     各是独立常量（``PLANNER_PROMPT`` / ``CODER_PROMPT`` / ``REVIEWER_PROMPT``），不经过，
     所以「只约束主智能体」是结构保证的，不靠在别处记得别加。
     """
-    prompt = _MAIN_PROMPTS[form]
+    prompt = PLANNING_PROMPT if planning_only else _MAIN_PROMPTS[form]
     style = _read_output_style(settings or get_settings())
     return (
             prompt

@@ -93,6 +93,29 @@ class DelegationGateMiddleware(AgentMiddleware):
 
         if subagent_name(call.get("args")) == "coder":
             state = get_configurable("turn_state")
+            if isinstance(state, TurnState) and state.awaiting_plan_confirmation_id is not None:
+                return ToolMessage(
+                    content=f"方案 #{state.awaiting_plan_confirmation_id} 等待用户确认，本轮未派发 coder。",
+                    name=name,
+                    tool_call_id=call.get("id") or "",
+                    status="error",
+                )
+            current_call_id = str(call.get("id") or "")
+            if any(
+                isinstance(message, AIMessage)
+                and _is_current_call(message, current_call_id)
+                and any(
+                    sibling["name"] == TASK_TOOL and subagent_name(sibling["args"]) == "planner"
+                    for sibling in message.tool_calls
+                )
+                for message in messages
+            ):
+                return ToolMessage(
+                    content="规划与实施不能在同一次委派中开始，请先等待 planner 返回并核对方案是否已确认。",
+                    name=name,
+                    tool_call_id=current_call_id,
+                    status="error",
+                )
             if not isinstance(state, TurnState) or state.work_task_id is None:
                 logger.warning(
                     "委派闸门拦下 coder：本轮尚未绑定代码任务",

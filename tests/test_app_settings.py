@@ -268,7 +268,7 @@ class TestTheAgentIsNotCached:
             repo=SimpleNamespace(owner="o", repo="r"),
             repo_url="https://gitee.com/o/r.git",
         )
-        profile = SimpleNamespace(form="qa", subagents=())
+        profile = manager_mod.AgentProfile(form="qa")
 
         first = manager.get_agent(runtime, session, profile)
         second = manager.get_agent(runtime, session, profile)

@@ -112,6 +112,21 @@ async def plan_status(
     )
 
 
+async def get_plan_reference(
+    db: AsyncSession, *, session_id: int, plan_id: int | None = None,
+) -> dict[str, int | str] | None:
+    """主控用于调度的方案引用，不查询正文或步骤。"""
+    query = select(Plan.id, Plan.title, Plan.status).where(Plan.session_id == session_id)
+    if plan_id is None:
+        query = query.where(Plan.status.not_in(("draft", "closed", "superseded")))
+    else:
+        query = query.where(Plan.id == plan_id)
+    row = (await db.execute(query.order_by(Plan.id.desc()).limit(1))).first()
+    if row is None:
+        return None
+    return {"plan_id": row.id, "title": (row.title or "实施方案")[:120], "status": row.status}
+
+
 async def update_plan_content(
     db: AsyncSession,
     *,

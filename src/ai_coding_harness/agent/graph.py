@@ -36,6 +36,7 @@ from ai_coding_harness.agent.middleware import (
     ToolErrorGuardMiddleware,
     TurnContextMiddleware,
 )
+from ai_coding_harness.agent.middleware.planning import PlanningMiddleware
 from ai_coding_harness.observability.logging import MAIN_AGENT, MAIN_AGENT_NAME
 from ai_coding_harness.safety.git_approval import GitApprovalContext
 from ai_coding_harness.safety.permissions import CommandSafety
@@ -80,6 +81,7 @@ def build_agent(
     summarization: AgentMiddleware | None = None,
     subagents: list[SubAgent] | None = None,
     skills: list[str] | None = None,
+    planning: PlanningMiddleware | None = None,
 ) -> CompiledStateGraph:
     """装配主智能体（deep agent）。
 
@@ -98,9 +100,7 @@ def build_agent(
     永远看到「最终赢的那个回答」，一次脱敏即覆盖所有模型来源。
 
     ``memory`` 是仓库记忆中间件（``None`` ＝ 这个智能体不看记忆，单测里会这么用）。
-    所有智能体都该挂一份：它把记忆全文注入系统消息。主控形态那份还会在开工前按 Gitee
-    实况刷新记忆（``REFRESH_FORMS``），其中 plan / coding 两个形态还有未合入的 PR 就拦下
-    本轮（``BLOCKING_FORMS``）。
+    它按角色注入记忆索引。仓库状态检查与自动同步由服务端处理。
 
     ``summarization`` 是压缩中间件（``None`` ＝ 关掉压缩，见 ``summarization.build_summarization``）。
     上游那份已在模块级被 ``excluded_middleware`` 排掉，所以这里**必须自己传一份**，
@@ -125,6 +125,7 @@ def build_agent(
             # 主控派子智能体之前必须先落一份清单。放在循环计数外侧：被它拦下的 `task`
             # 不该占重复额度，补完 `write_todos` 后第一次派发仍是第 1 次
             DelegationGateMiddleware(),
+            *([planning] if planning is not None else []),
             # 紧跟着数重复：被上面拒掉的调用不计（模型每圈拿到的是明确的拒绝理由，
             # 那本身就是新信息），数的是「真的执行了、结果还一样」的那种原地打转
             LoopGuardMiddleware(agent=MAIN_AGENT),

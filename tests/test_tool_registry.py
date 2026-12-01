@@ -16,7 +16,6 @@ import pytest
 
 from ai_coding_harness.agent.profiles import (
     ORCHESTRATE_FORM,
-    PLAN_FORM,
     QA_FORM,
 )
 from ai_coding_harness.config import Settings
@@ -80,7 +79,7 @@ def _handoff(form: str) -> HandoffContext:
     )
 
 
-def _main_with_handoff(form: str) -> list[str]:
+def _main_with_handoff(form: str, *, planning_only: bool = False) -> list[str]:
     return _names(
         build_main_tools(
             Settings(),
@@ -90,16 +89,13 @@ def _main_with_handoff(form: str) -> list[str]:
             _fake_backend(),  # type: ignore[arg-type]
             form=form,
             handoff=_handoff(form),
+            planning_only=planning_only,
         )
     )
 
 
 def test_main_can_read_and_post_pr_comments():
-    """默认（不传 form = orchestrate）的完整清单。
-
-    ``get_unexecuted_plan`` 是 2026-09-27 加的**只读**工具：用户明确说「直接做」时，主控
-    自己先查有没有可执行的方案，省掉「派了 coder 才发现没方案、再改派 planner」那一圈。
-    """
+    """默认 Coding 主控工具，调度时只读取方案引用。"""
     assert _main() == [
         "web_search_tool",
         "fetch_url_tool",
@@ -108,7 +104,7 @@ def test_main_can_read_and_post_pr_comments():
         "create_pr",
         "comment_pr",
         "close_pr",
-        "get_unexecuted_plan",
+        "getPlanReference",
         "planExists",
         "save_repo_memory",
         "read_repo_memory",
@@ -120,11 +116,10 @@ def test_main_cannot_merge_pr():
     assert "merge_pr" not in _main()
 
 
-def test_main_and_qa_write_memory_but_plan_and_subagents_do_not():
-    """QA 可写分析结论；plan 与所有子智能体只读。"""
+def test_only_main_agents_can_write_memory():
     assert "save_repo_memory" in _main()
     assert "save_repo_memory" in _main_with_handoff(QA_FORM)
-    assert "save_repo_memory" not in _main_with_handoff(PLAN_FORM)
+    assert "save_repo_memory" in _main_with_handoff(ORCHESTRATE_FORM, planning_only=True)
     for role in ("planner", "coder", "reviewer"):
         assert "save_repo_memory" not in _subagent(role)
 
@@ -159,26 +154,30 @@ def test_main_owns_pr_creation_and_task_lifecycle():
 def test_planner_gets_no_pr_tools():
     names = _subagent("planner")
 
-    assert names == [
+    assert set(names) == {
         "web_search_tool",
         "fetch_url_tool",
         "createPlanDraft",
         "getPlanDraft",
         "savePlanSteps",
         "publishPlan",
+        "getPlan",
+        "updatePlan",
+        "updatePlanSteps",
+        "deletePlan",
+        "reportPlanning",
         "read_repo_memory",
-    ]
+    }
 
 
-def test_plan_form_owns_the_plan_crud_tools():
-    """方案的增删改查都在 plan 形态手里（2026-09-25 加的后四个）。"""
-    names = _main_with_handoff(PLAN_FORM)
+def test_planning_main_does_not_get_plan_crud_tools():
+    names = _main_with_handoff(ORCHESTRATE_FORM, planning_only=True)
 
     for name in (
         "createPlanDraft", "savePlanSteps", "publishPlan",
         "getPlan", "updatePlan", "updatePlanSteps", "deletePlan",
     ):
-        assert name in names, name
+        assert name not in names, name
 
 
 def test_plan_exists_is_the_cheap_lookup():
@@ -187,7 +186,7 @@ def test_plan_exists_is_the_cheap_lookup():
     plan 形态用它代替「为了判存在性把一万字正文读回来」，coding 形态用它做「派 coder 之前
     确认那份方案还能实施」—— 正文让 coder 自己用 ``get_unexecuted_plan`` 取。
     """
-    assert "planExists" in _main_with_handoff(PLAN_FORM)
+    assert "planExists" in _main_with_handoff(ORCHESTRATE_FORM, planning_only=True)
     assert "planExists" in _main_with_handoff(ORCHESTRATE_FORM)
 
 
@@ -200,19 +199,12 @@ def test_other_forms_have_no_plan_crud_tools(form):
 
 
 def test_orchestrate_can_look_up_an_unexecuted_plan_but_not_edit_one():
-    """编码轮的开工判定要能查方案，但方案本身仍归 planner。
-
-    2026-09-27 用户口径：用户明确说「直接做」时，主控**先自己查一次**有没有可执行的方案 ——
-    有就直接派 coder、没有才先派 planner（省掉「派了 coder 才发现没方案、再改派 planner」）。
-    查得到的只有 `get_unexecuted_plan` 这一件只读工具：`storePlan` / `updatePlan` /
-    `updatePlanSteps` / `deletePlan` 一件都不给它，免得主控顺手把方案改了（那是 planner 的活，
-    plan 形态才有）。
-    """
     names = set(_main_with_handoff(ORCHESTRATE_FORM))
 
-    assert "get_unexecuted_plan" in names
+    assert "getPlanReference" in names
     assert not (
         names & {
+            "get_unexecuted_plan",
             "storePlan", "createPlanDraft", "savePlanSteps", "publishPlan",
             "getPlan", "updatePlan", "updatePlanSteps", "deletePlan",
         }
@@ -220,15 +212,9 @@ def test_orchestrate_can_look_up_an_unexecuted_plan_but_not_edit_one():
 
 
 @pytest.mark.parametrize(
-    "form", [ORCHESTRATE_FORM, PLAN_FORM, QA_FORM]
+    "form", [ORCHESTRATE_FORM, QA_FORM]
 )
-def test_every_form_can_hand_off(form):
-    """三个形态都拿得到 ``handoffTask``。
-
-    形态裁掉的能力模型看不见，没有这个出口它就只能对用户说「我做不了」—— 2026-09-21
-    那轮 686 秒正是这么来的（plan 形态手上没有写权限，于是复述一遍方案再问用户）。
-    所以哪怕是最窄的 qa 也得有这个工具。
-    """
+def test_qa_and_coding_can_hand_off(form):
     assert "handoffTask" in _main_with_handoff(form)
 
 

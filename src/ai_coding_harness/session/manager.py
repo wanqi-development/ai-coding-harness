@@ -34,6 +34,7 @@ from ai_coding_harness.agent.middleware import (
     build_memory_middleware,
 )
 from ai_coding_harness.agent.middleware.summarization import build_summarization
+from ai_coding_harness.agent.middleware.planning import PlanningMiddleware
 from ai_coding_harness.agent.profiles import ORCHESTRATE_FORM, AgentProfile
 from ai_coding_harness.agent.prompts import build_main_prompt
 from ai_coding_harness.agent.subagents import build_subagents
@@ -515,11 +516,8 @@ echo "__HARNESS_RECOVERY_SAVED__ $recovery_dir/$stamp"
     ) -> CompiledStateGraph:
         """构建本会话的主智能体 —— **每次现建，不缓存**。
 
-        工具与子智能体按形态裁剪（``agent/profiles.py``）：只有 ``coding`` 挂子智能体，
-        其余形态连 `task` 都没有；qa / analysis 另拿不到写工具。**模型也挂在同一个轴
-        上**（形态名就是角色名），于是换形态必然连模型一起换掉，不会出现「用着 qa 的工具、
-        跑着 plan 的模型」。thread 与 checkpointer 仍按会话共享，所以换形态后用户看到的历史是
-        连续的。
+        工具与子智能体按本轮意图装配。Coding 的规划阶段只挂 planner，主控沿用 Coding 模型，
+        planner 使用独立的方案模型。thread 与 checkpointer 按会话共享，跨轮对话连续。
 
         **为什么不缓存**（2026-10-14 用户口径）：模型与上下文窗口是建实例时读的，缓存住之后
         在设置页改完要重启才生效。每轮现建的代价是一次装配（毫秒级），换来的是「改完立刻生效」。
@@ -547,10 +545,11 @@ echo "__HARNESS_RECOVERY_SAVED__ $recovery_dir/$stamp"
             session.repo,
             runtime.backend,
             form=profile.form,
+            planning_only=profile.planning_only,
             database=self._db,
             plan_ctx=plan_ctx,
             user_id=user_id,
-            # 能力出口：所有形态都挂（形态裁掉的能力模型看不见，唯一出路是交接出去）
+            # 规划阶段由工具注册表排除交接出口。
             handoff=HandoffContext(
                 manager=self,
                 runtime=runtime,
@@ -572,7 +571,8 @@ echo "__HARNESS_RECOVERY_SAVED__ $recovery_dir/$stamp"
             },
             model_for=lambda role: self._model_for(role, user_id),
             policies={
-                role: policy_for(role, settings) for role in profile.subagents
+                role: policy_for("planning" if profile.planning_only else role, settings)
+                for role in profile.subagents
             },
             safety=self._safety,
             git_approval=git_approval,
@@ -583,7 +583,8 @@ echo "__HARNESS_RECOVERY_SAVED__ $recovery_dir/$stamp"
             },
             # 子智能体也各挂一份记忆中间件（每次调用现给一个实例：它们可能并发跑）
             memory_factory=lambda role: build_memory_middleware(
-                settings, session.repo, runtime.backend, role=role
+                settings, session.repo, runtime.backend, role=role,
+                planning_only=profile.planning_only,
             ),
             plan_recovery_factory=lambda role: (
                 PlanRecoveryMiddleware(
@@ -591,7 +592,7 @@ echo "__HARNESS_RECOVERY_SAVED__ $recovery_dir/$stamp"
                     session_id=session.db_id,
                     role=role,
                 )
-                if role in {"planner", "coder"}
+                if not profile.planning_only and role in {"planner", "coder"}
                 else None
             ),
             # 压缩（含压缩线处的应急裁剪）：每个角色按**它自己那个模型**的窗口算触发线。
@@ -607,18 +608,18 @@ echo "__HARNESS_RECOVERY_SAVED__ $recovery_dir/$stamp"
             store=self._store,
             checkpointer=self._checkpointer,
             system_prompt=build_main_prompt(
-                session.repo_url, form=profile.form, settings=settings
+                session.repo_url, form=profile.form, settings=settings,
+                planning_only=profile.planning_only,
             ),
             # 边界按**形态**取（与模型、主工具同一根轴），子智能体按角色各取一份
-            policy=policy_for(profile.form, settings),
+            policy=policy_for("planning" if profile.planning_only else profile.form, settings),
             safety=self._safety,
             git_approval=git_approval,
             fallback=self._fallback_middleware(profile.form, MAIN_AGENT, user_id),
-            # 记忆：所有形态都挂 —— 每轮开始把记忆全文注入系统提示，模型不必再读一遍。
-            # ``build_memory_middleware`` 按形态判要不要带闸门：plan / coding 两个主控
-            # 才带（先查 PR、刷新记忆，有未合入的就拦下本轮），其余形态是只读注入。
+            # 规划轮只读注入仓库记忆。主控需要保存已核实事实时显式调用工具。
             memory=build_memory_middleware(
-                settings, session.repo, runtime.backend, profile.form
+                settings, session.repo, runtime.backend, profile.form,
+                planning_only=profile.planning_only,
             ),
             plan_recovery=(
                 PlanRecoveryMiddleware(
@@ -626,7 +627,7 @@ echo "__HARNESS_RECOVERY_SAVED__ $recovery_dir/$stamp"
                     session_id=session.db_id,
                     role=MAIN_AGENT,
                 )
-                if profile.form == ORCHESTRATE_FORM
+                if profile.form == ORCHESTRATE_FORM and not profile.planning_only
                 else None
             ),
             # 压缩（同一根开关，含压缩线处的应急裁剪）：上游那份已排掉，不传就是不压
@@ -639,6 +640,7 @@ echo "__HARNESS_RECOVERY_SAVED__ $recovery_dir/$stamp"
             ),
             subagents=subagents,
             skills=[settings.sandbox_skills_dir],
+            planning=PlanningMiddleware(self._db, plan_ctx),
         )
         logger.info(
             "主智能体构建完成：public_id=%s form=%s",

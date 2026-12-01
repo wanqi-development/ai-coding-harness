@@ -61,6 +61,7 @@ from .models import (
 from .plans import (
     get_latest_plan,
     get_plan,
+    get_plan_reference,
     get_replaceable_plan,
     get_unexecuted_plan,
     plan_status,
@@ -176,6 +177,7 @@ __all__ = [
     "get_latest_plan",
     "get_local_login",
     "get_plan",
+    "get_plan_reference",
     "get_pull_request",
     "get_record_detail",
     "get_replaceable_plan",

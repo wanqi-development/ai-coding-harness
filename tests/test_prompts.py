@@ -5,7 +5,7 @@ from __future__ import annotations
 from ai_coding_harness.agent.prompts import (
     CODER_PROMPT,
     MAIN_AGENT_PROMPT,
-    PLAN_AGENT_PROMPT,
+    PLANNING_PROMPT,
     PLANNER_PROMPT,
     QA_AGENT_PROMPT,
     REVIEWER_PROMPT,
@@ -42,16 +42,16 @@ class TestQa:
 
 class TestPlan:
     def test_plan_owns_discussion_design_and_plan_crud(self) -> None:
-        assert "你是方案主控" in PLAN_AGENT_PROMPT
-        assert "`createPlanDraft`" in PLAN_AGENT_PROMPT
+        assert "你是 Coding 主控，本轮只处理方案" in PLANNING_PROMPT
+        assert "`createPlanDraft`" in PLANNER_PROMPT
 
     def test_plan_never_writes_memory_or_implementation_files(self) -> None:
-        assert "不写仓库记忆" in PLAN_AGENT_PROMPT
-        assert "**本轮不落沙箱文件**" in PLAN_AGENT_PROMPT
-        assert "只有方案那一处" in PLAN_AGENT_PROMPT
+        assert "仓库记忆（只读）" in PLANNER_PROMPT
+        assert "`reportPlanning`" in PLANNER_PROMPT
+        assert "本轮仓库只读" in PLANNING_PROMPT
 
     def test_planner_and_plan_share_the_method(self) -> None:
-        for prompt in (PLAN_AGENT_PROMPT, PLANNER_PROMPT):
+        for prompt in (PLANNER_PROMPT,):
             assert "先看仓库记忆" in prompt
             assert "禁止通读仓库" in prompt
             assert "每个步骤交付一个可验收的成果" in prompt
@@ -93,7 +93,7 @@ class TestCoding:
 
     def test_memory_writeback_is_limited_to_code_changing_forms(self) -> None:
         assert "save_repo_memory" in CODING_PROMPT
-        assert "不写仓库记忆" in PLAN_AGENT_PROMPT
+        assert "有证据、值得复用的仓库事实" in PLANNING_PROMPT
 
     def test_pr_merge_stays_manual(self) -> None:
         assert "PR 的合并由人工" in MAIN_AGENT_PROMPT or "合并由人工" in MAIN_AGENT_PROMPT
@@ -159,7 +159,7 @@ class TestCoder:
 
 class TestIntentDirectives:
     def test_no_dynamic_intent_label_is_added_to_the_static_prompt(self) -> None:
-        for prompt in (QA_AGENT_PROMPT, PLAN_AGENT_PROMPT, CODING_PROMPT):
+        for prompt in (QA_AGENT_PROMPT, PLANNING_PROMPT, CODING_PROMPT):
             assert "本轮意图：" not in prompt
 
     def test_orchestrator_has_no_duplicate_direct_handling_section(self) -> None:
@@ -179,14 +179,14 @@ class TestIntentDirectives:
 
 class TestCapabilityExit:
     def test_all_main_forms_point_to_handoff(self) -> None:
-        for prompt in (QA_AGENT_PROMPT, PLAN_AGENT_PROMPT, MAIN_AGENT_PROMPT):
+        for prompt in (QA_AGENT_PROMPT, MAIN_AGENT_PROMPT):
             assert "handoffTask" in prompt
             assert "先确认真的缺能力" in prompt
 
 
 class TestReadDiscipline:
     def test_it_lives_in_one_section(self) -> None:
-        for prompt in (QA_AGENT_PROMPT, PLAN_AGENT_PROMPT, MAIN_AGENT_PROMPT):
+        for prompt in (QA_AGENT_PROMPT, PLANNING_PROMPT, MAIN_AGENT_PROMPT):
             assert "## 文件读取规则" not in prompt
             assert prompt.count("## 读码纪律（省 token）") == 1
 

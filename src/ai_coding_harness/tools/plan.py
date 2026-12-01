@@ -1,13 +1,6 @@
 """方案相关工具：**增删改查**一套 + 给 coder 取方案与回写进度。
 
-分工（2026-09-25 定）：
-
-- ``plan`` 形态的主控持有**方案对象本身的增删改查** —— ``storePlan``（增）、``getPlan``
-  （查）、``updatePlan`` / ``updatePlanSteps``（改）、``deletePlan``（删，软删）。
-- ``planner`` 子智能体只有 ``storePlan``：它跑的是 plan → coder → reviewer 那一整套里的
-  第一段，写方案就够，不该去改 / 删已经在跑的那份。
-- ``coder`` 只有 ``get_unexecuted_plan`` + ``updatePlanStatus`` / ``updatePlanStep``：
-  **实施进度仍由它回写**（右侧面板的实时进度靠这个），方案内容的改动不归它。
+planner 维护方案，coder 读取实施内容并回写进度，主控只查询方案引用。
 
 工具按会话构建（闭包捕获会话上下文），模型无需传 owner/repo/session_id；每个写操作都带
 ``session_id`` 限定，模型给的 plan_id 若来自别的会话会落到「未找到」。
@@ -15,6 +8,7 @@
 
 from __future__ import annotations
 
+import json
 import re
 from dataclasses import dataclass
 
@@ -36,6 +30,12 @@ class PlanContext:
     session_db_id: int  # sessions.id（内部主键）
     owner: str
     repo: str
+
+
+def _remember_planner_selection(plan_id: int) -> None:
+    state = get_configurable("turn_state")
+    if isinstance(state, TurnState):
+        state.planning_plan_id = plan_id
 
 
 # 步骤状态：pending 待办 / running 进行中 / done 完成 / failed 失败
@@ -245,6 +245,8 @@ def build_plan_tools(database: Database, ctx: PlanContext) -> list[BaseTool]:
                 plan = await dao.get_plan(
                     db, session_id=ctx.session_db_id, plan_id=plan_id
                 )
+            if plan is not None:
+                _remember_planner_selection(plan.id)
             if getattr(plan, "format_version", 1) == structured.STRUCTURED_FORMAT:
                 rows = await structured.list_plan_steps(db, plan.id)
                 return structured.plan_document(plan, rows)
@@ -253,6 +255,21 @@ def build_plan_tools(database: Database, ctx: PlanContext) -> list[BaseTool]:
                 return "本会话还没有方案。"
             return f"未找到方案 {plan_id}（或它不属于本会话）。"
         return _format_plan(plan)
+
+    @tool
+    async def getPlanReference(plan_id: int | None = None) -> str:
+        """查询方案编号、标题和状态。省略编号时读取当前方案的引用。"""
+        async with database.session() as db:
+            reference = await dao.get_plan_reference(
+                db, session_id=ctx.session_db_id, plan_id=plan_id,
+            )
+        state = get_configurable("turn_state")
+        if (
+            isinstance(state, TurnState) and reference
+            and reference["status"] == structured.AWAITING_CONFIRMATION
+        ):
+            state.awaiting_plan_confirmation_id = int(reference["plan_id"])
+        return json.dumps(reference, ensure_ascii=False)
 
     @tool
     async def planExists(plan_id: int) -> bool:
@@ -316,6 +333,7 @@ def build_plan_tools(database: Database, ctx: PlanContext) -> list[BaseTool]:
             for name, value in (("正文", content), ("标题", title))
             if value is not None
         )
+        _remember_planner_selection(plan_id)
         return f"方案 {plan_id} 的{changed}已更新。"
 
     @tool
@@ -345,6 +363,7 @@ def build_plan_tools(database: Database, ctx: PlanContext) -> list[BaseTool]:
             await dao.set_plan_steps(
                 db, plan_id=plan_id, session_id=ctx.session_db_id, steps=normalized
             )
+        _remember_planner_selection(plan_id)
         return f"方案 {plan_id} 的步骤已整份替换（共 {len(normalized)} 步，状态重置为 pending）。"
 
     @tool
@@ -378,6 +397,7 @@ def build_plan_tools(database: Database, ctx: PlanContext) -> list[BaseTool]:
             await dao.delete_plan_record(
                 db, session_id=ctx.session_db_id, plan_id=plan_id
             )
+        _remember_planner_selection(plan_id)
         return f"方案 {plan_id} 已删除（状态改为 closed）。"
 
     @tool
@@ -483,6 +503,7 @@ def build_plan_tools(database: Database, ctx: PlanContext) -> list[BaseTool]:
     return [
         storePlan,
         getPlan,
+        getPlanReference,
         planExists,
         updatePlan,
         updatePlanSteps,

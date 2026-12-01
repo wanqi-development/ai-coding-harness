@@ -677,6 +677,7 @@ def test_exports_legacy_and_structured_tools():
     assert names == [
         "storePlan",
         "getPlan",
+        "getPlanReference",
         "planExists",
         "updatePlan",
         "updatePlanSteps",
@@ -688,6 +689,7 @@ def test_exports_legacy_and_structured_tools():
         "getPlanDraft",
         "savePlanSteps",
         "publishPlan",
+        "reportPlanning",
         "readPlanStep",
         "recordPlanStep",
     ]

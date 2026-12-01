@@ -7,9 +7,17 @@ import uuid
 from types import SimpleNamespace
 
 import pytest
-from langchain_core.messages import ToolMessage
+from langchain_core.language_models.chat_models import BaseChatModel
+from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, ToolMessage
+from langchain_core.outputs import ChatGeneration, ChatResult
+from langgraph.checkpoint.memory import InMemorySaver
+from pydantic import Field
 
+from ai_coding_harness.agent.graph import build_agent
 from ai_coding_harness.agent.middleware.plan_step_context import PlanStepContextMiddleware
+from ai_coding_harness.agent.middleware.planning import PlanningMiddleware
+from ai_coding_harness.agent.subagents import build_subagents
+from ai_coding_harness.agent.turn_state import TurnState
 from ai_coding_harness.config import Settings
 from ai_coding_harness.db import Database, dao
 from ai_coding_harness.db.dao.structured_plans import validate_dependencies
@@ -17,6 +25,7 @@ from ai_coding_harness.db.models import AgentSession, PlanStep
 from ai_coding_harness.db.standalone_schema import repair_standalone_schema
 from ai_coding_harness.server.turn.common import load_plan_payload
 from ai_coding_harness.server.turn.records import TurnRecordsMixin
+from ai_coding_harness.safety.policy import policy_for
 from ai_coding_harness.tools.plan import PlanContext, build_plan_tools
 
 
@@ -42,6 +51,96 @@ def _tools(database, session_id):
         tool.name: tool
         for tool in build_plan_tools(database, PlanContext(session_id, "team", "project"))
     }
+
+
+class _PlanningModel(BaseChatModel):
+    replies: list[AIMessage]
+    prompts: list[list[BaseMessage]] = Field(default_factory=list)
+
+    def _get_ls_params(self, **kwargs):
+        return {"ls_provider": "openai"}
+
+    @property
+    def _llm_type(self) -> str:
+        return "scripted-planning"
+
+    def bind_tools(self, tools, **kwargs):
+        return self
+
+    def _generate(self, messages, stop=None, run_manager=None, **kwargs) -> ChatResult:
+        self.prompts.append(list(messages))
+        return ChatResult(generations=[ChatGeneration(message=self.replies.pop(0))])
+
+
+def _call(name: str, call_id: str, **args) -> AIMessage:
+    return AIMessage(content="", tool_calls=[{"name": name, "id": call_id, "args": args}])
+
+
+async def test_planner_publishes_without_leaking_drafts_into_shared_context(plans):
+    database, session_id, _ = plans
+    context = PlanContext(session_id, "team", "project")
+    tools = _tools(database, session_id)
+    draft = "SENTINEL_DRAFT_CONTENT"
+    detail = "SENTINEL_STEP_DETAIL"
+    legacy = "SENTINEL_LEGACY_TOOL_CONTENT"
+    child_reply = "SENTINEL_PLANNER_FREE_TEXT"
+    planner = _PlanningModel(replies=[
+        _call("createPlanDraft", "draft", title="支付改造", content=draft,
+              steps=[{"step_id": "S1", "goal": "核对状态"}]),
+        _call("savePlanSteps", "details", plan_id=1,
+              steps=[{"step_id": "S1", "content_md": detail, "done_criteria": ["达标"]}]),
+        _call("publishPlan", "publish", plan_id=1),
+        _call("reportPlanning", "report", summary="核对支付状态后再实施"),
+        AIMessage(content=child_reply),
+    ])
+    main = _PlanningModel(replies=[
+        _call("write_todos", "todo", todos=[{"content": "拟定方案", "status": "in_progress"}]),
+        _call("task", "blocked-coder", subagent_type="coder", description="尝试实施"),
+        _call("write_todos", "todo-again", todos=[{"content": "拟定方案", "status": "in_progress"}]),
+        _call("task", "plan", subagent_type="planner", description="制定支付改造方案"),
+        AIMessage(content="方案已发布，请确认实施 #1。"),
+        AIMessage(content="继续讨论方案。"),
+    ])
+    policy = policy_for("planning")
+    graph = build_agent(
+        model=main, backend=None, tools=[], store=None, checkpointer=InMemorySaver(),
+        system_prompt="只规划",
+        policy=policy,
+        subagents=build_subagents(
+            tools_by_role={"planner": [
+                tools[name] for name in (
+                    "createPlanDraft", "savePlanSteps", "publishPlan", "reportPlanning",
+                )
+            ]},
+            model_for=lambda _role: planner,
+            policies={"planner": policy},
+        ),
+        planning=PlanningMiddleware(database, context),
+    )
+    config = {"configurable": {
+        "thread_id": "plan-session",
+        "turn_state": TurnState(work_task_payload={"task_id": 1}),
+    }}
+    old = _call("storePlan", "legacy", content=legacy)
+    result = await graph.ainvoke({"messages": [
+        HumanMessage("旧方案"), old,
+        ToolMessage(legacy, name="storePlan", tool_call_id="legacy"),
+        HumanMessage("只出新方案"),
+    ]}, config=config)
+    await graph.ainvoke({"messages": [HumanMessage("继续讨论")]}, config=config)
+
+    transitions = [message for message in result["messages"] if isinstance(message, ToolMessage)]
+    blocked = next(message for message in transitions if message.tool_call_id == "blocked-coder")
+    assert "does not exist" in blocked.content
+    brief = next(message for message in transitions if message.tool_call_id == "plan")
+    assert json.loads(brief.content) == {
+        "plan_id": 1, "title": "支付改造", "status": "awaiting_confirmation",
+        "summary": "核对支付状态后再实施", "questions": [], "findings": [],
+    }
+    assert draft in repr(planner.prompts) and detail in repr(planner.prompts)
+    assert all(sentinel not in repr(main.prompts) for sentinel in (draft, detail, child_reply, legacy))
+    assert detail in await tools["getPlan"].ainvoke({"plan_id": 1})
+    assert detail not in await tools["getPlanReference"].ainvoke({"plan_id": 1})
 
 
 async def test_structured_plan_workflow_on_sqlite(plans):

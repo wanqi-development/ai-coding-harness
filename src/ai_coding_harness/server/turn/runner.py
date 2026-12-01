@@ -230,8 +230,9 @@ class TurnRunnerMixin:
                 "candidates": list(clarified.candidates),
             }
         intent = decision.intent
-        # Plan 严格只读：只有 qa 分析或 coding 轮次才允许平台同步/迁移仓库记忆。
-        if snapshot is not None and intent != "plan":
+        profile = profile_for(intent)
+        # 规划阶段的记忆更新由主控显式完成。
+        if snapshot is not None and not profile.planning_only:
             try:
                 await self._sync_repo_memory_before_turn(session, snapshot.pulls)
             except Exception:
@@ -311,7 +312,7 @@ class TurnRunnerMixin:
             if active_work is not None and active_work.get("pull_request_id")
             else None
         )
-        if active_pull_id is not None and snapshot is not None:
+        if not profile.planning_only and active_pull_id is not None and snapshot is not None:
             target = next(
                 (
                     pull
@@ -385,7 +386,7 @@ class TurnRunnerMixin:
             ):
                 yield event
             # 轮末打底：只有 coding orchestrate 形态才有要沉淀的事实。
-            if profile_for(intent).form in _MEMORY_WRITE_FORMS:
+            if not profile.planning_only and profile.form in _MEMORY_WRITE_FORMS:
                 await self._refresh_repo_memory(session, runtime)
         except Exception as exc:
             # exception() 自带堆栈，别再把 exc 塞进 msg（TRY401）
@@ -429,9 +430,9 @@ class TurnRunnerMixin:
         initial_pr_refs: dict[str, str] | None = None,
         started_at: float | None = None,
     ) -> AsyncIterator[dict[str, Any]]:
-        # 装配形态按本轮意图定：qa / plan 单智能体，coding 挂三个子智能体
-        # （表见 agent/profiles.py）。同一会话换形态不影响历史 —— thread 是共享的。
-        agent = self._manager.get_agent(runtime, session, profile_for(intent))
+        # 规划阶段使用 Coding 主控的 planner 子集，沿用会话线程。
+        profile = profile_for(intent)
+        agent = self._manager.get_agent(runtime, session, profile)
         if started_at is None:
             started_at = time.perf_counter()
         config = RunnableConfig(
@@ -465,7 +466,7 @@ class TurnRunnerMixin:
         # 能力交接的内层那一轮把它的用量交回来：它的事件流被摘掉（见 tools/handoff.py），
         # 不接这一根，Token 面板会漏掉整段。
         state.usage_sink = run_log.merge_usage
-        translator = V3Translator(allow_todos=profile_for(intent).form != QA_FORM)
+        translator = V3Translator(allow_todos=profile.form != QA_FORM)
         names = ToolNames()
         # task 的 tool_call_id → 派的是哪个子智能体。只为一件事：工具帧上带角色，前端
         # 才说得出「正在编码」而不是笼统的「正在处理子任务」。收尾那帧也得带 —— 不带的话

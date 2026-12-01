@@ -103,10 +103,7 @@ class IntentSpec:
 
 # LLM 可判定的意图全集；每轮还会再按 PR 状态裁候选。
 _INTENT_SPECS: tuple[IntentSpec, ...] = (
-    # plan = **方案这个对象本身**（planner 那一档）。2026-10-12 用户口径：方案的增删改查都要落到
-    # 这一档 —— 只有 plan 形态的主控手里有 getPlan / updatePlan / updatePlanSteps / deletePlan；
-    # coding 形态对方案是只读的（`get_unexecuted_plan`），它想改方案只能让 planner 另存一份
-    # （实测就是这么造出 plan 42 / 43 两份"修复版"的，白折腾 25 分钟）。
+    # plan 意图进入 Coding 的规划阶段，方案内容由 planner 维护。
     IntentSpec(
         "plan",
         "方案这个对象本身的增删改查（都还没动代码）："
@@ -297,7 +294,7 @@ _BOUNDARY: tuple[str, ...] = (
         "- plan 管的是**方案这个对象本身**，增删改查都归它：出方案（要计划 / 设计 / 步骤）、"
         "查方案（最新的是哪一份、某份方案的正文与步骤）、改方案（改正文 / 标题 / 步骤、修掉乱码"
         "或过时内容）、删方案（删掉 / 作废某一份）。分界：**查仓库里的文件 / PR / 提交归 qa**；"
-        "**按方案执行仓库变更、操作 PR 归 coding**；方案文本本身的增删改只有 plan 这一档有工具。"
+        "**按方案执行仓库变更、操作 PR 归 coding**；方案本身的维护走 plan 意图，由 planner 处理。"
     ),
     (
         "- coding 的常见说法：按这个方案做、把目录移到 docs/、把当前改动提交并推送、"
@@ -814,7 +811,7 @@ async def detect_intent(
     吗」这类**追问**，它比字面里的「为什么」可靠得多。两条判定路径同样共用。
 
     ``dialogue`` 是最近三个未中断完整用户轮次，外加窗口内的中断消息；用户、助手和
-    方案正文均保留，主动中断的助手记录会明确标记。
+    方案引用会保留，主动中断的助手记录会明确标记。
     """
     candidates_allowed = _normalise_allowed(allowed_intents)
     if not force_llm:
