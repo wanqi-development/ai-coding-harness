@@ -174,7 +174,11 @@ $backendOut = Join-Path $runtime.Logs "backend.stdout.log"
 $backendErr = Join-Path $runtime.Logs "backend.stderr.log"
 $frontendOut = Join-Path $runtime.Logs "frontend.stdout.log"
 $frontendErr = Join-Path $runtime.Logs "frontend.stderr.log"
-foreach ($logPath in @($backendOut, $backendErr, $frontendOut, $frontendErr)) {
+$launchLogs = @($backendOut, $backendErr)
+if (-not $NoFrontend) {
+    $launchLogs += @($frontendOut, $frontendErr)
+}
+foreach ($logPath in $launchLogs) {
     Reset-HarnessLogFile -Path $logPath
 }
 
