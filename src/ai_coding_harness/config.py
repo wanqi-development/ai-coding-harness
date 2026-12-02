@@ -713,7 +713,9 @@ class Settings(BaseSettings):
     # 空转刹车：同一工具、同一参数在本轮出现到第 N 次就不再执行（回一条警告 ToolMessage），
     # 第 N+1 次直接中止本轮并补一条中断记录。计的是**本轮出现次数**、不要求相邻 ——
     # 2026-09-21 那次 686 秒的打转里 `git status` 与 `git log` 是交错的。0 = 关掉。
-    loop_guard_repeats: int = int(os.getenv("LOOP_GUARD_REPEATS", "3"))
+    loop_guard_repeats: int = int(os.getenv("LOOP_GUARD_REPEATS", "5"))
+    turn_tool_call_limit: int = Field(default=120, ge=0)
+    turn_tool_call_warning: int = Field(default=100, ge=0)
     #: 每个方案步骤首次失败后的自动重试上限。
     plan_step_max_retries: int = Field(default=3, ge=0)
 

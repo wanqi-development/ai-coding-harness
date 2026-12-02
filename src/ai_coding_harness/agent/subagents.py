@@ -27,8 +27,14 @@ from ai_coding_harness.agent.middleware import (
     ToolCallIdMiddleware,
     ToolErrorGuardMiddleware,
 )
+from ai_coding_harness.agent.middleware.guard import ToolBudgetMiddleware
 from ai_coding_harness.agent.middleware.plan_step_context import PlanStepContextMiddleware
-from ai_coding_harness.agent.prompts import CODER_PROMPT, PLANNER_PROMPT, REVIEWER_PROMPT
+from ai_coding_harness.agent.prompts import (
+    CODER_PROMPT,
+    PLANNER_PROMPT,
+    REVIEW_TARGET_PROMPT,
+    REVIEWER_PROMPT,
+)
 from ai_coding_harness.safety.git_approval import GitApprovalContext
 from ai_coding_harness.safety.permissions import CommandSafety
 from ai_coding_harness.safety.policy import AgentPolicy
@@ -63,6 +69,7 @@ def build_subagents(
     memory_factory: Callable[[str], MemoryMiddleware] | None = None,
     plan_recovery_factory: Callable[[str], AgentMiddleware | None] | None = None,
     summarization_for: Callable[[str, BaseChatModel], AgentMiddleware | None] | None = None,
+    review_only: bool = False,
 ) -> list[SubAgent]:
     """按角色装配子智能体：只产出 ``tools_by_role`` 里给了条目（含空表）的角色。
 
@@ -115,11 +122,16 @@ def build_subagents(
             {
                 "name": role,
                 "description": spec["description"],
-                "system_prompt": spec["prompt"],
+                "system_prompt": (
+                    spec["prompt"] + "\n\n" + REVIEW_TARGET_PROMPT
+                    if review_only and role == "reviewer"
+                    else spec["prompt"]
+                ),
                 "tools": list(tools_by_role[role]),
                 "model": model,
                 "middleware": [
-                    # 与主控同序：边界在最外侧，记忆紧随其后
+                    # 总量与主控合账，重复次数按角色分账。
+                    ToolBudgetMiddleware(agent=role),
                     BoundaryMiddleware(policies[role], safety, git_approval),
                     # planner / coder 也要在进入与正常退出时回收 executing 方案。
                     *([plan_recovery] if plan_recovery is not None else []),

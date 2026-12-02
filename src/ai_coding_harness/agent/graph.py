@@ -36,6 +36,8 @@ from ai_coding_harness.agent.middleware import (
     ToolErrorGuardMiddleware,
     TurnContextMiddleware,
 )
+from ai_coding_harness.agent.middleware.delivery import DeliveryReviewMiddleware
+from ai_coding_harness.agent.middleware.guard import ToolBudgetMiddleware
 from ai_coding_harness.agent.middleware.planning import PlanningMiddleware
 from ai_coding_harness.observability.logging import MAIN_AGENT, MAIN_AGENT_NAME
 from ai_coding_harness.safety.git_approval import GitApprovalContext
@@ -82,6 +84,7 @@ def build_agent(
     subagents: list[SubAgent] | None = None,
     skills: list[str] | None = None,
     planning: PlanningMiddleware | None = None,
+    delivery_review: bool = False,
 ) -> CompiledStateGraph:
     """装配主智能体（deep agent）。
 
@@ -112,7 +115,8 @@ def build_agent(
         tools=tools,
         system_prompt=system_prompt,
         middleware=[
-            # 放在我们这批的最外侧：越界的调用要在别的中间件动手之前就被拒掉
+            # 总量计所有请求；边界仍在实际工具与重复判定之前执行。
+            ToolBudgetMiddleware(agent=MAIN_AGENT),
             BoundaryMiddleware(policy, safety, git_approval),
             # 进入编码主控时先回收上一轮遗留的 executing 方案；正常退出时再兜底收口。
             *([plan_recovery] if plan_recovery is not None else []),
@@ -131,6 +135,7 @@ def build_agent(
             LoopGuardMiddleware(agent=MAIN_AGENT),
             ToolCallIdMiddleware(),
             TurnContextMiddleware(),
+            *([DeliveryReviewMiddleware()] if delivery_review else []),
             RedactionMiddleware(),
             ModelRedactionMiddleware(),
             ToolErrorGuardMiddleware(agent=MAIN_AGENT),

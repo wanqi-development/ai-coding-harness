@@ -142,7 +142,7 @@ class TestBlankIds:
         orphan = ids(out[2])[0]
         assert out[3].tool_call_id == orphan
         assert isinstance(out[3], ToolMessage)
-        assert "未执行" in out[3].content
+        assert "缺少执行回执" in out[3].content
 
     def test_real_id_orphan_gets_a_synthetic_response(self):
         """真 id 的孤儿上游也能修 —— 这条是防我们改坏它的回归。"""

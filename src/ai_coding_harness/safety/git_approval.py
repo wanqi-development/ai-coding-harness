@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import hashlib
 import shlex
 from dataclasses import dataclass
@@ -14,6 +13,7 @@ from deepagents.backends.protocol import BackendProtocol
 from ai_coding_harness.db import Database, dao
 from ai_coding_harness.db.models import GitApproval
 from ai_coding_harness.safety.git_policy import GitPolicyDecision
+from ai_coding_harness.tools.context import get_configurable
 
 APPROVAL_OPTIONS: list[dict[str, Any]] = [
     {
@@ -73,7 +73,7 @@ async def _snapshot(
     script = f"""set -eu
 repo={repo}
 cd "$repo"
-recovery_dir=.git/harness-recovery
+recovery_dir=$(git rev-parse --git-path harness-recovery)
 mkdir -p "$recovery_dir"
 stamp=$(date -u +%Y%m%dT%H%M%SZ)-$$
 git status --porcelain=v2 > "$recovery_dir/$stamp.status"
@@ -131,27 +131,27 @@ async def create_git_approval(
     decision: GitPolicyDecision,
     ttl: timedelta = timedelta(minutes=10),
 ) -> GitApproval:
-    details = await _snapshot(ctx, command=command, risk=decision.risk)
-    details.update(
-        {
-            "reason": decision.reason,
-            "targets": list(decision.targets),
-            "preview_commands": list(decision.preview_commands),
-            "thread_id": thread_id,
-        }
-    )
     request_hash = hashlib.sha256(
-        "\n".join(
-            (
-                str(ctx.session_id),
-                thread_id,
-                tool_call_id,
-                command,
-                str(details.get("branch") or ""),
-                str(details.get("head_sha") or ""),
-            )
-        ).encode()
+        repr((ctx.session_id, thread_id, tool_call_id, command)).encode()
     ).hexdigest()
+    async with ctx.database.session() as db:
+        existing = await dao.get_approval_by_hash(
+            db, session_id=ctx.session_id, request_hash=request_hash
+        )
+        if existing is not None:
+            return existing
+    fingerprint = await workspace_fingerprint(ctx, decision.risk)
+    details = await _snapshot(ctx, command=command, risk=decision.risk)
+    if await workspace_fingerprint(ctx, decision.risk) != fingerprint:
+        raise ValueError("生成审批快照期间 Git 工作区发生变化")
+    details.update(
+        reason=decision.reason,
+        targets=list(decision.targets),
+        preview_commands=list(decision.preview_commands),
+        thread_id=thread_id,
+        fingerprint=fingerprint,
+        _turn=get_configurable("git_approval_turn"),
+    )
     async with ctx.database.session() as db:
         row = await dao.create_or_get_approval(
             db,
@@ -175,33 +175,26 @@ def interrupt_payload(row: GitApproval) -> dict[str, Any]:
     return payload
 
 
-async def wait_for_decision(
-    ctx: GitApprovalContext,
-    approval_id: str,
-) -> dict[str, Any]:
-    """Wait while the current model run remains paused on the execute call."""
-    while True:
-        async with ctx.database.session() as db:
-            row = await dao.get_approval(
-                db,
-                session_id=ctx.session_id,
-                approval_id=approval_id,
-            )
-            if row is None:
-                return {"status": "missing", "choice": "deny"}
-            if row.status == "pending" and row.expires_at <= datetime.now(UTC):
-                row.status = "expired"
-                row.resolved_at = datetime.now(UTC)
-                await db.flush()
-            if row.status != "pending":
-                return dao.approval_payload(row)
-        await asyncio.sleep(0.5)
-
-
-__all__ = [
-    "APPROVAL_OPTIONS",
-    "GitApprovalContext",
-    "create_git_approval",
-    "interrupt_payload",
-    "wait_for_decision",
-]
+async def workspace_fingerprint(ctx: GitApprovalContext, risk: str) -> str:
+    repo = shlex.quote(ctx.repo_dir.rstrip("/"))
+    preview = "git clean -ndx" if risk == "delete_untracked" else ":"
+    remote = "git ls-remote --heads --tags origin" if risk in {"force_push", "remote_delete"} else ":"
+    output, code = await _exec(
+        ctx.backend,
+        f"""set -eu
+cd {repo}
+head=$(git rev-parse HEAD)
+branch=$(git symbolic-ref -q HEAD || :)
+refs=$(git for-each-ref --format='%(refname) %(objectname)')
+status=$(git status --porcelain=v2 --untracked-files=all)
+unstaged=$(git diff --binary)
+staged=$(git diff --cached --binary)
+preview=$({preview})
+remote=$({remote})
+printf '%s\\0' "$head" "$branch" "$refs" "$status" "$unstaged" "$staged" "$preview" "$remote" |
+    git hash-object --stdin
+""",
+    )
+    if code != 0 or not output:
+        raise ValueError("无法复核 Git 工作区状态")
+    return output

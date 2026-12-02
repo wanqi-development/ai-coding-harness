@@ -5,8 +5,8 @@ from __future__ import annotations
 from ai_coding_harness.agent.prompts import (
     CODER_PROMPT,
     MAIN_AGENT_PROMPT,
-    PLANNING_PROMPT,
     PLANNER_PROMPT,
+    PLANNING_PROMPT,
     QA_AGENT_PROMPT,
     REVIEWER_PROMPT,
     build_main_prompt,
@@ -67,29 +67,29 @@ class TestPlan:
 class TestCoding:
     def test_orchestrator_dispatches_instead_of_editing(self) -> None:
         assert "所有工作区和 Git 写操作都用 `task` 交给 `coder`" in MAIN_AGENT_PROMPT
-        assert "按本轮任务派 `reviewer` 审查代码" in MAIN_AGENT_PROMPT
+        assert "默认委派 `reviewer`" in MAIN_AGENT_PROMPT
         assert "等用户确认最终方案并授权实施后再派发" in CODING_PROMPT
         assert "## 你的职责" in CODING_PROMPT
         assert "编码形态工作流程" not in CODING_PROMPT
         assert "按 A 执行" not in CODING_PROMPT
         assert "按 C 直做" not in CODING_PROMPT
 
-    def test_pure_docs_skip_planner_but_still_get_a_local_review(self) -> None:
+    def test_pure_docs_skip_planner_and_default_review(self) -> None:
         assert "纯文档修改和目标明确的纯 Git 操作在绑定任务、写清单后直接派发" in CODING_PROMPT
         assert "纯文档修改无需查询或制定方案" in CODING_PROMPT
-        assert "保存本地文档审查" in CODING_PROMPT
+        assert "纯文档改动直接进入验收" in CODING_PROMPT
 
     def test_code_task_and_submissions_are_durable(self) -> None:
         assert "openWorkTask" in CODING_PROMPT
         assert "recordTaskSubmission" in CODING_PROMPT
         assert "合并本次和此前提交的内容" in CODING_PROMPT
 
-    def test_review_is_advisory_and_main_owns_pr_operations(self) -> None:
-        assert "审查结果供验收和后续修改参考" in CODING_PROMPT
-        assert "创建 PR 以交付授权和任务状态为准" in CODING_PROMPT
-        assert "主控按用户授权调用 `create_pr(" in CODING_PROMPT
-        assert "`comment_pr` 或 `close_pr`" in CODING_PROMPT
-        assert "无需再次分类意图" in CODING_PROMPT
+    def test_pr_creation_requires_scope_and_authorization(self) -> None:
+        assert "默认停在待验收" in CODING_PROMPT
+        assert "「验收通过，创建 PR」同时授权创建" in CODING_PROMPT
+        assert "由主控调用\n" in CODING_PROMPT and "`create_pr(" in CODING_PROMPT
+        assert "跳过审查与创建 PR 分别按各自授权" in CODING_PROMPT
+        assert "候选提交更新后" in CODING_PROMPT
 
     def test_memory_writeback_is_limited_to_code_changing_forms(self) -> None:
         assert "save_repo_memory" in CODING_PROMPT

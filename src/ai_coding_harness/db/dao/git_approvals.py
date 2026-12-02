@@ -6,13 +6,18 @@ from datetime import UTC, datetime
 from typing import Any
 from uuid import uuid4
 
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from ai_coding_harness.db.models import GitApproval
+from ai_coding_harness.db.models import AgentSession, GitApproval
 
 PENDING = "pending"
 RESOLVED = frozenset({"approved", "denied", "terminated", "expired", "consumed"})
+
+
+def _utc(value: datetime) -> datetime:
+    # SQLite drops the timezone annotation from DateTime(timezone=True).
+    return value.replace(tzinfo=UTC) if value.tzinfo is None else value.astimezone(UTC)
 
 
 def approval_payload(row: GitApproval) -> dict[str, Any]:
@@ -27,10 +32,10 @@ def approval_payload(row: GitApproval) -> dict[str, Any]:
         "status": row.status,
         "choice": row.choice,
         "options": row.options if isinstance(row.options, list) else [],
-        "details": details,
-        "created_at": row.created_at.isoformat(),
-        "expires_at": row.expires_at.isoformat(),
-        "resolved_at": row.resolved_at.isoformat() if row.resolved_at else None,
+        "details": {key: value for key, value in details.items() if not key.startswith("_")},
+        "created_at": _utc(row.created_at).isoformat(),
+        "expires_at": _utc(row.expires_at).isoformat(),
+        "resolved_at": _utc(row.resolved_at).isoformat() if row.resolved_at else None,
     }
 
 
@@ -73,6 +78,15 @@ async def create_or_get_approval(
     return row
 
 
+async def get_approval_by_hash(
+    db: AsyncSession, *, session_id: int, request_hash: str
+) -> GitApproval | None:
+    return await db.scalar(select(GitApproval).where(
+        GitApproval.session_id == session_id,
+        GitApproval.request_hash == request_hash,
+    ))
+
+
 async def get_approval(
     db: AsyncSession, *, session_id: int, approval_id: str
 ) -> GitApproval | None:
@@ -97,12 +111,38 @@ async def pending_approval(
         .order_by(GitApproval.created_at.desc())
         .limit(1)
     )
-    if row is not None and row.expires_at <= now:
+    if row is not None and _utc(row.expires_at) <= now:
         row.status = "expired"
         row.resolved_at = now
         await db.flush()
         return None
     return row
+
+
+def _unfinished_interrupt():
+    return (
+        GitApproval.details["_interrupt_id"].as_string().is_not(None),
+        GitApproval.details["_resume_finished"].as_string().is_(None),
+    )
+
+
+async def resumable_approval(db: AsyncSession, *, session_id: int) -> GitApproval | None:
+    return await db.scalar(
+        select(GitApproval)
+        .where(GitApproval.session_id == session_id, *_unfinished_interrupt())
+        .order_by(GitApproval.created_at.desc(), GitApproval.id)
+        .limit(1)
+    )
+
+
+async def sessions_with_git_interrupts(db: AsyncSession) -> list[str]:
+    ids = await db.scalars(
+        select(AgentSession.public_id)
+        .join(GitApproval, GitApproval.session_id == AgentSession.id)
+        .where(AgentSession.status == "active", *_unfinished_interrupt())
+        .distinct()
+    )
+    return [str(public_id) for public_id in ids]
 
 
 async def resolve_approval(
@@ -124,7 +164,7 @@ async def resolve_approval(
     }
     if choice not in valid:
         raise ValueError(f"无效审批选项：{choice}")
-    if row.expires_at <= datetime.now(UTC):
+    if _utc(row.expires_at) <= datetime.now(UTC):
         row.status = "expired"
     else:
         row.choice = choice
@@ -144,12 +184,18 @@ async def consume_approval(
     session_id: int,
     approval_id: str,
 ) -> bool:
-    row = await get_approval(db, session_id=session_id, approval_id=approval_id)
-    if row is None or row.status != "approved":
-        return False
-    row.status = "consumed"
-    await db.flush()
-    return True
+    result = await db.execute(
+        update(GitApproval)
+        .where(
+            GitApproval.id == approval_id,
+            GitApproval.session_id == session_id,
+            GitApproval.status == "approved",
+            GitApproval.expires_at > datetime.now(UTC),
+        )
+        .values(status="consumed")
+        .execution_options(synchronize_session="fetch")
+    )
+    return result.rowcount == 1
 
 
 async def expire_approval(

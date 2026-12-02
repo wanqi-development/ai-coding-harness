@@ -41,7 +41,7 @@ def _names(tools) -> list[str]:
     return [t.name for t in tools]
 
 
-def _subagent(role: str) -> list[str]:
+def _subagent(role: str, *, review_only: bool = False) -> list[str]:
     return _names(
         build_subagent_tools(
             role,
@@ -52,6 +52,7 @@ def _subagent(role: str) -> list[str]:
             database=object(),  # type: ignore[arg-type]  # 只为通过 build_plan_tools 的真值判断
             plan_ctx=PlanContext(session_db_id=1, owner="owner", repo="repo"),
             backend=_fake_backend(),  # type: ignore[arg-type]
+            review_only=review_only,
         )
     )
 
@@ -143,6 +144,10 @@ def test_reviewer_can_read_pr_comments_and_returns_review_to_main():
         "get_pr_info",
         "save_review",
         "latestReview",
+        "read_repo_memory",
+    ]
+    assert _subagent("reviewer", review_only=True) == [
+        "list_pr_comments", "get_pr_info", "save_review", "latestReview", "prepare_pr_review",
         "read_repo_memory",
     ]
 

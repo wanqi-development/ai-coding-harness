@@ -30,9 +30,12 @@ class OpenSandboxBackend(BaseSandbox):
         self,
         sandbox: Any,
         safety: CommandSafety | None = None,
+        *,
+        cwd: str | None = None,
     ) -> None:
         self._sandbox = sandbox
         self._safety = safety
+        self._cwd = cwd
 
     @property
     def id(self) -> str:
@@ -53,6 +56,7 @@ class OpenSandboxBackend(BaseSandbox):
         result = await self._sandbox.run(
             command,
             timeout=timedelta(seconds=timeout) if timeout is not None else None,
+            **({"cwd": self._cwd} if self._cwd is not None else {}),
         )
         output = result.stdout
         if result.stderr:

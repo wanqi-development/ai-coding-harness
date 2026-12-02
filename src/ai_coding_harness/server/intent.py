@@ -7,8 +7,8 @@
 2. **JEV / 大模型**：按所选模式二选一。未配置、超时、报错、非法标签或低置信度都
    返回 ``qa + needs_clarification``，不再用弱关键字或默认值猜意图。
 
-分类阶段只区分 qa / plan / coding。执行仓库变更、PR 跟进与审查归 coding，
-由主控派 coder 执行仓库变更、派 reviewer 做审查，并负责 PR 平台操作。
+分类阶段区分 qa / plan / review / coding。纯审查由 Coding 主控派 reviewer；
+执行仓库变更与交付仍由完整 Coding 流程负责。
 
 **弱关键字**只作为判定器提示词里的线索，不单独定案。
 
@@ -30,11 +30,11 @@ from langchain_core.messages import HumanMessage, SystemMessage
 
 logger = logging.getLogger(__name__)
 
-# 任务类型：PR 审查、回评、修复和交付都属于 coding；主控按当前 work task
-# 决定派 reviewer 还是 coder。`analysis` 与 qa 合并，`sync` 删除。
+# review 只交付审查结论；修复和交付属于 coding。
 TASK_TYPES: tuple[str, ...] = (
     "coding",  # 执行仓库变更与交付
     "plan",  # 计划 / 方案 / 设计
+    "review",  # 审查代码改动
     "qa",  # 提问（默认兜底）
 )
 
@@ -71,7 +71,7 @@ _RULES: tuple[IntentRule, ...] = (
             "按评审意见", "根据评审意见", "按审查意见", "根据审查意见",
             "修复评审意见", "修复审查意见", "修复P1", "修复P2", "修复P3",
             "修复p1", "修复p2", "修复p3", "修复全部", "修改所有PR问题",
-            "代码审查", "代码评审", "审查 pr", "审查pr", "评审 pr", "评审pr", "返工",
+            "审查并修复", "评审并修复", "审查后直接修复", "评审后直接修复", "返工",
             "写文档", "补文档", "更新文档", "修改文档", "改文档", "写技术文档",
             "补技术文档", "修改技术文档", "更新 readme", "更新readme", "写 readme",
             "写readme", "修改 readme", "修改readme", "更新 agent.md", "更新agent.md",
@@ -89,6 +89,17 @@ _RULES: tuple[IntentRule, ...] = (
             "文档方案", "写文档的方案", "文档提纲", "文档结构", "怎么写文档", "如何写文档",
             "不要写",
         ),
+    ),
+    IntentRule(
+        "review",
+        strong=(
+            "审查 pr", "审查pr", "评审 pr", "评审pr", "review pr",
+            "审查 #", "评审 #", "review #",
+            "审查当前 diff", "审查一下当前 diff", "评审当前 diff",
+            "只做代码审查", "只审查代码", "帮我审查代码", "帮我代码审查",
+        ),
+        weak=("审查", "评审", "review", "代码审查", "代码评审"),
+        excludes=("如何", "怎么", "是什么", "什么是", "有哪些步骤"),
     ),
 )
 
@@ -123,8 +134,14 @@ _INTENT_SPECS: tuple[IntentSpec, ...] = (
         "明确要求执行会改变目标仓库工作区、Git 状态或交付状态的操作。"
         "包括增删改源码、测试、文档、配置和依赖，移动或重命名文件，执行格式化修复，"
         "创建或切换任务分支，提交、推送、撤销变更；纯 Git 操作同样属于 coding。"
-        "按已定方案实施、创建或关闭 PR、审查、回评和修复也归 coding。"
+        "按已定方案实施、创建或关闭 PR、回复已有 PR 评论、修复审查问题也归 coding。"
         "只讨论需求或只读核查归 qa；只要求方案或步骤归 plan。",
+    ),
+    IntentSpec(
+        "review",
+        "明确要求对代码改动做审查，交付有证据的问题、风险与审查结论。目标可以是当前工作区、"
+        "当前分支的 diff 或指定 PR。要求先审查等确认再修，或审查后把结论发到 PR，仍归 review。"
+        "只查询 PR 状态或已有评论归 qa。",
     ),
     # qa 合并原 analysis：所有只读问答、解释、排查、仓库现状查询都归这里。
     IntentSpec(
@@ -203,6 +220,7 @@ def clarification_from_failure(reason: str) -> IntentDecision:
 # 否定语境：口令被否定就不算口令 ——「先不要动手改代码」不是在让你动手改。
 _NEGATORS: tuple[str, ...] = ("不", "无", "别", "勿", "甭", "毋", "莫", "免")
 _NEGATION_WINDOW = 4
+_AFTER_APPROVAL = re.compile(r"(?:等|待)(?:我|用户)?(?:确认|同意|批准)(?:后)?\s*再(?:动手|修|改|实施)")
 # 纯 Git 口令用全句匹配。带提问、引用或未确认要求的自然语言交由意图模型判断。
 _DIRECT_GIT_COMMAND = re.compile(
     r"(?:请(?:帮我)?|帮我)?\s*(?:"
@@ -238,12 +256,18 @@ def match_strong(
     """
     allowed = set(allowed_intents or TASK_TYPES)
     text = message.lower()
+    if approval := _AFTER_APPROVAL.search(text):
+        text = text[:approval.start()]
     for rule in _RULES:
         if rule.intent not in allowed:
             continue
         if any(e.lower() in text for e in rule.excludes):
             continue
         if any(_hit(text, word) for word in rule.strong):
+            if rule.intent == "review" and "coding" in allowed and any(
+                _hit(text, word) for word in ("并修复", "然后修复", "同时修复", "顺便修复")
+            ):
+                return "coding"
             return rule.intent
     if "coding" in allowed and _DIRECT_GIT_COMMAND.fullmatch(text.strip()):
         return "coding"
@@ -294,7 +318,7 @@ _BOUNDARY: tuple[str, ...] = (
         "- plan 管的是**方案这个对象本身**，增删改查都归它：出方案（要计划 / 设计 / 步骤）、"
         "查方案（最新的是哪一份、某份方案的正文与步骤）、改方案（改正文 / 标题 / 步骤、修掉乱码"
         "或过时内容）、删方案（删掉 / 作废某一份）。分界：**查仓库里的文件 / PR / 提交归 qa**；"
-        "**按方案执行仓库变更、操作 PR 归 coding**；方案本身的维护走 plan 意图，由 planner 处理。"
+        "**按方案执行仓库变更、创建或关闭 PR 归 coding**；方案本身的维护走 plan 意图，由 planner 处理。"
     ),
     (
         "- coding 的常见说法：按这个方案做、把目录移到 docs/、把当前改动提交并推送、"
@@ -312,8 +336,9 @@ _BOUNDARY: tuple[str, ...] = (
         "**计划、方案、任务完成度一律归 plan**，哪怕是“完成了多少”这种问法。"
     ),
     (
-        "- PR 生命周期：写代码、创建 PR，以及对已有 PR 的审查、回评、修复和继续修改，"
-        "统一归 coding。主控会根据当前代码任务决定派 coder 还是 reviewer。"
+        "- 审查的分界：本轮只要对 diff 或 PR 的审查结论，或把本轮审查结论发布到 PR，归 review。"
+        "明确授权审查并修复、按审查意见改代码，归 coding。等待用户批准后再修仍归 review。"
+        "查询已有审查意见或询问审查如何进行，归 qa。"
     ),
     (
         "- 用户说「继续 / 接着 / 修正 / 纠正 / 重来 / 再试一次」时，按**未完成轮次**处理："

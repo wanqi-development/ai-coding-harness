@@ -639,6 +639,29 @@ class TaskSubmission(Base):
     )
 
 
+class TaskSubmissionDelivery(Base):
+    """Review, acceptance and creation authority for one immutable submission."""
+
+    __tablename__ = "task_submission_deliveries"
+    __table_args__ = (Index("task_delivery_code_idx", "code_digest"),)
+
+    submission_id: Mapped[int] = mapped_column(
+        ForeignKey("task_submissions.id", ondelete="CASCADE"), primary_key=True
+    )
+    base_sha: Mapped[str] = mapped_column(Text, nullable=False)
+    code_digest: Mapped[str] = mapped_column(String(64), nullable=False)
+    change_kind: Mapped[str] = mapped_column(String(12), nullable=False)
+    review_id: Mapped[int | None] = mapped_column(
+        ForeignKey("reviews.id", ondelete="SET NULL"), nullable=True
+    )
+    review_waiver: Mapped[str] = mapped_column(Text, nullable=False, server_default="")
+    accepted_by: Mapped[int | None] = mapped_column(
+        ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+    )
+    accepted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    pr_authorization: Mapped[str] = mapped_column(Text, nullable=False, server_default="")
+
+
 class Review(Base):
     """代码版本化审查记录；PR 只是发布渠道，不是 Review 的前置条件。"""
 

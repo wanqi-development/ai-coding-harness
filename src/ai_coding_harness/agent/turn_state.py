@@ -6,15 +6,33 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 from collections.abc import Awaitable, Callable, Mapping, Sequence
-from typing import Any
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from deepagents.backends.protocol import BackendProtocol
+
+    from ai_coding_harness.tools.delivery import DeliveryTurn
 
 #: 中止这一轮时写进记录正文的标记（与「〔已由用户终止〕」同一位置、同一口径）。
-LOOP_ABORT_MARKER = "〔已中止：同一工具重复调用，本轮未取得进展〕"
+LOOP_ABORT_MARKER = "〔已中止：同一工具重复调用〕"
 
 #: 中断记录 ``extra`` 里区分「哪条路中止的」。
 ABORT_REASON = "repeated_tool"
+TOOL_BUDGET_ABORT_REASON = "tool_budget"
+
+
+@dataclass(frozen=True)
+class PrReviewTarget:
+    pull_request_id: int
+    base_ref: str
+    base_sha: str
+    head_ref: str
+    head_sha: str
+    snapshot_dir: str
 
 
 def _call_key(args: Any) -> str:
@@ -27,7 +45,7 @@ def _call_key(args: Any) -> str:
 
 
 class TurnStop(Exception):
-    """本轮到此为止 —— 由循环守卫抛出，service 层收下并补一条中断记录。"""
+    """由运行守卫抛出，service 层收下并补一条中断记录。"""
 
     def __init__(self, marker: str, extra: Mapping[str, Any] | None = None) -> None:
         super().__init__(marker)
@@ -52,6 +70,8 @@ class TurnState:
         message: str = "",
         history: Sequence[str] = (),
         repeats: int = 5,
+        tool_call_limit: int = 120,
+        tool_call_warning: int = 100,
         max_handoffs: int = 1,
         rejudge: Callable[[str, Sequence[str]], Awaitable[Any]] | None = None,
         open_prs: Sequence[Mapping[str, Any]] = (),
@@ -64,7 +84,24 @@ class TurnState:
     ) -> None:
         self.message = message
         self.history: tuple[str, ...] = tuple(history)
+        self.delivery: DeliveryTurn | None = None
         self.repeats = repeats
+        self.tool_call_limit = tool_call_limit
+        self.tool_call_warning = (
+            min(tool_call_warning, max(1, tool_call_limit - 1))
+            if tool_call_limit and tool_call_warning else 0
+        )
+        self.tool_attempts = 0
+        self.tool_budget_parent: TurnState | None = None
+        self.tool_attempt_ids: set[str] = set()
+        self.repeat_call_ids: set[str] = set()
+        self.replaying_tool_attempts: set[str] = set()
+        self.replaying_repeat_calls: set[str] = set()
+        self.tool_budget_notified: set[str] = set()
+        self.validation_repo_dir = ""
+        self.validation_backend: BackendProtocol | None = None
+        self.validation_version = ""
+        self.last_validation: str | None = None
         self.max_handoffs = max_handoffs
         #: 本轮仓库状态快照：中间件只读，不负责刷新或拦业务。
         self.open_prs: tuple[dict[str, Any], ...] = tuple(dict(pull) for pull in open_prs)
@@ -84,6 +121,9 @@ class TurnState:
         #: 最近一次持久化审查；由 ``save_review`` 写入。
         self.review_id: int | None = None
         self.review_payload: dict[str, Any] | None = None
+        self.review_targets: dict[int, PrReviewTarget] = {}
+        self.review_snapshot_dirs: set[str] = set()
+        self.pr_review_lock = asyncio.Lock()
         #: 本轮绑定 / 新建的代码任务；coder 派发与创建 PR 都以它为准。
         self.work_task_id: int | None = None
         self.work_task_payload: dict[str, Any] | None = (
@@ -95,6 +135,7 @@ class TurnState:
         self.rejudge = rejudge
         self._counts: dict[str, int] = {}
         self._handoffs = 0
+        self.handoff_approval: dict[str, Any] | None = None
         #: 能力交接内层那一轮把用量交回来。
         self.usage_sink: Callable[[Mapping[str, Any]], None] | None = None
         #: 被守卫记下的中止。
@@ -111,21 +152,39 @@ class TurnState:
         """本轮已创建 PR，或轮首快照里存在仍在等待收尾的 PR。"""
         return self.pr is not None or bool(self.open_prs)
 
-    def note_call(self, name: str, args: Any, agent: str = "") -> int:
+    def note_call(
+        self, name: str, args: Any, agent: str = "", *, input_version: str = "",
+    ) -> int:
         """记一次调用，返回它是本轮的第几次（1 起算）。"""
-        key = f"{agent}\x00{name}\x00{_call_key(args)}"
+        key = f"{agent}\x00{name}\x00{input_version}\x00{_call_key(args)}"
         count = self._counts.get(key, 0) + 1
         self._counts[key] = count
         return count
 
     def abort(self, name: str, count: int) -> TurnStop:
         """记下中止并返回异常对象，由守卫抛出。"""
-        stop = TurnStop(
-            LOOP_ABORT_MARKER,
-            {"aborted": ABORT_REASON, "tool": name, "repeats": count},
+        return self._stop(
+            LOOP_ABORT_MARKER, {"aborted": ABORT_REASON, "tool": name, "repeats": count},
         )
-        self.aborted = stop
-        return stop
+
+    def abort_tool_budget(self, name: str) -> TurnStop:
+        return self._stop(
+            f"〔已中止：本轮工具请求超过 {self.tool_call_limit} 次〕",
+            {
+                "aborted": TOOL_BUDGET_ABORT_REASON,
+                "tool": name,
+                "tool_attempts": self.tool_attempts,
+                "tool_limit": self.tool_call_limit,
+            },
+        )
+
+    def _stop(self, marker: str, extra: dict[str, Any]) -> TurnStop:
+        if self.aborted is None:
+            if self.last_validation:
+                marker += f"\n最后一次实际验证：{self.last_validation}"
+                extra["last_validation"] = self.last_validation
+            self.aborted = TurnStop(marker, extra)
+        return self.aborted
 
     def note_handoff(self) -> int | None:
         """记一次交接；本轮已经交过手了则返回 ``None``。"""

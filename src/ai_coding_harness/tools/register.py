@@ -11,8 +11,9 @@ from ai_coding_harness.agent.profiles import (
 )
 from ai_coding_harness.config import Settings
 from ai_coding_harness.db import Database, dao
+from ai_coding_harness.tools.delivery import DeliveryContext
 from ai_coding_harness.tools.environment import build_environment_tools
-from ai_coding_harness.tools.git import RepoSpec, build_pr_tools
+from ai_coding_harness.tools.git import RepoSpec, build_git_client, build_pr_tools
 from ai_coding_harness.tools.handoff import HandoffContext, build_handoff_tools
 from ai_coding_harness.tools.memory import (
     QA_KINDS,
@@ -72,6 +73,13 @@ _PLANNING_TOOLS = (
     "read_repo_memory",
     "save_repo_memory",
 )
+_REVIEWING_TOOLS = (
+    "get_pr_info",
+    "list_pr_comments",
+    "read_repo_memory",
+    "latestReview",
+    "comment_pr",
+)
 
 
 def _by_name(tools: list[BaseTool], name: str) -> list[BaseTool]:
@@ -91,6 +99,7 @@ def build_main_tools(
     user_id: int | None = None,
     handoff: HandoffContext | None = None,
     planning_only: bool = False,
+    review_only: bool = False,
 ) -> list[BaseTool]:
     """主智能体工具：联网 + 该形态该有的那几个（表见 ``_FORM_TOOLS``）。
 
@@ -98,7 +107,10 @@ def build_main_tools(
 
     交接工具由 ``handoff`` 提供。规划阶段保留本轮只读边界，关闭交接出口。
     """
-    wanted = _PLANNING_TOOLS if planning_only else _FORM_TOOLS[form]
+    if review_only:
+        wanted = _REVIEWING_TOOLS
+    else:
+        wanted = _PLANNING_TOOLS if planning_only else _FORM_TOOLS[form]
     online = [web_search_tool, fetch_url_tool]
     review_ctx = (
         ReviewContext(
@@ -114,17 +126,21 @@ def build_main_tools(
         if database is not None and plan_ctx is not None
         else None
     )
+    scope = (
+        dao.WorkTaskScope(user_id, repo.platform.value, repo.owner, repo.repo)
+        if database is not None and user_id is not None
+        else None
+    )
     work_task_ctx = (
         WorkTaskContext(
-            database=database,
-            scope=dao.WorkTaskScope(
-                user_id=user_id,
-                git_platform=repo.platform.value,
-                owner=repo.owner,
-                repo=repo.repo,
-            ),
+            database,
+            scope,
+            DeliveryContext(
+                database, scope, backend, f"{settings.sandbox_project_dir.rstrip('/')}/{repo.repo}",
+                f"{repo.web_url}.git",
+            ) if form == ORCHESTRATE_FORM and not (planning_only or review_only) else None,
         )
-        if database is not None and user_id is not None
+        if database is not None and scope is not None
         else None
     )
 
@@ -136,6 +152,7 @@ def build_main_tools(
             database=database,
             session_id=plan_ctx.session_db_id if plan_ctx is not None else None,
             work_task_ctx=work_task_ctx,
+            review_only=review_only,
         )
     }
     memory_kinds = (
@@ -153,7 +170,7 @@ def build_main_tools(
             backend=backend,
             prefix=settings.memories_prefix,
             allowed_kinds=memory_kinds,
-            persist_migration=not planning_only,
+            persist_migration=not (planning_only or review_only),
         )
     )
     pool.update({tool.name: tool for tool in memory_tools})
@@ -180,7 +197,11 @@ def build_main_tools(
                 )
             }
         )
-    handoff_tools = build_handoff_tools(handoff) if handoff is not None and not planning_only else []
+    handoff_tools = (
+        build_handoff_tools(handoff)
+        if handoff is not None and not (planning_only or review_only)
+        else []
+    )
     return online + [pool[name] for name in wanted if name in pool] + handoff_tools
 
 
@@ -193,6 +214,8 @@ def build_subagent_tools(
     database: Database | None = None,
     plan_ctx: PlanContext | None = None,
     backend: BackendProtocol | None = None,
+    *,
+    review_only: bool = False,
 ) -> list[BaseTool]:
     """子智能体工具：
 
@@ -219,6 +242,7 @@ def build_subagent_tools(
                 repo_dir=f"{settings.sandbox_project_dir.rstrip('/')}/{repo.repo}",
                 backend=backend,
                 plan_id=None,
+                pr_client=build_git_client(settings, repo) if review_only else None,
             )
         )
         if database is not None and plan_ctx is not None and backend is not None

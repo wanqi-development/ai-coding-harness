@@ -23,9 +23,9 @@ from ai_coding_harness.db import Database, dao
 from ai_coding_harness.db.dao.structured_plans import validate_dependencies
 from ai_coding_harness.db.models import AgentSession, PlanStep
 from ai_coding_harness.db.standalone_schema import repair_standalone_schema
+from ai_coding_harness.safety.policy import policy_for
 from ai_coding_harness.server.turn.common import load_plan_payload
 from ai_coding_harness.server.turn.records import TurnRecordsMixin
-from ai_coding_harness.safety.policy import policy_for
 from ai_coding_harness.tools.plan import PlanContext, build_plan_tools
 
 
@@ -266,7 +266,8 @@ def test_additive_sqlite_upgrade_preserves_legacy_plan(tmp_path):
 
     report = repair_standalone_schema(path, backup_dir=tmp_path / "backups")
     assert report.plan.healthy
-    assert report.backup_path and report.backup_path.exists()
+    assert report.backup_path is None
+    assert not (tmp_path / "backups").exists()
     with sqlite3.connect(path) as db:
         assert db.execute(
             "SELECT format_version, content, steps FROM plans WHERE id = 3"

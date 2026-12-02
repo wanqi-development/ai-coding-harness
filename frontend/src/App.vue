@@ -1293,14 +1293,18 @@ async function openSession(id: string) {
     clarification.value = null
   }
   try {
-    gitApproval.value = await getGitApproval(id)
-    gitApprovalOpen.value = gitApproval.value !== null
+    const pending = await getGitApproval(id)
+    if (currentId.value !== id) return
+    gitApproval.value = pending
+    gitApprovalOpen.value = pending !== null
   } catch {
     gitApproval.value = null
     gitApprovalOpen.value = false
   }
   // 刷新时这一轮还在跑：库里的记录还没有它（收尾才落库），得接回直播流
-  if (detail?.running) void attachRunning(id, detail.run_id)
+  if (detail?.running || (gitApproval.value && detail?.run_id)) {
+    void attachRunning(id, detail.run_id)
+  }
   // 已就绪就别再碰工作区（免得白等一次重连）；异常态只显示重试，不自动重踢
   if (detail?.workspace_status === 'ready' || detail?.workspace_status === 'failed') {
     workspaceStatus.value = detail.workspace_status
@@ -1896,9 +1900,13 @@ async function submitGitApproval(choice: string) {
   if (!info || gitApprovalBusy.value || !currentId.value) return
   gitApprovalBusy.value = true
   try {
-    await resolveGitApproval(currentId.value, info.approval_id, choice)
+    const id = currentId.value
+    const resumed = await resolveGitApproval(id, info.approval_id, choice)
+    if (currentId.value !== id) return
     gitApproval.value = null
     gitApprovalOpen.value = false
+    abortCurrentStream()
+    await attachRunning(id, resumed.run_id, true)
   } catch (e: any) {
     setNotice(`Git 操作审批失败：${e?.message ?? e}`)
   } finally {
@@ -1953,7 +1961,7 @@ async function stopRun() {
  * 刷新页面断掉的是**订阅**，后端那一轮还在跑（帧也攒着），所以这里能从头发起重放。
  * 用户那条已经在 `/records` 里了，只补一条 assistant 消息接住重放的帧。
  */
-async function attachRunning(id: string, runId?: string | null) {
+async function attachRunning(id: string, runId?: string | null, continuation = false) {
   if (streamAbort && streamSessionId === id && !streamAbort.signal.aborted) return
   if (streamAbort) abortCurrentStream()
   // 接回来的流同样可终止：刷新断的只是订阅，后端那一轮还在跑
@@ -1980,12 +1988,15 @@ async function attachRunning(id: string, runId?: string | null) {
   // 「这一轮已经跑了多久」，而不是「我看了多久」（用户口径：不需要很精确）
   const lastUser = [...messages.value].reverse().find((item) => item.role === 'user')
   const startedAt = lastUser ? Date.parse(lastUser.at) : NaN
-  messages.value.push({
-    role: 'assistant',
-    parts: [],
-    at: '',
-    startedAt: Number.isFinite(startedAt) ? startedAt : Date.now(),
-  })
+  const last = messages.value[messages.value.length - 1]
+  if (!continuation || last?.role !== 'assistant') {
+    messages.value.push({
+      role: 'assistant',
+      parts: [],
+      at: '',
+      startedAt: Number.isFinite(startedAt) ? startedAt : Date.now(),
+    })
+  }
   const msg = messages.value[messages.value.length - 1]
   loading.value = true
   activity.value = '正在接续本轮'
@@ -2508,16 +2519,16 @@ onUnmounted(() => {
         <button
           class="quick-toggle"
           :aria-expanded="quickOpen"
-          :disabled="loading || !workspaceReady"
+          :disabled="loading || !!gitApproval || !workspaceReady"
           @click="quickOpen = !quickOpen"
         >
           快捷 {{ quickOpen ? '▾' : '▸' }}
         </button>
         <template v-if="quickOpen">
-          <button class="quick-act" :disabled="loading || !workspaceReady" @click="quickAct('刷新仓库记忆')">
+          <button class="quick-act" :disabled="loading || !!gitApproval || !workspaceReady" @click="quickAct('刷新仓库记忆')">
             刷新仓库记忆
           </button>
-          <button class="quick-act" :disabled="loading || !workspaceReady" @click="quickAct('同步仓库')">
+          <button class="quick-act" :disabled="loading || !!gitApproval || !workspaceReady" @click="quickAct('同步仓库')">
             同步代码
           </button>
         </template>
@@ -2538,7 +2549,7 @@ onUnmounted(() => {
           class="composer-input"
           rows="1"
           placeholder="给 ai-coding-harness 发送消息…"
-          :disabled="!currentId || loading || !workspaceReady"
+          :disabled="!currentId || loading || !!gitApproval || !workspaceReady"
           @compositionstart="composerComposing = true"
           @compositionend="composerComposing = false"
           @keydown.enter.exact="onComposerEnter"

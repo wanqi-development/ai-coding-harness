@@ -35,7 +35,7 @@ from ai_coding_harness.config import (
     provider_key_for,
     provider_metas_of,
 )
-from ai_coding_harness.db import Database
+from ai_coding_harness.db import Database, dao
 from ai_coding_harness.infra.circuit import RedisCircuitStore
 from ai_coding_harness.infra.redis_cache import build_redis, command_guard_seconds
 from ai_coding_harness.observability.logging import setup_logging
@@ -45,6 +45,7 @@ from ai_coding_harness.server.run_queue import RedisRunQueue
 from ai_coding_harness.server.run_store import RedisRunBuffer, RedisRunLock, RunBuffer
 from ai_coding_harness.server.runs import RunHub
 from ai_coding_harness.server.service import HarnessService
+from ai_coding_harness.server.session_loader import load_worker_session
 from ai_coding_harness.server.stream_run_buffer import RedisStreamRunBuffer
 from ai_coding_harness.session.manager import SessionManager
 from ai_coding_harness.session.session_cache import build_session_cache
@@ -353,7 +354,7 @@ def create_app(settings: Settings) -> FastAPI:
             if redis and settings.run_execution_mode == "distributed"
             else None
         )
-        hub = (
+        coordinator = (
             DistributedRunHub(
                 app.state.service,
                 queue=app.state.run_jobs,
@@ -364,10 +365,12 @@ def create_app(settings: Settings) -> FastAPI:
                 text_batch_chars=settings.sse_text_batch_chars,
                 text_batch_flush_seconds=settings.sse_text_flush_ms / 1000,
             )
-            if (
-                settings.run_execution_mode == "distributed"
-                and settings.app_role != "worker"
-            )
+            if app.state.run_jobs is not None
+            else None
+        )
+        hub = (
+            coordinator
+            if coordinator is not None and settings.app_role != "worker"
             else RunHub(
                 app.state.service,
                 buffer=redis_buffer,
@@ -376,9 +379,27 @@ def create_app(settings: Settings) -> FastAPI:
                 renew_interval=max(settings.run_lock_ttl_seconds / 4, 1.0),
                 text_batch_chars=settings.sse_text_batch_chars,
                 text_batch_flush_seconds=settings.sse_text_flush_ms / 1000,
+                approval_expiry_dispatch=(
+                    coordinator.resolve_git_approval if coordinator is not None else None
+                ),
             )
         )
         app.state.runs = hub
+        try:
+            async with database.session() as db:
+                suspended = await dao.sessions_with_git_interrupts(db)
+            for public_id in suspended:
+                session = await load_worker_session(
+                    settings=settings,
+                    database=database,
+                    manager=app.state.manager,
+                    cache=app.state.session_cache,
+                    public_id=public_id,
+                )
+                if session is not None:
+                    await hub.pending_git_approval(session)
+        except Exception:
+            logger.exception("恢复 Git 审批超时调度失败")
         yield
         # 清理：先收掉在跑的轮次（否则它们会在连接池拆掉之后还去写库），再销毁会话。
         await app.state.runs.shutdown()
