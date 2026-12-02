@@ -537,6 +537,7 @@ echo "__HARNESS_RECOVERY_SAVED__ $recovery_dir/$stamp"
             session_db_id=session.db_id,
             owner=session.repo.owner,
             repo=session.repo.repo,
+            max_step_retries=settings.plan_step_max_retries,
         )
         main_tools = build_main_tools(
             settings,

@@ -15,6 +15,17 @@ STRUCTURED_FORMAT = 2
 AWAITING_CONFIRMATION = "awaiting_confirmation"
 
 
+def scope_paths(paths: list[str]) -> tuple[str, ...]:
+    clean = tuple(path.rstrip("/") for path in paths)
+    if any(
+        not path or "\\" in path or any(char in path for char in "*?[]:\0\r\n")
+        or any(part in {"", ".", "..", ".git"} for part in path.split("/"))
+        for path in clean
+    ):
+        return ()
+    return clean
+
+
 def validate_dependencies(graph: dict[str, list[str]]) -> None:
     if not graph:
         raise ValueError("方案至少需要一个步骤")
@@ -123,6 +134,7 @@ def plan_document(plan: Plan, steps: Sequence[PlanStep]) -> str:
     sections = [
         f"# {plan.title or '实施方案'} (#{plan.id})",
         plan.content,
+        *(["允许按依赖与写入范围并行执行。"] if plan.parallel_execution else []),
         "\n".join([f"{fence}mermaid", *diagram, fence]),
     ]
     for step in steps:
@@ -132,9 +144,19 @@ def plan_document(plan: Plan, steps: Sequence[PlanStep]) -> str:
             f"\n\n**验收标准**\n\n{criteria}"
         )
         if step.evidence:
-            proof = [f"- {item['criterion']}. {item['observation']}" for item in step.evidence["checks"]]
-            proof.extend(f"- 产物：{artifact}" for artifact in step.evidence["artifacts"])
+            proof = [
+                f"- {item['criterion']}. {item['observation']}"
+                for item in step.evidence.get("checks", [])
+            ]
+            proof.extend(f"- 产物：{artifact}" for artifact in step.evidence.get("artifacts", []))
             if reason := step.evidence.get("failure_reason"):
                 proof.append(f"- 失败原因：{reason}")
-            sections.append("**验收记录**\n\n" + "\n".join(proof))
+            if proof:
+                sections.append("**验收记录**\n\n" + "\n".join(proof))
+    if plan.parallel_validation:
+        validation = plan.parallel_validation
+        details = [item["observation"] for item in validation.get("checks", [])]
+        if reason := validation.get("failure_reason"):
+            details.append(f"失败原因：{reason}")
+        sections.append("### 整体验证\n\n" + "\n".join(f"- {item}" for item in details))
     return "\n\n".join(sections)

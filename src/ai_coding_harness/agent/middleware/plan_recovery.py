@@ -15,7 +15,7 @@ logger = logging.getLogger(__name__)
 
 
 class PlanRecoveryMiddleware(AgentMiddleware):
-    """只处理 ``executing`` 方案，按本轮是否存在 PR 决定完成还是恢复待执行。
+    """收口遗留方案；结构化方案按步骤状态推导整体状态。
 
     - before_agent：新一轮进入 coding / planner / coder 时，回收上一轮遗留的 executing；
     - after_agent：coder 正常结束但忘记回写时，立即收口。
@@ -58,12 +58,10 @@ class PlanRecoveryMiddleware(AgentMiddleware):
             return
         if plan_id is not None:
             logger.warning(
-                "回收 executing 方案：role=%s session_id=%s plan_id=%s has_pr=%s "
-                "target=%s reason=%s",
+                "回收 executing 方案：role=%s session_id=%s plan_id=%s has_pr=%s reason=%s",
                 self._role,
                 self._session_id,
                 plan_id,
                 turn_state.has_pr,
-                "done" if turn_state.has_pr else "pending",
                 reason,
             )

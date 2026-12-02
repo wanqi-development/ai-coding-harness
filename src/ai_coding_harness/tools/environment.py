@@ -1,0 +1,140 @@
+"""Read-only inventory of commands available in the target execution sandbox."""
+
+from __future__ import annotations
+
+import json
+import re
+import shlex
+from datetime import UTC, datetime
+
+from deepagents.backends.protocol import BackendProtocol
+from langchain_core.tools import BaseTool, tool
+
+
+_COMMANDS = (
+    "git", "python", "python3", "pytest", "uv", "poetry", "pip", "pip3",
+    "java", "javac", "mvn", "gradle", "node", "npm", "pnpm", "yarn", "bun",
+    "go", "cargo", "rustc", "make", "cmake", "gcc", "clang", "dotnet",
+    "mysql", "mysqladmin", "mysqld", "psql", "pg_isready", "redis-cli", "sqlite3",
+    "docker", "podman", "apt-get", "apk", "dnf", "yum", "brew",
+)
+_SAFE_COMMAND_NAME = re.compile(r"[A-Za-z0-9_.+-]{1,80}")
+
+
+def _probe_command(repo_dir: str, commands: list[str]) -> str:
+    names = " ".join(shlex.quote(name) for name in commands)
+    versioned_names = " ".join(shlex.quote(name) for name in _COMMANDS)
+    return f"""set +e
+if cd {shlex.quote(repo_dir)} 2>/dev/null; then
+  printf 'repository\\tcheckout\\tavailable\\n'
+else
+  printf 'repository\\tcheckout\\tunavailable\\n'
+fi
+find_command() {{
+  candidate=$(command -v "$1" 2>/dev/null)
+  case "$candidate" in /*) printf '%s' "$candidate" ;; *) printf '' ;; esac
+}}
+for name in {names}; do
+  path=$(find_command "$name")
+  if [ -z "$path" ]; then
+    printf 'command\\t%s\\tmissing\\t\\n' "$name"
+    continue
+  fi
+  case " {versioned_names} " in
+    *" $name "*)
+      case "$name" in
+        java|javac) version=$("$path" -version 2>&1) ;;
+        *) version=$("$path" --version 2>&1) ;;
+      esac
+      ;;
+    *) version="not checked" ;;
+  esac
+  version=$(printf '%s' "$version" | tr '\\t\\r\\n' '   ')
+  printf 'command\\t%s\\tavailable\\t%s\\t%s\\n' "$name" "$path" "$version"
+done
+for wrapper in mvnw gradlew; do
+  if [ -x "./$wrapper" ]; then
+    printf 'wrapper\\t%s\\tavailable\\t./%s\\n' "$wrapper" "$wrapper"
+  else
+    printf 'wrapper\\t%s\\tmissing\\t\\n' "$wrapper"
+  fi
+done
+probe='import socket; s=socket.socket(); s.settimeout(1); print("available" if s.connect_ex(("127.0.0.1",3306)) == 0 else "unavailable"); s.close()'
+python_path=$(find_command python3)
+if [ -n "$python_path" ]; then
+  service=$("$python_path" -c "$probe" 2>/dev/null)
+else
+  python_path=$(find_command python)
+  if [ -n "$python_path" ]; then
+    service=$("$python_path" -c "$probe" 2>/dev/null)
+  else
+    service=unknown
+  fi
+fi
+printf 'service\\tmysql_localhost_3306\\t%s\\n' "${{service:-unknown}}"
+"""
+
+
+def build_environment_tools(backend: BackendProtocol, repo_dir: str) -> list[BaseTool]:
+    """Expose a bounded, read-only capability probe to planning and coding agents."""
+
+    @tool
+    async def getExecutionEnvironment(commands: list[str] | None = None) -> str:
+        """检查当前项目沙箱的常见工具和指定命令，并探测本地 MySQL 默认端口。"""
+        additional = commands or []
+        if len(additional) > 20 or any(
+            not _SAFE_COMMAND_NAME.fullmatch(name) for name in additional
+        ):
+            return "命令列表无效。最多查询 20 个额外命令名，且只能包含字母、数字、点、下划线、加号或连字符。"
+        requested = list(dict.fromkeys([*_COMMANDS, *additional]))
+
+        try:
+            result = await backend.aexecute(_probe_command(repo_dir, requested), timeout=20)
+        except Exception as exc:
+            return json.dumps({
+                "checked_at": datetime.now(UTC).isoformat(),
+                "scope": "target project execution sandbox",
+                "probe_error": type(exc).__name__,
+            }, ensure_ascii=False)
+        if result.exit_code != 0:
+            return json.dumps({
+                "checked_at": datetime.now(UTC).isoformat(),
+                "scope": "target project execution sandbox",
+                "probe_error": result.output[:1000],
+            }, ensure_ascii=False)
+
+        commands: list[dict[str, str | bool]] = []
+        wrappers: list[dict[str, str | bool]] = []
+        services: list[dict[str, str]] = []
+        repository: dict[str, str] = {}
+        for line in result.output.splitlines():
+            fields = line.split("\t")
+            if fields[0] == "repository" and len(fields) >= 3:
+                repository[fields[1]] = fields[2]
+            elif fields[0] == "command" and len(fields) >= 4:
+                commands.append({
+                    "name": fields[1],
+                    "available": fields[2] == "available",
+                    "path": fields[3] if fields[2] == "available" else "",
+                    "version": fields[4] if len(fields) > 4 else "",
+                })
+            elif fields[0] == "wrapper" and len(fields) >= 3:
+                wrappers.append({
+                    "name": fields[1],
+                    "available": fields[2] == "available",
+                    "path": fields[3] if len(fields) > 3 else "",
+                })
+            elif fields[0] == "service" and len(fields) >= 3:
+                services.append({"name": fields[1], "status": fields[2]})
+
+        return json.dumps({
+            "checked_at": datetime.now(UTC).isoformat(),
+            "scope": "target project execution sandbox",
+            "repository": repository,
+            "commands": commands,
+            "project_wrappers": wrappers,
+            "services": services,
+            "service_probe_scope": "TCP 127.0.0.1:3306 only",
+        }, ensure_ascii=False)
+
+    return [getExecutionEnvironment]

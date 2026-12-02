@@ -11,6 +11,7 @@ from ai_coding_harness.agent.profiles import (
 )
 from ai_coding_harness.config import Settings
 from ai_coding_harness.db import Database, dao
+from ai_coding_harness.tools.environment import build_environment_tools
 from ai_coding_harness.tools.git import RepoSpec, build_pr_tools
 from ai_coding_harness.tools.handoff import HandoffContext, build_handoff_tools
 from ai_coding_harness.tools.memory import (
@@ -39,7 +40,7 @@ _FORM_TOOLS: dict[str, tuple[str, ...]] = {
         "save_repo_memory",
         "sync_repo_code",
     ),
-    # 主控按方案编号调度，正文由 planner 与 coder 按各自职责读取。
+    # 主控核对方案并传入执行清单，coder 按步骤编号读取具体正文。
     ORCHESTRATE_FORM: (
         "get_pr_info",
         "list_pr_comments",
@@ -47,8 +48,10 @@ _FORM_TOOLS: dict[str, tuple[str, ...]] = {
         "comment_pr",
         "close_pr",
         "getPlanReference",
-        # 已知 plan_id 时先判存在性再派 coder：一次只回布尔的查询，比拉全文便宜
-        #（2026-10-13 用户口径）
+        "get_unexecuted_plan",
+        "updatePlanStatus",
+        "resetPlanStatus",
+        # 首先核对方案引用，用户确认后由主 Agent 读取执行清单并传给 coder。
         "planExists",
         "save_repo_memory",
         "read_repo_memory",
@@ -63,6 +66,8 @@ _PLANNING_TOOLS = (
     "get_pr_info",
     "list_pr_comments",
     "getPlanReference",
+    "updatePlanStatus",
+    "resetPlanStatus",
     "planExists",
     "read_repo_memory",
     "save_repo_memory",
@@ -192,7 +197,7 @@ def build_subagent_tools(
     """子智能体工具：
 
     - planner: 方案草稿、查询与维护工具
-    - coder: get_unexecuted_plan + updatePlanStatus + updatePlanStep + list_pr_comments
+    - coder: readPlanStep + recordPlanStep + legacy step progress + list_pr_comments
       （**只读**评论；写代码、commit、push 归 coder，建 PR 归主控）
     - reviewer: list_pr_comments + get_pr_info + 本地审查记录工具
     """
@@ -235,17 +240,24 @@ def build_subagent_tools(
         else []
     )
     memory_reads = _by_name(memory_tools, "read_repo_memory")
+    environment_tools = (
+        build_environment_tools(
+            backend, f"{settings.sandbox_project_dir.rstrip('/')}/{repo.repo}"
+        )
+        if backend is not None
+        else []
+    )
 
     if role == "planner":
         return (
             [web_search_tool, fetch_url_tool]
             + [plan_tool for plan_tool in plan_tools if plan_tool.name in PLANNER_TOOLS]
             + memory_reads
+            + environment_tools
         )
     if role == "coder":
         return (
-            _by_name(plan_tools, "get_unexecuted_plan")
-            + _by_name(plan_tools, "updatePlanStatus")
+            environment_tools
             + _by_name(plan_tools, "updatePlanStep")
             + _by_name(plan_tools, "readPlanStep")
             + _by_name(plan_tools, "recordPlanStep")

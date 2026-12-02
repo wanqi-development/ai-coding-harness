@@ -25,6 +25,9 @@ from sqlalchemy import (
     func,
 )
 from sqlalchemy import (
+    false as sa_false,
+)
+from sqlalchemy import (
     true as sa_true,
 )
 from sqlalchemy.dialects.postgresql import JSONB
@@ -360,6 +363,10 @@ class Plan(Base):
     format_version: Mapped[int] = mapped_column(
         Integer, nullable=False, default=1, server_default="1"
     )
+    parallel_execution: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default=sa_false()
+    )
+    parallel_validation: Mapped[dict | None] = mapped_column(_JSON, nullable=True)
     status: Mapped[str] = mapped_column(
         Text,
         nullable=False,

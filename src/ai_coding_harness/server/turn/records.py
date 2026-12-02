@@ -51,7 +51,8 @@ from .common import (
 
 _FENCE = re.compile(r"^```(?:json)?\s*|\s*```$", re.IGNORECASE)
 _CONFIRM_PLAN = re.compile(
-    r"(?:确认实施|开始实施|按方案实施|按方案执行)(?:[ \t]*#([1-9][0-9]{0,17}))?[。！!]?"
+    r"(?:确认实施|开始实施|按方案实施|按方案执行)(?:[ \t]*#([1-9][0-9]{0,17}))?"
+    r"(?:[,，][ \t]*重试步骤[ \t]+[A-Za-z][A-Za-z0-9_-]{0,31})?[。！!]?"
 )
 
 
@@ -391,7 +392,7 @@ class TurnRecordsMixin:
                 if plan.status == "pending":
                     return plan.id
                 raise ValueError(f"方案 #{plan.id} 当前不可实施，状态为 {plan.status}。")
-            if plan.status in ("pending", "executing"):
+            if plan.status in ("pending", "executing", "failed"):
                 return plan.id
             if await structured.confirm_plan(db, session_id=session.db_id, plan_id=plan.id):
                 return plan.id

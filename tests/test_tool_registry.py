@@ -105,6 +105,9 @@ def test_main_can_read_and_post_pr_comments():
         "comment_pr",
         "close_pr",
         "getPlanReference",
+        "get_unexecuted_plan",
+        "updatePlanStatus",
+        "resetPlanStatus",
         "planExists",
         "save_repo_memory",
         "read_repo_memory",
@@ -166,6 +169,8 @@ def test_planner_gets_no_pr_tools():
         "updatePlanSteps",
         "deletePlan",
         "reportPlanning",
+        "getExecutionEnvironment",
+        "updatePlanStatus",
         "read_repo_memory",
     }
 
@@ -201,10 +206,9 @@ def test_other_forms_have_no_plan_crud_tools(form):
 def test_orchestrate_can_look_up_an_unexecuted_plan_but_not_edit_one():
     names = set(_main_with_handoff(ORCHESTRATE_FORM))
 
-    assert "getPlanReference" in names
+    assert {"getPlanReference", "get_unexecuted_plan"} <= names
     assert not (
         names & {
-            "get_unexecuted_plan",
             "storePlan", "createPlanDraft", "savePlanSteps", "publishPlan",
             "getPlan", "updatePlan", "updatePlanSteps", "deletePlan",
         }

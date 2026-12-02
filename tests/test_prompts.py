@@ -148,11 +148,11 @@ class TestCoder:
         assert "A：实施已确认的技术方案" in CODER_PROMPT
         assert "B：修复已有 PR 中指定的审查问题" in CODER_PROMPT
         assert "C：执行纯文档修改" in CODER_PROMPT
-        assert "传入用户确认的编号调用 `get_unexecuted_plan(plan_id)`" in CODER_PROMPT
-        assert "清单项可覆盖一个或多个里程碑" in CODER_PROMPT
-        assert "用 `readPlanStep` 读取正文、验收标准和直接前置产物" in CODER_PROMPT
+        assert "`get_unexecuted_plan(plan_id)`" in MAIN_AGENT_PROMPT
+        assert "收到哪个 `plan_id` 就只实施该方案" in CODER_PROMPT
+        assert "`readPlanStep(plan_id, step_id)`" in CODER_PROMPT
         assert "用 `recordPlanStep` 标记 running" in CODER_PROMPT
-        assert "用 `updatePlanStep` 按旧编号记录" in CODER_PROMPT
+        assert "方案整体状态与交付动作由主 Agent" in CODER_PROMPT
         assert "不跳步、不合并、不擅自改序" not in CODER_PROMPT
         assert "一项对应方案的一步" not in CODER_PROMPT
 

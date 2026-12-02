@@ -75,6 +75,8 @@ class TurnState:
         #: 本轮正在处理的方案编号；由 plan 工具写入。
         self.plan_id: int | None = plan_id
         self.confirmed_plan_id = confirmed_plan_id
+        #: 当前 coder 调用内各方案步骤的尝试数，用于限制自动重试。
+        self.plan_step_attempts: dict[tuple[int, str], int] = {}
         self.awaiting_plan_confirmation_id: int | None = None
         #: 一次 planner 委派的结构化回执，由主控在转发结果前读取。
         self.planning_plan_id: int | None = None

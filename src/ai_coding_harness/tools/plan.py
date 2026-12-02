@@ -1,6 +1,6 @@
-"""方案相关工具：**增删改查**一套 + 给 coder 取方案与回写进度。
+"""方案相关工具：**增删改查**一套 + 主 Agent 选定方案、coder 读取步骤与回写进度。
 
-planner 维护方案，coder 读取实施内容并回写进度，主控只查询方案引用。
+planner 维护方案。主 Agent 读取指定方案清单并交给 coder，coder 按步骤编号读取正文和回报证据。
 
 工具按会话构建（闭包捕获会话上下文），模型无需传 owner/repo/session_id；每个写操作都带
 ``session_id`` 限定，模型给的 plan_id 若来自别的会话会落到「未找到」。
@@ -30,6 +30,7 @@ class PlanContext:
     session_db_id: int  # sessions.id（内部主键）
     owner: str
     repo: str
+    max_step_retries: int = 3
 
 
 def _remember_planner_selection(plan_id: int) -> None:
@@ -166,7 +167,7 @@ def build_plan_tools(database: Database, ctx: PlanContext) -> list[BaseTool]:
         title: str | None = None,
         replaces_plan_id: int | None = None,
     ) -> str:
-        """把制定好的实施方案写入 DB（供 coder 通过 get_unexecuted_plan 取用）。
+        """把制定好的实施方案写入 DB（供主 Agent 按确认编号读取并派发）。
 
         Args:
             content: 方案全文（Markdown）。类名、注解、依赖坐标、命令这类实现细节写这里。
@@ -277,7 +278,7 @@ def build_plan_tools(database: Database, ctx: PlanContext) -> list[BaseTool]:
 
         方案正文是大对象（实测一份一万字），而主控在派 coder 之前要确认的只有一件事：
         这份方案还在、还没被执行过。所以这个工具**只回一个布尔、不拉正文** ——
-        正文让 coder 自己用 `get_unexecuted_plan` 取（那才是唯一权威的那份）。
+        主 Agent 读取权威执行清单并传给 coder，coder 再按步骤编号读取详细正文。
 
         ``False`` 的四种情形：方案不存在 / 不属于本会话、已软删（closed）、
         已被新方案替代（superseded）、已执行完（done）。
@@ -402,26 +403,28 @@ def build_plan_tools(database: Database, ctx: PlanContext) -> list[BaseTool]:
 
     @tool
     async def get_unexecuted_plan(plan_id: int | None = None) -> str:
-        """读取已确认方案的全局约束和步骤索引。新方案请传用户确认的 plan_id；旧方案仍返回正文。"""
+        """由主 Agent 按用户确认的 plan_id 读取全局约束和步骤依赖清单。"""
         async with database.session() as db:
             if plan_id is None:
                 plan = await dao.get_unexecuted_plan(db, session_id=ctx.session_db_id)
             else:
                 plan = await dao.get_plan(db, session_id=ctx.session_db_id, plan_id=plan_id)
             is_structured = getattr(plan, "format_version", 1) == structured.STRUCTURED_FORMAT
-            allowed = ("pending", "executing") if is_structured and plan_id else ("pending",)
+            allowed = ("pending", "executing", "failed") if is_structured and plan_id else ("pending",)
             if plan is None or plan.status not in allowed:
                 return "没有未执行的方案。"
             state = get_configurable("turn_state")
             if isinstance(state, TurnState):
                 state.plan_id = plan.id
             if is_structured:
-                return await format_manifest(db, plan)
+                return await format_manifest(
+                    db, plan, max_step_retries=ctx.max_step_retries,
+                )
             return _format_plan(plan)
 
     @tool
     async def updatePlanStatus(plan_id: int, status: str) -> str:
-        """更新方案状态（coder 开始 / 完成 / 失败时回写）。
+        """更新方案整体状态，由主 Agent 在派发 coder 前和收集结果后调用。
 
         Args:
             plan_id: 方案 ID（get_unexecuted_plan 返回结果里带）。
@@ -434,7 +437,19 @@ def build_plan_tools(database: Database, ctx: PlanContext) -> list[BaseTool]:
             if plan is None:
                 return "未找到本会话的方案。"
             if getattr(plan, "format_version", 1) == structured.STRUCTURED_FORMAT:
-                expected = ("pending",) if status == "executing" else ("executing",)
+                state = get_configurable("turn_state")
+                if plan.status == status:
+                    return f"方案 {plan_id} 已处于 {status} 状态。"
+                if status == "executing":
+                    expected = ("pending",)
+                    if (
+                        plan.status == "failed"
+                        and isinstance(state, TurnState)
+                        and state.confirmed_plan_id == plan_id
+                    ):
+                        expected = ("failed",)
+                else:
+                    expected = ("executing",)
                 if not await structured.lock_structured_plan(
                     db, session_id=ctx.session_db_id, plan_id=plan_id, statuses=expected
                 ):
@@ -463,7 +478,7 @@ def build_plan_tools(database: Database, ctx: PlanContext) -> list[BaseTool]:
 
     @tool
     async def updatePlanStep(plan_id: int, index: int, status: str) -> str:
-        """回写方案中某一步的状态（coder 每步开始 / 完成 / 失败时调用）。
+        """回写旧版方案中某一步的状态。结构化方案使用 recordPlanStep 保存证据。
 
         Args:
             plan_id: 方案 ID（get_unexecuted_plan 返回结果里带）。

@@ -116,7 +116,9 @@ async def get_plan_reference(
     db: AsyncSession, *, session_id: int, plan_id: int | None = None,
 ) -> dict[str, int | str] | None:
     """主控用于调度的方案引用，不查询正文或步骤。"""
-    query = select(Plan.id, Plan.title, Plan.status).where(Plan.session_id == session_id)
+    query = select(Plan.id, Plan.title, Plan.status, Plan.parallel_execution).where(
+        Plan.session_id == session_id
+    )
     if plan_id is None:
         query = query.where(Plan.status.not_in(("draft", "closed", "superseded")))
     else:
@@ -124,7 +126,10 @@ async def get_plan_reference(
     row = (await db.execute(query.order_by(Plan.id.desc()).limit(1))).first()
     if row is None:
         return None
-    return {"plan_id": row.id, "title": (row.title or "实施方案")[:120], "status": row.status}
+    result = {"plan_id": row.id, "title": (row.title or "实施方案")[:120], "status": row.status}
+    if row.parallel_execution:
+        result["parallel_execution"] = True
+    return result
 
 
 async def update_plan_content(
@@ -193,8 +198,9 @@ async def reclaim_executing_plan(
 ) -> int | None:
     """回收上一轮遗留的 executing 方案。
 
-    有 PR：方案视为已完成，所有步骤收口为 done。
-    无 PR：coder 未交付 PR，方案恢复 pending，running 步骤退回 pending。
+    结构化方案按步骤结果收口：有失败步骤时整体 failed，全部完成时整体 done，
+    其余情况恢复 pending；遗留 running 步骤退回 pending，已完成步骤保持不变。
+    旧版方案继续按是否创建 PR 收口。
 
     只匹配 ``status='executing'``，所以重复调用、multi-worker 竞争都是幂等的。
     """
@@ -209,11 +215,26 @@ async def reclaim_executing_plan(
         return None
 
     if getattr(plan, "format_version", 1) == STRUCTURED_FORMAT:
+        step_statuses = list(
+            await db.scalars(select(PlanStep.status).where(PlanStep.plan_id == plan.id))
+        )
+        if "failed" in step_statuses:
+            status = "failed"
+        elif step_statuses and all(step_status == "done" for step_status in step_statuses):
+            status = "done"
+        else:
+            status = "pending"
+
         now = _now()
+        values: dict = {"status": status, "updated_at": now}
+        if status == "pending":
+            values.update(started_at=None, finished_at=None)
+        else:
+            values["finished_at"] = now
         changed = await db.execute(
             update(Plan)
             .where(Plan.id == plan.id, Plan.status == "executing")
-            .values(status="pending", updated_at=now, started_at=None, finished_at=None)
+            .values(**values)
         )
         if not changed.rowcount:
             return None
