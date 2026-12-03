@@ -87,6 +87,7 @@ class TurnState:
         self.message = message
         self.history: tuple[str, ...] = tuple(history)
         self.delivery: DeliveryTurn | None = None
+        self.user_preferences: str | None = None
         self.repeats = repeats
         self.tool_call_limit = tool_call_limit
         self.tool_call_warning = (

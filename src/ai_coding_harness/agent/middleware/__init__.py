@@ -19,7 +19,7 @@
   ``KEEP:`` 点名的结果；事件只存工具调用 ID，原文仍在 checkpoint）；真正的挂载与判断在
   ``agent/summarization.py``。
 
-这里只做重新导出，装配点（``graph.py`` / ``subagents.py``）从这里拿类并实例化。
+这里只做重新导出，主控和子智能体的堆栈由 ``assembly.get_middleware`` 统一装配。
 公共的 ``TurnState`` / ``TurnStop`` 定义在 ``agent.turn_state``，这里只保留兼容导出。
 中间件是 ``AgentMiddleware`` 子类，实例无状态，每次构建新实例即可 —— 例外是
 ``BoundaryMiddleware``、``FallbackMiddleware`` 与 ``MemoryMiddleware``：前者持有该智能体的
@@ -31,7 +31,6 @@ from __future__ import annotations
 
 from ai_coding_harness.agent.middleware.boundary import BoundaryMiddleware
 from ai_coding_harness.agent.middleware.context_inject import (
-    TurnContextMiddleware,
     now_stamp,
     work_task_block,
 )
@@ -109,7 +108,6 @@ __all__ = [
     "StreamUsageMiddleware",
     "ToolCallIdMiddleware",
     "ToolErrorGuardMiddleware",
-    "TurnContextMiddleware",
     "TurnState",
     "TurnStop",
     "apply_context_trim_event",

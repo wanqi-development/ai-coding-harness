@@ -1,5 +1,6 @@
 """Coding delivery policy, versioned review and the PR side-effect boundary."""
 
+import json
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -9,6 +10,7 @@ from langchain_core.runnables.config import var_child_runnable_config
 from langgraph.store.memory import InMemoryStore
 
 from ai_coding_harness.agent.graph import build_agent
+from ai_coding_harness.agent.subagents import build_subagents
 from ai_coding_harness.agent.turn_state import TurnState
 from ai_coding_harness.config import Settings
 from ai_coding_harness.core.delivery_policy import (
@@ -21,8 +23,8 @@ from ai_coding_harness.core.delivery_policy import (
 )
 from ai_coding_harness.db import dao
 from ai_coding_harness.db.models import TaskSubmissionDelivery
-from ai_coding_harness.safety.policy import policy_for
 from ai_coding_harness.tools import git as git_mod
+from ai_coding_harness.tools import review as review_mod
 from ai_coding_harness.tools.delivery import (
     DeliveryCandidate,
     DeliveryContext,
@@ -33,8 +35,10 @@ from ai_coding_harness.tools.delivery import (
     summarize_diff,
 )
 from ai_coding_harness.tools.git import GiteeRepo, build_pr_tools
-from ai_coding_harness.tools.review import ReviewContext, build_review_tools
+from ai_coding_harness.tools.review import CodeVersion, ReviewContext, build_review_tools
 from ai_coding_harness.tools.work_task import WorkTaskContext, build_work_task_tools
+from tests.agent_middleware import graph_middleware
+from tests.test_loop_guard import _ToolScript
 from tests.test_reviews import TASK_SCOPE, _database
 from tests.test_turn_context_middleware import _Recorder
 
@@ -108,7 +112,7 @@ def test_explicit_permission_is_pinned_and_overrides_preferences():
     assert not authorization_source(preferred, "docs", 7, 14, HEAD)
 
 
-async def test_required_review_is_dispatched_in_the_actual_agent_graph():
+async def test_pending_review_does_not_generate_tool_calls_for_the_model():
     state = TurnState()
     state.delivery = DeliveryTurn(DeliveryRequest(), (), 7, "")
     state.delivery.candidate = DeliveryCandidate(
@@ -118,18 +122,18 @@ async def test_required_review_is_dispatched_in_the_actual_agent_graph():
     model, reviewer = _Recorder(), _Recorder()
     agent = build_agent(
         model=model, backend=None, tools=[], store=None, checkpointer=None,
-        system_prompt="Coding", policy=policy_for("orchestrate"), delivery_review=True,
+        system_prompt="Coding", middleware=graph_middleware("main", model),
         subagents=[{"name": "reviewer", "description": "Review code", "system_prompt": "Review",
                     "model": reviewer, "tools": []}],
     )
-    await agent.ainvoke(
+    result = await agent.ainvoke(
         {"messages": [{"role": "user", "content": "审查已登记的候选"}]},
         config={"configurable": {"turn_state": state}},
     )
-    assert reviewer.seen
-    assert any(HEAD in message.text for message in reviewer.seen[0])
-    assert model.seen
-    assert state.delivery.review_started_id == 12
+    assert len(model.seen) == 1
+    assert not reviewer.seen
+    assert not any(message.type == "tool" for message in result["messages"])
+    assert state.delivery.candidate.needs_review
 
 
 @pytest.mark.parametrize("new_workspace", [False, True])
@@ -180,27 +184,81 @@ async def test_pr_waits_for_review_and_current_version_authorization(
         token = var_child_runnable_config.set({"configurable": {"turn_state": state}})
         try:
             args = {"task_id": task.id, "title": "Update code", "body": "Details"}
-            await task_tools["recordTaskSubmission"].ainvoke({
+            receipt = await task_tools["recordTaskSubmission"].ainvoke({
                 "task_id": task.id, "commit_sha": HEAD, "head_sha": HEAD,
                 "branch": "feature/example", "base_ref": "main",
                 "summary": "Updated", "merged_summary": "Updated",
                 "changed_files": ["README.md"],
             })
-            assert state.delivery.candidate.needs_review
+            recorded = json.loads(receipt)["delivery"]
+            assert recorded["review_required"] is True
+            submission_id = state.delivery.candidate.submission_id
+            assert recorded["review_target"] == {
+                "submission_id": submission_id, "base_sha": BASE, "head_sha": HEAD, "review_dir": "",
+            }
             assert "待验收" in await pr.ainvoke(args)
             assert not platform.find_open_pull.called
 
-            state.delivery.request = parse_delivery_request("改完直接提 PR")
+            state.delivery = DeliveryTurn(parse_delivery_request("验收通过，创建 PR"), (), task.id, HEAD)
             local = not new_workspace
-            assert "先完成审查" in await pr.ainvoke(args)
-            assert bool(state.delivery.candidate.review_dir) == new_workspace
+            blocked = await pr.ainvoke(args)
+            assert "先完成审查" in blocked
+            target = json.loads(blocked.split("review_target: ", 1)[1])
+            assert target == {**recorded["review_target"], "review_dir": state.delivery.candidate.review_dir}
+            assert bool(target["review_dir"]) == new_workspace
             assert not platform.create_pr.called
-            state.delivery.review_started_id = state.delivery.candidate.submission_id
             save = next(tool for tool in build_review_tools(ReviewContext(
                 db, session_id, "gitee", "owner", "repo", workspace.repo_dir, backend,
             )) if tool.name == "save_review")
-            assert "review_id=" in await save.ainvoke({"report_markdown": "# Review", "findings": []})
-            submission_id = state.delivery.candidate.submission_id
+            report = {"report_markdown": "# Review", "findings": []}
+            assert "与本轮候选版本不一致" in await save.ainvoke({
+                **report, "submission_id": submission_id + 1,
+            })
+            assert "仅适用于本地候选" in await save.ainvoke({
+                **report, "submission_id": submission_id, "stage": "pr",
+            })
+            version = AsyncMock(return_value=CodeVersion("main", BASE, "main", BASE, "a" * 64, False))
+            monkeypatch.setattr(review_mod, "current_code_version", version)
+            assert "审查已保存" in await save.ainvoke(report)
+            version.assert_awaited_once()
+            assert state.delivery.candidate.needs_review
+            async with db.session() as sql:
+                row = await sql.get(TaskSubmissionDelivery, submission_id)
+                assert row.review_id is None
+                row.base_sha = HEAD
+            assert "待审查候选版本已变化" in await save.ainvoke({
+                **report, "submission_id": submission_id,
+            })
+            async with db.session() as sql:
+                row = await sql.get(TaskSubmissionDelivery, submission_id)
+                assert row.review_id is None
+                row.base_sha = BASE
+
+            model = _ToolScript(script=[
+                {"name": "write_todos", "args": {
+                    "todos": [{"content": "Review candidate", "status": "in_progress"}],
+                }},
+                {"name": "task", "args": {"subagent_type": "reviewer", "description": json.dumps(target)}},
+            ])
+            reviewer = _ToolScript(script=[{
+                "name": "save_review", "args": {**report, "submission_id": submission_id},
+            }])
+            agent = build_agent(
+                model=model, backend=None, tools=[], store=None, checkpointer=None,
+                system_prompt="Coding", middleware=graph_middleware("main", model),
+                subagents=build_subagents(
+                    tools_by_role={"reviewer": [save]}, model_for=lambda _: reviewer,
+                    middleware_for=graph_middleware,
+                ),
+            )
+            await agent.ainvoke(
+                {"messages": [{"role": "user", "content": blocked}]},
+                config={"configurable": {"turn_state": state}},
+            )
+            assert any(HEAD in message.text for message in reviewer.seen[0])
+            assert not state.delivery.candidate.needs_review
+            assert state.review_payload["head_sha"] == HEAD
+            assert state.review_payload["base_sha"] == BASE
 
             state.delivery = DeliveryTurn(parse_delivery_request("验收通过，创建 PR"), (), task.id, HEAD)
             await record_acceptance(db, TASK_SCOPE, task.id, state.delivery.request, HEAD)

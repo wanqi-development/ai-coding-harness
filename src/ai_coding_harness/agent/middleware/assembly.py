@@ -1,0 +1,126 @@
+"""Build the ordered project middleware stack for a single agent."""
+
+from __future__ import annotations
+
+from collections.abc import Callable
+from dataclasses import dataclass
+
+from deepagents.backends.protocol import BackendProtocol
+from langchain.agents.middleware import AgentMiddleware, ToolCallLimitMiddleware
+from langchain_core.language_models.chat_models import BaseChatModel
+
+from ai_coding_harness.agent.middleware.boundary import BoundaryMiddleware
+from ai_coding_harness.agent.middleware.context_inject import PromptContextMiddleware
+from ai_coding_harness.agent.middleware.delegation_gate import DelegationGateMiddleware
+from ai_coding_harness.agent.middleware.fallback import FallbackMiddleware
+from ai_coding_harness.agent.middleware.guard import LoopGuardMiddleware, ToolBudgetMiddleware
+from ai_coding_harness.agent.middleware.memory import build_memory_middleware
+from ai_coding_harness.agent.middleware.plan_step_context import PlanStepContextMiddleware
+from ai_coding_harness.agent.middleware.read_guard import ReadGuardMiddleware
+from ai_coding_harness.agent.middleware.reasoning_hygiene import ReasoningHistoryMiddleware
+from ai_coding_harness.agent.middleware.redaction import (
+    ModelRedactionMiddleware,
+    RedactionMiddleware,
+)
+from ai_coding_harness.agent.middleware.stream_usage import StreamUsageMiddleware
+from ai_coding_harness.agent.middleware.summarization import build_summarization
+from ai_coding_harness.agent.middleware.tool_integrity import (
+    HistoryRepairMiddleware,
+    ToolCallIdMiddleware,
+    ToolErrorGuardMiddleware,
+)
+from ai_coding_harness.agent.profiles import AgentProfile
+from ai_coding_harness.config import Settings
+from ai_coding_harness.core.codeplatform import RepoSpec
+from ai_coding_harness.infra.circuit import CircuitStore
+from ai_coding_harness.observability.logging import MAIN_AGENT
+from ai_coding_harness.safety.git_approval import GitApprovalContext
+from ai_coding_harness.safety.permissions import CommandSafety
+from ai_coding_harness.safety.policy import policy_for
+
+
+@dataclass(frozen=True, slots=True)
+class MiddlewareContext:
+    settings: Settings
+    repo: RepoSpec | None = None
+    backend: BackendProtocol | None = None
+    safety: CommandSafety | None = None
+    git_approval: GitApprovalContext | None = None
+    fallback_model_for: Callable[[str], BaseChatModel | None] | None = None
+    circuit_store: CircuitStore | None = None
+
+
+def get_middleware(
+    profile: AgentProfile,
+    *,
+    model: BaseChatModel,
+    context: MiddlewareContext,
+    role: str = MAIN_AGENT,
+) -> list[AgentMiddleware]:
+    """Create fresh middleware instances for the intent profile and agent role."""
+    is_main = role == MAIN_AGENT
+    if not is_main and role not in profile.subagents:
+        raise ValueError(f"Role {role!r} is not enabled for this agent profile")
+
+    settings = context.settings
+    model_role = profile.form if is_main else role
+    planning_policy = profile.planning_only or (is_main and profile.review_only)
+    policy = policy_for("planning" if planning_policy else model_role, settings)
+    form = profile.form if is_main else None
+
+    # The shared budget counts requests before the boundary can reject them.
+    middleware: list[AgentMiddleware] = [
+        ToolCallLimitMiddleware(run_limit=settings.agent_tool_call_limit, exit_behavior="end"),
+        ToolBudgetMiddleware(agent=role),
+        BoundaryMiddleware(policy, context.safety, context.git_approval),
+    ]
+    if context.repo is not None and context.backend is not None:
+        middleware.append(
+            build_memory_middleware(
+                settings,
+                context.repo,
+                context.backend,
+                form=form,
+                role=None if is_main else role,
+                planning_only=planning_policy,
+            )
+        )
+
+    # Reads and delegations rejected by these guards do not count as repeated work.
+    middleware.append(ReadGuardMiddleware())
+    if is_main:
+        middleware.append(DelegationGateMiddleware())
+    middleware.extend(
+        [
+            LoopGuardMiddleware(agent=role),
+            ToolCallIdMiddleware(),
+            PromptContextMiddleware(is_main=is_main),
+            RedactionMiddleware(),
+            ModelRedactionMiddleware(),
+            ToolErrorGuardMiddleware(agent=role),
+            HistoryRepairMiddleware(),
+        ]
+    )
+    if role == "coder":
+        middleware.append(PlanStepContextMiddleware())
+
+    # Fallback retries reuse the redacted, compacted request.
+    if context.backend is not None:
+        summary = build_summarization(model, context.backend, settings, agent=role, form=form)
+        if summary is not None:
+            middleware.append(summary)
+    if context.fallback_model_for is not None:
+        fallback = context.fallback_model_for(model_role)
+        if fallback is not None:
+            middleware.append(
+                FallbackMiddleware(
+                    role=model_role,
+                    agent=role,
+                    fallback=fallback,
+                    circuit_threshold=settings.fallback_circuit_threshold,
+                    circuit_cooldown=settings.fallback_circuit_cooldown_seconds,
+                    circuit=context.circuit_store,
+                )
+            )
+    middleware.extend([ReasoningHistoryMiddleware(), StreamUsageMiddleware(agent=role)])
+    return middleware

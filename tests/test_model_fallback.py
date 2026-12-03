@@ -11,7 +11,6 @@
 from __future__ import annotations
 
 import logging
-from types import SimpleNamespace
 from typing import Any
 
 import httpx
@@ -34,6 +33,7 @@ from ai_coding_harness.agent.middleware import (
     StreamUsageMiddleware,
 )
 from ai_coding_harness.agent.middleware import fallback as fallback_module
+from ai_coding_harness.agent.middleware.assembly import MiddlewareContext
 from ai_coding_harness.agent.middleware.fallback import (
     CIRCUIT_LOG_TAG,
     _error_summary,
@@ -43,8 +43,7 @@ from ai_coding_harness.agent.profiles import ORCHESTRATE_FORM
 from ai_coding_harness.agent.subagents import build_subagents
 from ai_coding_harness.config import ModelConfig, Settings
 from ai_coding_harness.observability.logging import MAIN_AGENT
-from ai_coding_harness.safety.policy import policy_for
-from ai_coding_harness.session.manager import SessionManager
+from tests.agent_middleware import graph_middleware
 
 # 只构建图 / 只建客户端对象，都不发请求：假 key + 不可达的 base_url
 _UNREACHABLE = "http://127.0.0.1:1/v1"
@@ -522,7 +521,7 @@ def _settings(**over: Any) -> Settings:
     base: dict[str, Any] = {
         "agent_models": {
             "qa": ModelConfig(
-                model="gpt-5.6-luna", api_key="k-gpt", base_url="https://gpt.example/v1"
+                model="gpt-6-luna", api_key="k-gpt", base_url="https://gpt.example/v1"
             ),
             "plan": ModelConfig(
                 model="glm-5.3-flash", api_key="k-glm", base_url="https://glm.example/v1"
@@ -597,105 +596,57 @@ class TestBuildFallback:
 
 
 class TestWiring:
-    def test_build_agent_mounts_the_fallback_inside_the_policy_chain(
-        self, monkeypatch: Any
-    ):
+    def test_build_agent_mounts_the_fallback_inside_the_policy_chain(self, monkeypatch):
         captured: dict[str, Any] = {}
-        monkeypatch.setattr(
-            graph_module, "create_deep_agent", lambda **kw: captured.update(kw)
+        monkeypatch.setattr(graph_module, "create_deep_agent", lambda **kw: captured.update(kw))
+        model = _model("glm-5.3-flash")
+        context = MiddlewareContext(
+            settings=Settings(_env_file=None),
+            fallback_model_for=lambda role: _model("deepseek-v4-pro"),
         )
-        sentinel = FallbackMiddleware(
-            role=ORCHESTRATE_FORM, agent=MAIN_AGENT, fallback=_model("deepseek-v4-pro")
-        )
-
+        stack = graph_middleware(MAIN_AGENT, model, context=context)
         build_agent(
-            model=_model("glm-5.3-flash"),
-            backend=None,  # type: ignore[arg-type]
-            tools=[],
-            store=None,  # type: ignore[arg-type]
-            checkpointer=None,  # type: ignore[arg-type]
-            system_prompt="SYS",
-            policy=policy_for(ORCHESTRATE_FORM),
-            fallback=sentinel,
+            model=model, backend=None, tools=[], store=None, checkpointer=None,
+            system_prompt="SYS", middleware=stack,
         )
 
-        middleware = captured["middleware"]
-        # 兜底位于主要中间件内侧：降级重试不重跑边界与脱敏；它后面只剩 reasoning
-        # 清理和流式用量降级。网关不认 stream_options 的 400 就在兜底里面重试。
-        assert middleware[-3] is sentinel
-        assert isinstance(middleware[-2], ReasoningHistoryMiddleware)
-        assert isinstance(middleware[-1], StreamUsageMiddleware)
+        assert captured["middleware"] is stack
+        fallback, reasoning, usage = stack[-3:]
+        assert isinstance(fallback, FallbackMiddleware)
+        assert (fallback._role, fallback._agent) == (ORCHESTRATE_FORM, MAIN_AGENT)
+        assert isinstance(reasoning, ReasoningHistoryMiddleware)
+        assert isinstance(usage, StreamUsageMiddleware)
 
-    def test_build_agent_without_a_fallback_changes_nothing(self, monkeypatch: Any):
-        captured: dict[str, Any] = {}
-        monkeypatch.setattr(
-            graph_module, "create_deep_agent", lambda **kw: captured.update(kw)
+    def test_build_agent_without_a_fallback_changes_nothing(self):
+        model = _model("glm-5.3-flash")
+        context = MiddlewareContext(
+            settings=Settings(_env_file=None),
+            fallback_model_for=lambda role: None,
         )
+        stack = graph_middleware(MAIN_AGENT, model, context=context)
 
-        build_agent(
-            model=_model("glm-5.3-flash"),
-            backend=None,  # type: ignore[arg-type]
-            tools=[],
-            store=None,  # type: ignore[arg-type]
-            checkpointer=None,  # type: ignore[arg-type]
-            system_prompt="SYS",
-            policy=policy_for(ORCHESTRATE_FORM),
-        )
-
-        assert isinstance(captured["middleware"][-3], HistoryRepairMiddleware)
-        assert isinstance(captured["middleware"][-2], ReasoningHistoryMiddleware)
-        assert isinstance(captured["middleware"][-1], StreamUsageMiddleware)
+        assert isinstance(stack[-3], HistoryRepairMiddleware)
+        assert isinstance(stack[-2], ReasoningHistoryMiddleware)
+        assert isinstance(stack[-1], StreamUsageMiddleware)
 
     def test_subagents_take_a_fallback_each(self):
-        sentinel = FallbackMiddleware(
-            role="planner", agent="planner", fallback=_model("deepseek-v4-pro")
+        fallback_model = _model("deepseek-v4-pro")
+        context = MiddlewareContext(
+            settings=Settings(_env_file=None),
+            fallback_model_for=lambda role: fallback_model if role == "planner" else None,
         )
         specs = build_subagents(
             tools_by_role={"planner": [], "coder": []},
             model_for=lambda role: _model("glm-5.3-flash"),
-            policies={role: policy_for(role) for role in ("planner", "coder")},
-            fallbacks={"planner": sentinel},
+            middleware_for=lambda role, model: graph_middleware(role, model, context=context),
         )
 
         by_name = {spec["name"]: spec for spec in specs}
-        assert by_name["planner"]["middleware"][-3] is sentinel
-        assert isinstance(
-            by_name["planner"]["middleware"][-2], ReasoningHistoryMiddleware
-        )
-        assert isinstance(
-            by_name["planner"]["middleware"][-1], StreamUsageMiddleware
-        )
-        # 缺键＝该角色没有兜底（合法状态），不是漏挂
+        fallback, reasoning, usage = by_name["planner"]["middleware"][-3:]
+        assert isinstance(fallback, FallbackMiddleware)
+        assert (fallback._role, fallback._agent) == ("planner", "planner")
+        assert isinstance(reasoning, ReasoningHistoryMiddleware)
+        assert isinstance(usage, StreamUsageMiddleware)
         assert not any(
             isinstance(m, FallbackMiddleware) for m in by_name["coder"]["middleware"]
         )
-
-
-def _manager(fallback_for: Any) -> SessionManager:
-    return SessionManager(
-        settings=Settings(),
-        model_for=lambda role: SimpleNamespace(),
-        fallback_for=fallback_for,
-        web_search_tool=SimpleNamespace(),
-        store=SimpleNamespace(),
-        checkpointer=SimpleNamespace(),
-        database=SimpleNamespace(),
-    )
-
-
-class TestManagerLabels:
-    def test_main_agent_is_labelled_with_the_form_and_main(self):
-        """主控那行既要认得出是主控（与其它运行日志同列），又要认得出是哪个形态。"""
-        main = _manager(lambda role: _model("deepseek-v4-pro"))._fallback_middleware(
-            ORCHESTRATE_FORM, MAIN_AGENT
-        )
-        sub = _manager(lambda role: _model("deepseek-v4-pro"))._fallback_middleware(
-            "coder", "coder"
-        )
-
-        assert main is not None and sub is not None
-        assert (main._role, main._agent) == (ORCHESTRATE_FORM, MAIN_AGENT)
-        assert (sub._role, sub._agent) == ("coder", "coder")
-
-    def test_no_model_means_no_middleware(self):
-        assert _manager(lambda role: None)._fallback_middleware("coder", "coder") is None

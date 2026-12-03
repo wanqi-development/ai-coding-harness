@@ -24,12 +24,12 @@ from ai_coding_harness.db import Database, dao
 from ai_coding_harness.db.dao.structured_plans import validate_dependencies
 from ai_coding_harness.db.models import AgentSession, PlanStep
 from ai_coding_harness.db.standalone_schema import repair_standalone_schema
-from ai_coding_harness.safety.policy import policy_for
 from ai_coding_harness.server.turn.common import load_plan_payload
 from ai_coding_harness.server.turn.records import TurnRecordsMixin
 from ai_coding_harness.session.manager import Session, SessionManager, SessionRuntime
 from ai_coding_harness.tools.plan import PlanContext, build_plan_tools
 from ai_coding_harness.tools.web_search import build_web_search_tool
+from tests.agent_middleware import graph_middleware
 
 
 @pytest.fixture
@@ -102,11 +102,10 @@ async def test_planner_returns_summary_and_preserves_prior_tool_history(plans):
         AIMessage(content="方案已发布，请确认实施 #1。"),
         AIMessage(content="继续讨论方案。"),
     ])
-    policy = policy_for("planning")
     graph = build_agent(
         model=main, backend=None, tools=[], store=None, checkpointer=InMemorySaver(),
         system_prompt="只规划",
-        policy=policy,
+        middleware=graph_middleware("main", main, intent="plan"),
         subagents=build_subagents(
             tools_by_role={"planner": [
                 tools[name] for name in (
@@ -114,7 +113,7 @@ async def test_planner_returns_summary_and_preserves_prior_tool_history(plans):
                 )
             ]},
             model_for=lambda _role: planner,
-            policies={"planner": policy},
+            middleware_for=lambda role, model: graph_middleware(role, model, intent="plan"),
         ),
     )
     config = {"configurable": {

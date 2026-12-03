@@ -296,6 +296,7 @@ def build_work_task_tools(ctx: WorkTaskContext) -> list[BaseTool]:
             turn.submitted_id = candidate.submission_id
             payload["delivery"] = {
                 "review_required": candidate.needs_review,
+                "review_target": candidate.review_target() if candidate.needs_review else None,
                 "review_id": candidate.review_id,
                 "review_waiver": candidate.waiver,
                 "change_kind": candidate.git.kind,

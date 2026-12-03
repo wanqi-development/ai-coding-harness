@@ -1,8 +1,7 @@
 """Independent, code-versioned reviews.
 
-Reviews are advisory. They are persisted and shown to the user, but they do
-not decide whether a PR may be created; task conflicts are handled by the
-durable work-task tools.
+Findings are advisory. The delivery policy can require a saved review for a
+specific candidate before PR creation.
 """
 
 from __future__ import annotations
@@ -17,14 +16,15 @@ from uuid import uuid4
 import httpx
 from deepagents.backends.protocol import BackendProtocol
 from langchain_core.tools import BaseTool, tool
+from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 
 from ai_coding_harness.agent.turn_state import PrReviewTarget, TurnState
 from ai_coding_harness.core.codeplatform import Platform
 from ai_coding_harness.db import Database, dao
-from ai_coding_harness.db.models import TaskSubmissionDelivery
+from ai_coding_harness.db.models import AgentSession, TaskSubmissionDelivery
 from ai_coding_harness.tools.context import get_configurable
-from ai_coding_harness.tools.delivery import REVIEW_SNAPSHOT_PREFIX
+from ai_coding_harness.tools.delivery import REVIEW_SNAPSHOT_PREFIX, lock_delivery_scope
 from ai_coding_harness.tools.pr_client import PrClient, pull_state, pull_summary
 
 SAVE_REVIEW_TOOL = "save_review"
@@ -313,15 +313,25 @@ def build_review_tools(ctx: ReviewContext) -> list[BaseTool]:
         head_ref: str = "",
         provider: str = "",
         model_name: str = "",
+        submission_id: int | None = None,
     ) -> str:
         """Persist a code review bound to the exact current code revision.
 
-        Use this after reviewing a local candidate or a final PR diff. Do not
-        report a review as complete unless the report and findings are ready.
+        Pass the submission_id from review_target when reviewing a registered
+        candidate (stage=local). Omit it for a worktree or final PR review.
+        Do not report a review as complete until the report and findings are ready.
         """
         if stage not in {"local", "pr"}:
             return "审查未保存：stage 必须是 local 或 pr。"
         state = get_configurable("turn_state")
+        turn = state.delivery if isinstance(state, TurnState) else None
+        candidate = None
+        if submission_id is not None:
+            if stage != "local" or pull_request_id is not None or pull_request_number is not None:
+                return "审查未保存：submission_id 仅适用于本地候选审查。"
+            candidate = turn.candidate if turn is not None else None
+            if candidate is None or candidate.submission_id != submission_id:
+                return "审查未保存：submission_id 与本轮候选版本不一致。"
         target = None
         if stage == "local" and ctx.pr_client is not None and (
             pull_request_id is not None or pull_request_number is not None
@@ -361,10 +371,6 @@ def build_review_tools(ctx: ReviewContext) -> list[BaseTool]:
         if not report_markdown.strip():
             return "审查未保存：report_markdown 不能为空。"
         plan_id = state.plan_id if isinstance(state, TurnState) else ctx.plan_id
-        turn = state.delivery if isinstance(state, TurnState) else None
-        candidate = turn.candidate if turn is not None and stage == "local" else None
-        if candidate is not None and turn.review_started_id != candidate.submission_id:
-            candidate = None
         try:
             if candidate is not None:
                 version = CodeVersion(
@@ -382,6 +388,27 @@ def build_review_tools(ctx: ReviewContext) -> list[BaseTool]:
                     dirty=False,
                 )
             async with ctx.database.session() as db:
+                delivery = None
+                if candidate is not None:
+                    user_id = await db.scalar(
+                        select(AgentSession.user_id).where(AgentSession.id == ctx.session_id)
+                    )
+                    if user_id is None:
+                        return "审查未保存：本会话没有绑定用户，无法关联候选版本。"
+                    scope = dao.WorkTaskScope(user_id, ctx.platform, ctx.owner, ctx.repo)
+                    await lock_delivery_scope(db, scope)
+                    task = await dao.get_work_task(db, scope=scope, task_id=candidate.task_id)
+                    submission = task[1][-1] if task is not None and task[1] else None
+                    delivery = await db.get(TaskSubmissionDelivery, candidate.submission_id)
+                    if (
+                        submission is None
+                        or submission.id != candidate.submission_id
+                        or submission.commit_sha != candidate.commit_sha
+                        or delivery is None
+                        or delivery.base_sha != candidate.git.base_sha
+                        or delivery.code_digest != candidate.git.code_digest
+                    ):
+                        return "审查未保存：待审查候选版本已变化，请重新读取提交。"
                 review, items = await dao.store_review(
                     db,
                     session_id=ctx.session_id,
@@ -407,10 +434,7 @@ def build_review_tools(ctx: ReviewContext) -> list[BaseTool]:
                     ),
                 )
                 payload = dao.review_payload(review, items)
-                if candidate is not None:
-                    delivery = await db.get(TaskSubmissionDelivery, candidate.submission_id)
-                    if delivery is None or delivery.code_digest != candidate.git.code_digest:
-                        raise ValueError("待审查候选版本已变化，请重新读取提交。")
+                if delivery is not None:
                     delivery.review_id = review.id
         except (TypeError, ValueError) as exc:
             return f"审查未保存：{exc}"

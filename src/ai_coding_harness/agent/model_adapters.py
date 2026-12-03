@@ -49,7 +49,7 @@ def wants_reasoning_effort(model: str) -> bool:
 def wants_responses_api(model: str) -> bool:
     """GPT-6 exposes readable reasoning summaries through the Responses API."""
     name = (model or "").strip().lower()
-    return name.startswith("gpt-6")
+    return name.startswith("gpt")
 
 
 def accepts_temperature(model: str) -> bool:
@@ -80,6 +80,7 @@ class OpenAICompatibleAdapter:
     def build(self, config: ModelConfig, options: ModelBuildOptions) -> BaseChatModel:
         model_options: dict[str, Any]
         if options.thinking == "enabled" and wants_responses_api(config.model):
+            # GPT模型的方法
             model_options = {
                 "use_responses_api": True,
                 "output_version": "responses/v1",
@@ -87,6 +88,7 @@ class OpenAICompatibleAdapter:
                 "use_previous_response_id": False,
             }
         elif options.thinking == "enabled":
+            # 国产模型通用方法
             model_options = {"extra_body": {"thinking": {"type": "enabled"}}}
             if wants_reasoning_effort(config.model):
                 model_options["reasoning_effort"] = "high"

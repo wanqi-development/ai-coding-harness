@@ -34,8 +34,10 @@ from ai_coding_harness.agent.middleware import (
     TurnStop,
     guard,
 )
+from ai_coding_harness.agent.middleware.assembly import MiddlewareContext
 from ai_coding_harness.agent.subagents import build_subagents
-from ai_coding_harness.safety.policy import policy_for
+from ai_coding_harness.config import Settings
+from tests.agent_middleware import graph_middleware
 from tests.test_turn_context_middleware import _Recorder
 
 
@@ -147,10 +149,10 @@ async def test_budget_counts_rejected_main_requests_and_stops_inside_subagent():
     reviewer = _ToolScript(script=[{"name": "record_probe", "args": {}}])
     agent = build_agent(
         model=model, backend=None, tools=[], store=None, checkpointer=None,
-        system_prompt="Coding", policy=policy_for("orchestrate"),
+        system_prompt="Coding", middleware=graph_middleware("main", model),
         subagents=build_subagents(
             tools_by_role={"reviewer": [record_probe]}, model_for=lambda _: reviewer,
-            policies={"reviewer": policy_for("reviewer")},
+            middleware_for=graph_middleware,
         ),
     )
     with pytest.raises(TurnStop) as error:
@@ -191,13 +193,20 @@ async def test_agent_limit_applies_per_delegation_and_main_keeps_its_own_budget(
         ])
     main_calls.append({"name": "probe", "args": {"label": "blocked-main"}})
     state = TurnState(tool_call_limit=10)
+    main_model = _ToolScript(script=main_calls)
+    main_context = MiddlewareContext(settings=Settings(_env_file=None, agent_tool_call_limit=4))
+    reviewer_context = MiddlewareContext(
+        settings=Settings(_env_file=None, agent_tool_call_limit=1)
+    )
     agent = build_agent(
-        model=_ToolScript(script=main_calls), backend=None, tools=[probe], store=None,
-        checkpointer=None, system_prompt="Coding", policy=policy_for("orchestrate"),
-        agent_tool_call_limit=4,
+        model=main_model, backend=None, tools=[probe], store=None,
+        checkpointer=None, system_prompt="Coding",
+        middleware=graph_middleware("main", main_model, context=main_context),
         subagents=build_subagents(
             tools_by_role={"reviewer": [probe]}, model_for=lambda _: reviewer,
-            policies={"reviewer": policy_for("reviewer")}, agent_tool_call_limit=1,
+            middleware_for=lambda role, model: graph_middleware(
+                role, model, context=reviewer_context,
+            ),
         ),
     )
     result = await agent.ainvoke(

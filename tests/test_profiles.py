@@ -7,6 +7,7 @@ from types import SimpleNamespace
 import pytest
 
 from ai_coding_harness.agent import profiles as profiles_module
+from ai_coding_harness.agent.middleware.assembly import MiddlewareContext, get_middleware
 from ai_coding_harness.agent.prompts import (
     CODER_PROMPT,
     ORCHESTRATE_FORM,
@@ -82,6 +83,80 @@ class TestIntentToProfile:
     def test_unknown_falls_back_to_the_full_assembly(self) -> None:
         full = profiles_module.profile_for("coding")
         assert profiles_module.profile_for("unknown") is full
+
+
+class TestMiddlewareAssembly:
+    @pytest.mark.parametrize(
+        ("intent", "role", "policy_name", "memory_writable"),
+        [
+            ("qa", "main", "qa", True),
+            ("plan", "main", "planning", False),
+            ("plan", "planner", "planning", False),
+            ("review", "main", "planning", False),
+            ("review", "reviewer", "reviewer", True),
+            ("coding", "main", "orchestrate", True),
+            ("coding", "planner", "planner", False),
+            ("coding", "coder", "coder", True),
+            ("coding", "reviewer", "reviewer", True),
+        ],
+    )
+    def test_order_and_policy_per_intent(self, intent, role, policy_name, memory_writable):
+        safety, approval = SimpleNamespace(), SimpleNamespace()
+        context = MiddlewareContext(
+            settings=Settings(_env_file=None, context_summary_enabled=False),
+            repo=REPO,
+            backend=SimpleNamespace(),
+            safety=safety,
+            git_approval=approval,
+        )
+        profile = profiles_module.profile_for(intent)
+        stack = get_middleware(profile, role=role, model=SimpleNamespace(), context=context)
+
+        expected = [
+            "ToolCallLimitMiddleware", "ToolBudgetMiddleware", "BoundaryMiddleware",
+            "MemoryMiddleware", "ReadGuardMiddleware",
+        ]
+        if role == "main":
+            expected.append("DelegationGateMiddleware")
+        expected.extend([
+            "LoopGuardMiddleware", "ToolCallIdMiddleware", "PromptContextMiddleware",
+            "RedactionMiddleware", "ModelRedactionMiddleware", "ToolErrorGuardMiddleware",
+            "HistoryRepairMiddleware",
+        ])
+        if role == "coder":
+            expected.append("PlanStepContextMiddleware")
+        expected.extend(["ReasoningHistoryMiddleware", "StreamUsageMiddleware"])
+
+        assert [type(middleware).__name__ for middleware in stack] == expected
+        boundary, memory = stack[2:4]
+        assert boundary._policy.name == policy_name
+        assert boundary._safety is safety
+        assert boundary._approval is approval
+        assert memory._persist_migration is memory_writable
+
+    def test_instances_are_local_to_each_build(self):
+        profile = profiles_module.profile_for("coding")
+        context = MiddlewareContext(
+            settings=Settings(_env_file=None, context_summary_enabled=False),
+            repo=REPO,
+            backend=SimpleNamespace(),
+        )
+        model = SimpleNamespace()
+        first = get_middleware(profile, role="coder", model=model, context=context)
+        second = get_middleware(profile, role="coder", model=model, context=context)
+        main = get_middleware(profile, model=model, context=context)
+
+        assert all(left is not right for left, right in zip(first, second, strict=True))
+        assert first[3] is not main[3]
+
+    def test_role_outside_the_profile_is_rejected(self):
+        with pytest.raises(ValueError, match="coder"):
+            get_middleware(
+                profiles_module.profile_for("plan"),
+                role="coder",
+                model=SimpleNamespace(),
+                context=MiddlewareContext(settings=Settings(_env_file=None)),
+            )
 
 
 class TestMainTools:
@@ -175,7 +250,8 @@ class TestPrompts:
     def test_orchestrate_reviews_and_fixes_through_the_same_crew(self) -> None:
         prompt = build_main_prompt("https://gitee.com/o/r.git")
 
-        assert "派 `reviewer`" in prompt
+        assert '通过 `task` 派发 `reviewer`' in prompt
+        assert 'save_review(stage="local", submission_id=...)' in prompt
         assert "所有工作区和 Git 写操作都用 `task` 交给 `coder`" in prompt
 
     def test_coding_responsibilities_are_built_into_the_form_prompt(self) -> None:

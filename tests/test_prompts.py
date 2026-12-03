@@ -67,7 +67,8 @@ class TestPlan:
 class TestCoding:
     def test_orchestrator_dispatches_instead_of_editing(self) -> None:
         assert "所有工作区和 Git 写操作都用 `task` 交给 `coder`" in MAIN_AGENT_PROMPT
-        assert "默认委派 `reviewer`" in MAIN_AGENT_PROMPT
+        assert "`delivery.review_required` 为准" in MAIN_AGENT_PROMPT
+        assert "`write_todos` 更新清单，再通过 `task` 派发 `reviewer`" in MAIN_AGENT_PROMPT
         assert "等用户确认最终方案并授权实施后再派发" in CODING_PROMPT
         assert "## 你的职责" in CODING_PROMPT
         assert "编码形态工作流程" not in CODING_PROMPT
@@ -77,7 +78,7 @@ class TestCoding:
     def test_pure_docs_skip_planner_and_default_review(self) -> None:
         assert "纯文档修改和目标明确的纯 Git 操作在绑定任务、写清单后直接派发" in CODING_PROMPT
         assert "纯文档修改无需查询或制定方案" in CODING_PROMPT
-        assert "纯文档改动直接进入验收" in CODING_PROMPT
+        assert "纯文档默认直接验收" in CODING_PROMPT
 
     def test_code_task_and_submissions_are_durable(self) -> None:
         assert "openWorkTask" in CODING_PROMPT
@@ -105,7 +106,8 @@ class TestReviewer:
         assert "不改代码" in REVIEWER_PROMPT
         assert "由主控按授权决定是否发布评论" in REVIEWER_PROMPT
         assert "save_review" in REVIEWER_PROMPT
-        assert "`pr`" in REVIEWER_PROMPT
+        assert '`stage="local"` 和委派提供的 `submission_id`' in REVIEWER_PROMPT
+        assert '`stage="pr"`' in REVIEWER_PROMPT
 
     def test_reviewer_does_not_receive_memory(self) -> None:
         assert "本轮不注入仓库记忆" in REVIEWER_PROMPT
