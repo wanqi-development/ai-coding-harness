@@ -159,15 +159,13 @@ class TestPlanCrud:
         tool = next(t for t in build_plan_tools(self._Db(), _ctx()) if t.name == name)
         return await tool.ainvoke(args), calls
 
-    async def test_delete_closes_the_plan(self, monkeypatch):
-        """软删：状态改 closed，行还在（与硬删的区别全在这一条上）。"""
+    async def test_delete_requires_a_checkpointed_confirmation(self, monkeypatch):
         msg, calls = await self._call(
             monkeypatch, "deletePlan", plan=_plan(status="pending"), plan_id=7
         )
 
-        assert "已删除（状态改为 closed）" in msg
-        assert ("set_status", 7, "closed", 1) in calls
-        assert ("delete_record", 7, 1) in calls
+        assert "需要用户确认" in msg
+        assert not [c for c in calls if c[0] in ("set_status", "delete_record")]
 
     async def test_deleting_twice_says_so(self, monkeypatch):
         msg, calls = await self._call(
