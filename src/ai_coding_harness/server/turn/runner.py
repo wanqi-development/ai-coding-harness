@@ -5,10 +5,12 @@ import asyncio
 import logging
 import time
 from collections.abc import AsyncIterator
+from dataclasses import asdict
 from functools import partial
 from typing import Any
 
 from langchain_core.runnables import RunnableConfig
+from langgraph.types import Command
 
 from ai_coding_harness.agent.clarification import (
     clarification_fallback_text,
@@ -19,6 +21,12 @@ from ai_coding_harness.agent.profiles import (
     profile_for,
 )
 from ai_coding_harness.agent.turn_state import TurnState, TurnStop
+from ai_coding_harness.core.delivery_policy import (
+    parse_delivery_preference,
+    parse_delivery_request,
+    read_delivery_preferences,
+    save_delivery_preference,
+)
 from ai_coding_harness.core.stream import (
     CREATE_PR_TOOL,
     RUN_EVENT_KIND,
@@ -44,6 +52,7 @@ from ai_coding_harness.safety.redact import (
 )
 from ai_coding_harness.server.intent import (
     SOURCE_CLARIFY_CHOICE,
+    SOURCE_KEYWORD,
     TASK_TYPES,
     IntentDecision,
     clarification_decision,
@@ -55,12 +64,12 @@ from ai_coding_harness.session.manager import (
     SessionRuntime,
     WorkspaceError,
 )
-from ai_coding_harness.tools.review import SAVE_REVIEW_TOOL
+from ai_coding_harness.tools.delivery import DeliveryError, DeliveryTurn, record_acceptance
+from ai_coding_harness.tools.review import SAVE_REVIEW_TOOL, cleanup_pr_review_snapshots
 
 logger = logging.getLogger(__name__)
 
 from .common import (
-    _MEMORY_WRITE_FORMS,
     _PLAN_TOOLS,
     WORKSPACE_ERROR_MESSAGE,
     _pr_refs,
@@ -125,6 +134,7 @@ class TurnRunnerMixin:
         每个会话级请求都从那儿过，连 ``/workspace`` 触发的 provisioning 也算这个会话的日志。
         """
         started_at = time.perf_counter()
+        delivery_request = parse_delivery_request(message)
         terms = secret_terms(
             session.repo.token,
             # 两家平台的令牌都可能被模型复述（设置页配的那份）
@@ -156,6 +166,27 @@ class TurnRunnerMixin:
             yield {"type": "ai", "content": credential_refusal(label)}
             yield {"type": "done"}
             return
+        user_id = getattr(session, "user_id", None)
+        repo_key = (
+            f"{session.repo.platform.value}/{session.repo.owner}/{session.repo.repo}".casefold()
+            if user_id is not None else ""
+        )
+        store = getattr(self._manager, "store", None)
+        preference = parse_delivery_preference(message, repo_key) if user_id is not None else None
+        if preference is not None and user_id is not None and store is not None:
+            try:
+                await save_delivery_preference(store, user_id, preference)
+            except Exception:
+                logger.exception("保存 Coding 交付偏好失败")
+                yield {"type": "error", "error": "交付偏好保存失败，请重试。"}
+                yield {"type": "done"}
+                return
+            reply = f"已保存交付偏好，下轮生效。\n\n{preference.content}"
+            await self._record(session, type="user", summary=message[:200], content=message)
+            await self._record(session, type="assistant", summary=reply[:200], content=reply)
+            yield {"type": "ai", "content": reply}
+            yield {"type": "done"}
+            return
         history = await self._intent_history(session)
         # 助手上一轮说了什么：用户回一句「修复吧」时，指代对象只在那里
         previous_reply = await self._last_reply(session)
@@ -166,7 +197,6 @@ class TurnRunnerMixin:
         # 每轮实时查一次全量 PR；同一份列表用于记忆同步与意图候选。
         snapshot = await self._repo_snapshot(session)
         active_work: dict[str, Any] | None = None
-        user_id = getattr(session, "user_id", None)
         if user_id is not None:
             scope = dao.WorkTaskScope(
                 user_id=user_id,
@@ -181,17 +211,51 @@ class TurnRunnerMixin:
                         active_work = dao.work_task_payload(*current_task)
             except Exception:
                 logger.exception("读取当前代码任务失败（本轮仍继续）")
+        latest_sha = str((active_work or {}).get("latest_commit_sha") or "")
+        active_task_id = int(active_work["task_id"]) if active_work is not None else None
+        if delivery_request.accept and delivery_request.candidate_only:
+            if user_id is None or active_task_id is None or not latest_sha:
+                yield {"type": "error", "error": "当前仓库没有可验收的候选提交。"}
+                yield {"type": "done"}
+                return
+            try:
+                await record_acceptance(self._db, scope, active_task_id, delivery_request, latest_sha)
+            except DeliveryError as exc:
+                yield {"type": "error", "error": str(exc)}
+                yield {"type": "done"}
+                return
+            if delivery_request.create_pr is not True:
+                reply = f"已记录提交 `{latest_sha[:12]}` 验收通过。需要创建 PR 时，请明确提出。"
+                await self._record(session, type="user", summary=message[:200], content=message)
+                await self._record(session, type="assistant", summary=reply[:200], content=reply)
+                yield {"type": "ai", "content": reply}
+                yield {"type": "done"}
+                return
         repo_status = describe_snapshot(snapshot)
         # 每轮一份：累加器挂在服务实例上（重判要跨调用累加），所以必须逐轮清零 ——
         # 不清就会把上一轮的判定开销带到这一轮的账上。
         self._intent_usage = {}
         self._last_usage_frame = 0.0
+        try:
+            confirmed_plan_id = (
+                await self._confirm_requested_plan(session, message) if chosen is None else None
+            )
+        except ValueError as exc:
+            yield {"type": "error", "error": str(exc)}
+            yield {"type": "done"}
+            return
         if chosen is not None:
             message, chosen_intent, chosen_label = chosen
             decision = IntentDecision(
                 chosen_intent,
                 SOURCE_CLARIFY_CHOICE,
                 "用户选择了澄清候选",
+            )
+        elif delivery_request.create_pr is True and delivery_request.candidate_only:
+            decision = IntentDecision("coding", SOURCE_KEYWORD, "用户明确要求为当前候选创建 PR")
+        elif confirmed_plan_id is not None:
+            decision = IntentDecision(
+                "coding", SOURCE_KEYWORD, f"用户确认实施方案 #{confirmed_plan_id}"
             )
         else:
             decision = await self._detect_intent(
@@ -217,8 +281,9 @@ class TurnRunnerMixin:
                 "candidates": list(clarified.candidates),
             }
         intent = decision.intent
-        # Plan 严格只读：只有 qa 分析或 coding 轮次才允许平台同步/迁移仓库记忆。
-        if snapshot is not None and intent != "plan":
+        profile = profile_for(intent)
+        # 规划阶段显式更新记忆，审查阶段只持久化审查结果。
+        if snapshot is not None and not (profile.planning_only or profile.review_only):
             try:
                 await self._sync_repo_memory_before_turn(session, snapshot.pulls)
             except Exception:
@@ -259,11 +324,15 @@ class TurnRunnerMixin:
             message=message,
             history=history,
             repeats=self._settings.loop_guard_repeats,
+            tool_call_limit=self._settings.turn_tool_call_limit,
+            tool_call_warning=self._settings.turn_tool_call_warning,
             open_prs=(
                 tuple(snapshot.owned_open_prs) if snapshot is not None else ()
             ),
             pr_state_known=snapshot is not None,
             allowed_intents=TASK_TYPES,
+            plan_id=confirmed_plan_id,
+            confirmed_plan_id=confirmed_plan_id,
             work_task_payload=active_work,
             # 回调契约是 (message, history)：把 session 与「助手上一轮末尾」先绑进去，
             # 让重判也能看到「用户在回答哪个问题」（不绑的话它只看得到用户那几句）。
@@ -277,6 +346,17 @@ class TurnRunnerMixin:
                 repo_state=repo_status,
             ),
         )
+        if user_id is not None:
+            rules = ()
+            if store is not None:
+                try:
+                    rules = await read_delivery_preferences(store, user_id, repo_key)
+                except Exception:
+                    logger.exception("读取交付偏好失败（本轮使用默认规则）")
+            state.delivery = DeliveryTurn(
+                delivery_request, rules, active_task_id, latest_sha,
+                review_snapshot_dirs=state.review_snapshot_dirs,
+            )
 
         try:
             # 工作区到这一跳才准备：拒收的消息上面就 return 了，不会白建一个容器
@@ -289,6 +369,10 @@ class TurnRunnerMixin:
             yield {"type": "error", "error": WORKSPACE_ERROR_MESSAGE}
             yield {"type": "done"}
             return
+        state.validation_backend = getattr(runtime, "backend", None)
+        state.validation_repo_dir = (
+            f"{self._settings.sandbox_project_dir.rstrip('/')}/{session.repo.repo}"
+        )
 
         active_pr_refs: dict[str, str] | None = None
         active_pull_id = (
@@ -296,7 +380,12 @@ class TurnRunnerMixin:
             if active_work is not None and active_work.get("pull_request_id")
             else None
         )
-        if active_pull_id is not None and snapshot is not None:
+        if (
+            not (profile.planning_only or profile.review_only)
+            and not (delivery_request.candidate_only and delivery_request.create_pr is True)
+            and active_pull_id is not None
+            and snapshot is not None
+        ):
             target = next(
                 (
                     pull
@@ -356,6 +445,7 @@ class TurnRunnerMixin:
                     )
                 active_pr_refs = pull_refs(target)
 
+        paused = False
         try:
             async for event in self._run_agent(
                 session,
@@ -368,15 +458,24 @@ class TurnRunnerMixin:
                 initial_pr_refs=active_pr_refs,
                 started_at=started_at,
             ):
+                paused |= event["type"] == "approval"
                 yield event
+            if paused:
+                return
             # 轮末打底：只有 coding orchestrate 形态才有要沉淀的事实。
-            if profile_for(intent).form in _MEMORY_WRITE_FORMS:
+            if profile.can_deliver:
                 await self._refresh_repo_memory(session, runtime)
         except Exception as exc:
             # exception() 自带堆栈，别再把 exc 塞进 msg（TRY401）
             logger.exception("处理失败")
             # 异常文本可能夹带原始输出（工具报错里常把返回值整段带上）
             yield {"type": "error", "error": redact(str(exc), terms)}
+        finally:
+            if not paused and state.review_snapshot_dirs:
+                try:
+                    await cleanup_pr_review_snapshots(runtime.backend, state)
+                except Exception:
+                    logger.exception("回收 PR 审查快照失败")
         yield {"type": "done"}
 
     async def _reject_credential(
@@ -413,10 +512,12 @@ class TurnRunnerMixin:
         clarification: dict[str, Any] | None = None,
         initial_pr_refs: dict[str, str] | None = None,
         started_at: float | None = None,
+        resume: Command | None = None,
+        continuation: dict[str, Any] | None = None,
     ) -> AsyncIterator[dict[str, Any]]:
-        # 装配形态按本轮意图定：qa / plan 单智能体，coding 挂三个子智能体
-        # （表见 agent/profiles.py）。同一会话换形态不影响历史 —— thread 是共享的。
-        agent = self._manager.get_agent(runtime, session, profile_for(intent))
+        # 规划阶段使用 Coding 主控的 planner 子集，沿用会话线程。
+        profile = profile_for(intent)
+        agent = self._manager.get_agent(runtime, session, profile)
         if started_at is None:
             started_at = time.perf_counter()
         config = RunnableConfig(
@@ -428,6 +529,9 @@ class TurnRunnerMixin:
                 "redact_terms": terms,
                 # 同上是逐轮的东西：循环守卫数重复、handoffTask 重判与交接都用它
                 "turn_state": state,
+                "git_approval_turn": {
+                    "message": message, "intent": intent, "clarification": clarification,
+                },
             },
             recursion_limit=self._settings.agent_recursion_limit,
         )
@@ -436,11 +540,12 @@ class TurnRunnerMixin:
             session.public_id, intent, len(message),
             extra={"agent": MAIN_AGENT},
         )
-        text = ""
-        llm_calls = 0
-        tool_calls = 0
+        continuation = continuation or {}
+        text = continuation.get("text", "")
+        llm_calls = continuation.get("llm_calls", 0)
+        tool_calls = continuation.get("tool_calls", 0)
         last_plan: dict[str, Any] | None = None
-        persistent_run_events: list[dict[str, Any]] = []
+        persistent_run_events = list(continuation.get("run_events", []))
         run_log = AgentRunLog(
             arg_limit=self._settings.log_tool_arg_max,
             result_limit=self._settings.log_tool_result_max,
@@ -450,7 +555,13 @@ class TurnRunnerMixin:
         # 能力交接的内层那一轮把它的用量交回来：它的事件流被摘掉（见 tools/handoff.py），
         # 不接这一根，Token 面板会漏掉整段。
         state.usage_sink = run_log.merge_usage
-        translator = V3Translator(allow_todos=profile_for(intent).form != QA_FORM)
+        run_log.merge_usage(continuation.get("usage", {}))
+        translator = V3Translator(allow_todos=profile.form != QA_FORM)
+        for part in continuation.get("parts", []):
+            if part["kind"] == "text":
+                translator.parts.add_text(part["content"])
+            elif part["kind"] == "todos":
+                translator.parts.set_todos(part["items"])
         names = ToolNames()
         # task 的 tool_call_id → 派的是哪个子智能体。只为一件事：工具帧上带角色，前端
         # 才说得出「正在编码」而不是笼统的「正在处理子任务」。收尾那帧也得带 —— 不带的话
@@ -462,7 +573,7 @@ class TurnRunnerMixin:
         # v3 的 astream_events 返回的是协程，得先 await 出流（v2 直接就是流）
         try:
             stream = await agent.astream_events(
-                {"messages": [{"role": "user", "content": message}]},
+                resume if resume is not None else {"messages": [{"role": "user", "content": message}]},
                 config=config,
                 version="v3",
             )
@@ -563,17 +674,6 @@ class TurnRunnerMixin:
                     payload = payload_of(event)
                     if (
                         isinstance(payload, dict)
-                        and payload.get("kind") == "git_approval"
-                        and isinstance(payload.get("approval"), dict)
-                    ):
-                        yield {
-                            "type": "approval",
-                            "approval": _redact_run_payload(
-                                payload["approval"], terms
-                            ),
-                        }
-                    if (
-                        isinstance(payload, dict)
                         and payload.get("kind") == RUN_EVENT_KIND
                     ):
                         safe_run = _redact_run_payload(payload, terms)
@@ -583,6 +683,59 @@ class TurnRunnerMixin:
                         ):
                             persistent_run_events.append(safe_run)
                         yield {"type": "run", "run": safe_run}
+            if callable(getattr(stream, "interrupts", None)):
+                interrupts = await stream.interrupts()
+                for item in interrupts:
+                    payload = item.value
+                    if not isinstance(payload, dict) or payload.get("kind") != "git_approval":
+                        raise RuntimeError("Unsupported graph interrupt")
+                    approval = await self._bind_git_interrupt(
+                        session, payload["approval_id"], item.id,
+                        state={
+                            "history": list(state.history),
+                            "open_prs": list(state.open_prs),
+                            "pr_state_known": state.pr_state_known,
+                            "plan_id": state.plan_id,
+                            "confirmed_plan_id": state.confirmed_plan_id,
+                            "pr": state.pr,
+                            "work_task_payload": state.work_task_payload,
+                            "tool_attempts": state.tool_attempts,
+                            "tool_attempt_ids": sorted(state.tool_attempt_ids),
+                            "repeat_call_ids": sorted(state.repeat_call_ids),
+                            "tool_budget_notified": sorted(state.tool_budget_notified),
+                            "counts": state._counts,
+                            "handoffs": state._handoffs,
+                            "handoff_approval": state.handoff_approval,
+                            "review_snapshot_dirs": sorted(state.review_snapshot_dirs),
+                            "last_validation": state.last_validation,
+                            "runtime_state": {
+                                name: getattr(state, name)
+                                for name in (
+                                    "work_task_id", "review_id", "review_payload",
+                                    "awaiting_plan_confirmation_id", "validation_version",
+                                )
+                            },
+                            "review_targets": {
+                                str(key): asdict(target)
+                                for key, target in state.review_targets.items()
+                            },
+                            "delivery": {
+                                key: value for key, value in asdict(state.delivery).items()
+                                if key != "review_snapshot_dirs"
+                            } if state.delivery is not None else None,
+                        },
+                        text=text,
+                        pr_refs=pr_refs,
+                        parts=_redacted_parts(translator.parts.data, terms),
+                        run_events=persistent_run_events,
+                        usage=run_log.usage_snapshot(),
+                        llm_calls=llm_calls,
+                        tool_calls=tool_calls,
+                    )
+                    yield {"type": "approval", "approval": _redact_run_payload(approval, terms)}
+                if interrupts:
+                    yield {"type": "done", "paused": True}
+                    return
         except asyncio.CancelledError:
             # 用户点了「终止」：RunHub 把这一轮的 task 取消了。补一条记录（不补的话库里
             # 就只剩一条用户消息空着，刷新后看不出这轮出过事），再原样抛出 —— 上层靠
@@ -683,8 +836,8 @@ class TurnRunnerMixin:
                         yield {"type": "ai", "content": final_text}
 
         logger.info(
-            "智能体完成：public_id=%s intent=%s LLM %d 次 / 工具 %d 次 / 输出 %d 字",
-            session.public_id, intent, llm_calls, tool_calls, len(text),
+            "智能体完成：public_id=%s intent=%s LLM %d 次 / 工具 %d 次 / 工具请求 %d 次 / 输出 %d 字",
+            session.public_id, intent, llm_calls, tool_calls, state.tool_attempts, len(text),
             extra={"agent": MAIN_AGENT},
         )
         usage = self._turn_usage(session, intent, run_log)

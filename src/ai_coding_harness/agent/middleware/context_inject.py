@@ -32,6 +32,7 @@ from ai_coding_harness.tools.context import (
     get_clarification,
     get_configurable,
 )
+from ai_coding_harness.tools.delivery import authorization_source
 
 # 平台面向国内 Gitee 用户，日志与记忆里的日期都按这个时区口径
 _TIMEZONE = ZoneInfo("Asia/Shanghai")
@@ -170,10 +171,36 @@ class TurnContextMiddleware(AgentMiddleware):
         base = request.system_message
         state = get_configurable("turn_state")
         allowed = getattr(state, "allowed_intents", ()) or None
+        confirmed = getattr(state, "confirmed_plan_id", None)
+        delivery = getattr(state, "delivery", None)
+        candidate = delivery.candidate if delivery is not None else None
+        delivery_block = ""
+        if candidate is not None:
+            source = authorization_source(
+                delivery, candidate.git.kind, candidate.task_id,
+                candidate.submission_id, candidate.commit_sha,
+            )
+            status = "待完成" if candidate.needs_review else (
+                f"已审查（review_id={candidate.review_id}）" if candidate.review_id is not None
+                else f"已跳过（{candidate.waiver}）" if candidate.waiver else "无待审查的改动"
+            )
+            authorization = {"user": "用户当轮授权", "preference": "匹配的用户偏好"}.get(
+                source, "待用户明确要求"
+            )
+            delivery_block = (
+                f"## 当前候选交付\n任务 #{candidate.task_id}，提交 {candidate.commit_sha}。"
+                f"审查：{status}。创建 PR：{authorization}。"
+            )
         parts = (
             base.text if base else "",
             repo_state_block(state),
             work_task_block(state),
+            delivery_block,
+            (
+                f"## 本轮已确认实施方案\n用户已确认 plan_id={confirmed}。"
+                "派发实施时传这个编号。提交、推送和 PR 按用户另行授权处理。"
+                if confirmed is not None else ""
+            ),
             # 澄清轮放最最后：它要压过 qa 的常规“回答问题”指令
             clarification_block(get_clarification(), allowed),
         )

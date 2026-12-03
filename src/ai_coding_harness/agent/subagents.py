@@ -9,7 +9,7 @@ from __future__ import annotations
 from collections.abc import Callable, Mapping
 
 from deepagents.middleware.subagents import SubAgent
-from langchain.agents.middleware import AgentMiddleware
+from langchain.agents.middleware import AgentMiddleware, ToolCallLimitMiddleware
 from langchain_core.language_models import BaseChatModel
 from langchain_core.tools import BaseTool
 
@@ -27,7 +27,15 @@ from ai_coding_harness.agent.middleware import (
     ToolCallIdMiddleware,
     ToolErrorGuardMiddleware,
 )
-from ai_coding_harness.agent.prompts import CODER_PROMPT, PLANNER_PROMPT, REVIEWER_PROMPT
+from ai_coding_harness.agent.middleware.guard import ToolBudgetMiddleware
+from ai_coding_harness.agent.middleware.plan_step_context import PlanStepContextMiddleware
+from ai_coding_harness.agent.prompts import (
+    CODER_PROMPT,
+    PLANNER_PROMPT,
+    REVIEW_TARGET_PROMPT,
+    REVIEWER_PROMPT,
+)
+from ai_coding_harness.config import DEFAULT_AGENT_TOOL_CALL_LIMIT
 from ai_coding_harness.safety.git_approval import GitApprovalContext
 from ai_coding_harness.safety.permissions import CommandSafety
 from ai_coding_harness.safety.policy import AgentPolicy
@@ -39,7 +47,7 @@ _ROLES: dict[str, dict[str, str]] = {
         "prompt": PLANNER_PROMPT,
     },
     "coder": {
-        "description": "按 planner 的方案实施代码和测试，或直接完成纯文档修改；按用户指定要修改的审查问题继续修复；commit + push 并回报结构化 submission，PR 由主控按当前交付目标创建。",
+        "description": "实施已确认的方案、修改文档或修复指定审查问题。按授权交付并回报验证结果。",
         "prompt": CODER_PROMPT,
     },
     "reviewer": {
@@ -56,12 +64,13 @@ def build_subagents(
     tools_by_role: Mapping[str, list[BaseTool]],
     model_for: Callable[[str], BaseChatModel],
     policies: Mapping[str, AgentPolicy],
+    agent_tool_call_limit: int = DEFAULT_AGENT_TOOL_CALL_LIMIT,
     safety: CommandSafety | None = None,
     git_approval: GitApprovalContext | None = None,
     fallbacks: Mapping[str, FallbackMiddleware] | None = None,
     memory_factory: Callable[[str], MemoryMiddleware] | None = None,
-    plan_recovery_factory: Callable[[str], AgentMiddleware | None] | None = None,
     summarization_for: Callable[[str, BaseChatModel], AgentMiddleware | None] | None = None,
+    review_only: bool = False,
 ) -> list[SubAgent]:
     """按角色装配子智能体：只产出 ``tools_by_role`` 里给了条目（含空表）的角色。
 
@@ -107,21 +116,22 @@ def build_subagents(
         # 模型每角色只建一次：压缩中间件要用**同一个实例**（窗口挂在它的 profile 上）
         model = model_for(role)
         summarization = None if summarization_for is None else summarization_for(role, model)
-        plan_recovery = (
-            plan_recovery_factory(role) if plan_recovery_factory is not None else None
-        )
         specs.append(
             {
                 "name": role,
                 "description": spec["description"],
-                "system_prompt": spec["prompt"],
+                "system_prompt": (
+                    spec["prompt"] + "\n\n" + REVIEW_TARGET_PROMPT
+                    if review_only and role == "reviewer"
+                    else spec["prompt"]
+                ),
                 "tools": list(tools_by_role[role]),
                 "model": model,
                 "middleware": [
-                    # 与主控同序：边界在最外侧，记忆紧随其后
+                    # 总量与主控合账，重复次数按角色分账。
+                    ToolCallLimitMiddleware(run_limit=agent_tool_call_limit, exit_behavior="end"),
+                    ToolBudgetMiddleware(agent=role),
                     BoundaryMiddleware(policies[role], safety, git_approval),
-                    # planner / coder 也要在进入与正常退出时回收 executing 方案。
-                    *([plan_recovery] if plan_recovery is not None else []),
                     # 各角色一份新实例：它们可能在同一回合里并发跑（见上面的 ``memory_factory``）
                     *([memory_factory(role)] if memory_factory is not None else []),
                     # 读文件红线：policies / project 不许整文件读（与主控同一份规则）
@@ -135,6 +145,7 @@ def build_subagents(
                     ModelRedactionMiddleware(),
                     ToolErrorGuardMiddleware(agent=role),
                     HistoryRepairMiddleware(),
+                    *([PlanStepContextMiddleware()] if role == "coder" else []),
                     # 压缩（含压缩线处的应急裁剪）仍在兜底外面
                     *([summarization] if summarization is not None else []),
                     # 兜底位于主要中间件内侧：它重试时不再重跑上面这几层

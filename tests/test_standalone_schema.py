@@ -6,6 +6,9 @@ import sqlite3
 from contextlib import closing
 from pathlib import Path
 
+import pytest
+
+from ai_coding_harness.db import standalone_schema
 from ai_coding_harness.db.standalone_schema import (
     inspect_standalone_schema,
     repair_standalone_schema,
@@ -72,7 +75,8 @@ def test_repair_adds_provider_protocol_and_headers_columns(tmp_path: Path) -> No
     report = repair_standalone_schema(path, backup_dir=tmp_path / "backups")
 
     assert report.plan.healthy
-    assert report.backup_path is not None and report.backup_path.exists()
+    assert report.backup_path is None
+    assert not (tmp_path / "backups").exists()
     assert "provider" in _columns(path, "model_endpoints")
     assert {"protocol", "extra_headers"} <= _columns(path, "model_providers")
 
@@ -99,9 +103,40 @@ def test_repair_is_idempotent_and_does_not_create_more_backups(
     first = repair_standalone_schema(path, backup_dir=backup_dir)
     second = repair_standalone_schema(path, backup_dir=backup_dir)
 
-    assert first.backup_path is not None
-    assert second.backup_path is None
-    assert list(backup_dir.glob("*.sqlite3")) == [first.backup_path]
+    assert first.created_tables and first.added_columns
+    assert not second.created_tables and not second.added_columns
+    assert first.backup_path is second.backup_path is None
+    assert not backup_dir.exists()
+
+
+def test_failed_additive_migration_rolls_back_schema_and_version(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    path = tmp_path / "harness.sqlite3"
+    _legacy_database(path)
+    with closing(sqlite3.connect(path)) as connection, connection:
+        connection.execute(
+            "INSERT INTO model_endpoints (user_id, agent, model_name) VALUES (1, 'coder', 'old')"
+        )
+
+    before = inspect_standalone_schema(path)
+    record_version = standalone_schema._record_version
+
+    def fail_after_version(connection: sqlite3.Connection) -> None:
+        record_version(connection)
+        raise sqlite3.OperationalError("simulated failure before commit")
+
+    monkeypatch.setattr(standalone_schema, "_record_version", fail_after_version)
+    with pytest.raises(sqlite3.OperationalError, match="simulated failure"):
+        repair_standalone_schema(path)
+
+    assert inspect_standalone_schema(path) == before
+    with closing(sqlite3.connect(path)) as connection:
+        assert connection.execute("SELECT model_name FROM model_endpoints").fetchall() == [("old",)]
+        assert connection.execute(
+            "SELECT 1 FROM sqlite_master WHERE name = 'harness_schema_migrations'"
+        ).fetchone() is None
+    assert not (tmp_path / "backups").exists()
 
 
 def test_dry_run_does_not_modify_the_database(tmp_path: Path) -> None:
@@ -158,6 +193,9 @@ def test_repair_migrates_work_task_ownership_and_keeps_submissions(tmp_path: Pat
     assert report.plan.healthy
     assert report.backup_path is not None
     assert "session_id" in _columns(report.backup_path, "work_tasks")
+    with closing(sqlite3.connect(report.backup_path)) as connection:
+        assert connection.execute("SELECT id FROM sessions ORDER BY id").fetchall() == [(10,), (11,)]
+        assert connection.execute("SELECT task_id FROM task_submissions").fetchall() == [(20,)]
 
     with closing(sqlite3.connect(path)) as connection:
         connection.execute("PRAGMA foreign_keys=ON")

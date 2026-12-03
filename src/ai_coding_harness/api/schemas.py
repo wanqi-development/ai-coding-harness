@@ -644,6 +644,7 @@ class GitApprovalOption(BaseModel):
 class GitApprovalInfo(BaseModel):
     """SSE ``approval`` frame and pending-approval endpoint payload."""
 
+    run_id: str | None = None
     approval_id: str
     request_hash: str
     tool_call_id: str = ""

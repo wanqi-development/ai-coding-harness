@@ -303,7 +303,7 @@ class TestPlanEventWiring:
         )
 
     async def test_emits_plan_snapshot_after_plan_tool(self, plan_reads):
-        out = await _run(_tool_call("updatePlanStep"))
+        out = await _run(_tool_call("recordPlanStep"))
         plans = [e for e in out if e["type"] == "plan"]
         assert len(plans) == 1
         assert plans[0]["plan"]["plan_id"] == 1
@@ -312,7 +312,7 @@ class TestPlanEventWiring:
 
     async def test_dedupes_identical_snapshots(self, plan_reads):
         """同一状态连推两次工具调用，只发一帧（读还是每次都读，读的是最新值）。"""
-        out = await _run([*_tool_call("updatePlanStep"), *_tool_call("updatePlanStep", call_id="t2")])
+        out = await _run([*_tool_call("recordPlanStep"), *_tool_call("recordPlanStep", call_id="t2")])
         assert len([e for e in out if e["type"] == "plan"]) == 1
         assert len(plan_reads) == 2
 
@@ -324,14 +324,14 @@ class TestPlanEventWiring:
 
     async def test_tool_event_still_emitted_for_plan_tools(self, plan_reads):
         """加钩子不能把原来的 tool 事件吃掉（起止各一帧）。"""
-        out = await _run(_tool_call("storePlan"))
+        out = await _run(_tool_call("publishPlan"))
         # usage 帧的数量不在这里钉（跑动中每个进度点都会推一帧，见 test_token_usage）
         assert [e["type"] for e in out if e["type"] != "usage"] == ["tool", "tool", "plan"]
         assert out[-1]["type"] == "usage"
 
     @pytest.mark.parametrize(
         "name",
-        ["storePlan", "updatePlan", "updatePlanSteps", "deletePlan", "updatePlanStep"],
+        ["publishPlan", "deletePlan", "updatePlanStatus", "resetPlanStatus", "recordPlanStep"],
     )
     async def test_every_plan_writing_tool_pushes_a_snapshot(self, name, plan_reads):
         """改方案的每一个工具都要推快照 —— 漏一个，前端面板就停在旧状态上。"""
@@ -358,7 +358,7 @@ class TestPlanEventWiring:
         monkeypatch.setattr(service_mod.dao, "get_latest_plan", fake)
 
         out = await _run(
-            [*_tool_call("storePlan"), *_tool_call("deletePlan", call_id="t2")]
+            [*_tool_call("publishPlan"), *_tool_call("deletePlan", call_id="t2")]
         )
 
         plans = [e for e in out if e["type"] == "plan"]
@@ -371,7 +371,7 @@ class TestPlanEventWiring:
             return None
 
         monkeypatch.setattr(service_mod.dao, "get_latest_plan", no_plan)
-        out = await _run(_tool_call("updatePlanStep"))
+        out = await _run(_tool_call("recordPlanStep"))
         assert [e for e in out if e["type"] == "plan"] == []
 
     async def test_read_failure_does_not_break_the_stream(self, monkeypatch, plan_reads):
@@ -379,15 +379,15 @@ class TestPlanEventWiring:
             raise RuntimeError("库挂了")
 
         monkeypatch.setattr(service_mod.dao, "get_latest_plan", boom)
-        out = await _run(_tool_call("updatePlanStep"))
+        out = await _run(_tool_call("recordPlanStep"))
         # 最后一帧固定是本轮的账（usage）：读方案失败不该把它也带走
         assert [e["type"] for e in out if e["type"] != "usage"] == ["tool", "tool"]
         assert out[-1]["type"] == "usage"
 
     async def test_finished_frame_carries_the_name_resolved_from_started(self, plan_reads):
         """v3 的 tool-finished 不带工具名，得靠 tool_call_id 从 started 那帧配对回来。"""
-        out = await _run(_tool_call("storePlan"))
-        assert [e["name"] for e in out if e["type"] == "tool"] == ["storePlan", "storePlan"]
+        out = await _run(_tool_call("publishPlan"))
+        assert [e["name"] for e in out if e["type"] == "tool"] == ["publishPlan", "publishPlan"]
 
 
 # ---------------------------------------------------------------------------
@@ -437,7 +437,7 @@ class TestPlanRecord:
         monkeypatch.setattr(service_mod.dao, "plan_record_exists", fake_plan_record_exists)
         monkeypatch.setattr(service_mod.dao, "add_record", fake_add_record)
 
-        await _run(_tool_call("updatePlanStep"))
+        await _run(_tool_call("recordPlanStep"))
 
         # 轮末还会回填一条 assistant，这里只看方案那条
         plans = [r for r in records if r["type"] == "plan"]
@@ -449,7 +449,7 @@ class TestPlanRecord:
         assert record["extra"]["steps"][0]["goal"] == "第一步"
 
         # 同一份方案再改一次（另起一轮）：不再追加第二条
-        await _run(_tool_call("updatePlanStep", call_id="t2"))
+        await _run(_tool_call("recordPlanStep", call_id="t2"))
 
         assert len([r for r in records if r["type"] == "plan"]) == 1, (
             "方案被反复改也只该在聊天流里出现一次"
@@ -475,7 +475,7 @@ class TestPlanRecord:
         monkeypatch.setattr(service_mod.dao, "add_record", fake_add_record)
 
         out = await _run(
-            [*_tool_call("storePlan"), *_tool_call("deletePlan", call_id="t2")]
+            [*_tool_call("publishPlan"), *_tool_call("deletePlan", call_id="t2")]
         )
 
         plans = [e for e in out if e["type"] == "plan"]

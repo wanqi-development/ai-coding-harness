@@ -535,6 +535,7 @@ export interface GitApprovalOption {
 }
 
 export interface GitApprovalInfo {
+  run_id?: string | null
   approval_id: string
   request_hash: string
   tool_call_id: string
@@ -692,7 +693,7 @@ export async function getGitApproval(id: string): Promise<GitApprovalInfo | null
   return r.json()
 }
 
-/** Resolve the current approval. The existing SSE run resumes in place. */
+/** Resolve the current approval. The response identifies the continuation stream. */
 export async function resolveGitApproval(
   id: string,
   approvalId: string,

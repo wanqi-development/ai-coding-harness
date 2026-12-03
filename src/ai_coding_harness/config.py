@@ -20,6 +20,10 @@ from ai_coding_harness.utils.path_util import ROOT_DIR
 
 logger = logging.getLogger(__name__)
 
+DEFAULT_AGENT_TOOL_CALL_LIMIT = 200
+DEFAULT_TURN_TOOL_CALL_LIMIT = 800
+DEFAULT_TURN_TOOL_CALL_WARNING = 780
+
 DEPLOYMENT_MODES: tuple[str, ...] = ("multi", "standalone")
 SANDBOX_PROVIDERS: tuple[str, ...] = ("opensandbox", "wsl")
 PROVIDER_PROTOCOLS: tuple[str, ...] = ("openai_compatible", "anthropic_messages")
@@ -713,7 +717,12 @@ class Settings(BaseSettings):
     # 空转刹车：同一工具、同一参数在本轮出现到第 N 次就不再执行（回一条警告 ToolMessage），
     # 第 N+1 次直接中止本轮并补一条中断记录。计的是**本轮出现次数**、不要求相邻 ——
     # 2026-09-21 那次 686 秒的打转里 `git status` 与 `git log` 是交错的。0 = 关掉。
-    loop_guard_repeats: int = int(os.getenv("LOOP_GUARD_REPEATS", "3"))
+    loop_guard_repeats: int = int(os.getenv("LOOP_GUARD_REPEATS", "5"))
+    agent_tool_call_limit: int = Field(default=DEFAULT_AGENT_TOOL_CALL_LIMIT, ge=1)
+    turn_tool_call_limit: int = Field(default=DEFAULT_TURN_TOOL_CALL_LIMIT, ge=0)
+    turn_tool_call_warning: int = Field(default=DEFAULT_TURN_TOOL_CALL_WARNING, ge=0)
+    #: 每个方案步骤首次失败后的自动重试上限。
+    plan_step_max_retries: int = Field(default=3, ge=0)
 
     # handoffTask 把内层结果交回外层时的正文上限（字符）。内层是完整的一轮智能体运行，
     # 正文可能上万字，而它在外层只是一个工具返回值 —— 全带回来既撑上下文又没意义，

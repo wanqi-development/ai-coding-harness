@@ -54,12 +54,13 @@ async def _add(
     content: str,
     *,
     extra: dict | None = None,
+    summary: str | None = None,
 ) -> None:
     async with db.session() as session:
         record = SessionRecord(
             session_id=session_id,
             type=kind,
-            summary=content[:200],
+            summary=summary or content[:200],
         )
         session.add(record)
         await session.flush()
@@ -98,6 +99,7 @@ async def test_recent_dialogue_skips_interrupted_round_limit_and_keeps_them(
             "plan",
             "第三轮关联方案",
             extra={},
+            summary="第三轮方案标题",
         )
         await _add(db, session_id, "user", "第四轮")
         await _add(db, session_id, "assistant", "第四轮完整回答")
@@ -122,5 +124,6 @@ async def test_recent_dialogue_skips_interrupted_round_limit_and_keeps_them(
     assert "第一轮：提交 PR" in content
     assert "第二轮中断前的内容" in content
     assert "第五轮中断前内容" in content
-    assert "第三轮关联方案" in content
+    assert all("第三轮关联方案" not in text for text in content)
+    assert any(role == "plan" and text.startswith("方案 #") for role, text in rows)
     assert [role for role, _text in rows].count("assistant_interrupted") == 2

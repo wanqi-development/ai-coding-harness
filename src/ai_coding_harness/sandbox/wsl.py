@@ -96,6 +96,9 @@ class WslSandboxClient:
             "LANG": os.getenv("LANG", "C.UTF-8"),
             "LC_ALL": os.getenv("LC_ALL", "C.UTF-8"),
             "TERM": os.getenv("TERM", "dumb"),
+            # Each command starts a new process, separate from sandbox setup.
+            "GIT_ASKPASS": self._settings.git_askpass_path,
+            "GIT_TERMINAL_PROMPT": "0",
             **(envs or {}),
         }
         process = await asyncio.create_subprocess_exec(

@@ -5,8 +5,8 @@ from __future__ import annotations
 from ai_coding_harness.agent.prompts import (
     CODER_PROMPT,
     MAIN_AGENT_PROMPT,
-    PLAN_AGENT_PROMPT,
     PLANNER_PROMPT,
+    PLANNING_PROMPT,
     QA_AGENT_PROMPT,
     REVIEWER_PROMPT,
     build_main_prompt,
@@ -42,20 +42,22 @@ class TestQa:
 
 class TestPlan:
     def test_plan_owns_discussion_design_and_plan_crud(self) -> None:
-        assert "你自己出方案" in PLAN_AGENT_PROMPT
-        assert "`storePlan`" in PLAN_AGENT_PROMPT
+        assert "你是 Coding 主控，本轮只处理方案" in PLANNING_PROMPT
+        assert "`createPlanDraft`" in PLANNER_PROMPT
 
     def test_plan_never_writes_memory_or_implementation_files(self) -> None:
-        assert "不写仓库记忆" in PLAN_AGENT_PROMPT
-        assert "**本轮不落沙箱文件**" in PLAN_AGENT_PROMPT
-        assert "只有方案那一处" in PLAN_AGENT_PROMPT
+        assert "仓库记忆（只读）" in PLANNER_PROMPT
+        assert "最终回复直接写简短摘要" in PLANNER_PROMPT
+        assert "本轮仓库只读" in PLANNING_PROMPT
 
     def test_planner_and_plan_share_the_method(self) -> None:
-        for prompt in (PLAN_AGENT_PROMPT, PLANNER_PROMPT):
+        for prompt in (PLANNER_PROMPT,):
             assert "先看仓库记忆" in prompt
             assert "禁止通读仓库" in prompt
-            assert "`steps` 按可验收的里程碑组织" in prompt
-            assert "说明技术依赖及原因" in prompt
+            assert "每个步骤交付一个可验收的成果" in prompt
+            assert "直接依赖 depends_on" in prompt
+            assert "`savePlanSteps`" in prompt
+            assert "`publishPlan`" in prompt
             assert "本地审查与交付准备" not in prompt
             assert "提交 PR」步骤" not in prompt
             assert "默认方案在本地审查后结束" not in prompt
@@ -65,33 +67,33 @@ class TestPlan:
 class TestCoding:
     def test_orchestrator_dispatches_instead_of_editing(self) -> None:
         assert "所有工作区和 Git 写操作都用 `task` 交给 `coder`" in MAIN_AGENT_PROMPT
-        assert "按本轮任务派 `reviewer` 审查代码" in MAIN_AGENT_PROMPT
+        assert "默认委派 `reviewer`" in MAIN_AGENT_PROMPT
         assert "等用户确认最终方案并授权实施后再派发" in CODING_PROMPT
         assert "## 你的职责" in CODING_PROMPT
         assert "编码形态工作流程" not in CODING_PROMPT
         assert "按 A 执行" not in CODING_PROMPT
         assert "按 C 直做" not in CODING_PROMPT
 
-    def test_pure_docs_skip_planner_but_still_get_a_local_review(self) -> None:
+    def test_pure_docs_skip_planner_and_default_review(self) -> None:
         assert "纯文档修改和目标明确的纯 Git 操作在绑定任务、写清单后直接派发" in CODING_PROMPT
         assert "纯文档修改无需查询或制定方案" in CODING_PROMPT
-        assert "保存本地文档审查" in CODING_PROMPT
+        assert "纯文档改动直接进入验收" in CODING_PROMPT
 
     def test_code_task_and_submissions_are_durable(self) -> None:
         assert "openWorkTask" in CODING_PROMPT
         assert "recordTaskSubmission" in CODING_PROMPT
         assert "合并本次和此前提交的内容" in CODING_PROMPT
 
-    def test_review_is_advisory_and_main_owns_pr_operations(self) -> None:
-        assert "审查结果供验收和后续修改参考" in CODING_PROMPT
-        assert "创建 PR 以交付授权和任务状态为准" in CODING_PROMPT
-        assert "主控按用户授权调用 `create_pr(" in CODING_PROMPT
-        assert "`comment_pr` 或 `close_pr`" in CODING_PROMPT
-        assert "无需再次分类意图" in CODING_PROMPT
+    def test_pr_creation_requires_scope_and_authorization(self) -> None:
+        assert "默认停在待验收" in CODING_PROMPT
+        assert "「验收通过，创建 PR」同时授权创建" in CODING_PROMPT
+        assert "由主控调用\n" in CODING_PROMPT and "`create_pr(" in CODING_PROMPT
+        assert "跳过审查与创建 PR 分别按各自授权" in CODING_PROMPT
+        assert "候选提交更新后" in CODING_PROMPT
 
     def test_memory_writeback_is_limited_to_code_changing_forms(self) -> None:
         assert "save_repo_memory" in CODING_PROMPT
-        assert "不写仓库记忆" in PLAN_AGENT_PROMPT
+        assert "有证据、值得复用的仓库事实" in PLANNING_PROMPT
 
     def test_pr_merge_stays_manual(self) -> None:
         assert "PR 的合并由人工" in MAIN_AGENT_PROMPT or "合并由人工" in MAIN_AGENT_PROMPT
@@ -146,16 +148,18 @@ class TestCoder:
         assert "A：实施已确认的技术方案" in CODER_PROMPT
         assert "B：修复已有 PR 中指定的审查问题" in CODER_PROMPT
         assert "C：执行纯文档修改" in CODER_PROMPT
-        assert "核对返回的 `plan_id` 与主控指定的编号" in CODER_PROMPT
-        assert "清单项可覆盖一个或多个里程碑" in CODER_PROMPT
-        assert "用 `updatePlanStep` 按验收里程碑" in CODER_PROMPT
+        assert "`get_unexecuted_plan(plan_id)`" in MAIN_AGENT_PROMPT
+        assert "收到哪个 `plan_id` 就只实施该方案" in CODER_PROMPT
+        assert "`readPlanStep(plan_id, step_id)`" in CODER_PROMPT
+        assert "用 `recordPlanStep` 标记 running" in CODER_PROMPT
+        assert "方案整体状态与交付动作由主 Agent" in CODER_PROMPT
         assert "不跳步、不合并、不擅自改序" not in CODER_PROMPT
         assert "一项对应方案的一步" not in CODER_PROMPT
 
 
 class TestIntentDirectives:
     def test_no_dynamic_intent_label_is_added_to_the_static_prompt(self) -> None:
-        for prompt in (QA_AGENT_PROMPT, PLAN_AGENT_PROMPT, CODING_PROMPT):
+        for prompt in (QA_AGENT_PROMPT, PLANNING_PROMPT, CODING_PROMPT):
             assert "本轮意图：" not in prompt
 
     def test_orchestrator_has_no_duplicate_direct_handling_section(self) -> None:
@@ -175,14 +179,14 @@ class TestIntentDirectives:
 
 class TestCapabilityExit:
     def test_all_main_forms_point_to_handoff(self) -> None:
-        for prompt in (QA_AGENT_PROMPT, PLAN_AGENT_PROMPT, MAIN_AGENT_PROMPT):
+        for prompt in (QA_AGENT_PROMPT, MAIN_AGENT_PROMPT):
             assert "handoffTask" in prompt
             assert "先确认真的缺能力" in prompt
 
 
 class TestReadDiscipline:
     def test_it_lives_in_one_section(self) -> None:
-        for prompt in (QA_AGENT_PROMPT, PLAN_AGENT_PROMPT, MAIN_AGENT_PROMPT):
+        for prompt in (QA_AGENT_PROMPT, PLANNING_PROMPT, MAIN_AGENT_PROMPT):
             assert "## 文件读取规则" not in prompt
             assert prompt.count("## 读码纪律（省 token）") == 1
 

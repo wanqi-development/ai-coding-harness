@@ -121,13 +121,13 @@ PR 快照只提供事实用于工具执行，不参与意图分类，也不再�
 
 ```mermaid
 flowchart LR
-    U["用户：要方案 / 问怎么做"] --> P["planner：读现状 + 出方案<br/>storePlan 落库（方案面板）"]
+    U["用户：要方案 / 问怎么做"] --> P["planner：读现状 + 出方案<br/>publishPlan 发布方案"]
     P --> W{"用户确认实施？"}
     W -->|"先看看 / 还没定"| X["停下等用户<br/>(不派 coder)"]
     W -->|"确认实施"| C
     V["用户：直接做<br/>(实施 / 直接做 / 确认实施)"] --> Q{"主控先查<br/>get_unexecuted_plan"}
     Q -->|"有未执行的方案"| C
-    Q -->|"没有"| P2["planner 出方案并落库<br/>(不等确认)"] --> C
+    Q -->|"没有"| P
     C["coder：按方案改 → 自测<br/>commit → push → 回报 submission"]
     C --> M["主控：recordTaskSubmission<br/>合并累计摘要"]
     M --> R["reviewer：读 diff → 分级 findings<br/>save_review(stage=local)"]
@@ -221,8 +221,8 @@ sequenceDiagram
         SVC->>SUB: task → coder
     else 没有
         SVC->>SUB: task → planner
-        SUB->>DB: storePlan 落库（status=pending）
-        Note over SVC,SUB: 用户已说「直接做」→ 不等确认
+        SUB->>DB: publishPlan 发布（awaiting_confirmation）
+        Note over SVC,SUB: 用户确认实施后进入执行轮
         SVC->>SUB: task → coder
     end
     SUB->>SBX: 改文件 / 跑测试 / commit / push

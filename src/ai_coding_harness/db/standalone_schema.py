@@ -1,8 +1,8 @@
 """Standalone SQLite schema inspection and legacy-schema repair.
 
 Standalone used to rely on ``Base.metadata.create_all``. That creates missing
-tables but cannot add columns to existing tables. Keep ``create_all`` for new
-tables, then reconcile missing nullable/defaulted columns before the API opens.
+tables but cannot add columns to existing tables. Reconcile new tables and
+missing columns in a single SQLite transaction before the API opens.
 """
 
 from __future__ import annotations
@@ -10,12 +10,11 @@ from __future__ import annotations
 import os
 import sqlite3
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 
-from sqlalchemy import create_engine
 from sqlalchemy.dialects import sqlite
 from sqlalchemy.schema import CreateIndex, CreateTable
 
@@ -101,10 +100,6 @@ def _column_ddl(table_name: str, column: object) -> tuple[str | None, str | None
 def inspect_standalone_schema(path: Path) -> SchemaPlan:
     """Compare SQLAlchemy metadata with an existing SQLite database."""
     path = path.expanduser().resolve()
-    missing_tables: list[str] = []
-    fixes: list[ColumnFix] = []
-    blockers: list[str] = []
-    upgrade_work_tasks = False
     if not path.exists():
         return SchemaPlan(
             missing_tables=tuple(sorted(Base.metadata.tables)),
@@ -112,37 +107,42 @@ def inspect_standalone_schema(path: Path) -> SchemaPlan:
             blockers=(),
         )
 
-    connection = sqlite3.connect(path)
-    try:
-        existing_tables = {
-            str(row[0])
+    with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as connection:
+        return _inspect_schema(connection)
+
+
+def _inspect_schema(connection: sqlite3.Connection) -> SchemaPlan:
+    missing_tables: list[str] = []
+    fixes: list[ColumnFix] = []
+    blockers: list[str] = []
+    upgrade_work_tasks = False
+    existing_tables = {
+        str(row[0])
+        for row in connection.execute(
+            "SELECT name FROM sqlite_master WHERE type='table'"
+        )
+    }
+    for table_name, table in Base.metadata.tables.items():
+        if table_name not in existing_tables:
+            missing_tables.append(table_name)
+            continue
+        columns = {
+            str(row[1])
             for row in connection.execute(
-                "SELECT name FROM sqlite_master WHERE type='table'"
+                f"PRAGMA table_info({_quote(table_name)})"
             )
         }
-        for table_name, table in Base.metadata.tables.items():
-            if table_name not in existing_tables:
-                missing_tables.append(table_name)
+        if table_name == "work_tasks" and "session_id" in columns:
+            upgrade_work_tasks = True
+            continue
+        for column in table.columns:
+            if column.name in columns:
                 continue
-            columns = {
-                str(row[1])
-                for row in connection.execute(
-                    f"PRAGMA table_info({_quote(table_name)})"
-                )
-            }
-            if table_name == "work_tasks" and "session_id" in columns:
-                upgrade_work_tasks = True
-                continue
-            for column in table.columns:
-                if column.name in columns:
-                    continue
-                ddl, blocker = _column_ddl(table_name, column)
-                if blocker:
-                    blockers.append(blocker)
-                elif ddl:
-                    fixes.append(ColumnFix(table_name, str(column.name), ddl))
-    finally:
-        connection.close()
+            ddl, blocker = _column_ddl(table_name, column)
+            if blocker:
+                blockers.append(blocker)
+            elif ddl:
+                fixes.append(ColumnFix(table_name, str(column.name), ddl))
     return SchemaPlan(
         missing_tables=tuple(sorted(missing_tables)),
         column_fixes=tuple(fixes),
@@ -184,7 +184,7 @@ def backup_sqlite(path: Path, backup_dir: Path) -> Path:
     backup_dir.mkdir(parents=True, exist_ok=True)
     stamp = datetime.now(UTC).strftime("%Y%m%d-%H%M%S-%f")
     target = backup_dir / f"{path.stem}-{stamp}.sqlite3"
-    source = sqlite3.connect(f"file:{path.as_posix()}?mode=ro", uri=True)
+    source = sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)
     destination = sqlite3.connect(target)
     try:
         source.backup(destination)
@@ -195,32 +195,23 @@ def backup_sqlite(path: Path, backup_dir: Path) -> Path:
     return target
 
 
-def _record_version(path: Path) -> None:
-    connection = sqlite3.connect(path)
-    try:
-        connection.execute(
-            "CREATE TABLE IF NOT EXISTS harness_schema_migrations ("
-            "version INTEGER PRIMARY KEY, "
-            "name TEXT NOT NULL, "
-            "applied_at TEXT NOT NULL)"
-        )
-        connection.execute(
-            "INSERT OR IGNORE INTO harness_schema_migrations(version, name, applied_at) "
-            "VALUES (?, ?, ?)",
-            (SCHEMA_VERSION, SCHEMA_NAME, datetime.now(UTC).isoformat()),
-        )
-        connection.commit()
-    finally:
-        connection.close()
+def _record_version(connection: sqlite3.Connection) -> None:
+    connection.execute(
+        "CREATE TABLE IF NOT EXISTS harness_schema_migrations ("
+        "version INTEGER PRIMARY KEY, "
+        "name TEXT NOT NULL, "
+        "applied_at TEXT NOT NULL)"
+    )
+    connection.execute(
+        "INSERT OR IGNORE INTO harness_schema_migrations(version, name, applied_at) "
+        "VALUES (?, ?, ?)",
+        (SCHEMA_VERSION, SCHEMA_NAME, datetime.now(UTC).isoformat()),
+    )
 
 
 def _upgrade_work_tasks(connection: sqlite3.Connection) -> None:
     table = Base.metadata.tables["work_tasks"]
     dialect = sqlite.dialect()
-    # Keep task_submissions pointing at work_tasks while its parent is rebuilt.
-    connection.execute("PRAGMA foreign_keys=OFF")
-    connection.execute("PRAGMA legacy_alter_table=ON")
-    connection.execute("BEGIN IMMEDIATE")
     connection.execute("ALTER TABLE work_tasks RENAME TO work_tasks_legacy")
     connection.execute(str(CreateTable(table).compile(dialect=dialect)))
     columns = ", ".join(_quote(column.name) for column in table.columns)
@@ -252,38 +243,39 @@ def repair_standalone_schema(
         return SchemaReport(plan=plan)
     if dry_run:
         return SchemaReport(plan=plan)
-    if plan.healthy:
-        if path.exists():
-            _record_version(path)
-        return SchemaReport(plan=plan)
-
     path.parent.mkdir(parents=True, exist_ok=True)
-    with _schema_lock(path):
-        plan = inspect_standalone_schema(path)
-        if plan.blockers or plan.healthy:
+    with _schema_lock(path), closing(sqlite3.connect(path)) as connection, connection:
+        # Keep submissions pointing at work_tasks if its parent needs rebuilding.
+        connection.execute("PRAGMA foreign_keys=OFF")
+        connection.execute("PRAGMA legacy_alter_table=ON")
+        connection.execute("BEGIN IMMEDIATE")
+        plan = _inspect_schema(connection)
+        if plan.blockers:
             return SchemaReport(plan=plan)
+
+        # A work_tasks rebuild crosses table boundaries (sessions and submissions).
+        # It retains the complete recovery snapshot. CREATE/ADD need only rollback.
         backup_path = (
-            backup_sqlite(path, backup_dir or path.parent / "backups") if path.exists() else None
+            backup_sqlite(path, backup_dir or path.parent / "backups")
+            if plan.upgrade_work_tasks else None
         )
-        engine = create_engine(f"sqlite:///{path.as_posix()}")
-        try:
-            Base.metadata.create_all(engine)
-        finally:
-            engine.dispose()
+        dialect = sqlite.dialect()
+        missing = set(plan.missing_tables)
+        for table in Base.metadata.sorted_tables:
+            if table.name in missing:
+                connection.execute(str(CreateTable(table).compile(dialect=dialect)))
+                for index in table.indexes:
+                    connection.execute(str(CreateIndex(index).compile(dialect=dialect)))
 
-        connection = sqlite3.connect(path)
-        try:
-            connection.execute("PRAGMA busy_timeout=5000")
-            if plan.upgrade_work_tasks:
-                _upgrade_work_tasks(connection)
-            for fix in plan.column_fixes:
-                connection.execute(fix.ddl)
-            connection.commit()
-        finally:
-            connection.close()
-        _record_version(path)
+        if plan.upgrade_work_tasks:
+            _upgrade_work_tasks(connection)
+        for fix in plan.column_fixes:
+            connection.execute(fix.ddl)
+        _record_version(connection)
+        repaired = _inspect_schema(connection)
+        if not repaired.healthy:
+            raise RuntimeError(f"SQLite schema reconciliation incomplete: {repaired}")
 
-    repaired = inspect_standalone_schema(path)
     return SchemaReport(
         plan=repaired,
         backup_path=backup_path,

@@ -93,8 +93,8 @@ class _FakeJev:
 
 class TestTaskSet:
     def test_only_current_intents_remain(self) -> None:
-        assert TASK_TYPES == ("coding", "plan", "qa")
-        for old in ("rework", "review", "analysis", "sync"):
+        assert TASK_TYPES == ("coding", "plan", "review", "qa")
+        for old in ("rework", "analysis", "sync"):
             assert old not in TASK_TYPES
 
 
@@ -128,9 +128,20 @@ class TestStrongKeywords:
         ):
             assert match_strong(message) is None
 
-    def test_review_and_fix_requests_are_coding(self) -> None:
+    def test_explicit_review_requests_preserve_the_review_boundary(self) -> None:
         for message in (
             "帮我代码审查一下",
+            "审查 PR #42",
+            "审查一下当前 diff",
+            "先审查 PR #42，等我确认后再实施",
+            "只审查代码，别改代码",
+        ):
+            assert match_strong(message) == "review"
+        assert match_strong("怎么审查 PR？") is None
+
+    def test_review_and_fix_requests_are_coding(self) -> None:
+        for message in (
+            "审查 PR #42 并修复发现的问题",
             "按评审意见修改",
             "根据审查结论改代码",
             "看看这个 PR 并修复P1",
@@ -247,7 +258,13 @@ class TestParsing:
         assert parsed.candidates == (("plan", 0.11),)
 
     def test_disallowed_labels_are_rejected(self) -> None:
-        assert parse_reply("review\n0.8\n-\n审查", allowed_intents=TASK_TYPES) is None
+        assert parse_reply("sync\n0.8\n-\n同步", allowed_intents=TASK_TYPES) is None
+        assert parse_reply("review\n0.8\n-\n审查", allowed_intents=("qa",)) is None
+
+    def test_review_is_a_valid_classifier_result(self) -> None:
+        parsed = parse_reply("review\n0.8\n-\n审查", allowed_intents=TASK_TYPES)
+        assert parsed is not None
+        assert parsed.intent == "review"
 
     def test_legacy_two_line_reply_still_parses(self) -> None:
         parsed = parse_reply("plan\n先给步骤")

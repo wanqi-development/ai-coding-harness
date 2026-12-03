@@ -140,9 +140,12 @@ def _invalid_note(call: dict[str, Any]) -> str:
     return f"[工具调用未执行] {name} 参数不完整或格式错误{suffix}"
 
 
-def _unexecuted_note(call: dict[str, Any]) -> str:
+def _missing_receipt_note(call: dict[str, Any]) -> str:
     name = call.get("name") or "unknown"
-    return f"工具 {name} 未执行：上一轮在它返回结果之前就中断了。"
+    return (
+        f"工具 {name} 缺少执行回执：上一轮在结果返回前中断。"
+        "请查实际运行记录确认是否执行，尤其是可能产生副作用的调用。"
+    )
 
 
 def repair_messages(messages: Sequence[BaseMessage]) -> list[BaseMessage] | None:
@@ -236,7 +239,7 @@ def repair_messages(messages: Sequence[BaseMessage]) -> list[BaseMessage] | None
         for call in pending:
             patched.append(
                 ToolMessage(
-                    content=_unexecuted_note(call),
+                    content=_missing_receipt_note(call),
                     name=call.get("name") or "unknown",
                     tool_call_id=call["id"],
                 )

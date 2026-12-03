@@ -19,6 +19,7 @@ class AgentJob:
     choice: int | str | None = None
     answers: list[dict[str, Any]] | None = None
     run_id: str | None = None
+    approval: tuple[str, str] | None = None
 
 
 class RedisRunQueue:
@@ -112,6 +113,7 @@ class RedisRunQueue:
         choice: int | str | None = None,
         answers: list[dict[str, Any]] | None = None,
         run_id: str | None = None,
+        approval: tuple[str, str] | None = None,
     ) -> None:
         payload = {
             "session_id": session_id,
@@ -120,6 +122,7 @@ class RedisRunQueue:
             "choice": choice,
             "answers": answers,
             "run_id": run_id,
+            "approval": approval,
         }
         await self._redis.xadd(
             self._stream,
@@ -185,6 +188,7 @@ class RedisRunQueue:
                 choice=payload.get("choice"),
                 answers=payload.get("answers"),
                 run_id=payload.get("run_id"),
+                approval=tuple(payload["approval"]) if payload.get("approval") else None,
             )
         except Exception:
             logger.exception("无法解析 Agent job，直接确认丢弃：%s", message_id)

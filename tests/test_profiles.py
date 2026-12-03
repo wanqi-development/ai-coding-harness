@@ -10,7 +10,6 @@ from ai_coding_harness.agent import profiles as profiles_module
 from ai_coding_harness.agent.prompts import (
     CODER_PROMPT,
     ORCHESTRATE_FORM,
-    PLAN_FORM,
     PLANNER_PROMPT,
     QA_FORM,
     REVIEWER_PROMPT,
@@ -30,7 +29,9 @@ def _fake(name: str) -> SimpleNamespace:
     return SimpleNamespace(name=name)
 
 
-def _main_tools(form: str) -> list[str]:
+def _main_tools(
+    form: str, *, planning_only: bool = False, review_only: bool = False
+) -> list[str]:
     handoff = HandoffContext(
         manager=SimpleNamespace(),  # type: ignore[arg-type]
         runtime=SimpleNamespace(sandbox=None, backend=None, agents={}),  # type: ignore[arg-type]
@@ -49,6 +50,8 @@ def _main_tools(form: str) -> list[str]:
         plan_ctx=PlanContext(session_db_id=1, owner="owner", repo="repo"),
         user_id=1,
         handoff=handoff,
+        planning_only=planning_only,
+        review_only=review_only,
     )
     return [tool.name for tool in tools]
 
@@ -56,12 +59,17 @@ def _main_tools(form: str) -> list[str]:
 class TestIntentToProfile:
     def test_mapping_table(self) -> None:
         assert profiles_module.profile_for("qa").form == QA_FORM
-        assert profiles_module.profile_for("plan").form == PLAN_FORM
+        assert profiles_module.profile_for("plan").form == ORCHESTRATE_FORM
+        assert profiles_module.profile_for("plan").planning_only
         assert profiles_module.profile_for("coding").form == ORCHESTRATE_FORM
 
     def test_only_coding_mounts_subagents(self) -> None:
         assert profiles_module.profile_for("qa").subagents == ()
-        assert profiles_module.profile_for("plan").subagents == ()
+        assert profiles_module.profile_for("plan").subagents == ("planner",)
+        review = profiles_module.profile_for("review")
+        assert review.form == ORCHESTRATE_FORM
+        assert review.subagents == ("reviewer",)
+        assert review.review_only and not review.can_deliver
         assert profiles_module.profile_for("coding").subagents == (
             "planner",
             "coder",
@@ -89,26 +97,18 @@ class TestMainTools:
             "comment_pr",
             "close_pr",
             "create_pr",
-            "storePlan",
+            "publishPlan",
             "task",
         ):
             assert name not in names
 
-    def test_plan_owns_the_plan_lifecycle_but_not_memory(self) -> None:
-        names = _main_tools(PLAN_FORM)
-
-        for name in (
-            "storePlan",
-            "getPlan",
-            "planExists",
-            "updatePlan",
-            "updatePlanSteps",
-            "deletePlan",
-        ):
-            assert name in names
-        assert "save_repo_memory" not in names
-        assert "comment_pr" not in names
-        assert "create_pr" not in names
+    def test_planning_only_has_a_configured_subset_of_coding_tools(self) -> None:
+        names = set(_main_tools(ORCHESTRATE_FORM, planning_only=True))
+        assert {"save_repo_memory", "getPlanReference", "planExists"} <= names
+        assert not names & {
+            "createPlanDraft", "publishPlan", "getPlan", "get_unexecuted_plan",
+            "comment_pr", "create_pr", "openWorkTask", "updateWorkTask", "handoffTask",
+        }
 
     def test_orchestrate_has_the_full_crew_tools(self) -> None:
         names = _main_tools(ORCHESTRATE_FORM)
@@ -117,7 +117,7 @@ class TestMainTools:
         assert "comment_pr" in names
         assert "close_pr" in names
         assert "create_pr" in names
-        assert "get_unexecuted_plan" in names
+        assert "getPlanReference" in names
         assert "planExists" in names
         for name in (
             "getActiveWorkTask",
@@ -127,21 +127,29 @@ class TestMainTools:
         ):
             assert name in names
 
-    @pytest.mark.parametrize("form", [QA_FORM, PLAN_FORM, ORCHESTRATE_FORM])
+    def test_review_main_has_only_review_and_comment_tools(self) -> None:
+        assert set(_main_tools(ORCHESTRATE_FORM, review_only=True)) == {
+            "web_search_tool", "fetch_url_tool", "get_pr_info", "list_pr_comments",
+            "latestReview", "comment_pr", "read_repo_memory",
+        }
+
+    @pytest.mark.parametrize("form", [QA_FORM, ORCHESTRATE_FORM])
     def test_every_form_can_hand_off(self, form: str) -> None:
         assert "handoffTask" in _main_tools(form)
 
 
 class TestPrompts:
-    def test_only_three_main_prompts_exist(self) -> None:
+    def test_all_intents_have_profiles(self) -> None:
         assert set(profiles_module.PROFILED_INTENTS) == {
             "qa",
             "plan",
+            "review",
             "coding",
         }
         assert set(profiles_module._PROFILES) == {
             "qa",
             "plan",
+            "review",
             "coding",
         }
 
@@ -152,11 +160,17 @@ class TestPrompts:
         assert "分析、解释与排查" in prompt
         assert "`/ai_coding/output/`：**本轮不用" in prompt
 
-    def test_plan_never_writes_memory(self) -> None:
-        prompt = build_main_prompt("https://gitee.com/o/r.git", form=PLAN_FORM)
+    def test_planning_prompt_delegates_and_saves_verified_memory(self) -> None:
+        prompt = build_main_prompt("https://gitee.com/o/r.git", planning_only=True)
 
-        assert "`storePlan`" in prompt
-        assert "不写仓库记忆" in prompt
+        assert "再委派 `planner`" in prompt
+        assert "可用 `save_repo_memory` 增量写回" in prompt
+
+    def test_review_prompt_delegates_without_defining_an_implementation_flow(self) -> None:
+        prompt = build_main_prompt("https://gitee.com/o/r.git", review_only=True)
+        assert "委派 reviewer" in prompt
+        assert "用户明确要求" in prompt and "comment_pr" in prompt
+        assert "openWorkTask" not in prompt
 
     def test_orchestrate_reviews_and_fixes_through_the_same_crew(self) -> None:
         prompt = build_main_prompt("https://gitee.com/o/r.git")

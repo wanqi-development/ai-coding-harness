@@ -21,7 +21,7 @@ description: >
 
 ### 凭据与命令通道
 
-令牌由平台注入沙箱环境变量，并由初始化脚本写入 `/ai_coding/.secrets/git_token`，供 **askpass 自动取用**（`GIT_ASKPASS` 已在镜像中配置）。令牌来自 Gitee 还是 GitHub 由会话决定，本流程两边一致。核心纪律：**绝不主动读取环境变量或 `.secrets`，绝不打印令牌。**
+平台在初始化沙箱时写入会话的 Git 凭据。运行 Git 命令时，由 Git 通过 AskPass 自动取得凭据。Gitee 和 GitHub 沿用同一流程。**直接执行 Git 命令，凭据设施由平台管理。**
 
 | 操作 | 用法 | 说明 |
 |------|------|------|
@@ -32,14 +32,7 @@ description: >
 
 > PR 的**审查与评论由 `reviewer` 负责**，本 skill（coder）不评论 PR。
 
-## 凭据设施（平台预装，只验证不修改）
-
-| 设施 | 路径 | 作用 |
-|------|------|------|
-| 令牌文件 | `/ai_coding/.secrets/git_token` | 会话 git 令牌（Gitee / GitHub，由 setup 脚本写入） |
-| askpass 脚本 | `/usr/local/sbin/git-askpass` | git 询问凭据时回令牌（经 `GIT_ASKPASS`） |
-
-remote 必须是无内嵌令牌的纯 HTTPS 地址。
+remote 必须是无内嵌令牌的 HTTPS 地址。
 
 ## git 命令使用规则
 
@@ -79,7 +72,7 @@ git push origin feature/<精简描述>
 ### 明确禁止
 
 - **合并类命令一律不执行**（PR 合并由人工在代码平台上完成）：`git merge / rebase / cherry-pick / revert / reset --hard / stash / clean / rm / mv`。
-- 不读 `/ai_coding/.secrets/` 下任何文件，不读环境变量，不读 askpass 输出。
+- 不检查或修改凭据文件、凭据相关环境变量或 AskPass 配置。
 - 不把令牌拼进任何 URL、命令或 remote 配置。
 
 ## 适用场景
@@ -93,11 +86,6 @@ git push origin feature/<精简描述>
 
 - **仓库已就绪**：由 coder 流程的「准备仓库」完成（`ls /ai_coding/project/<repo>` 判断，不存在则 `git clone`，已存在则 `git pull` / `git fetch`）。
 - **已取到方案**：通过 `get_unexecuted_plan`（入参 `owner`、`repo`、`session_id`）拿到 planner 写入 DB 的方案。
-- 凭据设施在位（可选校验）：
-
-```bash
-ls -l /ai_coding/.secrets/git_token /usr/local/sbin/git-askpass
-```
 
 ## 整体流程
 
@@ -174,7 +162,7 @@ PR 建成后调用 `updatePlanStatus(plan_id, "done")` 标记方案已完成；�
 
 ## 红线规则
 
-- 所有操作限定在 `/ai_coding/project` 内，不越出工作区；凭据设施只验证存在性，不读内容。
+- 所有操作限定在 `/ai_coding/project` 内。
 - **绝不直接接触令牌**：不读环境变量（如 `GIT_TOKEN`）、不读 `/ai_coding/.secrets/`、不读 askpass 输出、不把令牌拼进任何 URL 或命令，也不在回复/日志中打印令牌。
 - 合并类命令（merge/rebase 等）一律不执行 —— PR 合并由人工在代码平台上完成。
 - 不提交密钥、令牌、大文件（>10MB）、临时文件。
@@ -185,7 +173,8 @@ PR 建成后调用 `updatePlanStatus(plan_id, "done")` 标记方案已完成；�
 
 | 现象 | 处理 |
 |------|------|
-| push 时反复要求输入用户名密码或 401 | askpass 未生效（`GIT_ASKPASS`/`GIT_TERMINAL_PROMPT` 应已由镜像配置）；报告主智能体检查镜像配置，不要自己配凭据 |
+| Git 报 `could not read Username` 或 `could not read Password` | 记录 Git 错误并报告主智能体，由平台检查当前沙箱命令的 AskPass 配置 |
+| push 返回 401 或 `Authentication failed` | 报告主智能体检查会话绑定的代码平台凭据是否有效 |
 | push 403 | 令牌无 `projects` 权限或仓库无写权限，报告主智能体 |
 | push 被拒（non-fast-forward） | 与目标分支分歧：本 skill 不执行合并，**报告主智能体** |
 | create_pr 返回 401/403 | 报告主智能体检查平台侧令牌有效性与 `projects` 权限 |

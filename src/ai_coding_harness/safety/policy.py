@@ -285,11 +285,8 @@ _ROOTS: dict[str, tuple[tuple[str, ...], frozenset[str]]] = {
     # 主控（多智能体形态）：写码一律派 coder，主控不给 edit_file / write_file；
     # project / tmp / review 三个写根留给 execute（git 操作、临时产物）与审查原文。
     "orchestrate": (("project", "tmp", "review"), frozenset({"edit_file", "write_file"})),
-    # 主控（单智能体出方案）：与子智能体 planner 同形 —— 方案 `storePlan` 落库、结论进回复，
-    # 一个文件都不落，写工具一并撤掉。它自己的提示词有两处就是这么写的（`_PLAN_WORKDIR` 的
-    # 「产出：方案写入 DB，不落文件」、`_PLAN_RULES` 的「不落文件」），只有「可写范围」那段
-    # 还留着 output —— 三处两说，这次统一到不落文件。
-    "plan": ((), frozenset({"edit_file", "write_file"})),
+    # Coding 的规划阶段：主控和 planner 仅通过读取工具查代码。
+    "planning": ((), frozenset({"edit_file", "write_file", "execute"})),
     # 问答：产出只进回复，**一个文件都不落**（与 planner 同形：写根置空 + 撤掉写工具）。
     # 曾经留着 output 的写根，附一句提示词例外「只有用户明确要文件时才写入」—— 2026-09-22
     # 那轮就是照例外走的：用户说「给我一份仓库记忆文件」，它把记忆整篇复制进 output，再回一句

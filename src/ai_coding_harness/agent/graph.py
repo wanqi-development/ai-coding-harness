@@ -12,7 +12,7 @@ from deepagents.backends.protocol import BackendProtocol
 from deepagents.middleware.patch_tool_calls import PatchToolCallsMiddleware
 from deepagents.middleware.subagents import SubAgent
 from deepagents.middleware.summarization import SummarizationMiddleware
-from langchain.agents.middleware import AgentMiddleware
+from langchain.agents.middleware import AgentMiddleware, ToolCallLimitMiddleware
 from langchain_core.language_models.chat_models import BaseChatModel
 from langchain_core.tools import BaseTool
 from langgraph.checkpoint.base import BaseCheckpointSaver
@@ -27,7 +27,6 @@ from ai_coding_harness.agent.middleware import (
     LoopGuardMiddleware,
     MemoryMiddleware,
     ModelRedactionMiddleware,
-    PlanRecoveryMiddleware,
     ReadGuardMiddleware,
     ReasoningHistoryMiddleware,
     RedactionMiddleware,
@@ -36,7 +35,10 @@ from ai_coding_harness.agent.middleware import (
     ToolErrorGuardMiddleware,
     TurnContextMiddleware,
 )
+from ai_coding_harness.agent.middleware.delivery import DeliveryReviewMiddleware
+from ai_coding_harness.agent.middleware.guard import ToolBudgetMiddleware
 from ai_coding_harness.observability.logging import MAIN_AGENT, MAIN_AGENT_NAME
+from ai_coding_harness.config import DEFAULT_AGENT_TOOL_CALL_LIMIT
 from ai_coding_harness.safety.git_approval import GitApprovalContext
 from ai_coding_harness.safety.permissions import CommandSafety
 from ai_coding_harness.safety.policy import AgentPolicy
@@ -72,14 +74,15 @@ def build_agent(
     checkpointer: BaseCheckpointSaver,
     system_prompt: str,
     policy: AgentPolicy,
+    agent_tool_call_limit: int = DEFAULT_AGENT_TOOL_CALL_LIMIT,
     safety: CommandSafety | None = None,
     git_approval: GitApprovalContext | None = None,
     fallback: FallbackMiddleware | None = None,
     memory: MemoryMiddleware | None = None,
-    plan_recovery: PlanRecoveryMiddleware | None = None,
     summarization: AgentMiddleware | None = None,
     subagents: list[SubAgent] | None = None,
     skills: list[str] | None = None,
+    delivery_review: bool = False,
 ) -> CompiledStateGraph:
     """装配主智能体（deep agent）。
 
@@ -98,9 +101,7 @@ def build_agent(
     永远看到「最终赢的那个回答」，一次脱敏即覆盖所有模型来源。
 
     ``memory`` 是仓库记忆中间件（``None`` ＝ 这个智能体不看记忆，单测里会这么用）。
-    所有智能体都该挂一份：它把记忆全文注入系统消息。主控形态那份还会在开工前按 Gitee
-    实况刷新记忆（``REFRESH_FORMS``），其中 plan / coding 两个形态还有未合入的 PR 就拦下
-    本轮（``BLOCKING_FORMS``）。
+    它按角色注入记忆索引。仓库状态检查与自动同步由服务端处理。
 
     ``summarization`` 是压缩中间件（``None`` ＝ 关掉压缩，见 ``summarization.build_summarization``）。
     上游那份已在模块级被 ``excluded_middleware`` 排掉，所以这里**必须自己传一份**，
@@ -112,10 +113,10 @@ def build_agent(
         tools=tools,
         system_prompt=system_prompt,
         middleware=[
-            # 放在我们这批的最外侧：越界的调用要在别的中间件动手之前就被拒掉
+            # 总量计所有请求；边界仍在实际工具与重复判定之前执行。
+            ToolCallLimitMiddleware(run_limit=agent_tool_call_limit, exit_behavior="end"),
+            ToolBudgetMiddleware(agent=MAIN_AGENT),
             BoundaryMiddleware(policy, safety, git_approval),
-            # 进入编码主控时先回收上一轮遗留的 executing 方案；正常退出时再兜底收口。
-            *([plan_recovery] if plan_recovery is not None else []),
             # 紧接着的这块答的是「本轮看不看得到仓库记忆」：闸门那条路在 before_agent
             # 就抛 TurnStop 结束本轮，它一响，下面这些中间件与模型都不会被碰到
             *([memory] if memory is not None else []),
@@ -130,6 +131,7 @@ def build_agent(
             LoopGuardMiddleware(agent=MAIN_AGENT),
             ToolCallIdMiddleware(),
             TurnContextMiddleware(),
+            *([DeliveryReviewMiddleware()] if delivery_review else []),
             RedactionMiddleware(),
             ModelRedactionMiddleware(),
             ToolErrorGuardMiddleware(agent=MAIN_AGENT),

@@ -13,7 +13,6 @@
   命令直接拦；
 - ``memory``：仓库记忆 —— 每轮开始把它注入系统提示；PR 状态闸门在 server 层意图判定后
   一次完成，不再由中间件承担；
-- ``plan_recovery``：coding 主控 / planner / coder 进入和正常退出时回收 executing 方案；
 - ``fallback``：主导模型彻底失败时切兜底，并留一条 ``MODEL_FALLBACK`` 的痕。
 - ``stream_usage``：流式响应也要 token 用量；网关不认 ``stream_options`` 时按地址自动降级。
 - ``context_trim``：压缩线处的**持久化裁剪投影**（保留当前步骤 + 模型工作笔记
@@ -62,7 +61,6 @@ from ai_coding_harness.agent.middleware.memory import (
     MemoryMiddleware,
     build_memory_middleware,
 )
-from ai_coding_harness.agent.middleware.plan_recovery import PlanRecoveryMiddleware
 from ai_coding_harness.agent.middleware.read_guard import ReadGuardMiddleware
 from ai_coding_harness.agent.middleware.reasoning_hygiene import (
     ReasoningHistoryMiddleware,
@@ -105,7 +103,6 @@ __all__ = [
     "LoopGuardMiddleware",
     "MemoryMiddleware",
     "ModelRedactionMiddleware",
-    "PlanRecoveryMiddleware",
     "ReadGuardMiddleware",
     "ReasoningHistoryMiddleware",
     "RedactionMiddleware",

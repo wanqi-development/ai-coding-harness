@@ -151,6 +151,7 @@ async def mark_code_revision_stale(
     session_id: int,
     current_revision: str,
     stage: str | None = None,
+    pull_request_id: int | None = None,
 ) -> int:
     """Invalidate completed reviews for the same session at another revision."""
     stmt = (
@@ -164,6 +165,8 @@ async def mark_code_revision_stale(
     )
     if stage:
         stmt = stmt.where(Review.stage == stage)
+    if pull_request_id is not None:
+        stmt = stmt.where(Review.pull_request_id == pull_request_id)
     result = await db.execute(stmt)
     stale_ids = select(Review.id).where(
         Review.session_id == session_id,
@@ -199,12 +202,16 @@ async def store_review(
     provider: str = "",
     model_name: str = "",
     rules_version: str = "v1",
+    scope_to_target: bool = False,
+    next_action: str | None = None,
 ) -> tuple[Review, list[ReviewFinding]]:
     normalized = normalize_findings(findings)
     await mark_code_revision_stale(
         db,
         session_id=session_id,
         current_revision=code_revision,
+        stage=stage if scope_to_target else None,
+        pull_request_id=pull_request_id if scope_to_target and stage == "pr" else None,
     )
     review = Review(
         session_id=session_id,
@@ -242,7 +249,7 @@ async def store_review(
     )
     db.add(record)
     await db.flush()
-    next_action = (
+    next_action = next_action or (
         "PR 审查完成。下一步请检查结论并合并 PR；合并后本阶段任务完成。"
         if stage == "pr"
         else "本地审查完成。下一步由主控按当前任务目标决定继续修改或交付 PR；"

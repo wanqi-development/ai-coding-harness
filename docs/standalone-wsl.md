@@ -97,11 +97,14 @@ python3 scripts/wsl/migrate-workspaces.py \
 
 ### Schema 检查与修复
 
-Standalone 启动前会对比 ORM 元数据与 SQLite 实际结构：
+Windows 启动器先在 WSL 中检查 SQLite 结构。需要迁移时，先在终端等待迁移完成，之后才启动后端并等待健康检查。结构一致时直接启动。
+
+Standalone 会对比 ORM 元数据与 SQLite 实际结构：
 
 - 新库创建缺失业务表；
 - 旧库安全补上 nullable / 有默认值的新列；
-- 真正修改前备份到 `backups/`；
+- 新增表、补齐常规列和写入迁移记录在同一个事务里完成，失败时一起回滚；
+- 重建 `work_tasks` 涉及会话和提交关联，仍会先写入整库备份到 `backups/`；
 - 无法安全自动处理的非空无默认列会让启动失败，而不是带病运行到接口 500。
 
 手工排查：

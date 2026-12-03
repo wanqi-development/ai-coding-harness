@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import asyncio
 import uuid
 from contextlib import asynccontextmanager
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 from langchain_core.runnables.config import var_child_runnable_config
@@ -29,6 +31,7 @@ from ai_coding_harness.tools.review import (
     CodeVersion,
     ReviewContext,
     build_review_tools,
+    cleanup_pr_review_snapshots,
     current_code_version,
 )
 from ai_coding_harness.tools.work_task import WorkTaskContext
@@ -238,6 +241,82 @@ async def test_pr_stage_review_resolves_pull_request_number(
             assert detail.extra["next_action"] == (
                 "PR 审查完成。下一步请检查结论并合并 PR；合并后本阶段任务完成。"
             )
+
+
+async def test_review_intent_saves_pinned_pr_without_using_workspace_head(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    base_sha, head_sha = "1" * 40, "2" * 40
+    client = SimpleNamespace(
+        get_pull=AsyncMock(return_value={
+            "number": 42,
+            "state": "open",
+            "base": {"ref": "main", "sha": base_sha},
+            "head": {"ref": "feature/fork", "sha": head_sha,
+                     "repo": {"full_name": "contributor/repo"}},
+        }),
+        comment_pr=AsyncMock(return_value={"html_url": "https://example/pull/42#comment"}),
+    )
+    monkeypatch.setattr(git_mod, "build_git_client", lambda *_args: client)
+    execute = AsyncMock(return_value=SimpleNamespace(exit_code=0, output=base_sha))
+    backend = SimpleNamespace(aexecute=execute)
+    state = TurnState()
+    state_token = var_child_runnable_config.set({"configurable": {"turn_state": state}})
+    try:
+        async with _database(tmp_path) as (db, session_id):
+            previous, _ = await _store(db, session_id)
+            review_tools = {tool.name: tool for tool in build_review_tools(
+                ReviewContext(
+                    db, session_id, "gitee", "owner", "repo", "/ai_coding/project/repo",
+                    backend, pr_client=client,
+                )
+            )}
+            comment = next(tool for tool in build_pr_tools(
+                Settings(), GiteeRepo(owner="owner", repo="repo"), review_only=True,
+            ) if tool.name == "comment_pr")
+            report = {
+                "report_markdown": "# Review", "findings": [],
+                "stage": "pr", "pull_request_number": 42,
+            }
+            assert "先为同一个 PR" in await review_tools["save_review"].ainvoke(report)
+            assert "未发布" in await comment.ainvoke({"number": 42, "body": "review"})
+            assert not client.comment_pr.called
+
+            prepare = review_tools["prepare_pr_review"]
+            summary, retry = await asyncio.gather(
+                prepare.ainvoke({"number": 42}), prepare.ainvoke({"number": 42}),
+            )
+            assert summary == retry
+            assert f"{base_sha}...{head_sha}" in summary
+            client.get_pull.assert_awaited_once_with(owner="owner", repo="repo", number=42)
+            command = execute.call_args.args[0]
+            assert "git init --quiet --bare" in command
+            assert "https://gitee.com/contributor/repo.git" in command
+            assert "/ai_coding/project" not in command and "checkout" not in command
+            assert "快照" in await review_tools["save_review"].ainvoke({
+                **report, "pull_request_number": 43,
+            })
+            saved = await review_tools["save_review"].ainvoke(report)
+            assert "review_id=" in saved
+            assert execute.await_count == 1, "saving must not inspect the live worktree"
+
+            async with db.session() as session:
+                latest = await dao.latest_review(session, session_id=session_id, stage="pr")
+                assert latest is not None
+                reviewed, _ = latest
+                assert (reviewed.base_sha, reviewed.head_sha) == (base_sha, head_sha)
+                assert reviewed.pull_request_id == state.review_targets[42].pull_request_id
+                local = await dao.latest_review(session, session_id=session_id, stage="local")
+                assert local is not None and local[0].id == previous.id
+                assert local[0].status == "completed"
+
+            assert "未发布" in await comment.ainvoke({"number": 43, "body": "review"})
+            assert "已发布" in await comment.ainvoke({"number": 42, "body": "review"})
+            client.comment_pr.assert_awaited_once_with(number=42, body="review")
+            await cleanup_pr_review_snapshots(backend, state)
+            assert execute.call_args.args[0] == f"rm -rf -- {state.review_targets[42].snapshot_dir}"
+    finally:
+        var_child_runnable_config.reset(state_token)
 
 
 async def test_current_code_version_stays_stable_across_commit(
