@@ -126,7 +126,8 @@ class TurnApprovalMixin:
         state.review_snapshot_dirs.update(snapshot_dirs)
         state.last_validation = last_validation
         for name, value in runtime_state.items():
-            setattr(state, name, value)
+            if hasattr(state, name):
+                setattr(state, name, value)
         state.review_targets = {
             int(key): PrReviewTarget(**target) for key, target in review_targets.items()
         }

@@ -170,10 +170,7 @@ def test_planner_gets_no_pr_tools():
         "savePlanSteps",
         "publishPlan",
         "getPlan",
-        "updatePlan",
-        "updatePlanSteps",
         "deletePlan",
-        "reportPlanning",
         "getExecutionEnvironment",
         "updatePlanStatus",
         "read_repo_memory",
@@ -185,7 +182,7 @@ def test_planning_main_does_not_get_plan_crud_tools():
 
     for name in (
         "createPlanDraft", "savePlanSteps", "publishPlan",
-        "getPlan", "updatePlan", "updatePlanSteps", "deletePlan",
+        "getPlan", "deletePlan",
     ):
         assert name not in names, name
 
@@ -205,7 +202,7 @@ def test_other_forms_have_no_plan_crud_tools(form):
     """别的形态不该拿到改方案的工具：qa 不碰方案，orchestrate 只管编排。"""
     names = set(_main_with_handoff(form))
 
-    assert not (names & {"getPlan", "updatePlan", "updatePlanSteps", "deletePlan"}), form
+    assert not (names & {"getPlan", "deletePlan"}), form
 
 
 def test_orchestrate_can_look_up_an_unexecuted_plan_but_not_edit_one():
@@ -214,8 +211,8 @@ def test_orchestrate_can_look_up_an_unexecuted_plan_but_not_edit_one():
     assert {"getPlanReference", "get_unexecuted_plan"} <= names
     assert not (
         names & {
-            "storePlan", "createPlanDraft", "savePlanSteps", "publishPlan",
-            "getPlan", "updatePlan", "updatePlanSteps", "deletePlan",
+            "createPlanDraft", "savePlanSteps", "publishPlan",
+            "getPlan", "deletePlan",
         }
     )
 

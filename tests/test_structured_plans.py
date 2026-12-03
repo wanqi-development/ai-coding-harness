@@ -15,10 +15,11 @@ from pydantic import Field
 
 from ai_coding_harness.agent.graph import build_agent
 from ai_coding_harness.agent.middleware.plan_step_context import PlanStepContextMiddleware
-from ai_coding_harness.agent.middleware.planning import PlanningMiddleware
+from ai_coding_harness.agent.profiles import profile_for
 from ai_coding_harness.agent.subagents import build_subagents
 from ai_coding_harness.agent.turn_state import TurnState
 from ai_coding_harness.config import Settings
+from ai_coding_harness.core.codeplatform import RepoSpec
 from ai_coding_harness.db import Database, dao
 from ai_coding_harness.db.dao.structured_plans import validate_dependencies
 from ai_coding_harness.db.models import AgentSession, PlanStep
@@ -26,7 +27,9 @@ from ai_coding_harness.db.standalone_schema import repair_standalone_schema
 from ai_coding_harness.safety.policy import policy_for
 from ai_coding_harness.server.turn.common import load_plan_payload
 from ai_coding_harness.server.turn.records import TurnRecordsMixin
+from ai_coding_harness.session.manager import Session, SessionManager, SessionRuntime
 from ai_coding_harness.tools.plan import PlanContext, build_plan_tools
+from ai_coding_harness.tools.web_search import build_web_search_tool
 
 
 @pytest.fixture
@@ -76,21 +79,19 @@ def _call(name: str, call_id: str, **args) -> AIMessage:
     return AIMessage(content="", tool_calls=[{"name": name, "id": call_id, "args": args}])
 
 
-async def test_planner_publishes_without_leaking_drafts_into_shared_context(plans):
+async def test_planner_returns_summary_and_preserves_prior_tool_history(plans):
     database, session_id, _ = plans
-    context = PlanContext(session_id, "team", "project")
     tools = _tools(database, session_id)
     draft = "SENTINEL_DRAFT_CONTENT"
     detail = "SENTINEL_STEP_DETAIL"
-    legacy = "SENTINEL_LEGACY_TOOL_CONTENT"
-    child_reply = "SENTINEL_PLANNER_FREE_TEXT"
+    receipt = "方案 9 状态已更新为 executing。"
+    child_reply = "方案 #1 已发布，待确认。核对支付状态后再实施。"
     planner = _PlanningModel(replies=[
         _call("createPlanDraft", "draft", title="支付改造", content=draft,
               steps=[{"step_id": "S1", "goal": "核对状态"}]),
         _call("savePlanSteps", "details", plan_id=1,
               steps=[{"step_id": "S1", "content_md": detail, "done_criteria": ["达标"]}]),
         _call("publishPlan", "publish", plan_id=1),
-        _call("reportPlanning", "report", summary="核对支付状态后再实施"),
         AIMessage(content=child_reply),
     ])
     main = _PlanningModel(replies=[
@@ -109,22 +110,21 @@ async def test_planner_publishes_without_leaking_drafts_into_shared_context(plan
         subagents=build_subagents(
             tools_by_role={"planner": [
                 tools[name] for name in (
-                    "createPlanDraft", "savePlanSteps", "publishPlan", "reportPlanning",
+                    "createPlanDraft", "savePlanSteps", "publishPlan",
                 )
             ]},
             model_for=lambda _role: planner,
             policies={"planner": policy},
         ),
-        planning=PlanningMiddleware(database, context),
     )
     config = {"configurable": {
         "thread_id": "plan-session",
         "turn_state": TurnState(work_task_payload={"task_id": 1}),
     }}
-    old = _call("storePlan", "legacy", content=legacy)
+    old = _call("updatePlanStatus", "prior", plan_id=9, status="executing")
     result = await graph.ainvoke({"messages": [
         HumanMessage("旧方案"), old,
-        ToolMessage(legacy, name="storePlan", tool_call_id="legacy"),
+        ToolMessage(receipt, name="updatePlanStatus", tool_call_id="prior"),
         HumanMessage("只出新方案"),
     ]}, config=config)
     await graph.ainvoke({"messages": [HumanMessage("继续讨论")]}, config=config)
@@ -133,12 +133,14 @@ async def test_planner_publishes_without_leaking_drafts_into_shared_context(plan
     blocked = next(message for message in transitions if message.tool_call_id == "blocked-coder")
     assert "does not exist" in blocked.content
     brief = next(message for message in transitions if message.tool_call_id == "plan")
-    assert json.loads(brief.content) == {
-        "plan_id": 1, "title": "支付改造", "status": "awaiting_confirmation",
-        "summary": "核对支付状态后再实施", "questions": [], "findings": [],
-    }
+    assert brief.content == child_reply
     assert draft in repr(planner.prompts) and detail in repr(planner.prompts)
-    assert all(sentinel not in repr(main.prompts) for sentinel in (draft, detail, child_reply, legacy))
+    history = main.prompts[-1]
+    prior = next(m for m in history if isinstance(m, ToolMessage) and m.tool_call_id == "prior")
+    assert prior.content == receipt
+    assert any(call["args"] == {"plan_id": 9, "status": "executing"}
+               for m in history if isinstance(m, AIMessage) for call in m.tool_calls)
+    assert child_reply in repr(history) and draft not in repr(history) and detail not in repr(history)
     assert detail in await tools["getPlan"].ainvoke({"plan_id": 1})
     assert detail not in await tools["getPlanReference"].ainvoke({"plan_id": 1})
 
@@ -183,6 +185,8 @@ async def test_structured_plan_workflow_on_sqlite(plans):
     server._db = database
     session = SimpleNamespace(db_id=session_id)
     assert await server._confirm_requested_plan(session, "可以不确认实施吗？") is None
+    with pytest.raises(ValueError, match="等待确认"):
+        await server._confirm_requested_plan(session, f"续跑方案 #{plan_id}")
     with pytest.raises(ValueError, match="没有找到"):
         await server._confirm_requested_plan(SimpleNamespace(db_id=other_id), f"确认实施 #{plan_id}")
     assert await server._confirm_requested_plan(session, f"确认实施 #{plan_id}") == plan_id
@@ -215,14 +219,12 @@ async def test_structured_plan_workflow_on_sqlite(plans):
         **selected, "status": "done",
     })
     await tools["recordPlanStep"].ainvoke({**selected, "step_id": "S2", "status": "running"})
+    assert await server._confirm_requested_plan(session, f"续跑方案 #{plan_id}") == plan_id
     async with database.session() as db:
-        assert await dao.reclaim_executing_plan(
-            db, session_id=session_id, plan_id=plan_id, has_pr=True,
-        ) == plan_id
         plan = await dao.get_plan(db, session_id=session_id, plan_id=plan_id)
-        assert plan.status == "pending"
+        assert plan.status == "executing"
         assert (await db.get(PlanStep, (plan_id, "S1"))).status == "done"
-        assert (await db.get(PlanStep, (plan_id, "S2"))).status == "pending"
+        assert (await db.get(PlanStep, (plan_id, "S2"))).status == "running"
         payload = await load_plan_payload(db, plan)
         assert "node1 --> node2" in payload["content"]
         assert "支付侧详细正文" in payload["content"]
@@ -234,7 +236,7 @@ async def test_structured_plan_workflow_on_sqlite(plans):
             content=payload["content"], extra={"format_version": 2, "status": plan.status},
         )
     async with database.session() as db:
-        assert ("plan", f"方案 #{plan_id} 支付确认 [pending]") in await dao.recent_dialogue(
+        assert ("plan", f"方案 #{plan_id} 支付确认 [executing]") in await dao.recent_dialogue(
             db, session_id=session_id,
         )
     await tools["updatePlanStatus"].ainvoke({**selected, "status": "executing"})
@@ -243,9 +245,56 @@ async def test_structured_plan_workflow_on_sqlite(plans):
         **selected, "step_id": "S2", "status": "done",
         "checks": [{"criterion": 1, "observation": "支付侧测试通过"}],
     })
+    async with database.session() as db:
+        resumed = await db.get(PlanStep, (plan_id, "S2"))
+        assert [attempt["status"] for attempt in resumed.evidence["attempts"]] == ["done"]
     assert "已更新为 done" in await tools["updatePlanStatus"].ainvoke({
         **selected, "status": "done",
     })
+
+
+async def test_coding_delegation_keeps_the_plan_executing(plans, tmp_path):
+    from deepagents.backends.filesystem import FilesystemBackend
+
+    database, session_id, _ = plans
+    tools = _tools(database, session_id)
+    await tools["createPlanDraft"].ainvoke({
+        "title": "支付确认", "content": "核对状态", "steps": [{"step_id": "S1", "goal": "核对状态"}],
+    })
+    await tools["savePlanSteps"].ainvoke({"plan_id": 1, "steps": [
+        {"step_id": "S1", "content_md": "读取并检查状态", "done_criteria": ["检查通过"]},
+    ]})
+    await tools["publishPlan"].ainvoke({"plan_id": 1})
+    repo = RepoSpec(owner="team", repo="project")
+    session = Session(str(uuid.uuid4()), session_id, repo, repo.web_url)
+    server = TurnRecordsMixin()
+    server._db = database
+    assert await server._confirm_requested_plan(session, "确认实施 #1") == 1
+    coder = _PlanningModel(replies=[
+        _call("recordPlanStep", "start-step", plan_id=1, step_id="S1", status="running"),
+        AIMessage(content="S1 已开始"),
+    ])
+    main = _PlanningModel(replies=[
+        _call("updatePlanStatus", "start-plan", plan_id=1, status="executing"),
+        _call("write_todos", "todo", todos=[{"content": "实施 S1", "status": "in_progress"}]),
+        _call("task", "code", subagent_type="coder", description="实施方案 #1 的 S1"),
+        AIMessage(content="稍后继续"),
+    ])
+    settings = Settings(_env_file=None, deployment_mode="standalone", context_summary_enabled=False)
+    manager = SessionManager(
+        settings=settings, model_for=lambda role: coder if role == "coder" else main,
+        fallback_for=lambda role: None, web_search_tool=build_web_search_tool(settings),
+        store=None, checkpointer=InMemorySaver(), database=database,
+    )
+    runtime = SessionRuntime(None, FilesystemBackend(root_dir=tmp_path, virtual_mode=True))
+    graph = manager.get_agent(runtime, session, profile_for("coding"))
+    state = TurnState(confirmed_plan_id=1, work_task_payload={"task_id": 1})
+    await graph.ainvoke({"messages": [HumanMessage("确认实施 #1")]}, config={
+        "configurable": {"thread_id": session.public_id, "turn_state": state},
+    })
+    manifest = json.loads(await tools["get_unexecuted_plan"].ainvoke({"plan_id": 1}))
+    assert manifest["status"] == "executing"
+    assert manifest["steps"][0]["status"] == "running"
 
 
 def test_additive_sqlite_upgrade_preserves_legacy_plan(tmp_path):

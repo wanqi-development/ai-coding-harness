@@ -12,6 +12,8 @@ from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
+from ai_coding_harness.config import DEFAULT_TURN_TOOL_CALL_LIMIT, DEFAULT_TURN_TOOL_CALL_WARNING
+
 if TYPE_CHECKING:
     from deepagents.backends.protocol import BackendProtocol
 
@@ -59,7 +61,7 @@ class TurnState:
     每轮新建一个，经 ``configurable["turn_state"]`` 注入。工具可以写入本轮产生的事实：
 
     - ``create_pr`` 成功 / 复用时写 ``pr``；
-    - ``storePlan`` 与 ``get_unexecuted_plan`` 写 ``plan_id``。
+    - ``publishPlan`` 与 ``get_unexecuted_plan`` 写 ``plan_id``。
 
     这些字段只活一轮，用于后续中间件判断“本轮是否已经建 PR / 正在执行哪份方案”。
     """
@@ -70,8 +72,8 @@ class TurnState:
         message: str = "",
         history: Sequence[str] = (),
         repeats: int = 5,
-        tool_call_limit: int = 120,
-        tool_call_warning: int = 100,
+        tool_call_limit: int = DEFAULT_TURN_TOOL_CALL_LIMIT,
+        tool_call_warning: int = DEFAULT_TURN_TOOL_CALL_WARNING,
         max_handoffs: int = 1,
         rejudge: Callable[[str, Sequence[str]], Awaitable[Any]] | None = None,
         open_prs: Sequence[Mapping[str, Any]] = (),
@@ -115,9 +117,6 @@ class TurnState:
         #: 当前 coder 调用内各方案步骤的尝试数，用于限制自动重试。
         self.plan_step_attempts: dict[tuple[int, str], int] = {}
         self.awaiting_plan_confirmation_id: int | None = None
-        #: 一次 planner 委派的结构化回执，由主控在转发结果前读取。
-        self.planning_plan_id: int | None = None
-        self.planning_report: dict[str, Any] | None = None
         #: 最近一次持久化审查；由 ``save_review`` 写入。
         self.review_id: int | None = None
         self.review_payload: dict[str, Any] | None = None
@@ -146,11 +145,6 @@ class TurnState:
     @property
     def enabled(self) -> bool:
         return self.repeats > 0
-
-    @property
-    def has_pr(self) -> bool:
-        """本轮已创建 PR，或轮首快照里存在仍在等待收尾的 PR。"""
-        return self.pr is not None or bool(self.open_prs)
 
     def note_call(
         self, name: str, args: Any, agent: str = "", *, input_version: str = "",

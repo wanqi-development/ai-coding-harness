@@ -12,7 +12,7 @@ from deepagents.backends.protocol import BackendProtocol
 from deepagents.middleware.patch_tool_calls import PatchToolCallsMiddleware
 from deepagents.middleware.subagents import SubAgent
 from deepagents.middleware.summarization import SummarizationMiddleware
-from langchain.agents.middleware import AgentMiddleware
+from langchain.agents.middleware import AgentMiddleware, ToolCallLimitMiddleware
 from langchain_core.language_models.chat_models import BaseChatModel
 from langchain_core.tools import BaseTool
 from langgraph.checkpoint.base import BaseCheckpointSaver
@@ -27,7 +27,6 @@ from ai_coding_harness.agent.middleware import (
     LoopGuardMiddleware,
     MemoryMiddleware,
     ModelRedactionMiddleware,
-    PlanRecoveryMiddleware,
     ReadGuardMiddleware,
     ReasoningHistoryMiddleware,
     RedactionMiddleware,
@@ -38,8 +37,8 @@ from ai_coding_harness.agent.middleware import (
 )
 from ai_coding_harness.agent.middleware.delivery import DeliveryReviewMiddleware
 from ai_coding_harness.agent.middleware.guard import ToolBudgetMiddleware
-from ai_coding_harness.agent.middleware.planning import PlanningMiddleware
 from ai_coding_harness.observability.logging import MAIN_AGENT, MAIN_AGENT_NAME
+from ai_coding_harness.config import DEFAULT_AGENT_TOOL_CALL_LIMIT
 from ai_coding_harness.safety.git_approval import GitApprovalContext
 from ai_coding_harness.safety.permissions import CommandSafety
 from ai_coding_harness.safety.policy import AgentPolicy
@@ -75,15 +74,14 @@ def build_agent(
     checkpointer: BaseCheckpointSaver,
     system_prompt: str,
     policy: AgentPolicy,
+    agent_tool_call_limit: int = DEFAULT_AGENT_TOOL_CALL_LIMIT,
     safety: CommandSafety | None = None,
     git_approval: GitApprovalContext | None = None,
     fallback: FallbackMiddleware | None = None,
     memory: MemoryMiddleware | None = None,
-    plan_recovery: PlanRecoveryMiddleware | None = None,
     summarization: AgentMiddleware | None = None,
     subagents: list[SubAgent] | None = None,
     skills: list[str] | None = None,
-    planning: PlanningMiddleware | None = None,
     delivery_review: bool = False,
 ) -> CompiledStateGraph:
     """装配主智能体（deep agent）。
@@ -116,10 +114,9 @@ def build_agent(
         system_prompt=system_prompt,
         middleware=[
             # 总量计所有请求；边界仍在实际工具与重复判定之前执行。
-            ToolBudgetMiddleware(agent=MAIN_AGENT),
+            ToolCallLimitMiddleware(run_limit=agent_tool_call_limit, exit_behavior="end"),
+            # ToolBudgetMiddleware(agent=MAIN_AGENT),
             BoundaryMiddleware(policy, safety, git_approval),
-            # 进入编码主控时先回收上一轮遗留的 executing 方案；正常退出时再兜底收口。
-            *([plan_recovery] if plan_recovery is not None else []),
             # 紧接着的这块答的是「本轮看不看得到仓库记忆」：闸门那条路在 before_agent
             # 就抛 TurnStop 结束本轮，它一响，下面这些中间件与模型都不会被碰到
             *([memory] if memory is not None else []),
@@ -129,7 +126,6 @@ def build_agent(
             # 主控派子智能体之前必须先落一份清单。放在循环计数外侧：被它拦下的 `task`
             # 不该占重复额度，补完 `write_todos` 后第一次派发仍是第 1 次
             DelegationGateMiddleware(),
-            *([planning] if planning is not None else []),
             # 紧跟着数重复：被上面拒掉的调用不计（模型每圈拿到的是明确的拒绝理由，
             # 那本身就是新信息），数的是「真的执行了、结果还一样」的那种原地打转
             LoopGuardMiddleware(agent=MAIN_AGENT),

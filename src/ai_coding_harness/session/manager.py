@@ -30,10 +30,8 @@ from langgraph.store.base import BaseStore
 from ai_coding_harness.agent.graph import build_agent
 from ai_coding_harness.agent.middleware import (
     FallbackMiddleware,
-    PlanRecoveryMiddleware,
     build_memory_middleware,
 )
-from ai_coding_harness.agent.middleware.planning import PlanningMiddleware
 from ai_coding_harness.agent.middleware.summarization import build_summarization
 from ai_coding_harness.agent.profiles import AgentProfile
 from ai_coding_harness.agent.prompts import build_main_prompt
@@ -564,6 +562,7 @@ echo "__HARNESS_RECOVERY_SAVED__ $recovery_dir/$stamp"
         # 那个窗口算的（``agent/llm.py::_model_from`` 写进去的那一格）
         main_model = self._model_for(profile.form, user_id)
         subagents = build_subagents(
+            agent_tool_call_limit=settings.agent_tool_call_limit,
             tools_by_role={
                 role: build_subagent_tools(
                     role, settings, self._web_search, self._fetch_url,
@@ -589,15 +588,6 @@ echo "__HARNESS_RECOVERY_SAVED__ $recovery_dir/$stamp"
                 settings, session.repo, runtime.backend, role=role,
                 planning_only=profile.planning_only,
             ),
-            plan_recovery_factory=lambda role: (
-                PlanRecoveryMiddleware(
-                    database=self._db,
-                    session_id=session.db_id,
-                    role=role,
-                )
-                if not profile.planning_only and role in {"planner", "coder"}
-                else None
-            ),
             # 压缩（含压缩线处的应急裁剪）：每个角色按**它自己那个模型**的窗口算触发线。
             # 上游那份已在 ``agent/graph.py`` 里按类排掉，所以这里不给就是「这个角色不压缩」
             summarization_for=lambda role, model: build_summarization(
@@ -606,6 +596,7 @@ echo "__HARNESS_RECOVERY_SAVED__ $recovery_dir/$stamp"
             review_only=profile.review_only,
         )
         agent = build_agent(
+            agent_tool_call_limit=settings.agent_tool_call_limit,
             model=main_model,
             backend=runtime.backend,
             tools=main_tools,
@@ -629,15 +620,6 @@ echo "__HARNESS_RECOVERY_SAVED__ $recovery_dir/$stamp"
                 settings, session.repo, runtime.backend, profile.form,
                 planning_only=profile.planning_only or profile.review_only,
             ),
-            plan_recovery=(
-                PlanRecoveryMiddleware(
-                    database=self._db,
-                    session_id=session.db_id,
-                    role=MAIN_AGENT,
-                )
-                if profile.can_deliver
-                else None
-            ),
             # 压缩（同一根开关，含压缩线处的应急裁剪）：上游那份已排掉，不传就是不压
             summarization=build_summarization(
                 main_model,
@@ -648,7 +630,6 @@ echo "__HARNESS_RECOVERY_SAVED__ $recovery_dir/$stamp"
             ),
             subagents=subagents,
             skills=[settings.sandbox_skills_dir],
-            planning=PlanningMiddleware(self._db, plan_ctx) if not profile.review_only else None,
             delivery_review=profile.can_deliver,
         )
         logger.info(

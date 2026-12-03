@@ -461,9 +461,9 @@ class TestHideTools:
     async def test_hidden_tools_are_dropped_from_the_request(self):
         request = await _through_model_boundary(
             BoundaryMiddleware(policy_for("planner")),
-            [{"name": "write_file"}, {"name": "read_file"}, {"name": "storePlan"}],
+            [{"name": "write_file"}, {"name": "read_file"}, {"name": "publishPlan"}],
         )
-        assert [t["name"] for t in request.tools] == ["read_file", "storePlan"]
+        assert [t["name"] for t in request.tools] == ["read_file", "publishPlan"]
 
     async def test_both_tool_objects_and_raw_dicts_are_recognized(self):
         """``request.tools`` 里两种形态都可能出现 —— 只认一种就有漏网的。"""

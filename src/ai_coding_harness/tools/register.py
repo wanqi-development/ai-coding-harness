@@ -220,7 +220,7 @@ def build_subagent_tools(
     """子智能体工具：
 
     - planner: 方案草稿、查询与维护工具
-    - coder: readPlanStep + recordPlanStep + legacy step progress + list_pr_comments
+    - coder: readPlanStep + recordPlanStep + list_pr_comments
       （**只读**评论；写代码、commit、push 归 coder，建 PR 归主控）
     - reviewer: list_pr_comments + get_pr_info + 本地审查记录工具
     """
@@ -282,7 +282,6 @@ def build_subagent_tools(
     if role == "coder":
         return (
             environment_tools
-            + _by_name(plan_tools, "updatePlanStep")
             + _by_name(plan_tools, "readPlanStep")
             + _by_name(plan_tools, "recordPlanStep")
             + _by_name(pr_tools, "list_pr_comments")

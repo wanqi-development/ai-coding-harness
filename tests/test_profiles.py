@@ -97,7 +97,7 @@ class TestMainTools:
             "comment_pr",
             "close_pr",
             "create_pr",
-            "storePlan",
+            "publishPlan",
             "task",
         ):
             assert name not in names

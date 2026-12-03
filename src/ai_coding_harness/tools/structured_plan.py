@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 from datetime import UTC, datetime
-from typing import TYPE_CHECKING, Annotated, Literal
+from typing import TYPE_CHECKING, Literal
 
 from langchain_core.tools import BaseTool, tool
 from pydantic import BaseModel, ConfigDict, Field
@@ -21,8 +21,8 @@ if TYPE_CHECKING:
 
 DRAFT_TOOLS = ("createPlanDraft", "getPlanDraft", "savePlanSteps", "publishPlan")
 PLANNER_TOOLS = (
-    *DRAFT_TOOLS, "getPlan", "updatePlan", "updatePlanSteps", "deletePlan",
-    "updatePlanStatus", "reportPlanning",
+    *DRAFT_TOOLS, "getPlan", "deletePlan",
+    "updatePlanStatus",
 )
 
 
@@ -44,14 +44,6 @@ class StepDetails(BaseModel):
 class CriterionEvidence(BaseModel):
     criterion: int = Field(ge=1, description="验收标准编号，从 1 开始")
     observation: str = Field(min_length=1, description="实际检查与通过的证据")
-
-
-class PlanningFinding(BaseModel):
-    finding: str = Field(min_length=1, max_length=180)
-    source_paths: list[Annotated[str, Field(max_length=160)]] = Field(
-        default_factory=list, max_length=3,
-    )
-    verified_commit: str = Field(default="", max_length=64)
 
 
 def _json(value: dict) -> str:
@@ -239,29 +231,8 @@ def build_structured_plan_tools(
         state = get_configurable("turn_state")
         if isinstance(state, TurnState):
             state.plan_id = plan_id
-            state.planning_plan_id = plan_id
             state.awaiting_plan_confirmation_id = plan_id
         return f"方案 #{plan_id} 已发布。请用户查看后回复「确认实施 #{plan_id}」。"
-
-    @tool
-    async def reportPlanning(
-        summary: Annotated[str, Field(min_length=1, max_length=400)],
-        questions: Annotated[list[Annotated[str, Field(max_length=160)]], Field(max_length=3)] | None = None,
-        findings: Annotated[list[PlanningFinding], Field(max_length=3)] | None = None,
-    ) -> str:
-        """向主控提交简短摘要、待确认事项及查实的仓库事实。方案正文与步骤留在方案库。"""
-        state = get_configurable("turn_state")
-        if not isinstance(state, TurnState):
-            return "没有当前规划任务。"
-        state.planning_report = {
-            "summary": summary.strip(),
-            "questions": questions or [],
-            "findings": [
-                item.model_dump(exclude_defaults=True) for item in (findings or [])
-                if item.source_paths or item.verified_commit
-            ],
-        }
-        return "摘要已提交。"
 
     @tool
     async def readPlanStep(plan_id: int, step_id: str) -> str:
@@ -460,6 +431,6 @@ def build_structured_plan_tools(
         return _json(result)
 
     return [
-        createPlanDraft, getPlanDraft, savePlanSteps, publishPlan, reportPlanning,
+        createPlanDraft, getPlanDraft, savePlanSteps, publishPlan,
         readPlanStep, recordPlanStep, resetPlanStatus,
     ]

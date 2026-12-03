@@ -712,8 +712,7 @@ class TurnRunnerMixin:
                                 name: getattr(state, name)
                                 for name in (
                                     "work_task_id", "review_id", "review_payload",
-                                    "awaiting_plan_confirmation_id", "planning_plan_id",
-                                    "planning_report", "validation_version",
+                                    "awaiting_plan_confirmation_id", "validation_version",
                                 )
                             },
                             "review_targets": {

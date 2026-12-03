@@ -21,7 +21,7 @@ async def plan_record_exists(
     """这个会话里有没有**这一份**方案的记录（``type='plan'`` + ``ref_id=plan_id``）。
 
     给「方案只在首次生成时进聊天流」当判据：一次新的运行里内存标记从零起步，跨轮去重
-    只能靠库里查（同一份方案被 updatePlan / updatePlanSteps 改过多少次都只该有一条记录）。
+    只能靠库里查（同一份方案的进度更新多次也只保留一条记录）。
     """
     found = await db.scalar(
         select(SessionRecord.id)

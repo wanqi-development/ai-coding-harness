@@ -336,7 +336,7 @@ function planPart(m: Message): PlanInfo | null {
 /**
  * 方案块：**同一份方案只占一块**。
  *
- * 方案在实施过程中会被反复改（`updatePlanSteps` 每完成一步就推一帧），追加式渲染会变成
+ * 方案在实施过程中会被反复改（`recordPlanStep` 更新步骤进度后推送快照），追加式渲染会变成
  * 一屏「方案已更新」；所以按「这条消息里已有的那块」就地替换。传 `null` 表示方案被删了，
  * 把块摘掉。
  */
@@ -1383,7 +1383,6 @@ const TOOL_ACTIVITY: Record<string, string> = {
   grep: '正在检索代码',
   glob: '正在查找文件',
   write_todos: '正在整理任务',
-  storePlan: '正在落地方案',
   createPlanDraft: '正在建立方案草稿',
   getPlanDraft: '正在读取方案草稿',
   savePlanSteps: '正在保存方案步骤',
@@ -1391,7 +1390,7 @@ const TOOL_ACTIVITY: Record<string, string> = {
   get_unexecuted_plan: '正在读取方案',
   readPlanStep: '正在读取方案步骤',
   recordPlanStep: '正在更新步骤验收',
-  updatePlanStep: '正在更新进度',
+  resetPlanStatus: '正在重置方案状态',
   updatePlanStatus: '正在更新方案状态',
   web_search_tool: '正在联网检索',
   fetch_url: '正在抓取网页',

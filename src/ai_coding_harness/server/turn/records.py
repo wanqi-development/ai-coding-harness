@@ -51,7 +51,8 @@ from .common import (
 
 _FENCE = re.compile(r"^```(?:json)?\s*|\s*```$", re.IGNORECASE)
 _CONFIRM_PLAN = re.compile(
-    r"(?:确认实施|开始实施|按方案实施|按方案执行)(?:[ \t]*#([1-9][0-9]{0,17}))?"
+    r"(?:确认实施|开始实施|按方案实施|按方案执行|(?P<resume>继续实施|续跑方案))"
+    r"(?:[ \t]*#(?P<plan_id>[1-9][0-9]{0,17}))?"
     r"(?:[,，][ \t]*重试步骤[ \t]+[A-Za-z][A-Za-z0-9_-]{0,31})?[。！!]?"
 )
 
@@ -108,7 +109,7 @@ class TurnRecordsMixin:
     async def _record_plan_once(self, session: Session, plan: dict[str, Any]) -> None:
         """把「方案已生成」写进聊天流（``type='plan'``），**同一份方案只写一条**。
 
-        方案落地后会被 ``updatePlan`` / ``updatePlanSteps`` 反复改；每次改都追加一条记录，
+        方案发布后会多次更新步骤进度和整体状态；每次改都追加一条记录，
         聊天流就会变成「方案已更新」的流水。所以按 ``plan_id`` 去重，判据放在库里
         （``dao.plan_record_exists``）—— 一次新的运行里内存标记从零起步，只靠内存会重复写。
 
@@ -376,7 +377,7 @@ class TurnRecordsMixin:
         match = _CONFIRM_PLAN.fullmatch(message.strip())
         if match is None:
             return None
-        requested = int(match[1]) if match[1] else None
+        requested = int(match["plan_id"]) if match["plan_id"] else None
         async with self._db.session() as db:
             if requested is None:
                 plan = await dao.get_latest_plan(db, session_id=session.db_id)
@@ -386,13 +387,20 @@ class TurnRecordsMixin:
                 if requested is not None:
                     raise ValueError(f"没有找到本会话的方案 #{requested}。")
                 return None
+            # This is a new user turn admitted by the session run lock. Approval resumes
+            # use a separate entry point. Keep running steps so the coder can verify and
+            # finish the existing attempt without discarding its work or evidence.
+            if plan.status == "executing":
+                return plan.id
+            if match["resume"] and plan.status == structured.AWAITING_CONFIRMATION:
+                raise ValueError(f"方案 #{plan.id} 正在等待确认，请回复「确认实施 #{plan.id}」。")
             if getattr(plan, "format_version", 1) != structured.STRUCTURED_FORMAT:
                 if requested is None:
                     return None
                 if plan.status == "pending":
                     return plan.id
                 raise ValueError(f"方案 #{plan.id} 当前不可实施，状态为 {plan.status}。")
-            if plan.status in ("pending", "executing", "failed"):
+            if plan.status in ("pending", "failed"):
                 return plan.id
             if await structured.confirm_plan(db, session_id=session.db_id, plan_id=plan.id):
                 return plan.id

@@ -123,7 +123,7 @@ _CJK_RE = re.compile("[\u3000-\u303f\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\uff0
 #: **永远不剪**的工具：结果都很小（剪了没收益），但它们是给模型看的进度骨架。
 KEEP_TOOLS: tuple[str, ...] = (
     "write_todos",
-    "updatePlanStep",
+    "recordPlanStep",
     "updatePlanStatus",
     "planExists",
     "task",

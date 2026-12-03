@@ -9,7 +9,7 @@ from __future__ import annotations
 from collections.abc import Callable, Mapping
 
 from deepagents.middleware.subagents import SubAgent
-from langchain.agents.middleware import AgentMiddleware
+from langchain.agents.middleware import AgentMiddleware, ToolCallLimitMiddleware
 from langchain_core.language_models import BaseChatModel
 from langchain_core.tools import BaseTool
 
@@ -35,6 +35,7 @@ from ai_coding_harness.agent.prompts import (
     REVIEW_TARGET_PROMPT,
     REVIEWER_PROMPT,
 )
+from ai_coding_harness.config import DEFAULT_AGENT_TOOL_CALL_LIMIT
 from ai_coding_harness.safety.git_approval import GitApprovalContext
 from ai_coding_harness.safety.permissions import CommandSafety
 from ai_coding_harness.safety.policy import AgentPolicy
@@ -63,11 +64,11 @@ def build_subagents(
     tools_by_role: Mapping[str, list[BaseTool]],
     model_for: Callable[[str], BaseChatModel],
     policies: Mapping[str, AgentPolicy],
+    agent_tool_call_limit: int = DEFAULT_AGENT_TOOL_CALL_LIMIT,
     safety: CommandSafety | None = None,
     git_approval: GitApprovalContext | None = None,
     fallbacks: Mapping[str, FallbackMiddleware] | None = None,
     memory_factory: Callable[[str], MemoryMiddleware] | None = None,
-    plan_recovery_factory: Callable[[str], AgentMiddleware | None] | None = None,
     summarization_for: Callable[[str, BaseChatModel], AgentMiddleware | None] | None = None,
     review_only: bool = False,
 ) -> list[SubAgent]:
@@ -115,9 +116,6 @@ def build_subagents(
         # 模型每角色只建一次：压缩中间件要用**同一个实例**（窗口挂在它的 profile 上）
         model = model_for(role)
         summarization = None if summarization_for is None else summarization_for(role, model)
-        plan_recovery = (
-            plan_recovery_factory(role) if plan_recovery_factory is not None else None
-        )
         specs.append(
             {
                 "name": role,
@@ -131,10 +129,9 @@ def build_subagents(
                 "model": model,
                 "middleware": [
                     # 总量与主控合账，重复次数按角色分账。
+                    ToolCallLimitMiddleware(run_limit=agent_tool_call_limit, exit_behavior="end"),
                     ToolBudgetMiddleware(agent=role),
                     BoundaryMiddleware(policies[role], safety, git_approval),
-                    # planner / coder 也要在进入与正常退出时回收 executing 方案。
-                    *([plan_recovery] if plan_recovery is not None else []),
                     # 各角色一份新实例：它们可能在同一回合里并发跑（见上面的 ``memory_factory``）
                     *([memory_factory(role)] if memory_factory is not None else []),
                     # 读文件红线：policies / project 不许整文件读（与主控同一份规则）

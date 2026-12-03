@@ -47,7 +47,7 @@ class TestPlan:
 
     def test_plan_never_writes_memory_or_implementation_files(self) -> None:
         assert "仓库记忆（只读）" in PLANNER_PROMPT
-        assert "`reportPlanning`" in PLANNER_PROMPT
+        assert "最终回复直接写简短摘要" in PLANNER_PROMPT
         assert "本轮仓库只读" in PLANNING_PROMPT
 
     def test_planner_and_plan_share_the_method(self) -> None:

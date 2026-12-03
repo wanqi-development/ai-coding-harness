@@ -168,6 +168,48 @@ async def test_budget_counts_rejected_main_requests_and_stops_inside_subagent():
     }
 
 
+async def test_agent_limit_applies_per_delegation_and_main_keeps_its_own_budget():
+    executed = []
+
+    @tool
+    async def probe(label: str) -> str:
+        """Record which calls reached the tool."""
+        executed.append(label)
+        return label
+
+    reviewer = _ToolScript(script=[
+        {"name": "probe", "args": {"label": label}}
+        for label in ["first", "blocked-first", "second", "blocked-second"]
+    ])
+    main_calls = []
+    for description in ["First review", "Second review"]:
+        main_calls.extend([
+            {"name": "write_todos", "args": {"todos": [
+                {"content": description, "status": "in_progress"},
+            ]}},
+            {"name": "task", "args": {"subagent_type": "reviewer", "description": description}},
+        ])
+    main_calls.append({"name": "probe", "args": {"label": "blocked-main"}})
+    state = TurnState(tool_call_limit=10)
+    agent = build_agent(
+        model=_ToolScript(script=main_calls), backend=None, tools=[probe], store=None,
+        checkpointer=None, system_prompt="Coding", policy=policy_for("orchestrate"),
+        agent_tool_call_limit=4,
+        subagents=build_subagents(
+            tools_by_role={"reviewer": [probe]}, model_for=lambda _: reviewer,
+            policies={"reviewer": policy_for("reviewer")}, agent_tool_call_limit=1,
+        ),
+    )
+    result = await agent.ainvoke(
+        {"messages": [{"role": "user", "content": "Review twice"}]},
+        config={"configurable": {"turn_state": state}, "recursion_limit": 100},
+    )
+    assert executed == ["first", "second"]
+    assert "run limit exceeded" in result["messages"][-1].text
+    assert state.tool_attempts == 6
+    assert state.aborted is None
+
+
 async def _call(
     state: TurnState | None, use_state, name: str, args: Any, *, call_id: str = "call-1"
 ) -> Any:
