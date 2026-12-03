@@ -11,6 +11,7 @@ export interface RunNode {
   status: string
   content: string
   reasoning: string
+  progressText: string
   toolInput?: unknown
   toolOutput: string
   todos: TodoItem[]
@@ -35,6 +36,7 @@ function nodeOf(trace: RunTrace): RunNode {
     status: trace.status || '',
     content: '',
     reasoning: '',
+    progressText: '',
     toolInput:
       trace.node_kind === 'tool'
         ? trace.data?.input
@@ -91,6 +93,8 @@ export function applyRunTrace(tree: RunTree, trace: RunTrace): void {
   if (trace.content) {
     if (trace.node_kind === 'model' && trace.data?.part === 'reasoning') {
       node.reasoning += trace.content
+    } else if (trace.node_kind === 'model' && trace.data?.part === 'progress_text') {
+      node.progressText += trace.content
     } else if (trace.phase === 'finish' && trace.node_kind === 'tool') {
       node.toolOutput += trace.content
     } else {

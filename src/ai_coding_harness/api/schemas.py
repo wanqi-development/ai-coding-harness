@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from datetime import datetime
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
@@ -644,7 +644,9 @@ class GitApprovalOption(BaseModel):
 class GitApprovalInfo(BaseModel):
     """SSE ``approval`` frame and pending-approval endpoint payload."""
 
+    run_id: str | None = None
     approval_id: str
+    kind: Literal["git_approval", "plan_delete"] = "git_approval"
     request_hash: str
     tool_call_id: str = ""
     command: str

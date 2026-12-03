@@ -27,6 +27,7 @@ watch(
 )
 
 const details = computed(() => props.info.details || {})
+const planDelete = computed(() => props.info.kind === 'plan_delete')
 const statusLines = computed(() => details.value.status ?? [])
 const cleanLines = computed(() => details.value.clean_preview ?? [])
 
@@ -37,36 +38,43 @@ function submit() {
 
 <template>
   <div class="approval-mask" @click.self="emit('close')">
-    <section class="approval-card" role="dialog" aria-modal="true" aria-label="Git 命令审批">
-      <button class="approval-close" type="button" title="关闭，审批状态会保留" @click="emit('close')">
+    <section class="approval-card" role="dialog" aria-modal="true" :aria-label="planDelete ? '关闭方案确认' : 'Git 命令审批'">
+      <button class="approval-close" type="button" title="关闭弹窗，保留待确认状态" @click="emit('close')">
         ×
       </button>
-      <p class="approval-kicker">需要确认 Git 操作</p>
-      <h3>当前运行已暂停，不会开启新一轮</h3>
-      <pre class="approval-command">{{ info.command }}</pre>
-      <p class="approval-reason">{{ details.reason || '该命令可能丢失本地改动或修改历史。' }}</p>
+      <template v-if="planDelete">
+        <p class="approval-kicker">关闭方案确认</p>
+        <h3>#{{ details.plan_id }} {{ details.plan_title }}</h3>
+        <p class="approval-reason">{{ details.reason }}</p>
+      </template>
+      <template v-else>
+        <p class="approval-kicker">需要确认 Git 操作</p>
+        <h3>当前运行已暂停，等待选择</h3>
+        <pre class="approval-command">{{ info.command }}</pre>
+        <p class="approval-reason">{{ details.reason || '该命令可能丢失本地改动或修改历史。' }}</p>
 
-      <div class="approval-meta">
-        <span>分支：{{ details.branch || '-' }}</span>
-        <span>HEAD：{{ (details.head_sha || '-').slice(0, 12) }}</span>
-        <span v-if="details.recovery_path">恢复快照：{{ details.recovery_path }}</span>
-      </div>
+        <div class="approval-meta">
+          <span>分支：{{ details.branch || '-' }}</span>
+          <span>HEAD：{{ (details.head_sha || '-').slice(0, 12) }}</span>
+          <span v-if="details.recovery_path">恢复快照：{{ details.recovery_path }}</span>
+        </div>
 
-      <button class="approval-details-toggle" type="button" @click="showDetails = !showDetails">
-        {{ showDetails ? '收起影响详情' : '查看影响详情' }}
-      </button>
-      <div v-if="showDetails" class="approval-details">
-        <p v-if="details.targets?.length"><b>目标：</b>{{ details.targets.join('、') }}</p>
-        <p v-if="details.preview_commands?.length"><b>预览命令：</b>{{ details.preview_commands.join('；') }}</p>
-        <template v-if="cleanLines.length">
-          <b>将删除的未跟踪文件</b>
-          <pre>{{ cleanLines.join('\n') }}</pre>
-        </template>
-        <template v-if="statusLines.length">
-          <b>当前工作区</b>
-          <pre>{{ statusLines.join('\n') }}</pre>
-        </template>
-      </div>
+        <button class="approval-details-toggle" type="button" @click="showDetails = !showDetails">
+          {{ showDetails ? '收起影响详情' : '查看影响详情' }}
+        </button>
+        <div v-if="showDetails" class="approval-details">
+          <p v-if="details.targets?.length"><b>目标：</b>{{ details.targets.join('、') }}</p>
+          <p v-if="details.preview_commands?.length"><b>预览命令：</b>{{ details.preview_commands.join('；') }}</p>
+          <template v-if="cleanLines.length">
+            <b>将删除的未跟踪文件</b>
+            <pre>{{ cleanLines.join('\n') }}</pre>
+          </template>
+          <template v-if="statusLines.length">
+            <b>当前工作区</b>
+            <pre>{{ statusLines.join('\n') }}</pre>
+          </template>
+        </div>
+      </template>
 
       <div class="approval-options">
         <label
@@ -91,7 +99,7 @@ function submit() {
           {{ busy ? '提交中…' : '继续' }}
         </button>
       </div>
-      <p class="approval-foot">审批只对当前命令生效；命令、HEAD 或工具调用变化后会重新确认。</p>
+      <p v-if="!planDelete" class="approval-foot">命令、HEAD 或工具调用变化后需要重新确认。</p>
     </section>
   </div>
 </template>

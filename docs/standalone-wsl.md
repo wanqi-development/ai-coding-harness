@@ -19,7 +19,7 @@
 
 ## 数据与目录
 
-独立版把持久数据放在 Windows，便于直接定位和备份：
+独立版把数据库、日志、初始管理员凭据和数据库备份放在 Windows：
 
 ```text
 %LOCALAPPDATA%\ai-coding-harness\
@@ -33,9 +33,7 @@
 │   └── frontend.stdout.log
 ├── credentials/
 │   └── initial-admin.txt
-├── backups/
-└── projects/
-    └── <session-id>/         # 映射为沙箱内 /ai_coding/project
+└── backups/
 ```
 
 默认根目录可用绝对 Windows 路径覆盖：
@@ -44,15 +42,16 @@
 $env:HARNESS_HOST_HOME = "D:\ai-coding-harness-runtime"
 ```
 
-Windows 启动器会创建目录、通过 `wslpath` 转换路径，并注入
-`SQLITE_PATH / SQLITE_BACKUP_DIR / LOG_DIR / HARNESS_PROJECTS_DIR`。项目代码按会话落在
-宿主机的 `projects/<session-id>/`，再通过 `bubblewrap --bind` 映射成沙箱内的
-`/ai_coding/project`。WSL 内只保留需要 Linux 权限和文件系统语义的临时 sandbox 会话：
+Windows 启动器通过 `wslpath` 转换数据和日志路径。Git 工作区位于 WSL 原生文件系统，
+按 `workspace_id` 挂载到沙箱的 `/ai_coding/project`。Maven 在工作区下生成的
+`target/` 也使用 Linux 文件权限：
 
 ```text
 /home/<WSL_USER>/.ai-coding-harness/
+├── projects/
+│   └── <workspace-id>/      # 持久 Git 工作区
 ├── sessions/
-│   └── <session-id>/
+│   └── <workspace-id>/      # 沙箱运行目录
 │       ├── home/
 │       ├── sbin/
 │       └── ai_coding/
@@ -67,14 +66,30 @@ Windows 启动器会创建目录、通过 `wslpath` 转换路径，并注入
 └── venv/
 ```
 
-每个会话的宿主机 `projects/<session-id>` 和沙箱内 `home`、`output`、`review`、`tmp`、
-`.secrets`、`.m2` 可写；`policies`、`skills`、`maven` 只读。`bubblewrap` 只暴露当前
-会话对应的 projects 子目录，不会暴露整个 `/mnt/c`、`/mnt/d` 或真实 WSL home。
+每个沙箱只挂载自己的 Git 工作区和运行目录。代码、`home`、`output`、`review`、
+`tmp`、`.secrets`、`.m2` 可写，`policies`、`skills`、`maven` 只读。
+删除会话时保留持久 Git 工作区。重启或重建时按同一个 `workspace_id` 重新挂载，归档续接使用原工作区。
+Windows 可通过 `\\wsl$\<Distro>\...` 查看当前 WSL 用户有权限访问的目录。
 
-删除会话时会删除 WSL 内的 session 根目录，但**不会删除**
-`projects/<session-id>/`，便于在删除会话前后直接查看、备份或手工处理代码。旧版本留在
-WSL session 根目录下的 `ai_coding/project` 在首次重建该会话、且新宿主机目录为空时会复制
-到新位置；旧目录保留，不做破坏性移动。
+### 从 Windows 工作区迁移
+
+旧版把 Git 工作区存放在 Windows 运行目录的 `projects/` 下。升级启动前会检查这些工作区的
+迁移状态。在 WSL 中以 standalone 运行账号进入本仓库，先预检。以下使用 D 盘运行目录。
+
+```bash
+python3 scripts/wsl/migrate-workspaces.py \
+  --db /mnt/d/ai-coding-harness-runtime/data/harness.sqlite3 \
+  --source /mnt/d/ai-coding-harness-runtime/projects \
+  --destination "$HOME/.ai-coding-harness/projects"
+```
+
+停掉 standalone 后，在同一命令末尾加 `--apply` 执行。`--workspace-id <UUID>` 可指定试迁范围。
+脚本按可续接会话的工作区编号去重，复制并比较文件内容、Git HEAD、分支和状态。
+目标已有不同内容时会退出，Windows 源目录保留。完成后使用原启动入口，检查同一会话的工作区和 Maven 构建。
+
+回退前先停服。如果已经在 Linux 工作区产生新改动，先备份并同步这些变化。Windows 启动器可通过
+`HARNESS_PROJECTS_DIR` 指定旧目录的 WSL 路径，例如 `/mnt/d/ai-coding-harness-runtime/projects`。
+`HARNESS_HOST_PROJECTS_DIR` 用于指定原 Windows 工作区的位置。
 
 业务库、LangGraph checkpoint 与 Store 必须共用一个 SQLite 文件。使用 Windows 启动器时
 不需要手填 `SQLITE_PATH`。手工在 WSL 内启动时，必须显式提供 `/mnt/...` 下的
@@ -82,11 +97,14 @@ WSL session 根目录下的 `ai_coding/project` 在首次重建该会话、且�
 
 ### Schema 检查与修复
 
-Standalone 启动前会对比 ORM 元数据与 SQLite 实际结构：
+Windows 启动器先在 WSL 中检查 SQLite 结构。需要迁移时，先在终端等待迁移完成，之后才启动后端并等待健康检查。结构一致时直接启动。
+
+Standalone 会对比 ORM 元数据与 SQLite 实际结构：
 
 - 新库创建缺失业务表；
 - 旧库安全补上 nullable / 有默认值的新列；
-- 真正修改前备份到 `backups/`；
+- 新增表、补齐常规列和写入迁移记录在同一个事务里完成，失败时一起回滚；
+- 重建 `work_tasks` 涉及会话和提交关联，仍会先写入整库备份到 `backups/`；
 - 无法安全自动处理的非空无默认列会让启动失败，而不是带病运行到接口 500。
 
 手工排查：

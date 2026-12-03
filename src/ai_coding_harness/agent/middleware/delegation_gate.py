@@ -91,8 +91,49 @@ class DelegationGateMiddleware(AgentMiddleware):
                 status="error",
             )
 
-        if subagent_name(call.get("args")) == "coder":
-            state = get_configurable("turn_state")
+        role = subagent_name(call.get("args"))
+        state = get_configurable("turn_state")
+        delivery = state.delivery if isinstance(state, TurnState) else None
+        if role == "reviewer" and delivery is not None and delivery.candidate is not None:
+            waiver = delivery.candidate.waiver
+            if waiver:
+                return ToolMessage(
+                    content="当前候选版本已按适用规则跳过审查，可以汇报验收。",
+                    name=name,
+                    tool_call_id=call.get("id") or "",
+                    status="error",
+                )
+        if role == "coder":
+            if delivery is not None and delivery.request.candidate_only:
+                return ToolMessage(
+                    content="本轮处理现有候选的验收或 PR，请按现有提交继续。",
+                    name=name,
+                    tool_call_id=call.get("id") or "",
+                    status="error",
+                )
+            if isinstance(state, TurnState) and state.awaiting_plan_confirmation_id is not None:
+                return ToolMessage(
+                    content=f"方案 #{state.awaiting_plan_confirmation_id} 等待用户确认，本轮未派发 coder。",
+                    name=name,
+                    tool_call_id=call.get("id") or "",
+                    status="error",
+                )
+            current_call_id = str(call.get("id") or "")
+            if any(
+                isinstance(message, AIMessage)
+                and _is_current_call(message, current_call_id)
+                and any(
+                    sibling["name"] == TASK_TOOL and subagent_name(sibling["args"]) == "planner"
+                    for sibling in message.tool_calls
+                )
+                for message in messages
+            ):
+                return ToolMessage(
+                    content="规划与实施不能在同一次委派中开始，请先等待 planner 返回并核对方案是否已确认。",
+                    name=name,
+                    tool_call_id=current_call_id,
+                    status="error",
+                )
             if not isinstance(state, TurnState) or state.work_task_id is None:
                 logger.warning(
                     "委派闸门拦下 coder：本轮尚未绑定代码任务",

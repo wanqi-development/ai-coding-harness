@@ -15,6 +15,7 @@ from ai_coding_harness.agent.profiles import (
     profile_for,
 )
 from ai_coding_harness.config import Settings
+from ai_coding_harness.db.dao import structured_plans as structured
 from ai_coding_harness.safety.redact import (
     CRED_TERM,
     redact,
@@ -28,17 +29,15 @@ _TITLE_MAX = 30
 # 代码工作区建不出来时对用户说的话（原始异常只进日志与 sessions.workspace_error）
 WORKSPACE_ERROR_MESSAGE = "代码工作区创建异常，请重试"
 
-# 会改动方案的三个工具：调完就该把最新方案推给前端刷新进度面板。
 # 会改动方案的那几个：跑完就重读一份快照推给前端（幂等，同一状态只推一帧）。
 # ``getPlan`` 不在里面 —— 它只读，读了不该动面板。
 _PLAN_TOOLS = frozenset(
     {
-        "storePlan",
-        "updatePlan",
-        "updatePlanSteps",
         "deletePlan",
-        "updatePlanStep",
+        "resetPlanStatus",
         "updatePlanStatus",
+        "publishPlan",
+        "recordPlanStep",
     }
 )
 
@@ -52,7 +51,7 @@ INTERRUPTED_EMPTY = "〔本轮中断，未产出内容〕"
 CANCELLED_BY_USER = "〔已由用户终止〕"
 
 
-def plan_payload(plan: Any) -> dict[str, Any]:
+def plan_payload(plan: Any, structured_steps=None) -> dict[str, Any]:
     """把方案行序列化成前端要的快照（SSE 的 plan 事件与 GET plan 接口共用）。
 
     ``steps`` 容忍历史脏数据（整列不是 list、元素不是 dict）：跳掉渲染不了的条目，
@@ -70,14 +69,35 @@ def plan_payload(plan: Any) -> dict[str, Any]:
         for i, step in enumerate(raw_steps, 1)
         if isinstance(step, dict)
     ]
+    content = plan.content
+    version = getattr(plan, "format_version", 1)
+    if structured_steps is not None:
+        content = structured.plan_document(plan, structured_steps)
+        steps = [
+            {
+                "index": step.position,
+                "goal": f"{step.step_id} {step.goal}",
+                "status": step.status,
+                "files": step.write_scope,
+                "done_criteria": "\n".join(step.done_criteria),
+            }
+            for step in structured_steps
+        ]
     return {
         "plan_id": plan.id,
         "title": plan.title,
         "status": plan.status,
         "steps": steps,
-        "content": plan.content,
+        "content": content,
         "updated_at": plan.updated_at.isoformat(),
+        **({"format_version": version} if structured_steps is not None else {}),
     }
+
+
+async def load_plan_payload(db, plan: Any) -> dict[str, Any]:
+    if getattr(plan, "format_version", 1) == structured.STRUCTURED_FORMAT:
+        return plan_payload(plan, await structured.list_plan_steps(db, plan.id))
+    return plan_payload(plan)
 
 
 def _main_window(
@@ -174,8 +194,8 @@ def _redacted_parts(parts: list[dict], terms: tuple[str, ...]) -> list[dict]:
     """
     safe: list[dict] = []
     for part in parts:
-        if part["kind"] == "text":
-            safe.append({"kind": "text", "content": redact(part["content"], terms)})
+        if part["kind"] in {"text", "progress_text"}:
+            safe.append({"kind": part["kind"], "content": redact(part["content"], terms)})
         else:
             safe.append({"kind": "todos", "items": _redacted_todos(part["items"], terms)})
     return safe

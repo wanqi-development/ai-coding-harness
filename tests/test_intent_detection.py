@@ -93,8 +93,8 @@ class _FakeJev:
 
 class TestTaskSet:
     def test_only_current_intents_remain(self) -> None:
-        assert TASK_TYPES == ("coding", "plan", "qa")
-        for old in ("rework", "review", "analysis", "sync"):
+        assert TASK_TYPES == ("coding", "plan", "review", "qa")
+        for old in ("rework", "analysis", "sync"):
             assert old not in TASK_TYPES
 
 
@@ -119,6 +119,40 @@ class TestStrongKeywords:
             assert match_strong(message) == "coding"
         assert match_strong("请提交并推送", allowed_intents=("qa",)) is None
 
+    def test_explicit_plan_execution_operations_route_to_coding(self) -> None:
+        for message in (
+            "方案重置下，然后重新执行",
+            "重置失败的方案 #10",
+            "把方案 #10 重置一下，然后再重新执行",
+            "继续执行方案 #10",
+            "重试失败步骤",
+            "按方案 #10 重跑第 2 步",
+            "先重置方案 #10，等我确认后再重新执行",
+        ):
+            assert match_strong(message) == "coding", message
+        assert match_strong("重置方案 #10", allowed_intents=("qa", "plan")) is None
+
+    def test_plan_verification_questions_and_conditions_do_not_force_coding(self) -> None:
+        for message in (
+            "跑一下当前测试，确认超时能不能复现",
+            "为什么方案失败后需要重置？",
+            "「重置方案 #10，然后重新执行」是什么意思？",
+            "重新执行方案 #10？",
+            "先不要重置方案 #10",
+            "先查一下失败原因，等我确认后再重新执行方案",
+            "先跑测试，等我确认后，再按方案做",
+            "先重置方案 #10，等我确认后再实施，这样可以吗？",
+            "如果状态恢复了，可以重新执行方案吗？",
+        ):
+            assert match_strong(message) is None, message
+
+    async def test_plan_reset_and_restart_bypasses_a_contradictory_classifier(self) -> None:
+        model = _FakeClassifier(reply="qa\n用户要求重置并重新执行方案，属执行指令。")
+        decision = await detect_intent("方案重置下，然后重新执行", model=model, mode="llm")
+        assert decision.intent == "coding"
+        assert decision.source == "keyword"
+        assert model.calls == 0
+
     def test_git_questions_and_prohibitions_are_not_execution_commands(self) -> None:
         for message in (
             "怎么提交并推送？",
@@ -128,9 +162,20 @@ class TestStrongKeywords:
         ):
             assert match_strong(message) is None
 
-    def test_review_and_fix_requests_are_coding(self) -> None:
+    def test_explicit_review_requests_preserve_the_review_boundary(self) -> None:
         for message in (
             "帮我代码审查一下",
+            "审查 PR #42",
+            "审查一下当前 diff",
+            "先审查 PR #42，等我确认后再实施",
+            "只审查代码，别改代码",
+        ):
+            assert match_strong(message) == "review"
+        assert match_strong("怎么审查 PR？") is None
+
+    def test_review_and_fix_requests_are_coding(self) -> None:
+        for message in (
+            "审查 PR #42 并修复发现的问题",
             "按评审意见修改",
             "根据审查结论改代码",
             "看看这个 PR 并修复P1",
@@ -165,6 +210,24 @@ class TestClassificationContext:
         assert "qa：" in prompt
         assert "coding：要写" not in prompt
         assert "plan：方案这个对象本身" not in prompt
+
+    def test_prompt_includes_examples_for_every_available_intent(self) -> None:
+        prompt = _system_prompt(TASK_TYPES)
+        examples = prompt.split("分类示例：\n", 1)[1]
+        assert "- qa：「跑一下当前测试，确认超时能不能复现」" in examples
+        assert "等我确认后再重新执行方案" in examples
+        assert "- coding：「方案重置下，然后重新执行」" in examples
+        assert "按方案 #10 重跑第 2 步，完成后回写验收" in examples
+        assert "- plan：「给我出一个修复方案，先别动手」" in examples
+        assert "- review：「审查当前 diff，列出问题和证据」" in examples
+        assert "本轮「继续吧」" in examples
+        assert "第一行的意图必须和理由一致" in prompt
+
+        restricted_examples = _system_prompt(("qa",)).split("分类示例：\n", 1)[1]
+        assert "- qa：" in restricted_examples
+        assert "- coding：" not in restricted_examples
+        assert "- plan：" not in restricted_examples
+        assert "- review：" not in restricted_examples
 
     async def test_jev_receives_repo_state_and_candidates(self) -> None:
         jev = _FakeJev("coding")
@@ -223,7 +286,7 @@ class TestContext:
 
         assert "当前仓库状态：有 1 个 open PR" in text
         assert "上一轮判定：coding" in text
-        assert "最近三个未中断完整用户轮次" in text
+        assert "最近的完整用户轮次，以及窗口内的中断消息" in text
         assert "以下正文未截断" in text
         assert "coding(审查)" in text
 
@@ -247,7 +310,13 @@ class TestParsing:
         assert parsed.candidates == (("plan", 0.11),)
 
     def test_disallowed_labels_are_rejected(self) -> None:
-        assert parse_reply("review\n0.8\n-\n审查", allowed_intents=TASK_TYPES) is None
+        assert parse_reply("sync\n0.8\n-\n同步", allowed_intents=TASK_TYPES) is None
+        assert parse_reply("review\n0.8\n-\n审查", allowed_intents=("qa",)) is None
+
+    def test_review_is_a_valid_classifier_result(self) -> None:
+        parsed = parse_reply("review\n0.8\n-\n审查", allowed_intents=TASK_TYPES)
+        assert parsed is not None
+        assert parsed.intent == "review"
 
     def test_legacy_two_line_reply_still_parses(self) -> None:
         parsed = parse_reply("plan\n先给步骤")

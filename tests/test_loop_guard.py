@@ -13,21 +13,32 @@
 
 from __future__ import annotations
 
+from types import SimpleNamespace
 from typing import Any
+from unittest.mock import AsyncMock
 
 import pytest
-from langchain_core.messages import ToolMessage
+from langchain_core.messages import AIMessage, ToolMessage
+from langchain_core.outputs import ChatGeneration, ChatResult
 from langchain_core.runnables.config import var_child_runnable_config
+from langchain_core.tools import tool
 from langgraph.prebuilt.tool_node import ToolCallRequest
 from langgraph.types import Command
 
+from ai_coding_harness.agent.graph import build_agent
 from ai_coding_harness.agent.middleware import (
     ABORT_REASON,
     LOOP_ABORT_MARKER,
     LoopGuardMiddleware,
     TurnState,
     TurnStop,
+    guard,
 )
+from ai_coding_harness.agent.middleware.assembly import MiddlewareContext
+from ai_coding_harness.agent.subagents import build_subagents
+from ai_coding_harness.config import Settings
+from tests.agent_middleware import graph_middleware
+from tests.test_turn_context_middleware import _Recorder
 
 
 @pytest.fixture
@@ -72,6 +83,140 @@ class _Handler:
         self.calls += 1
         name = str(request.tool_call.get("name") or "")
         return ToolMessage(content="真跑了", name=name, tool_call_id="call-1")
+
+
+async def test_maven_edits_get_another_attempt_and_preserve_the_last_real_result(
+    use_state, monkeypatch,
+):
+    state = TurnState(repeats=3)
+    state.validation_backend = SimpleNamespace()
+    state.validation_repo_dir = "/ai_coding/project/repo"
+    use_state(state)
+    probe = AsyncMock(side_effect=["before", "before", "after", "after", "", ""])
+    monkeypatch.setattr(guard, "validation_input_version", probe)
+    handler = AsyncMock(return_value=ToolMessage(
+        name="execute", tool_call_id="test", content=(
+            "[ERROR] Tests run: 52, Failures: 1\n[Command failed with exit code 1]"
+        ),
+    ))
+    middleware = LoopGuardMiddleware(agent="coder")
+    command = "mvn -f /ai_coding/project/repo/pom.xml -pl :service -am -Dtest=ServiceTest test"
+    for number in range(4):
+        result = await middleware.awrap_tool_call(
+            _request("execute", {"command": command}, f"run-{number}"), handler,
+        )
+        assert result.status == "success"
+
+    request = _request("execute", {"command": command}, "blocked")
+    warning = await middleware.awrap_tool_call(request, handler)
+    assert warning.status == "error"
+    with pytest.raises(TurnStop) as error:
+        await middleware.awrap_tool_call(request, handler)
+    assert handler.await_count == 4
+    assert "退出码 1" in error.value.marker
+    assert "Tests run: 52, Failures: 1" in error.value.extra["last_validation"]
+
+
+class _ToolScript(_Recorder):
+    script: list[dict[str, Any]]
+
+    def _generate(self, messages, stop=None, run_manager=None, **kwargs):
+        step = len(self.seen)
+        self.seen.append(list(messages))
+        calls = [dict(self.script[step], id=f"call-{step}")] if step < len(self.script) else []
+        return ChatResult(generations=[ChatGeneration(message=AIMessage(content="", tool_calls=calls))])
+
+
+async def test_budget_counts_rejected_main_requests_and_stops_inside_subagent():
+    executed = []
+
+    @tool
+    async def record_probe() -> str:
+        """Record that the child tool was executed."""
+        executed.append(True)
+        return "completed"
+
+    state = TurnState(tool_call_limit=3, tool_call_warning=2)
+    state.last_validation = "mvn test（退出码 0）"
+    delegation = {
+        "name": "task", "args": {"subagent_type": "reviewer", "description": "Run the probe"},
+    }
+    model = _ToolScript(script=[
+        delegation,  # Rejected before execution, since there is no todo yet.
+        {"name": "write_todos", "args": {"todos": [{"content": "Review", "status": "in_progress"}]}},
+        delegation,
+    ])
+    reviewer = _ToolScript(script=[{"name": "record_probe", "args": {}}])
+    agent = build_agent(
+        model=model, backend=None, tools=[], store=None, checkpointer=None,
+        system_prompt="Coding", middleware=graph_middleware("main", model),
+        subagents=build_subagents(
+            tools_by_role={"reviewer": [record_probe]}, model_for=lambda _: reviewer,
+            middleware_for=graph_middleware,
+        ),
+    )
+    with pytest.raises(TurnStop) as error:
+        await agent.ainvoke(
+            {"messages": [{"role": "user", "content": "审查代码"}]},
+            config={"configurable": {"turn_state": state}},
+        )
+
+    assert "合计已请求 2 次" in model.seen[2][0].text
+    assert "合计已请求 3 次" in reviewer.seen[0][0].text
+    assert not executed
+    assert error.value.extra == {
+        "aborted": "tool_budget", "tool": "record_probe", "tool_attempts": 4, "tool_limit": 3,
+        "last_validation": state.last_validation,
+    }
+
+
+async def test_agent_limit_applies_per_delegation_and_main_keeps_its_own_budget():
+    executed = []
+
+    @tool
+    async def probe(label: str) -> str:
+        """Record which calls reached the tool."""
+        executed.append(label)
+        return label
+
+    reviewer = _ToolScript(script=[
+        {"name": "probe", "args": {"label": label}}
+        for label in ["first", "blocked-first", "second", "blocked-second"]
+    ])
+    main_calls = []
+    for description in ["First review", "Second review"]:
+        main_calls.extend([
+            {"name": "write_todos", "args": {"todos": [
+                {"content": description, "status": "in_progress"},
+            ]}},
+            {"name": "task", "args": {"subagent_type": "reviewer", "description": description}},
+        ])
+    main_calls.append({"name": "probe", "args": {"label": "blocked-main"}})
+    state = TurnState(tool_call_limit=10)
+    main_model = _ToolScript(script=main_calls)
+    main_context = MiddlewareContext(settings=Settings(_env_file=None, agent_tool_call_limit=4))
+    reviewer_context = MiddlewareContext(
+        settings=Settings(_env_file=None, agent_tool_call_limit=1)
+    )
+    agent = build_agent(
+        model=main_model, backend=None, tools=[probe], store=None,
+        checkpointer=None, system_prompt="Coding",
+        middleware=graph_middleware("main", main_model, context=main_context),
+        subagents=build_subagents(
+            tools_by_role={"reviewer": [probe]}, model_for=lambda _: reviewer,
+            middleware_for=lambda role, model: graph_middleware(
+                role, model, context=reviewer_context,
+            ),
+        ),
+    )
+    result = await agent.ainvoke(
+        {"messages": [{"role": "user", "content": "Review twice"}]},
+        config={"configurable": {"turn_state": state}, "recursion_limit": 100},
+    )
+    assert executed == ["first", "second"]
+    assert "run limit exceeded" in result["messages"][-1].text
+    assert state.tool_attempts == 6
+    assert state.aborted is None
 
 
 async def _call(

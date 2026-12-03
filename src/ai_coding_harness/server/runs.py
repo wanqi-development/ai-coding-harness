@@ -24,6 +24,7 @@ import asyncio
 import logging
 from collections.abc import AsyncIterator
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 
 from ai_coding_harness.server.run_store import (
@@ -83,6 +84,7 @@ class RunHub:
         wait_for_worker: bool = False,
         text_batch_chars: int = 1,
         text_batch_flush_seconds: float = 0.0,
+        approval_expiry_dispatch=None,
     ) -> None:
         self._service = service
         self._buffer: RunBuffer = buffer or MemoryRunBuffer()
@@ -93,6 +95,8 @@ class RunHub:
         self._text_batch_chars = max(1, int(text_batch_chars))
         self._text_batch_flush_seconds = max(0.0, float(text_batch_flush_seconds))
         self._runs: dict[str, _Local] = {}
+        self._approval_timers: dict[str, asyncio.Task] = {}
+        self._approval_expiry_dispatch = approval_expiry_dispatch or self.resolve_git_approval
 
     # -- 启动 ---------------------------------------------------------------
     async def start(
@@ -106,6 +110,7 @@ class RunHub:
         answers: list[dict[str, Any]] | None = None,
         open_buffer: bool = True,
         run_id: str | None = None,
+        approval: tuple[str, str] | None = None,
     ) -> str | None:
         """起一轮；同一会话已有在跑的轮次时抛 ``RunInProgress``。
 
@@ -119,6 +124,8 @@ class RunHub:
         if not await self._lock.acquire(session_id):
             raise RunInProgress(session_id)
         try:
+            if approval is None and await self.pending_git_approval(session):
+                raise RunInProgress(session_id)
             if open_buffer:
                 run_id = await self._buffer.open(session_id)
             elif run_id is None:
@@ -141,6 +148,7 @@ class RunHub:
                 clarification_id=clarification_id,
                 choice=choice,
                 answers=answers,
+                approval=approval,
             ),
             name=f"run:{session_id}",
         )
@@ -176,6 +184,7 @@ class RunHub:
         clarification_id: str | None = None,
         choice: int | str | None = None,
         answers: list[dict[str, Any]] | None = None,
+        approval: tuple[str, str] | None = None,
     ) -> None:
         """把 ``service.chat()`` 的帧搬进缓冲，直到它结束。
 
@@ -214,6 +223,7 @@ class RunHub:
                     name=f"flush-text:{session_id}",
                 )
 
+        pending = None
         try:
             extra = {
                 key: value
@@ -224,7 +234,14 @@ class RunHub:
                 )
                 if value is not None
             }
-            async for frame in self._service.chat(session, message, **extra):
+            frames = (
+                self._service.resume_git_approval(session, *approval)
+                if approval is not None
+                else self._service.chat(session, message, **extra)
+            )
+            async for frame in frames:
+                if frame.get("type") == "approval":
+                    pending = frame["approval"]
                 async with batch_lock:
                     await append_frames(batcher.push(frame))
                     schedule_flush()
@@ -264,6 +281,8 @@ class RunHub:
             # 「本地这轮完了、缓冲却说还在跑」，于是切回轮询 —— 白等一个周期。
             run.done = True
             run.event.set()
+            if pending is not None:
+                self._schedule_approval_expiry(session, pending)
 
     async def _watch(self, session_id: str, run: _Local) -> None:
         """盯两件事：别处发来的终止请求（跨 worker），以及运行权的续期。
@@ -383,18 +402,40 @@ class RunHub:
         """当前会话的待澄清项（刷新页面时前端恢复弹窗用）。"""
         return await self._service.pending_clarification(session)
 
-    async def pending_git_approval(
-        self, session: Session
-    ) -> dict[str, Any] | None:
-        data = await self._service.pending_git_approval(session)
-        if data is None:
-            return None
-        if not await self.is_running(session.public_id):
-            await self._service.expire_git_approval(
-                session, str(data["approval_id"])
-            )
-            return None
-        return data
+    async def _pending_approval(self, session: Session) -> dict[str, Any] | None:
+        lookup = getattr(self._service, "pending_git_approval", None)
+        return await lookup(session) if lookup is not None else None
+
+    async def pending_git_approval(self, session: Session) -> dict[str, Any] | None:
+        pending = await self._pending_approval(session)
+        if pending is not None:
+            self._schedule_approval_expiry(session, pending)
+        return pending
+
+    def _schedule_approval_expiry(self, session: Session, pending: dict[str, Any]) -> None:
+        approval_id = pending["approval_id"]
+        if approval_id in self._approval_timers:
+            return
+
+        async def expire() -> None:
+            try:
+                deadline = datetime.fromisoformat(pending["expires_at"])
+                await asyncio.sleep(max(0, (deadline - datetime.now(UTC)).total_seconds()))
+                for _ in range(5):
+                    try:
+                        await self._approval_expiry_dispatch(
+                            session, approval_id=approval_id, choice="deny"
+                        )
+                        return
+                    except RunInProgress:
+                        await asyncio.sleep(1)
+            except Exception:
+                logger.exception("Git approval expiry failed: %s", approval_id)
+            finally:
+                if self._approval_timers.get(approval_id) is asyncio.current_task():
+                    self._approval_timers.pop(approval_id, None)
+
+        self._approval_timers[approval_id] = asyncio.create_task(expire())
 
     async def resolve_git_approval(
         self,
@@ -403,14 +444,18 @@ class RunHub:
         approval_id: str,
         choice: str,
     ) -> dict[str, Any] | None:
-        if not await self.is_running(session.public_id):
-            await self._service.expire_git_approval(session, approval_id)
+        data = await self._pending_approval(session)
+        if data is None or data["approval_id"] != approval_id:
             return None
-        return await self._service.resolve_git_approval(
-            session,
-            approval_id=approval_id,
-            choice=choice,
+        if choice not in {item["id"] for item in data["options"]}:
+            raise ValueError("无效审批选项")
+        run_id = await self.start(
+            session.public_id, session, "", approval=(approval_id, choice)
         )
+        timer = self._approval_timers.pop(approval_id, None)
+        if timer is not None and timer is not asyncio.current_task():
+            timer.cancel()
+        return {**data, "run_id": run_id}
 
     async def is_running(self, session_id: str) -> bool:
         """这个会话现在有没有一轮在跑（本进程的、或别的 worker 的）。"""
@@ -483,7 +528,9 @@ class RunHub:
 
     async def shutdown(self) -> None:
         """进程退出前收掉所有在跑的轮次，别让它们在后端已经拆池子时还去写库。"""
-        tasks: list[asyncio.Task] = []
+        tasks: list[asyncio.Task] = list(self._approval_timers.values())
+        for timer in tasks:
+            timer.cancel()
         sessions: list[Any] = []
         for session_id, run in list(self._runs.items()):
             if run.session is not None:

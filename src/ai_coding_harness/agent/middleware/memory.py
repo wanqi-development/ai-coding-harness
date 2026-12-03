@@ -25,7 +25,6 @@ from ai_coding_harness.agent.middleware.context_inject import now_stamp
 from ai_coding_harness.agent.middleware.memory_sections import DIGEST_KEYS, digest
 from ai_coding_harness.agent.middleware.repo_memory_pack import ensure_memory_pack
 from ai_coding_harness.agent.profiles import (
-    PLAN_FORM,
     QA_FORM,
 )
 from ai_coding_harness.backends.composite import memory_path
@@ -128,12 +127,7 @@ class MemoryMiddleware(AgentMiddleware):
         request: ModelRequest,
         handler: Callable[[ModelRequest], Awaitable[ModelResponse]],
     ) -> ModelResponse:
-        """把记忆块追加到系统消息末尾（与 ``TurnContextMiddleware`` 同一套做法）。
-
-        注入只作用于本次模型调用，不写进对话历史与 checkpoint。``TurnContextMiddleware``
-        排在更内侧，它读到的是这里改过的系统消息，于是时间 / 意图块仍落在最贴近模型的
-        位置 —— 注入没有把「今天几号」挤到记忆后面去。
-        """
+        """把记忆块追加到本次模型调用的系统消息，不写进对话历史或 checkpoint。"""
         if self._memory is None:
             return await handler(request)
         base = request.system_message
@@ -149,7 +143,7 @@ def memory_sections_for(
 
     - ``qa``：完整主索引（仍是小型导航文件）；
     - ``reviewer`` 子智能体：**不注入**（审 diff + policies 就够）；
-    - 其余（coding / plan 主控、planner / coder）：注入同样的主索引；
+    - 其余（Coding 主控、planner / coder）：注入同样的主索引；
       功能、接口和历史详情按需加载。
     """
     if role == "reviewer":
@@ -165,6 +159,7 @@ def build_memory_middleware(
     backend: BackendProtocol,
     form: str | None = None,
     role: str | None = None,
+    planning_only: bool = False,
 ) -> MemoryMiddleware:
     """按形态造仓库记忆中间件：**所有智能体都挂**。
 
@@ -185,5 +180,5 @@ def build_memory_middleware(
         repo=repo.repo,
         platform=repo,
         sections=sections,
-        persist_migration=form != PLAN_FORM,
+        persist_migration=not (planning_only or role == "planner"),
     )

@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -33,6 +35,28 @@ def test_factory_selects_wsl_provider(tmp_path: Path) -> None:
     provider = build_sandbox_provider(_settings(tmp_path))
 
     assert isinstance(provider, WslSandboxProvider)
+
+
+async def test_wsl_run_configures_git_askpass_without_inheriting_token(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    settings = _settings(tmp_path, network=False)
+    client = WslSandboxClient(settings=settings, session_id="s1", root=tmp_path)
+    spawn = AsyncMock(
+        return_value=SimpleNamespace(
+            communicate=AsyncMock(return_value=(b"", b"")),
+            returncode=0,
+        )
+    )
+    monkeypatch.setattr("ai_coding_harness.sandbox.wsl.asyncio.create_subprocess_exec", spawn)
+    monkeypatch.setenv(settings.sandbox_git_token_env, "host-only-test-token")
+
+    await client.run("git ls-remote origin")
+
+    env = spawn.call_args.kwargs["env"]
+    assert env["GIT_ASKPASS"] == settings.git_askpass_path
+    assert env["GIT_TERMINAL_PROMPT"] == "0"
+    assert settings.sandbox_git_token_env not in env
 
 
 async def test_wsl_client_maps_files_without_leaving_session_root(
@@ -98,6 +122,20 @@ async def test_wsl_project_maps_to_the_host_runtime_directory(
     )
     command = " ".join(client._bwrap_command(command="true", cwd=None))
     assert f"--bind {project_root} /ai_coding/project" in command
+
+
+def test_persistent_workspace_exists_after_runtime_directory_is_lost(tmp_path: Path) -> None:
+    provider = WslSandboxProvider(_settings(tmp_path))
+    worktree = tmp_path / "projects" / "s1"
+    worktree.mkdir(parents=True)
+    (worktree / "uncommitted.txt").write_text("keep this change", encoding="utf-8")
+    client = provider._client("s1")
+
+    assert not client.root.exists()
+    assert client.project_root == worktree
+    assert provider.workspace_exists("s1")
+    provider._create_layout(client)
+    assert (client.project_root / "uncommitted.txt").read_text(encoding="utf-8") == "keep this change"
 
 
 def test_provider_migrates_legacy_project_once(tmp_path: Path) -> None:

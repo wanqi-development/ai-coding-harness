@@ -28,6 +28,7 @@ class DistributedRunHub(RunHub):
         answers: list[dict[str, Any]] | None = None,
         open_buffer: bool = True,
         run_id: str | None = None,
+        approval: tuple[str, str] | None = None,
     ) -> str | None:
         if await self._queue.has_job(session_id):
             raise RunInProgress(session_id)
@@ -38,6 +39,8 @@ class DistributedRunHub(RunHub):
         if not await self._queue.reserve(session_id):
             raise RunInProgress(session_id)
         try:
+            if approval is None and await self.pending_git_approval(session):
+                raise RunInProgress(session_id)
             run_id = await self._buffer.open(session_id)
             await self._queue.publish_reserved(
                 session_id=session_id,
@@ -45,6 +48,7 @@ class DistributedRunHub(RunHub):
                 clarification_id=clarification_id,
                 choice=choice,
                 answers=answers,
+                **({"approval": approval} if approval else {}),
                 **({"run_id": run_id} if run_id else {}),
             )
         except Exception:

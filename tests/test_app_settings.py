@@ -242,11 +242,7 @@ class TestTheAgentIsNotCached:
             ("build_main_tools", lambda *a, **kw: []),
             ("build_subagent_tools", lambda *a, **kw: []),
             ("build_subagents", lambda *a, **kw: []),
-            ("policy_for", lambda *a, **kw: None),
-            ("build_memory_middleware", lambda *a, **kw: None),
-            # 压缩中间件要拿**真模型**才建得起来（上游 __init__ 第一件事是 model.with_retry()）；
-            # 这一条测的是「不缓存」，构造细节归 tests/test_summarization.py
-            ("build_summarization", lambda *a, **kw: None),
+            ("get_middleware", lambda *a, **kw: []),
             ("build_main_prompt", lambda *a, **kw: "p"),
             ("build_agent", lambda **kw: object()),
         ):
@@ -268,7 +264,7 @@ class TestTheAgentIsNotCached:
             repo=SimpleNamespace(owner="o", repo="r"),
             repo_url="https://gitee.com/o/r.git",
         )
-        profile = SimpleNamespace(form="qa", subagents=())
+        profile = manager_mod.AgentProfile(form="qa")
 
         first = manager.get_agent(runtime, session, profile)
         second = manager.get_agent(runtime, session, profile)

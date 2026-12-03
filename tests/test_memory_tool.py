@@ -6,7 +6,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from ai_coding_harness.agent.profiles import ORCHESTRATE_FORM, PLAN_FORM, QA_FORM
+from ai_coding_harness.agent.profiles import ORCHESTRATE_FORM, QA_FORM
 from ai_coding_harness.backends.composite import memory_path
 from ai_coding_harness.config import Settings
 from ai_coding_harness.tools import memory as memory_mod
@@ -76,7 +76,7 @@ def clock(monkeypatch) -> str:
     return STAMP
 
 
-def _tools(backend: _FakeBackend, form: str = ORCHESTRATE_FORM):
+def _tools(backend: _FakeBackend, form: str = ORCHESTRATE_FORM, *, planning_only: bool = False):
     return build_main_tools(
         Settings(_env_file=None),
         SimpleNamespace(name="web_search_tool"),  # type: ignore[arg-type]
@@ -84,6 +84,7 @@ def _tools(backend: _FakeBackend, form: str = ORCHESTRATE_FORM):
         REPO,
         backend,  # type: ignore[arg-type]
         form=form,
+        planning_only=planning_only,
     )
 
 
@@ -281,7 +282,7 @@ async def test_qa_can_write_verified_gaps_and_risks_but_not_decisions():
     assert "当前角色不能写 kind=decision" in decision
 
 
-async def test_plan_has_only_the_read_tool_and_does_not_migrate(clock):
+async def test_planning_read_does_not_migrate_and_explicit_write_is_limited(clock):
     backend = _FakeBackend()
     legacy = """# 仓库记忆：acme/demo
 
@@ -299,16 +300,22 @@ async def test_plan_has_only_the_read_tool_and_does_not_migrate(clock):
 ## 四、长期约束
 """
     backend.files[INDEX] = legacy
-    names = [tool.name for tool in _tools(backend, PLAN_FORM)]
-    assert "read_repo_memory" in names
-    assert "save_repo_memory" not in names
-
-    text = await _tool(backend, "read_repo_memory", PLAN_FORM).ainvoke({"path": "index"})
+    tools = {tool.name: tool for tool in _tools(backend, planning_only=True)}
+    text = await tools["read_repo_memory"].ainvoke({"path": "index"})
 
     assert "## 二、目录与模块" in text
     assert backend.files[INDEX] == legacy
     assert backend.writes == []
     assert backend.edits == []
+    denied = await tools["save_repo_memory"].ainvoke({
+        "kind": "decision", "content": "不在规划阶段写的长期决策",
+    })
+    assert "当前角色不能写 kind=decision" in denied
+    saved = await tools["save_repo_memory"].ainvoke({
+        "kind": "gaps", "content": "- **支付**：退款未实现。",
+        "source_paths": ["src/payment/refund.py"],
+    })
+    assert "`working/gaps.md`" in saved
 
 
 async def test_gaps_and_risks_use_separate_documents_and_enter_the_catalog():

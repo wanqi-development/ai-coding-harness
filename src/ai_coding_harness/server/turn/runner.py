@@ -5,10 +5,12 @@ import asyncio
 import logging
 import time
 from collections.abc import AsyncIterator
+from dataclasses import asdict
 from functools import partial
 from typing import Any
 
 from langchain_core.runnables import RunnableConfig
+from langgraph.types import Command
 
 from ai_coding_harness.agent.clarification import (
     clarification_fallback_text,
@@ -19,6 +21,17 @@ from ai_coding_harness.agent.profiles import (
     profile_for,
 )
 from ai_coding_harness.agent.turn_state import TurnState, TurnStop
+from ai_coding_harness.backends.user_preferences import (
+    PREFERENCE_CONTEXT_MAX_CHARS,
+    UserPreferenceStore,
+    render_preferences,
+)
+from ai_coding_harness.core.delivery_policy import (
+    parse_delivery_preference,
+    parse_delivery_request,
+    read_delivery_preferences,
+    save_delivery_preference,
+)
 from ai_coding_harness.core.stream import (
     CREATE_PR_TOOL,
     RUN_EVENT_KIND,
@@ -27,12 +40,14 @@ from ai_coding_harness.core.stream import (
     V3Translator,
     call_id_of,
     event_name,
-    last_ai_text,
+    is_internal_call,
     method_of,
+    namespace_of,
     parent_run_id_of,
     payload_of,
     run_id_of,
     subagent_name,
+    text_of_content,
 )
 from ai_coding_harness.db import dao
 from ai_coding_harness.observability.logging import MAIN_AGENT
@@ -44,6 +59,7 @@ from ai_coding_harness.safety.redact import (
 )
 from ai_coding_harness.server.intent import (
     SOURCE_CLARIFY_CHOICE,
+    SOURCE_KEYWORD,
     TASK_TYPES,
     IntentDecision,
     clarification_decision,
@@ -55,12 +71,12 @@ from ai_coding_harness.session.manager import (
     SessionRuntime,
     WorkspaceError,
 )
-from ai_coding_harness.tools.review import SAVE_REVIEW_TOOL
+from ai_coding_harness.tools.delivery import DeliveryError, DeliveryTurn, record_acceptance
+from ai_coding_harness.tools.review import SAVE_REVIEW_TOOL, cleanup_pr_review_snapshots
 
 logger = logging.getLogger(__name__)
 
 from .common import (
-    _MEMORY_WRITE_FORMS,
     _PLAN_TOOLS,
     WORKSPACE_ERROR_MESSAGE,
     _pr_refs,
@@ -125,6 +141,7 @@ class TurnRunnerMixin:
         每个会话级请求都从那儿过，连 ``/workspace`` 触发的 provisioning 也算这个会话的日志。
         """
         started_at = time.perf_counter()
+        delivery_request = parse_delivery_request(message)
         terms = secret_terms(
             session.repo.token,
             # 两家平台的令牌都可能被模型复述（设置页配的那份）
@@ -156,6 +173,27 @@ class TurnRunnerMixin:
             yield {"type": "ai", "content": credential_refusal(label)}
             yield {"type": "done"}
             return
+        user_id = getattr(session, "user_id", None)
+        repo_key = (
+            f"{session.repo.platform.value}/{session.repo.owner}/{session.repo.repo}".casefold()
+            if user_id is not None else ""
+        )
+        store = getattr(self._manager, "store", None)
+        preference = parse_delivery_preference(message, repo_key) if user_id is not None else None
+        if preference is not None and user_id is not None and store is not None:
+            try:
+                await save_delivery_preference(store, user_id, preference)
+            except Exception:
+                logger.exception("保存 Coding 交付偏好失败")
+                yield {"type": "error", "error": "交付偏好保存失败，请重试。"}
+                yield {"type": "done"}
+                return
+            reply = f"已保存交付偏好，下轮生效。\n\n{preference.content}"
+            await self._record(session, type="user", summary=message[:200], content=message)
+            await self._record(session, type="assistant", summary=reply[:200], content=reply)
+            yield {"type": "ai", "content": reply}
+            yield {"type": "done"}
+            return
         history = await self._intent_history(session)
         # 助手上一轮说了什么：用户回一句「修复吧」时，指代对象只在那里
         previous_reply = await self._last_reply(session)
@@ -166,7 +204,6 @@ class TurnRunnerMixin:
         # 每轮实时查一次全量 PR；同一份列表用于记忆同步与意图候选。
         snapshot = await self._repo_snapshot(session)
         active_work: dict[str, Any] | None = None
-        user_id = getattr(session, "user_id", None)
         if user_id is not None:
             scope = dao.WorkTaskScope(
                 user_id=user_id,
@@ -181,17 +218,51 @@ class TurnRunnerMixin:
                         active_work = dao.work_task_payload(*current_task)
             except Exception:
                 logger.exception("读取当前代码任务失败（本轮仍继续）")
+        latest_sha = str((active_work or {}).get("latest_commit_sha") or "")
+        active_task_id = int(active_work["task_id"]) if active_work is not None else None
+        if delivery_request.accept and delivery_request.candidate_only:
+            if user_id is None or active_task_id is None or not latest_sha:
+                yield {"type": "error", "error": "当前仓库没有可验收的候选提交。"}
+                yield {"type": "done"}
+                return
+            try:
+                await record_acceptance(self._db, scope, active_task_id, delivery_request, latest_sha)
+            except DeliveryError as exc:
+                yield {"type": "error", "error": str(exc)}
+                yield {"type": "done"}
+                return
+            if delivery_request.create_pr is not True:
+                reply = f"已记录提交 `{latest_sha[:12]}` 验收通过。需要创建 PR 时，请明确提出。"
+                await self._record(session, type="user", summary=message[:200], content=message)
+                await self._record(session, type="assistant", summary=reply[:200], content=reply)
+                yield {"type": "ai", "content": reply}
+                yield {"type": "done"}
+                return
         repo_status = describe_snapshot(snapshot)
         # 每轮一份：累加器挂在服务实例上（重判要跨调用累加），所以必须逐轮清零 ——
         # 不清就会把上一轮的判定开销带到这一轮的账上。
         self._intent_usage = {}
         self._last_usage_frame = 0.0
+        try:
+            confirmed_plan_id = (
+                await self._confirm_requested_plan(session, message) if chosen is None else None
+            )
+        except ValueError as exc:
+            yield {"type": "error", "error": str(exc)}
+            yield {"type": "done"}
+            return
         if chosen is not None:
             message, chosen_intent, chosen_label = chosen
             decision = IntentDecision(
                 chosen_intent,
                 SOURCE_CLARIFY_CHOICE,
                 "用户选择了澄清候选",
+            )
+        elif delivery_request.create_pr is True and delivery_request.candidate_only:
+            decision = IntentDecision("coding", SOURCE_KEYWORD, "用户明确要求为当前候选创建 PR")
+        elif confirmed_plan_id is not None:
+            decision = IntentDecision(
+                "coding", SOURCE_KEYWORD, f"用户确认实施方案 #{confirmed_plan_id}"
             )
         else:
             decision = await self._detect_intent(
@@ -217,8 +288,9 @@ class TurnRunnerMixin:
                 "candidates": list(clarified.candidates),
             }
         intent = decision.intent
-        # Plan 严格只读：只有 qa 分析或 coding 轮次才允许平台同步/迁移仓库记忆。
-        if snapshot is not None and intent != "plan":
+        profile = profile_for(intent)
+        # 规划阶段显式更新记忆，审查阶段只持久化审查结果。
+        if snapshot is not None and not (profile.planning_only or profile.review_only):
             try:
                 await self._sync_repo_memory_before_turn(session, snapshot.pulls)
             except Exception:
@@ -259,11 +331,15 @@ class TurnRunnerMixin:
             message=message,
             history=history,
             repeats=self._settings.loop_guard_repeats,
+            tool_call_limit=self._settings.turn_tool_call_limit,
+            tool_call_warning=self._settings.turn_tool_call_warning,
             open_prs=(
                 tuple(snapshot.owned_open_prs) if snapshot is not None else ()
             ),
             pr_state_known=snapshot is not None,
             allowed_intents=TASK_TYPES,
+            plan_id=confirmed_plan_id,
+            confirmed_plan_id=confirmed_plan_id,
             work_task_payload=active_work,
             # 回调契约是 (message, history)：把 session 与「助手上一轮末尾」先绑进去，
             # 让重判也能看到「用户在回答哪个问题」（不绑的话它只看得到用户那几句）。
@@ -277,6 +353,17 @@ class TurnRunnerMixin:
                 repo_state=repo_status,
             ),
         )
+        if user_id is not None:
+            rules = ()
+            if store is not None:
+                try:
+                    rules = await read_delivery_preferences(store, user_id, repo_key)
+                except Exception:
+                    logger.exception("读取交付偏好失败（本轮使用默认规则）")
+            state.delivery = DeliveryTurn(
+                delivery_request, rules, active_task_id, latest_sha,
+                review_snapshot_dirs=state.review_snapshot_dirs,
+            )
 
         try:
             # 工作区到这一跳才准备：拒收的消息上面就 return 了，不会白建一个容器
@@ -289,6 +376,10 @@ class TurnRunnerMixin:
             yield {"type": "error", "error": WORKSPACE_ERROR_MESSAGE}
             yield {"type": "done"}
             return
+        state.validation_backend = getattr(runtime, "backend", None)
+        state.validation_repo_dir = (
+            f"{self._settings.sandbox_project_dir.rstrip('/')}/{session.repo.repo}"
+        )
 
         active_pr_refs: dict[str, str] | None = None
         active_pull_id = (
@@ -296,7 +387,12 @@ class TurnRunnerMixin:
             if active_work is not None and active_work.get("pull_request_id")
             else None
         )
-        if active_pull_id is not None and snapshot is not None:
+        if (
+            not (profile.planning_only or profile.review_only)
+            and not (delivery_request.candidate_only and delivery_request.create_pr is True)
+            and active_pull_id is not None
+            and snapshot is not None
+        ):
             target = next(
                 (
                     pull
@@ -356,6 +452,7 @@ class TurnRunnerMixin:
                     )
                 active_pr_refs = pull_refs(target)
 
+        paused = False
         try:
             async for event in self._run_agent(
                 session,
@@ -368,15 +465,24 @@ class TurnRunnerMixin:
                 initial_pr_refs=active_pr_refs,
                 started_at=started_at,
             ):
+                paused |= event["type"] == "approval"
                 yield event
+            if paused:
+                return
             # 轮末打底：只有 coding orchestrate 形态才有要沉淀的事实。
-            if profile_for(intent).form in _MEMORY_WRITE_FORMS:
+            if profile.can_deliver:
                 await self._refresh_repo_memory(session, runtime)
         except Exception as exc:
             # exception() 自带堆栈，别再把 exc 塞进 msg（TRY401）
             logger.exception("处理失败")
             # 异常文本可能夹带原始输出（工具报错里常把返回值整段带上）
             yield {"type": "error", "error": redact(str(exc), terms)}
+        finally:
+            if not paused and state.review_snapshot_dirs:
+                try:
+                    await cleanup_pr_review_snapshots(runtime.backend, state)
+                except Exception:
+                    logger.exception("回收 PR 审查快照失败")
         yield {"type": "done"}
 
     async def _reject_credential(
@@ -413,10 +519,27 @@ class TurnRunnerMixin:
         clarification: dict[str, Any] | None = None,
         initial_pr_refs: dict[str, str] | None = None,
         started_at: float | None = None,
+        resume: Command | None = None,
+        continuation: dict[str, Any] | None = None,
     ) -> AsyncIterator[dict[str, Any]]:
         # 装配形态按本轮意图定：qa / plan 单智能体，coding 挂三个子智能体
         # （表见 agent/profiles.py）。同一会话换形态不影响历史 —— thread 是共享的。
-        agent = self._manager.get_agent(runtime, session, profile_for(intent))
+        user_id = getattr(session, "user_id", None)
+        store = getattr(self._manager, "store", None)
+        if user_id is not None and store is not None:
+            try:
+                entries = await UserPreferenceStore(store, user_id).list()
+                state.user_preferences = (
+                    render_preferences(entries, max_chars=PREFERENCE_CONTEXT_MAX_CHARS)
+                    if entries
+                    else ""
+                )
+            except Exception:  # noqa: BLE001 - a store failure must not interrupt the turn
+                logger.warning("加载用户偏好失败（本轮继续）")
+                state.user_preferences = "本轮未能加载用户偏好，需要时用 get_user_preferences 重试。"
+        # 规划阶段使用 Coding 主控的 planner 子集，沿用会话线程。
+        profile = profile_for(intent)
+        agent = self._manager.get_agent(runtime, session, profile)
         if started_at is None:
             started_at = time.perf_counter()
         config = RunnableConfig(
@@ -428,6 +551,11 @@ class TurnRunnerMixin:
                 "redact_terms": terms,
                 # 同上是逐轮的东西：循环守卫数重复、handoffTask 重判与交接都用它
                 "turn_state": state,
+                # RunHub grants one turn at a time. A planning turn has no active coder.
+                "allow_stopped_plan_close": profile.planning_only,
+                "git_approval_turn": {
+                    "message": message, "intent": intent, "clarification": clarification,
+                },
             },
             recursion_limit=self._settings.agent_recursion_limit,
         )
@@ -437,10 +565,20 @@ class TurnRunnerMixin:
             extra={"agent": MAIN_AGENT},
         )
         text = ""
-        llm_calls = 0
-        tool_calls = 0
+        draft: list[str] = []
+        progress: list[str] = []
+
+        def close_draft() -> None:
+            if draft:
+                progress.append("".join(draft))
+                draft.clear()
+
+        continuation = continuation or {}
+        text = continuation.get("text", "")
+        llm_calls = continuation.get("llm_calls", 0)
+        tool_calls = continuation.get("tool_calls", 0)
         last_plan: dict[str, Any] | None = None
-        persistent_run_events: list[dict[str, Any]] = []
+        persistent_run_events = list(continuation.get("run_events", []))
         run_log = AgentRunLog(
             arg_limit=self._settings.log_tool_arg_max,
             result_limit=self._settings.log_tool_result_max,
@@ -450,7 +588,13 @@ class TurnRunnerMixin:
         # 能力交接的内层那一轮把它的用量交回来：它的事件流被摘掉（见 tools/handoff.py），
         # 不接这一根，Token 面板会漏掉整段。
         state.usage_sink = run_log.merge_usage
-        translator = V3Translator(allow_todos=profile_for(intent).form != QA_FORM)
+        run_log.merge_usage(continuation.get("usage", {}))
+        translator = V3Translator(allow_todos=profile.form != QA_FORM)
+        for part in continuation.get("parts", []):
+            if part["kind"] == "text":
+                translator.parts.add_text(part["content"])
+            elif part["kind"] == "todos":
+                translator.parts.set_todos(part["items"])
         names = ToolNames()
         # task 的 tool_call_id → 派的是哪个子智能体。只为一件事：工具帧上带角色，前端
         # 才说得出「正在编码」而不是笼统的「正在处理子任务」。收尾那帧也得带 —— 不带的话
@@ -462,7 +606,7 @@ class TurnRunnerMixin:
         # v3 的 astream_events 返回的是协程，得先 await 出流（v2 直接就是流）
         try:
             stream = await agent.astream_events(
-                {"messages": [{"role": "user", "content": message}]},
+                resume if resume is not None else {"messages": [{"role": "user", "content": message}]},
                 config=config,
                 version="v3",
             )
@@ -470,6 +614,12 @@ class TurnRunnerMixin:
                 method = method_of(event)
                 if method == "messages":
                     run_log.on_message(event)
+                    if (
+                        event_name(event) == "message-start"
+                        and not namespace_of(event)
+                        and not is_internal_call(event)
+                    ):
+                        close_draft()
                     if event_name(event) == "message-finish":
                         llm_calls += 1
                         # 账变了就推一帧（节流在 _live_usage 里）—— 数字跟着跑起来长，
@@ -481,15 +631,12 @@ class TurnRunnerMixin:
                     # 只有它的思考与 write_todos 会下发（思考不落库）
                     for part in translator.feed(event):
                         if part["type"] == "ai":
-                            # 先脱敏再累加：这一处同时管住 SSE、业务库记录与首段摘要
-                            answer = redact(part["content"], terms)
-                            if answer:
-                                text += answer
-                                if clarification is None:
-                                    yield _add_run_ids({
-                                        "type": "ai",
-                                        "content": answer,
-                                    }, part.get("run_id"), part.get("parent_run_id"))
+                            draft.append(part["content"])
+                            if clarification is None:
+                                yield _add_run_ids({
+                                    "type": "progress_text",
+                                    "content": redact(part["content"], terms),
+                                }, part.get("run_id"), part.get("parent_run_id"))
                         elif part["type"] == "reasoning":
                             # 思考只走 SSE：**不进 text / parts / 记录**。重连时能靠
                             # RunHub 的临时帧缓冲重放，库里不会留。
@@ -508,6 +655,8 @@ class TurnRunnerMixin:
                 elif method == "tools":
                     name = event_name(event)
                     if name == "tool-started":
+                        if not namespace_of(event):
+                            close_draft()
                         tool_calls += 1
                         # 委派要赶在子智能体的 write_todos 之前记下（树靠它认父项）
                         translator.note_delegation(event)
@@ -559,19 +708,10 @@ class TurnRunnerMixin:
                                     # 首次生成时落一条记录，之后同 plan_id 不再追加（见该函数）
                                     await self._record_plan_once(session, latest)
                                 yield {"type": "plan", "plan": latest}
+                            while state.closed_plan_ids:
+                                yield {"type": "plan_closed", "plan_id": state.closed_plan_ids.pop(0)}
                 elif method == "custom":
                     payload = payload_of(event)
-                    if (
-                        isinstance(payload, dict)
-                        and payload.get("kind") == "git_approval"
-                        and isinstance(payload.get("approval"), dict)
-                    ):
-                        yield {
-                            "type": "approval",
-                            "approval": _redact_run_payload(
-                                payload["approval"], terms
-                            ),
-                        }
                     if (
                         isinstance(payload, dict)
                         and payload.get("kind") == RUN_EVENT_KIND
@@ -583,7 +723,78 @@ class TurnRunnerMixin:
                         ):
                             persistent_run_events.append(safe_run)
                         yield {"type": "run", "run": safe_run}
+            get_output = getattr(stream, "output", None)
+            if callable(get_output):
+                values = await get_output()
+                messages = (values or {}).get("messages") or []
+                last = messages[-1] if messages else None
+                if (
+                    getattr(last, "type", None) == "ai"
+                    and not getattr(last, "tool_calls", None)
+                ):
+                    text = text_of_content(last.content)
+            else:
+                # Compatibility for streams that only provide protocol events.
+                text = "".join(draft)
+            if "".join(draft).strip() != text.strip():
+                close_draft()
+            draft.clear()
+            text = redact(text, terms)
+            if callable(getattr(stream, "interrupts", None)):
+                interrupts = await stream.interrupts()
+                for item in interrupts:
+                    payload = item.value
+                    if not isinstance(payload, dict) or payload.get("kind") not in {"git_approval", "plan_delete"}:
+                        raise RuntimeError("Unsupported graph interrupt")
+                    approval = await self._bind_git_interrupt(
+                        session, payload["approval_id"], item.id,
+                        state={
+                            "history": list(state.history),
+                            "open_prs": list(state.open_prs),
+                            "pr_state_known": state.pr_state_known,
+                            "plan_id": state.plan_id,
+                            "confirmed_plan_id": state.confirmed_plan_id,
+                            "pr": state.pr,
+                            "work_task_payload": state.work_task_payload,
+                            "tool_attempts": state.tool_attempts,
+                            "tool_attempt_ids": sorted(state.tool_attempt_ids),
+                            "repeat_call_ids": sorted(state.repeat_call_ids),
+                            "tool_budget_notified": sorted(state.tool_budget_notified),
+                            "counts": state._counts,
+                            "handoffs": state._handoffs,
+                            "handoff_approval": state.handoff_approval,
+                            "review_snapshot_dirs": sorted(state.review_snapshot_dirs),
+                            "last_validation": state.last_validation,
+                            "runtime_state": {
+                                name: getattr(state, name)
+                                for name in (
+                                    "work_task_id", "review_id", "review_payload",
+                                    "awaiting_plan_confirmation_id", "validation_version",
+                                )
+                            },
+                            "review_targets": {
+                                str(key): asdict(target)
+                                for key, target in state.review_targets.items()
+                            },
+                            "delivery": {
+                                key: value for key, value in asdict(state.delivery).items()
+                                if key != "review_snapshot_dirs"
+                            } if state.delivery is not None else None,
+                        },
+                        text=text,
+                        pr_refs=pr_refs,
+                        parts=_redacted_parts(translator.parts.data, terms),
+                        run_events=persistent_run_events,
+                        usage=run_log.usage_snapshot(),
+                        llm_calls=llm_calls,
+                        tool_calls=tool_calls,
+                    )
+                    yield {"type": "approval", "approval": _redact_run_payload(approval, terms)}
+                if interrupts:
+                    yield {"type": "done", "paused": True}
+                    return
         except asyncio.CancelledError:
+            close_draft()
             # 用户点了「终止」：RunHub 把这一轮的 task 取消了。补一条记录（不补的话库里
             # 就只剩一条用户消息空着，刷新后看不出这轮出过事），再原样抛出 —— 上层靠
             # 它区分「用户终止」与「故障」。这条 await 是安全的：task.cancel() 只投递
@@ -594,16 +805,18 @@ class TurnRunnerMixin:
                 llm_calls=llm_calls, tool_calls=tool_calls, chars=len(text),
             )
             await self._record_interrupted(
-                session, text, translator, intent, terms, usage=usage,
+                session, "", translator, intent, terms, usage=usage, progress=progress,
                 elapsed_ms=_elapsed_ms(started_at),
             )
             raise
         except TurnStop as stop:
+            close_draft()
             # 空转刹车（``middleware/guard.py``）：守卫抛出的信号，本轮到此为止。
             # 这里只把它落到 state 上，收尾在流外统一做 —— 那条路也兜住「异常被某层
             # 吃成了 ToolMessage、根本没抛到这里」的情形。
             state.aborted = stop
         except Exception as exc:
+            close_draft()
             # 下面那次 _record 在循环之外，异常一跳过它就永远不执行 —— 先补一条中断记录，
             # 再把异常原样抛给 chat()（error 帧的产生只留它那一处）。
             usage = self._turn_usage(session, intent, run_log, interrupted=True)
@@ -615,13 +828,15 @@ class TurnRunnerMixin:
                 llm_calls=llm_calls, tool_calls=tool_calls, chars=len(text),
             )
             await self._record_interrupted(
-                session, text, translator, intent, terms, exc,
+                session, "", translator, intent, terms, exc, progress=progress,
                 usage=usage, changes=changes, elapsed_ms=_elapsed_ms(started_at),
             )
             raise
 
         if state.aborted is not None:
             # 提前收尾：这一轮没跑完，不能落到下面那条「智能体完成」与正常记录里
+            if text:
+                progress.append(text)
             stop = state.aborted
             usage = self._turn_usage(session, intent, run_log, interrupted=True)
             changes = (
@@ -632,17 +847,16 @@ class TurnRunnerMixin:
                 llm_calls=llm_calls, tool_calls=tool_calls, chars=len(text),
             )
             await self._record_interrupted(
-                session, text, translator, intent, terms,
+                session, "", translator, intent, terms, progress=progress,
                 closing=stop.marker, extra=stop.extra,
                 usage=usage, changes=changes, elapsed_ms=_elapsed_ms(started_at),
             )
-            # 标记的写法与记录里的一致（``_record_interrupted`` 用空行分隔），
-            # 这样实时看到的东西和刷新后回放的一样
+            # 实时与历史都只显示中止标记，过程正文另存。
             if changes is not None:
                 yield {"type": "changes", "changes": changes}
             yield {
                 "type": "ai",
-                "content": f"{text}\n\n{stop.marker}" if text else stop.marker,
+                "content": stop.marker,
             }
             return
 
@@ -662,29 +876,10 @@ class TurnRunnerMixin:
             # 模型没按协议输出 / 落库失败：退回可读文本，绝不把协议 JSON 发给用户。
             if clarification_frame is None and text:
                 text = clarification_fallback_text(text, parsed)
-                yield {"type": "ai", "content": text}
-
-        if not text and clarification_frame is None:
-            # 流事件只带模型原始 delta；中间件在 handler 返回后补的正文（例如
-            # invalid tool call 的降级说明）没有对应 delta。正常结束后从最终
-            # state 补发一次，避免“模型明明回复了，前端却是 0 字”。
-            get_state = getattr(agent, "aget_state", None)
-            if callable(get_state):
-                try:
-                    snapshot = await get_state(config)
-                    final_messages = snapshot.values.get("messages") or []
-                except Exception:
-                    logger.warning("读取最终消息失败，跳过正文兜底", exc_info=True)
-                else:
-                    final_text = redact(last_ai_text(final_messages).strip(), terms)
-                    if final_text:
-                        text += final_text
-                        translator.parts.add_text(final_text)
-                        yield {"type": "ai", "content": final_text}
 
         logger.info(
-            "智能体完成：public_id=%s intent=%s LLM %d 次 / 工具 %d 次 / 输出 %d 字",
-            session.public_id, intent, llm_calls, tool_calls, len(text),
+            "智能体完成：public_id=%s intent=%s LLM %d 次 / 工具 %d 次 / 工具请求 %d 次 / 输出 %d 字",
+            session.public_id, intent, llm_calls, tool_calls, state.tool_attempts, len(text),
             extra={"agent": MAIN_AGENT},
         )
         usage = self._turn_usage(session, intent, run_log)
@@ -699,11 +894,15 @@ class TurnRunnerMixin:
         }
         if clarification_frame is not None:
             extra["clarification"] = clarification_frame
-        # parts 只在真的出现过待办或 handoff run 树时才写；纯正文的回合 content 已够回放。
+        # 纯正文用 content 回放；过程正文、待办和交接过程使用带标签的块。
         if clarification_frame is None and (
-            translator.parts.has_todos or persistent_run_events
+            translator.parts.has_todos or persistent_run_events or progress
         ):
-            parts = _redacted_parts(translator.parts.data, terms)
+            parts = _redacted_parts([
+                *({"kind": "progress_text", "content": part} for part in progress),
+                *([{"kind": "text", "content": text}] if text else []),
+                *(part for part in translator.parts.data if part["kind"] == "todos"),
+            ], terms)
             if persistent_run_events:
                 parts.append({"kind": "handoff", "events": persistent_run_events})
             extra["parts"] = parts
@@ -715,6 +914,8 @@ class TurnRunnerMixin:
         await self._record(
             session, type="assistant", summary=text[:200], content=text, extra=extra,
         )
+        if text and clarification_frame is None:
+            yield {"type": "ai", "content": text}
         if clarification_frame is not None:
             yield {"type": "clarification", "clarification": clarification_frame}
         if changes is not None:

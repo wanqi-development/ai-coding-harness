@@ -108,7 +108,7 @@ def _nested_commands(segment: str) -> list[str]:
 
 def _parse_git(segment: str) -> _ParsedGit | None:
     tokens = _skip_prefix(_tokens(segment))
-    if not tokens or tokens[0] != "git":
+    if not tokens or posixpath.basename(tokens[0]) != "git":
         return None
     index = 1
     prefix: list[str] = ["git"]
@@ -494,6 +494,7 @@ def evaluate_git_command(
     *,
     repo_root: str,
     protected_branches: tuple[str, ...] = ("main", "master"),
+    read_only: bool = False,
 ) -> GitPolicyDecision:
     """Classify all Git segments in a shell command by highest risk."""
     protected = {item.strip() for item in protected_branches if item.strip()}
@@ -547,6 +548,15 @@ def evaluate_git_command(
                         risk="opaque_command",
                     )
                 continue
+            if read_only:
+                allowed = {"status", "diff", "log", "show", "rev-parse", "ls-files", "diff-tree"}
+                # The scheduler owns refs and config. Allow only inspections from the bound cwd.
+                if (
+                    parsed.subcommand not in allowed
+                    or len(parsed.argv) != 2 + len(parsed.args)
+                    or any(arg.startswith(("--output", "--ext-diff", "--textconv")) for arg in parsed.args)
+                ):
+                    return _deny("步骤内只允许读取 Git 状态，Git 写操作由平台负责", action=parsed.subcommand)
             seen_git = True
             decision = _evaluate_parsed(
                 parsed,

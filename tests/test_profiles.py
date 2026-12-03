@@ -7,10 +7,10 @@ from types import SimpleNamespace
 import pytest
 
 from ai_coding_harness.agent import profiles as profiles_module
+from ai_coding_harness.agent.middleware.assembly import MiddlewareContext, get_middleware
 from ai_coding_harness.agent.prompts import (
     CODER_PROMPT,
     ORCHESTRATE_FORM,
-    PLAN_FORM,
     PLANNER_PROMPT,
     QA_FORM,
     REVIEWER_PROMPT,
@@ -30,7 +30,9 @@ def _fake(name: str) -> SimpleNamespace:
     return SimpleNamespace(name=name)
 
 
-def _main_tools(form: str) -> list[str]:
+def _main_tools(
+    form: str, *, planning_only: bool = False, review_only: bool = False
+) -> list[str]:
     handoff = HandoffContext(
         manager=SimpleNamespace(),  # type: ignore[arg-type]
         runtime=SimpleNamespace(sandbox=None, backend=None, agents={}),  # type: ignore[arg-type]
@@ -49,6 +51,8 @@ def _main_tools(form: str) -> list[str]:
         plan_ctx=PlanContext(session_db_id=1, owner="owner", repo="repo"),
         user_id=1,
         handoff=handoff,
+        planning_only=planning_only,
+        review_only=review_only,
     )
     return [tool.name for tool in tools]
 
@@ -56,12 +60,17 @@ def _main_tools(form: str) -> list[str]:
 class TestIntentToProfile:
     def test_mapping_table(self) -> None:
         assert profiles_module.profile_for("qa").form == QA_FORM
-        assert profiles_module.profile_for("plan").form == PLAN_FORM
+        assert profiles_module.profile_for("plan").form == ORCHESTRATE_FORM
+        assert profiles_module.profile_for("plan").planning_only
         assert profiles_module.profile_for("coding").form == ORCHESTRATE_FORM
 
     def test_only_coding_mounts_subagents(self) -> None:
         assert profiles_module.profile_for("qa").subagents == ()
-        assert profiles_module.profile_for("plan").subagents == ()
+        assert profiles_module.profile_for("plan").subagents == ("planner",)
+        review = profiles_module.profile_for("review")
+        assert review.form == ORCHESTRATE_FORM
+        assert review.subagents == ("reviewer",)
+        assert review.review_only and not review.can_deliver
         assert profiles_module.profile_for("coding").subagents == (
             "planner",
             "coder",
@@ -74,6 +83,80 @@ class TestIntentToProfile:
     def test_unknown_falls_back_to_the_full_assembly(self) -> None:
         full = profiles_module.profile_for("coding")
         assert profiles_module.profile_for("unknown") is full
+
+
+class TestMiddlewareAssembly:
+    @pytest.mark.parametrize(
+        ("intent", "role", "policy_name", "memory_writable"),
+        [
+            ("qa", "main", "qa", True),
+            ("plan", "main", "planning", False),
+            ("plan", "planner", "planning", False),
+            ("review", "main", "planning", False),
+            ("review", "reviewer", "reviewer", True),
+            ("coding", "main", "orchestrate", True),
+            ("coding", "planner", "planner", False),
+            ("coding", "coder", "coder", True),
+            ("coding", "reviewer", "reviewer", True),
+        ],
+    )
+    def test_order_and_policy_per_intent(self, intent, role, policy_name, memory_writable):
+        safety, approval = SimpleNamespace(), SimpleNamespace()
+        context = MiddlewareContext(
+            settings=Settings(_env_file=None, context_summary_enabled=False),
+            repo=REPO,
+            backend=SimpleNamespace(),
+            safety=safety,
+            git_approval=approval,
+        )
+        profile = profiles_module.profile_for(intent)
+        stack = get_middleware(profile, role=role, model=SimpleNamespace(), context=context)
+
+        expected = [
+            "ToolCallLimitMiddleware", "ToolBudgetMiddleware", "BoundaryMiddleware",
+            "MemoryMiddleware", "ReadGuardMiddleware",
+        ]
+        if role == "main":
+            expected.append("DelegationGateMiddleware")
+        expected.extend([
+            "LoopGuardMiddleware", "ToolCallIdMiddleware", "PromptContextMiddleware",
+            "RedactionMiddleware", "ModelRedactionMiddleware", "ToolErrorGuardMiddleware",
+            "HistoryRepairMiddleware",
+        ])
+        if role == "coder":
+            expected.append("PlanStepContextMiddleware")
+        expected.extend(["ReasoningHistoryMiddleware", "StreamUsageMiddleware"])
+
+        assert [type(middleware).__name__ for middleware in stack] == expected
+        boundary, memory = stack[2:4]
+        assert boundary._policy.name == policy_name
+        assert boundary._safety is safety
+        assert boundary._approval is approval
+        assert memory._persist_migration is memory_writable
+
+    def test_instances_are_local_to_each_build(self):
+        profile = profiles_module.profile_for("coding")
+        context = MiddlewareContext(
+            settings=Settings(_env_file=None, context_summary_enabled=False),
+            repo=REPO,
+            backend=SimpleNamespace(),
+        )
+        model = SimpleNamespace()
+        first = get_middleware(profile, role="coder", model=model, context=context)
+        second = get_middleware(profile, role="coder", model=model, context=context)
+        main = get_middleware(profile, model=model, context=context)
+
+        assert all(left is not right for left, right in zip(first, second, strict=True))
+        assert first[3] is not main[3]
+
+    def test_role_outside_the_profile_is_rejected(self):
+        with pytest.raises(ValueError, match="coder"):
+            get_middleware(
+                profiles_module.profile_for("plan"),
+                role="coder",
+                model=SimpleNamespace(),
+                context=MiddlewareContext(settings=Settings(_env_file=None)),
+            )
 
 
 class TestMainTools:
@@ -89,26 +172,19 @@ class TestMainTools:
             "comment_pr",
             "close_pr",
             "create_pr",
-            "storePlan",
+            "publishPlan",
             "task",
         ):
             assert name not in names
 
-    def test_plan_owns_the_plan_lifecycle_but_not_memory(self) -> None:
-        names = _main_tools(PLAN_FORM)
-
-        for name in (
-            "storePlan",
-            "getPlan",
-            "planExists",
-            "updatePlan",
-            "updatePlanSteps",
-            "deletePlan",
-        ):
-            assert name in names
-        assert "save_repo_memory" not in names
-        assert "comment_pr" not in names
-        assert "create_pr" not in names
+    def test_planning_only_has_a_configured_subset_of_coding_tools(self) -> None:
+        names = set(_main_tools(ORCHESTRATE_FORM, planning_only=True))
+        assert {"save_repo_memory", "getPlanReference", "planExists"} <= names
+        assert not names & {
+            "createPlanDraft", "publishPlan", "getPlan", "get_unexecuted_plan",
+            "resetPlanStatus", "updatePlanStatus",
+            "comment_pr", "create_pr", "openWorkTask", "updateWorkTask", "handoffTask",
+        }
 
     def test_orchestrate_has_the_full_crew_tools(self) -> None:
         names = _main_tools(ORCHESTRATE_FORM)
@@ -117,7 +193,7 @@ class TestMainTools:
         assert "comment_pr" in names
         assert "close_pr" in names
         assert "create_pr" in names
-        assert "get_unexecuted_plan" in names
+        assert "getPlanReference" in names
         assert "planExists" in names
         for name in (
             "getActiveWorkTask",
@@ -127,21 +203,29 @@ class TestMainTools:
         ):
             assert name in names
 
-    @pytest.mark.parametrize("form", [QA_FORM, PLAN_FORM, ORCHESTRATE_FORM])
+    def test_review_main_has_only_review_and_comment_tools(self) -> None:
+        assert set(_main_tools(ORCHESTRATE_FORM, review_only=True)) == {
+            "web_search_tool", "fetch_url_tool", "get_pr_info", "list_pr_comments",
+            "latestReview", "comment_pr", "read_repo_memory",
+        }
+
+    @pytest.mark.parametrize("form", [QA_FORM, ORCHESTRATE_FORM])
     def test_every_form_can_hand_off(self, form: str) -> None:
         assert "handoffTask" in _main_tools(form)
 
 
 class TestPrompts:
-    def test_only_three_main_prompts_exist(self) -> None:
+    def test_all_intents_have_profiles(self) -> None:
         assert set(profiles_module.PROFILED_INTENTS) == {
             "qa",
             "plan",
+            "review",
             "coding",
         }
         assert set(profiles_module._PROFILES) == {
             "qa",
             "plan",
+            "review",
             "coding",
         }
 
@@ -152,16 +236,23 @@ class TestPrompts:
         assert "分析、解释与排查" in prompt
         assert "`/ai_coding/output/`：**本轮不用" in prompt
 
-    def test_plan_never_writes_memory(self) -> None:
-        prompt = build_main_prompt("https://gitee.com/o/r.git", form=PLAN_FORM)
+    def test_planning_prompt_delegates_and_saves_verified_memory(self) -> None:
+        prompt = build_main_prompt("https://gitee.com/o/r.git", planning_only=True)
 
-        assert "`storePlan`" in prompt
-        assert "不写仓库记忆" in prompt
+        assert "再委派 `planner`" in prompt
+        assert "可用 `save_repo_memory` 增量写回" in prompt
+
+    def test_review_prompt_delegates_without_defining_an_implementation_flow(self) -> None:
+        prompt = build_main_prompt("https://gitee.com/o/r.git", review_only=True)
+        assert "委派 reviewer" in prompt
+        assert "用户明确要求" in prompt and "comment_pr" in prompt
+        assert "openWorkTask" not in prompt
 
     def test_orchestrate_reviews_and_fixes_through_the_same_crew(self) -> None:
         prompt = build_main_prompt("https://gitee.com/o/r.git")
 
-        assert "派 `reviewer`" in prompt
+        assert '通过 `task` 派发 `reviewer`' in prompt
+        assert 'save_review(stage="local", submission_id=...)' in prompt
         assert "所有工作区和 Git 写操作都用 `task` 交给 `coder`" in prompt
 
     def test_coding_responsibilities_are_built_into_the_form_prompt(self) -> None:

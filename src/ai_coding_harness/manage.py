@@ -380,7 +380,7 @@ def _parser() -> argparse.ArgumentParser:
     )
     repair_schema = sub.add_parser(
         "repair-standalone-schema",
-        help="备份并修复 standalone SQLite 的可安全补齐结构",
+        help="修复 standalone SQLite 结构，跨表重建前会备份",
     )
     repair_schema.add_argument(
         "--dry-run",

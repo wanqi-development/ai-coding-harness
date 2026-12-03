@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
-from sqlalchemy import and_, delete, func, or_, select
+from sqlalchemy import String, and_, case, cast, delete, func, literal, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from ai_coding_harness.config import DEFAULT_INTENT_HISTORY_TURNS
 from ai_coding_harness.db.models import (
     Plan,
     SessionRecord,
@@ -21,7 +22,7 @@ async def plan_record_exists(
     """这个会话里有没有**这一份**方案的记录（``type='plan'`` + ``ref_id=plan_id``）。
 
     给「方案只在首次生成时进聊天流」当判据：一次新的运行里内存标记从零起步，跨轮去重
-    只能靠库里查（同一份方案被 updatePlan / updatePlanSteps 改过多少次都只该有一条记录）。
+    只能靠库里查（同一份方案的进度更新多次也只保留一条记录）。
     """
     found = await db.scalar(
         select(SessionRecord.id)
@@ -114,13 +115,13 @@ async def recent_user_summaries(
 
 
 async def recent_dialogue(
-    db: AsyncSession, *, session_id: int, rounds: int = 3
+    db: AsyncSession, *, session_id: int, rounds: int = DEFAULT_INTENT_HISTORY_TURNS
 ) -> list[tuple[str, str]]:
     """最近 ``rounds`` 个未中断完整轮次，外加窗口内的中断消息。
 
-    中断轮不占三个完整轮次的名额：从中断标记的 assistant 记录（``extra.partial``）
-    继续向前找，直到找到三个正常收尾的完整轮次。返回该窗口内全部 user / assistant /
-    plan 正文；中断的 assistant 以 ``assistant_interrupted`` 角色返回。
+    中断轮不占完整轮次的名额：从中断标记的 assistant 记录（``extra.partial``）
+    继续向前找，直到找到指定数量的完整轮次。返回该窗口内全部 user / assistant /
+    plan 引用；中断的 assistant 以 ``assistant_interrupted`` 角色返回。
     """
     rounds = max(1, rounds)
     limit = max(12, rounds * 4)
@@ -190,14 +191,31 @@ async def recent_dialogue(
     if not selected_user_ids:
         return []
     cutoff = min(selected_user_ids)
+    plan_ref = (
+        literal("方案 #") + func.coalesce(cast(SessionRecord.ref_id, String), "未编号")
+        + literal(" ") + func.substr(func.coalesce(SessionRecord.summary, ""), 1, 120)
+        + literal(" [") + func.coalesce(
+            Plan.status, SessionRecordDetail.extra["status"].as_string(), ""
+        ) + literal("]")
+    )
+    content = case(
+        (SessionRecord.type == "plan", plan_ref),
+        else_=SessionRecordDetail.content,
+    )
     rows = (
         await db.execute(
             select(
                 SessionRecord.type,
-                SessionRecordDetail.content,
+                content,
                 SessionRecordDetail.extra,
             )
             .join(SessionRecordDetail, SessionRecordDetail.record_id == SessionRecord.id)
+            .outerjoin(
+                Plan,
+                (SessionRecord.type == "plan")
+                & (SessionRecord.ref_id == Plan.id)
+                & (SessionRecord.session_id == Plan.session_id),
+            )
             .where(
                 SessionRecord.session_id == session_id,
                 SessionRecord.id >= cutoff,

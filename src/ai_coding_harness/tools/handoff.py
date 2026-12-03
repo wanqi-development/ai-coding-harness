@@ -40,6 +40,8 @@ from langchain_core.messages import AIMessage
 from langchain_core.runnables import RunnableConfig
 from langchain_core.runnables.config import var_child_runnable_config
 from langchain_core.tools import BaseTool, tool
+from langgraph.errors import GraphInterrupt
+from langgraph.types import Command, interrupt
 
 from ai_coding_harness.agent.profiles import profile_for
 from ai_coding_harness.agent.turn_state import TurnState
@@ -187,33 +189,46 @@ def build_handoff_tools(ctx: HandoffContext) -> list[BaseTool]:
                 ctx.form,
             )
             return CLARIFY_ONLY
-        # 额度扣在**尝试**上而不是**成功**上：被拒之后还要再试的，多半是在原地甩锅
-        # （重判结果不会在同一轮里翻盘），扣掉正好收住。
-        ordinal = state.note_handoff()
-        if ordinal is None:
-            return ALREADY
-        if state.rejudge is None:
-            return NO_REJUDGE
+        pending = state.handoff_approval
+        tool_call_id = getattr(runtime, "tool_call_id", None)
+        if pending is not None and pending["tool_call_id"] == tool_call_id:
+            ordinal = pending["ordinal"]
+            target_intent = pending["intent"]
+            target = profile_for(target_intent)
+        else:
+            # 额度扣在**尝试**上而不是**成功**上：被拒之后还要再试的，多半是在原地甩锅
+            # （重判结果不会在同一轮里翻盘），扣掉正好收住。
+            ordinal = state.note_handoff()
+            if ordinal is None:
+                return ALREADY
+            if state.rejudge is None:
+                return NO_REJUDGE
 
-        decision = await state.rejudge(state.message, state.history)
-        if decision.source != SOURCE_LLM:
-            logger.info(
-                "交接被拒：重判未走模型 source=%s public_id=%s",
-                decision.source, ctx.session.public_id,
-            )
-            return NOT_LLM
-        target = profile_for(decision.intent)
-        if target.form == ctx.form:
-            logger.info(
-                "交接被拒：重判仍是本形态 form=%s public_id=%s",
-                ctx.form, ctx.session.public_id,
-            )
-            return SAME_FORM
+            decision = await state.rejudge(state.message, state.history)
+            if decision.source != SOURCE_LLM:
+                logger.info(
+                    "交接被拒：重判未走模型 source=%s public_id=%s",
+                    decision.source, ctx.session.public_id,
+                )
+                return NOT_LLM
+            target_intent = decision.intent
+            target = profile_for(target_intent)
+            if target.form == ctx.form and not target.review_only:
+                logger.info(
+                    "交接被拒：重判仍是本形态 form=%s public_id=%s",
+                    ctx.form, ctx.session.public_id,
+                )
+                return SAME_FORM
 
         inner = ctx.manager.get_agent(ctx.runtime, ctx.session, target)
-        # 同一会话最多一个交接线程（``max_handoffs`` 默认 1），内层下一轮交接时还看得见
-        # 上一轮做过什么 —— 这是想要的，别改成每轮一个新线程。
         thread = f"{ctx.manager.thread_id(ctx.session)}::handoff-{ordinal}"
+        if pending is not None and pending["tool_call_id"] == tool_call_id:
+            for previous in pending.get("previous", []):
+                interrupt(previous)
+            response = interrupt(pending["payload"])
+            resume_input = Command(resume={pending["interrupt_id"]: response})
+        else:
+            resume_input = None
         handoff_run = f"handoff:{getattr(runtime, 'tool_call_id', None) or ordinal}"
         runtime_config = getattr(runtime, "config", None) or {}
         outer_run = str(runtime_config.get("run_id") or "turn")
@@ -258,7 +273,7 @@ def build_handoff_tools(ctx: HandoffContext) -> list[BaseTool]:
             status="running",
             data={
                 "from": ctx.form,
-                "to": decision.intent,
+                "to": target_intent,
                 "reason": reason,
                 "notes": notes,
                 "thread": thread,
@@ -270,10 +285,11 @@ def build_handoff_tools(ctx: HandoffContext) -> list[BaseTool]:
                 "redact_terms": get_redact_terms(),
                 # 同一个 TurnState：内层的重复计数与外层合账，``handoffTask`` 的额度也共用
                 "turn_state": state,
+                "git_approval_turn": get_configurable("git_approval_turn"),
             },
             recursion_limit=ctx.settings.agent_recursion_limit,
         )
-        payload = {
+        payload = resume_input if resume_input is not None else {
             "messages": [
                 {
                     "role": "user",
@@ -309,7 +325,7 @@ def build_handoff_tools(ctx: HandoffContext) -> list[BaseTool]:
             outer_run,
             ctx.session.public_id,
             ctx.form,
-            decision.intent,
+            target_intent,
             thread,
         )
         result: Any = None
@@ -367,7 +383,7 @@ def build_handoff_tools(ctx: HandoffContext) -> list[BaseTool]:
                                     parent_run_id=parent,
                                     agent=str(part.get("agent") or agent),
                                     content=str(part.get("content") or ""),
-                                    data={"part": kind},
+                                    data={"part": "progress_text" if kind == "ai" else kind},
                                 )
                         if event_name(event) == "message-finish":
                             emit(
@@ -408,8 +424,26 @@ def build_handoff_tools(ctx: HandoffContext) -> list[BaseTool]:
                                 status="done",
                                 content=str((payload_of(event) or {}).get("output", "")),
                             )
+                interrupts = await stream.interrupts() if callable(getattr(stream, "interrupts", None)) else []
+                if interrupts:
+                    item = interrupts[0]
+                    state.handoff_approval = {
+                        "tool_call_id": tool_call_id,
+                        "ordinal": ordinal,
+                        "intent": target_intent,
+                        "payload": item.value,
+                        "interrupt_id": item.id,
+                        "previous": ([*pending.get("previous", []), pending["payload"]] if resume_input is not None else []),
+                    }
+                    # Restore the outer graph context before propagating its interrupt.
+                    var_child_runnable_config.reset(token)
+                    token = None
+                    interrupt(item.value)
+                state.handoff_approval = None
                 snapshot = await inner.aget_state(config)
                 result = snapshot.values
+        except GraphInterrupt:
+            raise
         except Exception as exc:
             emit(
                 "handoff",
@@ -431,7 +465,8 @@ def build_handoff_tools(ctx: HandoffContext) -> list[BaseTool]:
                 status="done",
             )
         finally:
-            var_child_runnable_config.reset(token)
+            if token is not None:
+                var_child_runnable_config.reset(token)
             usage = run_log.usage_snapshot()
             if state.usage_sink is not None:
                 state.usage_sink(usage)
@@ -440,7 +475,7 @@ def build_handoff_tools(ctx: HandoffContext) -> list[BaseTool]:
             "[run=%s parent=%s] 能力交接：public_id=%s %s→%s 线程=%s 用时=%.1fs 回正文 %d 字",
             handoff_run,
             outer_run,
-            ctx.session.public_id, ctx.form, decision.intent, thread,
+            ctx.session.public_id, ctx.form, target_intent, thread,
             time.monotonic() - started, len(body),
         )
         if not body:
@@ -448,6 +483,6 @@ def build_handoff_tools(ctx: HandoffContext) -> list[BaseTool]:
         limit = ctx.settings.handoff_result_max
         if len(body) > limit:
             body = f"{body[:limit]}\n\n（结果过长，已截断）"
-        return f"已交给「{decision.intent}」形态完成，它回给你的结果：\n\n{body}"
+        return f"已交给「{target_intent}」形态完成，它回给你的结果：\n\n{body}"
 
     return [handoffTask]

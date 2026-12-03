@@ -238,6 +238,13 @@ async def append_task_submission(
         raise ValueError(
             f"任务 base_ref 是 {task_base!r}，不能写入来自 {base_ref!r} 的提交"
         )
+    existing = await db.scalar(select(TaskSubmission).where(
+        TaskSubmission.task_id == task.id, TaskSubmission.commit_sha == commit_sha,
+    ))
+    if existing is not None:
+        if task.latest_commit_sha != commit_sha or existing.head_sha != head_sha:
+            raise ValueError("该提交已登记为历史候选，请继续使用最新候选提交。")
+        return task, existing
     submission = TaskSubmission(
         task_id=task.id,
         commit_sha=commit_sha,

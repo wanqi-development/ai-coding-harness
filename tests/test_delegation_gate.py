@@ -102,6 +102,27 @@ async def _run(
     return out, handler
 
 
+@pytest.mark.parametrize("waiting", [True, False], ids=["unconfirmed-plan", "parallel-planner"])
+async def test_coder_waits_for_planning_and_confirmation(use_state, waiting):
+    state = TurnState(work_task_payload={"task_id": 1})
+    coder = {"name": "task", "args": {"subagent_type": "coder"}, "id": "coder"}
+    calls = [coder]
+    if waiting:
+        state.awaiting_plan_confirmation_id = 42
+    else:
+        calls.append({"name": "task", "args": {"subagent_type": "planner"}, "id": "planner"})
+    use_state(state)
+    request = ToolCallRequest(
+        tool_call=coder, tool=None, runtime=None,
+        state={"messages": [_human(), _todo(), AIMessage(content="", tool_calls=calls)]},
+    )
+    handler = _Handler()
+    result = await DelegationGateMiddleware().awrap_tool_call(request, handler)
+    assert handler.calls == 0
+    assert result.status == "error"
+    assert ("#42 等待用户确认" if waiting else "规划与实施不能在同一次委派") in result.content
+
+
 class TestFirstDelegation:
     async def test_task_before_any_todo_is_refused(self):
         messages = [_human(), _task_call("current")]

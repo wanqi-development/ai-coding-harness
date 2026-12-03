@@ -1,59 +1,134 @@
-"""空转刹车：同一工具、同一参数在本轮反复调用时，先劝、再停。
+"""Limit all tool attempts per turn, and repeated calls per role and effective input.
 
-缘起：2026-09-21 一轮编码任务跑了 686 秒，日志里从头到尾是 ``execute git status`` 与
-同一份 ``write_todos`` —— 模型每一圈都得到「同样的输入、同样的输出」，却把这当成进展
-接着转。提示词层面的「别重复」拦不住这种循环，得在执行前数。
-
-计的是**本轮出现次数**，不要求相邻：那次事故里 ``git status`` 与 ``git log`` 是交错的，
-只数「连续重复」会漏。
-
-计数**按执行主角分账**（``LoopGuardMiddleware`` 的 ``agent`` 那格）：主控与三个子智能体
-各数各的。共用一份的后果实测过（2026-10-16 真机）：``TurnState`` 经 ``configurable`` 注入，
-而上游会把父级 configurable 原样传进子智能体（``deepagents/middleware/subagents.py`` 的
-``task``），于是一个 coder 把某条探针命令的额度用满之后，**下一个 coder 第一次调用就直接
-触发中止**；主控只看到「工具 task 执行失败」，换个说法再派一次 —— 那轮 4 分钟里连派了
-20 次。同一角色的多次派发**仍然合账**，那正是要拦的（同一件事反复派同一个角色）。
-
-拦下与中止各记一条 WARNING（署名就是 ``agent`` 那格）：这两条路以前**一行日志都没有**，
-模型那头只看得到一句「同样的调用不会有新结果」，事后排查连「是哪条工具、第几次」都无从查起。
-
-- 第 N 次（``LOOP_GUARD_REPEATS``，默认 3）：**不执行**这次调用，回一条 ``status="error"``
-  的 ``ToolMessage``。与 ``boundary.py`` 同一个取舍 —— 模型看得到理由、能换做法，
-  图也不会因为一个被拒的调用塌掉；这一条不再经过内侧的脱敏中间件，理由里没有凭据值。
-- 第 N+1 次：抛 ``TurnStop``，本轮到此为止（service 层收下，补一条中断记录）。
-
-阈值 0 ＝ 关掉。``TurnState`` 由 server 层每轮建一个、经 ``configurable`` 注入；**没有
-state 就整层直通**（单测、脚本直接跑图时不受影响）。
-
-只实现异步版：服务端统一走 ``astream_events``。子智能体不继承主智能体的中间件，
-三个角色各自要挂一份（见 ``subagents.py``）。
-
-「派子智能体前必须先写清单」不在这里 —— 那是**执行前置条件**，不是空转刹车，
-见 ``delegation_gate.py``。两者共用同一份 ``TurnState``，但开关与职责各自独立。
+The total budget wraps even rejections from other middleware. The repeat guard
+runs after role and tool boundaries; repeated calls still count across
+interleaved commands and delegations to the same role. Build/test requests use
+the current Git inputs so an edit followed by the same test counts separately.
 """
 
 from __future__ import annotations
 
 import logging
-from collections.abc import Awaitable, Callable
+import re
+from collections.abc import Awaitable, Callable, Mapping
 from typing import Any
 
-from langchain.agents.middleware import AgentMiddleware, ToolCallRequest
-from langchain_core.messages import ToolMessage
+from langchain.agents.middleware import (
+    AgentMiddleware,
+    ModelRequest,
+    ModelResponse,
+    ToolCallRequest,
+)
+from langchain_core.messages import SystemMessage, ToolMessage
 from langgraph.types import Command
 
+from ai_coding_harness.agent.middleware.validation_input import (
+    is_validation_command,
+    validation_input_version,
+)
 from ai_coding_harness.agent.turn_state import TurnState
 from ai_coding_harness.observability.logging import MAIN_AGENT
-from ai_coding_harness.tools.context import get_configurable
+from ai_coding_harness.safety.redact import redact
+from ai_coding_harness.tools.context import get_configurable, get_redact_terms
 
 logger = logging.getLogger(__name__)
+_EXIT_CODE = re.compile(
+    r"\n\[Command (?:succeeded|failed) with exit code (-?\d+)\]"
+    r"(?:\n\[Output was truncated due to size limits\])?\s*\Z"
+)
+_ANSI = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 
 
 def _warning(name: str, count: int) -> str:
     return (
         f"`{name}` 本轮已经用同样的参数调用过 {count} 次（含这次），本次不再执行。"
-        "同样的调用不会有新结果：换个做法，或者把卡住的地方、已掌握的情况直接讲给用户。"
+        "请查看上一次实际结果，换个做法。当前输入未变时停止原样重发，并说明未完成项。"
     )
+
+
+def _record_validation(state: TurnState, command: str, result: ToolMessage) -> None:
+    content = _ANSI.sub("", result.text)
+    exit_marker = _EXIT_CODE.search(content)
+    if (
+        exit_marker is None or result.status == "error"
+        or content.startswith("命令被安全策略拒绝：")
+    ):
+        return
+    terms = get_redact_terms()
+    command_label = redact(command, terms)[:200]
+    lines = [line.strip() for line in content[:exit_marker.start()].splitlines() if line.strip()]
+    relevant = [
+        line for line in lines
+        if any(token in line for token in ("Tests run:", "BUILD ", "[ERROR]", "FAILED", " passed"))
+    ]
+    excerpt = redact(" | ".join((relevant or lines)[-3:]), terms)[-300:]
+    state.last_validation = (
+        f"{command_label}（退出码 {exit_marker[1]}）" + (f"。{excerpt}" if excerpt else "")
+    )
+
+
+class ToolBudgetMiddleware(AgentMiddleware):
+    """Count each attempted tool call once in the shared turn state."""
+
+    def __init__(self, *, agent: str = MAIN_AGENT) -> None:
+        self._agent = agent
+
+    async def awrap_tool_call(
+        self, request: ToolCallRequest,
+        handler: Callable[[ToolCallRequest], Awaitable[ToolMessage | Command[Any]]],
+    ) -> ToolMessage | Command[Any]:
+        state = get_configurable("turn_state")
+        if not isinstance(state, TurnState):
+            return await handler(request)
+        state = state.tool_budget_parent or state
+        if state.aborted is not None:
+            raise state.aborted
+        call_id = request.tool_call.get("id")
+        attempt_key = f"{self._agent}:{call_id}" if call_id else ""
+        if attempt_key in state.replaying_tool_attempts:
+            state.replaying_tool_attempts.discard(attempt_key)
+            return await handler(request)
+        if attempt_key:
+            state.tool_attempt_ids.add(attempt_key)
+        state.tool_attempts += 1
+        if state.tool_attempts == state.tool_call_warning:
+            logger.warning(
+                "本轮工具请求预警：已尝试 %d / %d 次",
+                state.tool_attempts, state.tool_call_limit, extra={"agent": self._agent},
+            )
+        if state.tool_call_limit and state.tool_attempts > state.tool_call_limit:
+            name = str(request.tool_call.get("name") or "unknown")
+            logger.warning(
+                "工具总量守卫中止本轮：第 %d 次请求 `%s` 未执行（上限 %d）",
+                state.tool_attempts, name, state.tool_call_limit, extra={"agent": self._agent},
+            )
+            raise state.abort_tool_budget(name)
+        return await handler(request)
+
+    async def awrap_model_call(
+        self, request: ModelRequest, handler: Callable[[ModelRequest], Awaitable[ModelResponse]],
+    ) -> ModelResponse:
+        state = get_configurable("turn_state")
+        if not isinstance(state, TurnState):
+            return await handler(request)
+        state = state.tool_budget_parent or state
+        if state.aborted is not None:
+            raise state.aborted
+        if (
+            state.tool_call_warning
+            and state.tool_attempts >= state.tool_call_warning
+            and self._agent not in state.tool_budget_notified
+        ):
+            state.tool_budget_notified.add(self._agent)
+            remaining = max(0, state.tool_call_limit - state.tool_attempts)
+            warning = (
+                f"本轮工具预算预警：主控与子智能体合计已请求 {state.tool_attempts} 次，"
+                f"还可请求 {remaining} 次。优先完成当前验证，汇报已完成项和剩余工作。"
+            )
+            base = request.system_message
+            text = "\n\n".join(part for part in (base.text if base else "", warning) if part)
+            request = request.override(system_message=SystemMessage(content=text))
+        return await handler(request)
 
 
 class LoopGuardMiddleware(AgentMiddleware):
@@ -75,19 +150,53 @@ class LoopGuardMiddleware(AgentMiddleware):
 
         call = request.tool_call
         name = str(call.get("name") or "")
-        if not state.enabled:
-            return await handler(request)
-
-        count = state.note_call(name, call.get("args"), self._agent)
-
-        if count < state.repeats:
-            return await handler(request)
+        args = call.get("args")
+        command = args.get("command") if name == "execute" and isinstance(args, Mapping) else None
+        validation = isinstance(command, str) and is_validation_command(
+            command, state.validation_repo_dir,
+        )
+        version = ""
+        if state.enabled and validation and state.validation_backend and state.validation_repo_dir:
+            try:
+                current = await validation_input_version(
+                    state.validation_backend, state.validation_repo_dir,
+                )
+            except Exception as exc:  # noqa: BLE001 - failed probes keep the last verified input
+                logger.debug("验证输入探测失败：%s", type(exc).__name__)
+                current = ""
+            if current:
+                state.validation_version = current
+            version = state.validation_version
+        if state.aborted is not None:
+            raise state.aborted
+        call_id = call.get("id")
+        repeat_key = f"{self._agent}:{call_id}" if call_id else ""
+        if repeat_key in state.replaying_repeat_calls:
+            state.replaying_repeat_calls.discard(repeat_key)
+            count = 0
+        elif state.enabled:
+            if repeat_key:
+                state.repeat_call_ids.add(repeat_key)
+            count = state.note_call(name, args, self._agent, input_version=version)
+        else:
+            count = 0
+        if not state.enabled or count < state.repeats:
+            result = await handler(request)
+            if validation and isinstance(command, str) and isinstance(result, ToolMessage):
+                _record_validation(state, command, result)
+            return result
+        command_label = (
+            "；命令 " + redact(command, get_redact_terms())[:200]
+            if isinstance(command, str)
+            else ""
+        )
         if count == state.repeats:
             logger.warning(
-                "循环守卫拦下 `%s`：本轮第 %d 次同样的调用（阈值 %d），不执行，回一条错误响应",
+                "循环守卫拦下 `%s`：第 %d 次相同输入请求，前 %d 次已放行，本次未执行%s",
                 name or "该工具",
                 count,
-                state.repeats,
+                count - 1,
+                command_label,
                 extra={"agent": self._agent},
             )
             return ToolMessage(
@@ -97,10 +206,11 @@ class LoopGuardMiddleware(AgentMiddleware):
                 status="error",
             )
         logger.warning(
-            "循环守卫中止本轮：`%s` 本轮第 %d 次同样的调用（阈值 %d）",
+            "循环守卫中止本轮：`%s` 第 %d 次相同输入请求（阈值 %d），本次未执行%s",
             name or "该工具",
             count,
             state.repeats,
+            command_label,
             extra={"agent": self._agent},
         )
         raise state.abort(name, count)

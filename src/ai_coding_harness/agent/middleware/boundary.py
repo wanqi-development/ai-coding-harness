@@ -30,7 +30,7 @@ from langchain.agents.middleware import (
     ToolCallRequest,
 )
 from langchain_core.messages import ToolMessage
-from langgraph.types import Command
+from langgraph.types import Command, interrupt
 
 from ai_coding_harness.agent.turn_state import TurnStop
 from ai_coding_harness.db import dao
@@ -38,7 +38,7 @@ from ai_coding_harness.safety.git_approval import (
     GitApprovalContext,
     create_git_approval,
     interrupt_payload,
-    wait_for_decision,
+    workspace_fingerprint,
 )
 from ai_coding_harness.safety.git_policy import (
     configured_protected_branches,
@@ -164,22 +164,10 @@ class BoundaryMiddleware(AgentMiddleware):
                 f"需要审批，但无法创建恢复快照，命令未执行：{exc}",
             )
         payload = interrupt_payload(row)
-        writer = getattr(getattr(request, "runtime", None), "stream_writer", None)
-        if not callable(writer):
-            async with self._approval.database.session() as db:
-                await dao.resolve_approval(
-                    db,
-                    session_id=self._approval.session_id,
-                    approval_id=row.id,
-                    choice="deny",
-                )
-            return self._tool_error(
-                request,
-                "该命令需要人工审批，但当前运行无法发送审批请求",
-            )
-        writer({"kind": "git_approval", "approval": payload})
-        response = await wait_for_decision(self._approval, row.id)
-        choice = str(response.get("choice") or "")
+        response = interrupt(payload)
+        if not isinstance(response, dict) or response.get("approval_id") != row.id:
+            return self._tool_error(request, "审批与当前 Git 命令不匹配，命令未执行。")
+        choice = row.choice if response.get("choice") == row.choice else None
         if choice == "terminate":
             raise TurnStop(
                 "〔已由用户终止：拒绝了需要审批的 Git 命令〕",
@@ -190,6 +178,12 @@ class BoundaryMiddleware(AgentMiddleware):
                 request,
                 f"{reason}。用户拒绝执行，请换一种安全做法。",
             )
+        try:
+            fingerprint = await workspace_fingerprint(self._approval, decision.risk)
+        except Exception:  # noqa: BLE001 - fingerprint failure must fail closed
+            return self._tool_error(request, "无法复核 Git 工作区，命令未执行。")
+        if fingerprint != row.details.get("fingerprint"):
+            return self._tool_error(request, "Git 工作区已变化，命令未执行，请重新发起审批。")
         async with self._approval.database.session() as db:
             consumed = await dao.consume_approval(
                 db,

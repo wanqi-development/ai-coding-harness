@@ -22,6 +22,7 @@ from ai_coding_harness.core.stream import (
     V3Translator,
 )
 from ai_coding_harness.db import dao
+from ai_coding_harness.db.dao import structured_plans as structured
 from ai_coding_harness.safety.redact import (
     redact,
 )
@@ -45,10 +46,15 @@ from .common import (
     INTERRUPTED_PARTIAL,
     _redacted_parts,
     _title_from,
-    plan_payload,
+    load_plan_payload,
 )
 
 _FENCE = re.compile(r"^```(?:json)?\s*|\s*```$", re.IGNORECASE)
+_CONFIRM_PLAN = re.compile(
+    r"(?:确认实施|开始实施|按方案实施|按方案执行|(?P<resume>继续实施|续跑方案))"
+    r"(?:[ \t]*#(?P<plan_id>[1-9][0-9]{0,17}))?"
+    r"(?:[,，][ \t]*重试步骤[ \t]+[A-Za-z][A-Za-z0-9_-]{0,31})?[。！!]?"
+)
 
 
 def _parse_pr_summaries(text: str) -> dict[int, PrMemorySummary]:
@@ -103,7 +109,7 @@ class TurnRecordsMixin:
     async def _record_plan_once(self, session: Session, plan: dict[str, Any]) -> None:
         """把「方案已生成」写进聊天流（``type='plan'``），**同一份方案只写一条**。
 
-        方案落地后会被 ``updatePlan`` / ``updatePlanSteps`` 反复改；每次改都追加一条记录，
+        方案发布后会多次更新步骤进度和整体状态；每次改都追加一条记录，
         聊天流就会变成「方案已更新」的流水。所以按 ``plan_id`` 去重，判据放在库里
         （``dao.plan_record_exists``）—— 一次新的运行里内存标记从零起步，只靠内存会重复写。
 
@@ -130,6 +136,7 @@ class TurnRecordsMixin:
                 "plan_id": plan_id,
                 "status": plan.get("status"),
                 "steps": plan.get("steps") or [],
+                **({"format_version": plan["format_version"]} if "format_version" in plan else {}),
             },
         )
 
@@ -142,6 +149,7 @@ class TurnRecordsMixin:
         terms: tuple[str, ...],
         exc: BaseException | None = None,
         *,
+        progress: list[str] | None = None,
         closing: str | None = None,
         extra: Mapping[str, Any] | None = None,
         usage: dict[str, Any] | None = None,
@@ -169,7 +177,7 @@ class TurnRecordsMixin:
             marker: dict[str, Any] = dict(extra) if extra else {"cancelled": True}
         else:
             safe_error = redact(str(exc), terms)
-            head = INTERRUPTED_PARTIAL if (text or has_todos) else INTERRUPTED_EMPTY
+            head = INTERRUPTED_PARTIAL if (text or has_todos or progress) else INTERRUPTED_EMPTY
             note = f"{head}\n错误：{safe_error}"
             marker = {
                 "error": {"type": type(exc).__name__, "message": safe_error},
@@ -185,10 +193,13 @@ class TurnRecordsMixin:
             # 中止前已经建成的 PR 仍要展示改动（2026-10-20：reviewer 触发循环守卫后
             # 整块「本轮改动」消失，用户以为功能没了）
             fields["changes"] = changes
-        if has_todos:
+        if has_todos or progress:
             # 有 parts 时前端按 parts 回放、content 整段被忽略，标记得补进块序列尾部
             fields["parts"] = [
-                *_redacted_parts(translator.parts.data, terms),
+                *_redacted_parts([
+                    *({"kind": "progress_text", "content": part} for part in (progress or [])),
+                    *(part for part in translator.parts.data if not progress or part["kind"] == "todos"),
+                ], terms),
                 {"kind": "text", "content": note},
             ]
         await self._record(
@@ -361,7 +372,40 @@ class TurnRecordsMixin:
         try:
             async with self._db.session() as db:
                 plan = await dao.get_latest_plan(db, session_id=session.db_id)
+                return None if plan is None else await load_plan_payload(db, plan)
         except Exception:
             logger.exception("读方案失败（不影响主流程）")
             return None
-        return None if plan is None else plan_payload(plan)
+    async def _confirm_requested_plan(self, session: Session, message: str) -> int | None:
+        """Only an explicit user message can authorize a published structured plan."""
+        match = _CONFIRM_PLAN.fullmatch(message.strip())
+        if match is None:
+            return None
+        requested = int(match["plan_id"]) if match["plan_id"] else None
+        async with self._db.session() as db:
+            if requested is None:
+                plan = await dao.get_latest_plan(db, session_id=session.db_id)
+            else:
+                plan = await dao.get_plan(db, session_id=session.db_id, plan_id=requested)
+            if plan is None:
+                if requested is not None:
+                    raise ValueError(f"没有找到本会话的方案 #{requested}。")
+                return None
+            # This is a new user turn admitted by the session run lock. Approval resumes
+            # use a separate entry point. Keep running steps so the coder can verify and
+            # finish the existing attempt without discarding its work or evidence.
+            if plan.status == "executing":
+                return plan.id
+            if match["resume"] and plan.status == structured.AWAITING_CONFIRMATION:
+                raise ValueError(f"方案 #{plan.id} 正在等待确认，请回复「确认实施 #{plan.id}」。")
+            if getattr(plan, "format_version", 1) != structured.STRUCTURED_FORMAT:
+                if requested is None:
+                    return None
+                if plan.status == "pending":
+                    return plan.id
+                raise ValueError(f"方案 #{plan.id} 当前不可实施，状态为 {plan.status}。")
+            if plan.status in ("pending", "failed"):
+                return plan.id
+            if await structured.confirm_plan(db, session_id=session.db_id, plan_id=plan.id):
+                return plan.id
+            raise ValueError(f"方案 #{plan.id} 当前不可确认或续跑，状态为 {plan.status}。")

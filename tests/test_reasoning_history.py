@@ -156,3 +156,31 @@ async def test_summary_request_gets_reasoning_free_messages(
     assert result == "summary"
     assert "reasoning" not in seen[0][0].additional_kwargs
     assert seen[0][0].additional_kwargs == {"trace": "keep-me"}
+
+
+async def test_new_checkpoint_excludes_reasoning_but_keeps_assistant_answer() -> None:
+    from langchain.agents import create_agent
+    from langchain_core.language_models.fake_chat_models import FakeMessagesListChatModel
+    from langgraph.checkpoint.memory import InMemorySaver
+
+    message = AIMessage(
+        content=[
+            {"type": "reasoning", "reasoning": "ephemeral"},
+            {"type": "text", "text": "最终回答"},
+        ],
+        additional_kwargs={"reasoning_content": "ephemeral"},
+        response_metadata={"thinking": "ephemeral", "provider": "fixture"},
+    )
+    graph = create_agent(
+        FakeMessagesListChatModel(responses=[message]),
+        middleware=[ReasoningHistoryMiddleware()],
+        checkpointer=InMemorySaver(),
+    )
+    config = {"configurable": {"thread_id": "checkpoint-test"}}
+    await graph.ainvoke({"messages": [HumanMessage(content="hello")]}, config)
+    snapshot = await graph.aget_state(config)
+    stored = snapshot.values["messages"][-1]
+    assert stored.content == [{"type": "text", "text": "最终回答"}]
+    assert stored.additional_kwargs == {}
+    assert stored.response_metadata == {"provider": "fixture"}
+    assert "ephemeral" not in repr(snapshot.values)

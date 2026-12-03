@@ -131,10 +131,23 @@ $wslData = Convert-HostPathToWsl $runtime.Data
 $wslLogs = Convert-HostPathToWsl $runtime.Logs
 $wslCredentials = Convert-HostPathToWsl $runtime.Credentials
 $wslBackups = Convert-HostPathToWsl $runtime.Backups
-$wslProjects = Convert-HostPathToWsl $runtime.Projects
+$legacyProjects = if (Test-Path -LiteralPath $runtime.Projects -PathType Container) {
+    Convert-HostPathToWsl $runtime.Projects
+}
+$wslProjects = $env:HARNESS_PROJECTS_DIR
+if (-not $wslProjects) {
+    $homeResult = Invoke-WslChecked -CaptureOutput -Arguments @(
+        "-d", $Distro, "-u", $HarnessUser, "--", "getent", "passwd", $HarnessUser
+    )
+    $account = (($homeResult.Output -join "`n").Trim() -split ":")
+    if ($account.Count -lt 7 -or -not $account[5].StartsWith("/")) {
+        throw "Cannot determine the WSL project directory for $HarnessUser."
+    }
+    $wslProjects = "$($account[5].TrimEnd('/'))/.ai-coding-harness/projects"
+}
 
 if ($Bootstrap) {
-    Write-Host "[1/4] Bootstrap WSL toolchain ..."
+    Write-Host "[1/5] Bootstrap WSL toolchain ..."
     Invoke-Wsl -Arguments @(
         "-d", $Distro, "-u", "root", "--",
         "env",
@@ -150,19 +163,11 @@ if ($Bootstrap) {
 }
 
 if (-not $SkipVerify) {
-    Write-Host "[2/4] Verify WSL toolchain ..."
+    Write-Host "[2/5] Verify WSL toolchain ..."
     Invoke-Wsl -Arguments @(
         "-d", $Distro, "-u", $HarnessUser, "--",
         "bash", "$wslRepo/scripts/wsl/verify-toolchain.sh"
     )
-}
-
-$backendOut = Join-Path $runtime.Logs "backend.stdout.log"
-$backendErr = Join-Path $runtime.Logs "backend.stderr.log"
-$frontendOut = Join-Path $runtime.Logs "frontend.stdout.log"
-$frontendErr = Join-Path $runtime.Logs "frontend.stderr.log"
-foreach ($logPath in @($backendOut, $backendErr, $frontendOut, $frontendErr)) {
-    Reset-HarnessLogFile -Path $logPath
 }
 
 $backendArgs = @(
@@ -175,9 +180,25 @@ $backendArgs = @(
     "HARNESS_CREDENTIALS_DIR=$wslCredentials",
     "HARNESS_BACKUP_DIR=$wslBackups",
     "HARNESS_PROJECTS_DIR=$wslProjects",
+    "HARNESS_LEGACY_PROJECTS_DIR=$legacyProjects",
     "bash", "$wslRepo/scripts/wsl/start-standalone.sh"
 )
-$backendArgLine = ($backendArgs | ForEach-Object {
+Write-Host "[3/5] Prepare standalone SQLite and workspace ..."
+Invoke-Wsl -Arguments ($backendArgs + "--prepare-only")
+
+$backendOut = Join-Path $runtime.Logs "backend.stdout.log"
+$backendErr = Join-Path $runtime.Logs "backend.stderr.log"
+$frontendOut = Join-Path $runtime.Logs "frontend.stdout.log"
+$frontendErr = Join-Path $runtime.Logs "frontend.stderr.log"
+$launchLogs = @($backendOut, $backendErr)
+if (-not $NoFrontend) {
+    $launchLogs += @($frontendOut, $frontendErr)
+}
+foreach ($logPath in $launchLogs) {
+    Reset-HarnessLogFile -Path $logPath
+}
+
+$backendArgLine = (($backendArgs + "--serve-only") | ForEach-Object {
     ConvertTo-ChildArgument $_
 }) -join " "
 $backend = Start-Process -FilePath "wsl.exe" -ArgumentList $backendArgLine `
@@ -189,7 +210,7 @@ $previousHarnessFrontendPort = $env:HARNESS_FRONTEND_PORT
 $previousHarnessBackendUrl = $env:HARNESS_BACKEND_URL
 
 try {
-    Write-Host "[3/4] Wait for backend http://127.0.0.1:$BackendPort ..."
+    Write-Host "[4/5] Wait for backend http://127.0.0.1:$BackendPort ..."
     $backendReady = $false
     for ($i = 0; $i -lt 90; $i++) {
         if ($backend.HasExited) {
@@ -214,7 +235,7 @@ try {
     }
 
     if (-not $NoFrontend) {
-        Write-Host "[4/4] Start frontend http://localhost:$FrontendPort ..."
+        Write-Host "[5/5] Start frontend http://localhost:$FrontendPort ..."
         $frontendBat = Join-Path $PSScriptRoot "start-frontend.bat"
         $env:FRONTEND_PORT = "$FrontendPort"
         $env:HARNESS_FRONTEND_PORT = "$FrontendPort"
@@ -253,7 +274,7 @@ try {
     Write-Host "Standalone harness is running."
     Write-Host "Data: $($runtime.Data)"
     Write-Host "Logs: $($runtime.Logs)"
-    Write-Host "Projects: $($runtime.Projects)"
+    Write-Host "Projects (WSL ${Distro}): $wslProjects"
     Write-Host "Backend log: $backendOut"
     if ($frontend) {
         Write-Host "Frontend log: $frontendOut"

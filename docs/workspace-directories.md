@@ -64,7 +64,7 @@ bubblewrap。因此项目代码在会话销毁后仍保留；同一会话重建�
 3. **`/ai_coding/project/`**：只有主控编码形态与 `coder` 可自由读写源码。QA 的源码内容
    仍只读，但可调用受控 `sync_repo_code` 执行 clone 或 fast-forward 更新；出方案与审查
    不改工作区。
-4. **出方案不落文件**：方案经 `storePlan` 落库，不另存一份文件 —— 主控 `plan` 与子智能体
+4. **出方案不落文件**：方案通过草稿和步骤工具落库，再由 `publishPlan` 发布，不另存一份文件 —— 主控 `plan` 与子智能体
    `planner` 同形，写工具都已撤掉。仓库记忆另走 `save_repo_memory` /
    文档级 `save_repo_memory`（StoreBackend），与沙箱文件不是一回事。
 5. **`/ai_coding/output/` 谁也不写**：它**没有回传通路** —— API / 前端一处都不读它，卷也只挂 `project`，写进去的文件随沙箱销毁、用户取不到，落成文件等于把答案藏起来。结论、报告一律进回复；`/ai_coding/tmp/` 是中间过程文件（按角色给，见上表），`/ai_coding/review/` 是审查报告。

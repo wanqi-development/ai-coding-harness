@@ -96,6 +96,7 @@ class AgentWorker:
                     choice=job.choice,
                     answers=job.answers,
                     open_buffer=False,
+                    **({"approval": job.approval} if job.approval else {}),
                     **run_args,
                 )
             except RunInProgress:

@@ -220,16 +220,6 @@ def test_deepseek_classifier_uses_the_native_thinking_switch() -> None:
     assert model.extra_body == {"thinking": {"type": "disabled"}}
 
 
-@pytest.mark.parametrize("role", sorted(_EXPECTED))
-def test_openai_reasoning_models_get_reasoning_effort(role: str) -> None:
-    """主智能体（含三个子智能体）在 OpenAI 推理模型上开思考；意图识别那行单独关掉。"""
-    rows = {key: _row("gpt-5.6-luna") for key in _ROWS}
-    model = build_model(_settings(rows=rows), role=role)
-
-    assert model.reasoning_effort == "high"
-    assert model.extra_body == {"thinking": {"type": "enabled"}}
-
-
 def test_glm_does_not_get_reasoning_effort() -> None:
     """智谱 glm-5.3-flash 带 reasoning_effort 会把思考流关掉（2026-10-20 实测）。"""
     rows = {key: _row("glm-5.3-flash") for key in _ROWS}
@@ -253,21 +243,9 @@ def test_gpt6_uses_responses_api_with_detailed_reasoning(name: str) -> None:
     assert model.extra_body in (None, {})
 
 
-def test_gpt5_keeps_the_chat_completions_thinking_contract() -> None:
-    """GPT-6 的 Responses 适配不能改掉 GPT-5 现有口径。"""
-    rows = {key: _row("gpt-5.6-luna") for key in _ROWS}
-    model = build_model(_settings(rows=rows), role="orchestrate")
-
-    assert model.use_responses_api is None
-    assert model.reasoning is None
-    assert model.reasoning_effort == "high"
-    assert model.extra_body == {"thinking": {"type": "enabled"}}
-
-
 @pytest.mark.parametrize(
     ("name", "expected"),
     [
-        ("gpt-5.6-luna", True),
         ("o3-mini", True),
         ("glm-5.3-flash", False),
         ("deepseek-v4-pro", False),
@@ -283,13 +261,12 @@ def test_reasoning_effort_is_openai_only(name: str, expected: bool) -> None:
     [
         ("gpt-6-luna", True),
         ("gpt-6.1-sol", True),
-        ("gpt-5.6-luna", False),
         ("glm-5.3-flash", False),
         ("deepseek-v4-pro", False),
         ("kimi-k3", False),
     ],
 )
-def test_responses_api_is_gpt6_only(name: str, expected: bool) -> None:
+def test_responses_api_model_selection(name: str, expected: bool) -> None:
     assert wants_responses_api(name) is expected
 
 

@@ -7,12 +7,13 @@ from langchain_core.tools import BaseTool
 
 from ai_coding_harness.agent.profiles import (
     ORCHESTRATE_FORM,
-    PLAN_FORM,
     QA_FORM,
 )
 from ai_coding_harness.config import Settings
 from ai_coding_harness.db import Database, dao
-from ai_coding_harness.tools.git import RepoSpec, build_pr_tools
+from ai_coding_harness.tools.delivery import DeliveryContext
+from ai_coding_harness.tools.environment import build_environment_tools
+from ai_coding_harness.tools.git import RepoSpec, build_git_client, build_pr_tools
 from ai_coding_harness.tools.handoff import HandoffContext, build_handoff_tools
 from ai_coding_harness.tools.memory import (
     QA_KINDS,
@@ -23,6 +24,7 @@ from ai_coding_harness.tools.memory import (
 from ai_coding_harness.tools.plan import PlanContext, build_plan_tools
 from ai_coding_harness.tools.repo_sync import RepoSyncContext, build_repo_sync_tools
 from ai_coding_harness.tools.review import ReviewContext, build_review_tools
+from ai_coding_harness.tools.structured_plan import PLANNER_TOOLS
 from ai_coding_harness.tools.work_task import WorkTaskContext, build_work_task_tools
 
 # 形态 → 主控除联网工具外还能拿到什么。形态名与 ``agent/profiles.py`` 一一对应：
@@ -39,38 +41,18 @@ _FORM_TOOLS: dict[str, tuple[str, ...]] = {
         "save_repo_memory",
         "sync_repo_code",
     ),
-    # 出方案：主控自己出方案并 storePlan 落库；**方案对象本身的增删改查全归它**
-    # （getPlan / updatePlan / updatePlanSteps / deletePlan，2026-09-25 加）——
-    # 别的形态没有写方案的工具（qa），要么只管实施进度
-    # （coder 的 updatePlanStatus / updatePlanStep）。PR 只读：**开工前**要查未合并 PR
-    # 决定放不放行（闸门在 middleware/memory.py，不是靠提示词）。
-    # **没有 save_repo_memory**：plan 严格只读，不迁移、不更新、不写正文。
-    PLAN_FORM: (
-        "get_pr_info",
-        "storePlan",
-        "getPlan",
-        # 只要判「它还在不在、还能不能实施」时用这个：不拉一万字的正文（2026-10-13 加）
-        "planExists",
-        "updatePlan",
-        "updatePlanSteps",
-        "deletePlan",
-        "read_repo_memory",
-    ),
-    # 编码：全流程。需要 `comment_pr`；没有 `merge_pr`（合并由人工处理）；
-    # 记忆统一由文档级 `save_repo_memory` 写回。
-    # **只读的 `get_unexecuted_plan`**（2026-09-27 加）：用户明确说「直接做」时，主控自己先查
-    # 有没有可执行的方案 —— 有就直接派 coder，没有才先派 planner（省掉「派了 coder 才发现
-    # 没方案、再改派 planner」那一圈）。**方案的增删改仍归 planner**（storePlan / updatePlan /
-    # updatePlanSteps / deletePlan 不在下表里）。
+    # 主控核对方案并传入执行清单，coder 按步骤编号读取具体正文。
     ORCHESTRATE_FORM: (
         "get_pr_info",
         "list_pr_comments",
         "create_pr",
         "comment_pr",
         "close_pr",
+        "getPlanReference",
         "get_unexecuted_plan",
-        # 已知 plan_id 时先判存在性再派 coder：一次只回布尔的查询，比拉全文便宜
-        #（2026-10-13 用户口径）
+        "updatePlanStatus",
+        "resetPlanStatus",
+        # 首先核对方案引用，用户确认后由主 Agent 读取执行清单并传给 coder。
         "planExists",
         "save_repo_memory",
         "read_repo_memory",
@@ -81,11 +63,20 @@ _FORM_TOOLS: dict[str, tuple[str, ...]] = {
     ),
 }
 
-#: 需要 ``build_plan_tools`` 那口池子的工具名：出方案轮要 ``storePlan``，编码轮要
-#: ``get_unexecuted_plan`` 与 ``planExists``（两个都是只读查询）。池子整口建出来，再按
-#: ``wanted`` 挑 —— 表里写什么才能拿到什么。
-_PLAN_TOOL_NAMES: frozenset[str] = frozenset(
-    {"storePlan", "get_unexecuted_plan", "planExists"}
+_PLANNING_TOOLS = (
+    "get_pr_info",
+    "list_pr_comments",
+    "getPlanReference",
+    "planExists",
+    "read_repo_memory",
+    "save_repo_memory",
+)
+_REVIEWING_TOOLS = (
+    "get_pr_info",
+    "list_pr_comments",
+    "read_repo_memory",
+    "latestReview",
+    "comment_pr",
 )
 
 
@@ -105,20 +96,19 @@ def build_main_tools(
     plan_ctx: PlanContext | None = None,
     user_id: int | None = None,
     handoff: HandoffContext | None = None,
+    planning_only: bool = False,
+    review_only: bool = False,
 ) -> list[BaseTool]:
     """主智能体工具：联网 + 该形态该有的那几个（表见 ``_FORM_TOOLS``）。
 
-    子智能体只回报、不写仓库记忆，所以 ``save_repo_memory`` 只在主控手里 ——
-    在 coding 与 plan 两个形态下都是。``storePlan`` 同理：多智能体形态下方案由
-    ``planner`` 落库，单智能体的 plan 形态下由主控自己落库（否则方案面板与
-    ``get_unexecuted_plan`` 都取不到东西）。
+    仓库记忆由主控写入。方案写入与正文读取由 planner 负责。
 
-    ``handoff`` 给了就追加 ``handoffTask``（见 ``tools/handoff.py``）。它**不属于**
-    ``_FORM_TOOLS``：那张表裁的是「这个形态有什么能力」，而交接恰恰是**所有形态都需要**
-    的出口 —— 形态裁掉的能力模型看不见，没有出口就只能对用户说「我做不了」。
-    不给 ``handoff`` 就不挂（脚本与单测直接建工具时不必凑一个会话上下文）。
+    交接工具由 ``handoff`` 提供。规划阶段保留本轮只读边界，关闭交接出口。
     """
-    wanted = _FORM_TOOLS[form]
+    if review_only:
+        wanted = _REVIEWING_TOOLS
+    else:
+        wanted = _PLANNING_TOOLS if planning_only else _FORM_TOOLS[form]
     online = [web_search_tool, fetch_url_tool]
     review_ctx = (
         ReviewContext(
@@ -134,17 +124,21 @@ def build_main_tools(
         if database is not None and plan_ctx is not None
         else None
     )
+    scope = (
+        dao.WorkTaskScope(user_id, repo.platform.value, repo.owner, repo.repo)
+        if database is not None and user_id is not None
+        else None
+    )
     work_task_ctx = (
         WorkTaskContext(
-            database=database,
-            scope=dao.WorkTaskScope(
-                user_id=user_id,
-                git_platform=repo.platform.value,
-                owner=repo.owner,
-                repo=repo.repo,
-            ),
+            database,
+            scope,
+            DeliveryContext(
+                database, scope, backend, f"{settings.sandbox_project_dir.rstrip('/')}/{repo.repo}",
+                f"{repo.web_url}.git",
+            ) if form == ORCHESTRATE_FORM and not (planning_only or review_only) else None,
         )
-        if database is not None and user_id is not None
+        if database is not None and scope is not None
         else None
     )
 
@@ -156,11 +150,12 @@ def build_main_tools(
             database=database,
             session_id=plan_ctx.session_db_id if plan_ctx is not None else None,
             work_task_ctx=work_task_ctx,
+            review_only=review_only,
         )
     }
     memory_kinds = (
         QA_KINDS
-        if form == QA_FORM
+        if form == QA_FORM or planning_only
         else SAVE_KINDS
         if form == ORCHESTRATE_FORM
         else frozenset()
@@ -173,11 +168,11 @@ def build_main_tools(
             backend=backend,
             prefix=settings.memories_prefix,
             allowed_kinds=memory_kinds,
-            persist_migration=form != PLAN_FORM,
+            persist_migration=not (planning_only or review_only),
         )
     )
     pool.update({tool.name: tool for tool in memory_tools})
-    if _PLAN_TOOL_NAMES & set(wanted):
+    if form == ORCHESTRATE_FORM:
         pool.update(
             {t.name: t for t in build_plan_tools(database, plan_ctx)}
         )
@@ -200,7 +195,11 @@ def build_main_tools(
                 )
             }
         )
-    handoff_tools = build_handoff_tools(handoff) if handoff is not None else []
+    handoff_tools = (
+        build_handoff_tools(handoff)
+        if handoff is not None and not (planning_only or review_only)
+        else []
+    )
     return online + [pool[name] for name in wanted if name in pool] + handoff_tools
 
 
@@ -213,11 +212,13 @@ def build_subagent_tools(
     database: Database | None = None,
     plan_ctx: PlanContext | None = None,
     backend: BackendProtocol | None = None,
+    *,
+    review_only: bool = False,
 ) -> list[BaseTool]:
     """子智能体工具：
 
-    - planner: web_search_tool + fetch_url_tool + storePlan
-    - coder: get_unexecuted_plan + updatePlanStatus + updatePlanStep + list_pr_comments
+    - planner: 方案草稿、查询与维护工具
+    - coder: readPlanStep + recordPlanStep + list_pr_comments
       （**只读**评论；写代码、commit、push 归 coder，建 PR 归主控）
     - reviewer: list_pr_comments + get_pr_info + 本地审查记录工具
     """
@@ -239,6 +240,7 @@ def build_subagent_tools(
                 repo_dir=f"{settings.sandbox_project_dir.rstrip('/')}/{repo.repo}",
                 backend=backend,
                 plan_id=None,
+                pr_client=build_git_client(settings, repo) if review_only else None,
             )
         )
         if database is not None and plan_ctx is not None and backend is not None
@@ -260,18 +262,26 @@ def build_subagent_tools(
         else []
     )
     memory_reads = _by_name(memory_tools, "read_repo_memory")
+    environment_tools = (
+        build_environment_tools(
+            backend, f"{settings.sandbox_project_dir.rstrip('/')}/{repo.repo}"
+        )
+        if backend is not None
+        else []
+    )
 
     if role == "planner":
         return (
             [web_search_tool, fetch_url_tool]
-            + _by_name(plan_tools, "storePlan")
+            + [plan_tool for plan_tool in plan_tools if plan_tool.name in PLANNER_TOOLS]
             + memory_reads
+            + environment_tools
         )
     if role == "coder":
         return (
-            _by_name(plan_tools, "get_unexecuted_plan")
-            + _by_name(plan_tools, "updatePlanStatus")
-            + _by_name(plan_tools, "updatePlanStep")
+            environment_tools
+            + _by_name(plan_tools, "readPlanStep")
+            + _by_name(plan_tools, "recordPlanStep")
             + _by_name(pr_tools, "list_pr_comments")
             + memory_reads
         )

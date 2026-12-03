@@ -14,12 +14,10 @@ from ai_coding_harness.agent.middleware.context_inject import (
     clarification_block,
     work_task_block,
 )
-from ai_coding_harness.agent.profiles import ORCHESTRATE_FORM
 from ai_coding_harness.agent.turn_state import TurnState
-from ai_coding_harness.safety.policy import policy_for
+from tests.agent_middleware import graph_middleware
 
 _SYSTEM_PROMPT = "SYS-PROMPT-哨兵"
-_POLICY = policy_for(ORCHESTRATE_FORM)
 
 
 class _Recorder(BaseChatModel):
@@ -64,7 +62,7 @@ async def _run(
         store=None,
         checkpointer=None,
         system_prompt=_SYSTEM_PROMPT,
-        policy=_POLICY,
+        middleware=graph_middleware("main", model),
         subagents=None,
         skills=None,
     )
@@ -82,7 +80,7 @@ async def _run(
     return model
 
 
-class TestTurnContextMiddleware:
+class TestPromptContextMiddleware:
     async def test_intent_label_is_not_injected(self) -> None:
         text = _first_system_text(await _run())
 
@@ -94,6 +92,15 @@ class TestTurnContextMiddleware:
         text = _first_system_text(await _run())
 
         assert "## 当前时间" not in text
+
+    async def test_user_preferences_are_present_only_for_the_current_turn(self) -> None:
+        state = TurnState()
+        state.user_preferences = "# 用户偏好\n\n- 功能分支用 feature/ 前缀。"
+        text = _first_system_text(await _run(state=state))
+
+        assert "当轮用户明确要求优先" in text
+        assert "- 功能分支用 feature/ 前缀。" in text
+        assert "用户长期偏好" not in _first_system_text(await _run())
 
     async def test_active_work_task_facts_are_injected(self) -> None:
         state = TurnState(

@@ -22,6 +22,8 @@ UNSAFE_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
 
 
 def _is_admin_only(path: str, method: str) -> bool:
+    if path == "/users/me/preferences" and method in {"GET", "HEAD"}:
+        return False
     if path == "/users" or path.startswith("/users/"):
         return True
     if path == "/app-settings" or path.startswith("/app-settings/"):

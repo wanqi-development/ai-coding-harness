@@ -133,3 +133,36 @@ async def test_invalid_approval_choice_does_not_change_pending_state(
         pending = await dao.pending_approval(session, session_id=session_id)
         assert pending is not None
         assert pending.status == "pending"
+
+
+@pytest.mark.asyncio
+async def test_restart_only_finds_unfinished_checkpoint_approvals(tmp_path: Path) -> None:
+    async with _database(tmp_path) as (db, session_id):
+        async with db.session() as session:
+            row = await dao.create_or_get_approval(
+                session, session_id=session_id, request_hash="d" * 64,
+                tool_call_id="call-3", command="git reset --hard",
+                action="reset", risk="discard_worktree", options=OPTIONS, details={},
+                expires_at=datetime.now(UTC) + timedelta(minutes=10),
+            )
+            approval_id = row.id
+            assert await dao.sessions_with_git_interrupts(session) == []
+            row.details = {"_interrupt_id": "persisted-checkpoint"}
+        async with db.session() as session:
+            assert len(await dao.sessions_with_git_interrupts(session)) == 1
+            pending = await dao.resumable_approval(session, session_id=session_id)
+            assert pending is not None
+            assert datetime.fromisoformat(dao.approval_payload(pending)["expires_at"]).tzinfo is UTC
+            await dao.resolve_approval(
+                session, session_id=session_id, approval_id=approval_id, choice="allow"
+            )
+        async with db.session() as session:
+            row = await dao.resumable_approval(session, session_id=session_id)
+            assert row is not None and row.id == approval_id and row.status == "approved"
+            assert await dao.consume_approval(
+                session, session_id=session_id, approval_id=approval_id
+            )
+            row.details = {**row.details, "_resume_finished": "yes"}
+        async with db.session() as session:
+            assert await dao.resumable_approval(session, session_id=session_id) is None
+            assert await dao.sessions_with_git_interrupts(session) == []

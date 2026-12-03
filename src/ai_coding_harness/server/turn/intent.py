@@ -99,7 +99,7 @@ class TurnIntentMixin:
             return []
 
     async def _dialogue(self, session: Session) -> list[dict[str, str]]:
-        """最近三个未中断完整轮次，外加窗口内的中断消息。"""
+        """按配置读取最近的完整轮次与窗口内的中断消息。"""
         if self._settings.intent_history_turns <= 0:
             return []
         try:
@@ -110,7 +110,7 @@ class TurnIntentMixin:
                     rounds=self._settings.intent_history_turns,
                 )
         except Exception:
-            logger.exception("读最近三轮对话失败（分类将只带本轮消息）")
+            logger.exception("读最近对话失败（分类将使用可用的消息摘要）")
             return []
         return [
             {

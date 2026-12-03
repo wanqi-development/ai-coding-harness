@@ -28,7 +28,6 @@ from langgraph.prebuilt.tool_node import ToolCallRequest
 from ai_coding_harness.agent.middleware import BoundaryMiddleware
 from ai_coding_harness.agent.profiles import (
     ORCHESTRATE_FORM,
-    PLAN_FORM,
     QA_FORM,
 )
 from ai_coding_harness.config import Settings
@@ -59,8 +58,7 @@ class TestPolicyTable:
                 ),
                 ("edit_file", "write_file"),
             ),
-            # 出方案：与子智能体 planner 同形 —— 方案 storePlan 落库、结论进回复，一个文件都不落
-            (PLAN_FORM, (), ("edit_file", "write_file")),
+            ("planning", (), ("edit_file", "write_file", "execute")),
             # qa 合并原 analysis：结论进回复，只留 tmp 放取证台账。
             (QA_FORM, ("/ai_coding/tmp",), ("write_todos", "write_file", "edit_file")),
             # 子智能体 planner 不写文件，写工具一并撤掉
@@ -218,7 +216,7 @@ class TestProtectedPaths:
         "name",
         [
             ORCHESTRATE_FORM,
-            PLAN_FORM,
+            "planning",
             QA_FORM,
             "coder",
             "reviewer",
@@ -234,7 +232,7 @@ class TestProtectedPaths:
         "name",
         [
             ORCHESTRATE_FORM,
-            PLAN_FORM,
+            "planning",
             QA_FORM,
             "coder",
             "reviewer",
@@ -463,9 +461,9 @@ class TestHideTools:
     async def test_hidden_tools_are_dropped_from_the_request(self):
         request = await _through_model_boundary(
             BoundaryMiddleware(policy_for("planner")),
-            [{"name": "write_file"}, {"name": "read_file"}, {"name": "storePlan"}],
+            [{"name": "write_file"}, {"name": "read_file"}, {"name": "publishPlan"}],
         )
-        assert [t["name"] for t in request.tools] == ["read_file", "storePlan"]
+        assert [t["name"] for t in request.tools] == ["read_file", "publishPlan"]
 
     async def test_both_tool_objects_and_raw_dicts_are_recognized(self):
         """``request.tools`` 里两种形态都可能出现 —— 只认一种就有漏网的。"""

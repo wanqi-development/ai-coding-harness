@@ -20,6 +20,11 @@ from ai_coding_harness.utils.path_util import ROOT_DIR
 
 logger = logging.getLogger(__name__)
 
+DEFAULT_AGENT_TOOL_CALL_LIMIT = 200
+DEFAULT_TURN_TOOL_CALL_LIMIT = 800
+DEFAULT_TURN_TOOL_CALL_WARNING = 780
+DEFAULT_INTENT_HISTORY_TURNS = 6
+
 DEPLOYMENT_MODES: tuple[str, ...] = ("multi", "standalone")
 SANDBOX_PROVIDERS: tuple[str, ...] = ("opensandbox", "wsl")
 PROVIDER_PROTOCOLS: tuple[str, ...] = ("openai_compatible", "anthropic_messages")
@@ -647,7 +652,7 @@ class Settings(BaseSettings):
     #: 追问量约 10%”的折中。
     intent_clarify_confidence: float = 0.55
     # 分类上下文里的完整用户轮次数（中断轮不计入，其中断消息仍会带上）
-    intent_history_turns: int = 3
+    intent_history_turns: int = DEFAULT_INTENT_HISTORY_TURNS
 
     # JEV（SystemOne，决策型模型）做意图判定 —— 二选一里的另一侧（见 server/intent.py）：
     # 强口令 → **JEV**；JEV 失败则转 qa 意图澄清。凭据来自界面上的「意图识别（JEV）」那一行
@@ -679,8 +684,7 @@ class Settings(BaseSettings):
     wsl_distro: str = os.getenv("WSL_DISTRO", "ai-coding-harness")
     wsl_user: str = os.getenv("WSL_USER", "harness")
     wsl_root: str = os.getenv("WSL_ROOT", "/home/harness/.ai-coding-harness/sessions")
-    # standalone 可选：把逻辑路径 /ai_coding/project 落到宿主机目录。
-    # 每个会话使用该根目录下以 session public_id 命名的子目录。
+    # 持久工作区根目录。默认在 WSL_ROOT 同级的 projects，按 workspace_id 隔离。
     wsl_projects_root: str = os.getenv("HARNESS_PROJECTS_DIR", "").strip()
     wsl_bwrap: str = os.getenv("WSL_BWRAP", "/usr/bin/bwrap")
     wsl_command_timeout_seconds: int = int(
@@ -714,7 +718,12 @@ class Settings(BaseSettings):
     # 空转刹车：同一工具、同一参数在本轮出现到第 N 次就不再执行（回一条警告 ToolMessage），
     # 第 N+1 次直接中止本轮并补一条中断记录。计的是**本轮出现次数**、不要求相邻 ——
     # 2026-09-21 那次 686 秒的打转里 `git status` 与 `git log` 是交错的。0 = 关掉。
-    loop_guard_repeats: int = int(os.getenv("LOOP_GUARD_REPEATS", "3"))
+    loop_guard_repeats: int = int(os.getenv("LOOP_GUARD_REPEATS", "5"))
+    agent_tool_call_limit: int = Field(default=DEFAULT_AGENT_TOOL_CALL_LIMIT, ge=1)
+    turn_tool_call_limit: int = Field(default=DEFAULT_TURN_TOOL_CALL_LIMIT, ge=0)
+    turn_tool_call_warning: int = Field(default=DEFAULT_TURN_TOOL_CALL_WARNING, ge=0)
+    #: 每个方案步骤首次失败后的自动重试上限。
+    plan_step_max_retries: int = Field(default=3, ge=0)
 
     # handoffTask 把内层结果交回外层时的正文上限（字符）。内层是完整的一轮智能体运行，
     # 正文可能上万字，而它在外层只是一个工具返回值 —— 全带回来既撑上下文又没意义，

@@ -59,13 +59,15 @@ from ai_coding_harness.server.archive_storage import (
     archive_store,
     discard_uncommitted_archive,
 )
-from ai_coding_harness.server.service import WORKSPACE_ERROR_MESSAGE, plan_payload
+from ai_coding_harness.server.runs import RunInProgress
+from ai_coding_harness.server.service import WORKSPACE_ERROR_MESSAGE
 from ai_coding_harness.server.session_archive import (
     ArchiveConflict,
     read_archive_page,
     store_archive,
     switch_session,
 )
+from ai_coding_harness.server.turn.common import load_plan_payload
 from ai_coding_harness.session.manager import WORKSPACE_READY, Session, WorkspaceError
 from ai_coding_harness.session.session_cache import SessionSnapshot
 from ai_coding_harness.tools.git import build_git_client
@@ -325,7 +327,10 @@ async def archive_and_continue(session_id: str, request: Request) -> SessionResp
             )
         if source.status != "active" or repo is None:
             raise HTTPException(status_code=409, detail="只有活跃的仓库会话可以归档")
-        if await state.runs.is_busy_for_archive(
+        transaction = nullcontext(locked_db) if locked_db else state.database.session()
+        async with transaction as db:
+            pending = await dao.resumable_approval(db, session_id=source.id)
+        if pending is not None or await state.runs.is_busy_for_archive(
             session_id, distributed=not state.settings.is_standalone
         ):
             raise HTTPException(status_code=409, detail="请等当前轮次结束后再归档")
@@ -440,7 +445,7 @@ async def get_plan(session_id: str, request: Request) -> PlanInfo | None:
     db = request.app.state.database
     async with db.session() as s:
         plan = await dao.get_latest_plan(s, session_id=session.db_id)
-    return None if plan is None else PlanInfo(**plan_payload(plan))
+        return None if plan is None else PlanInfo(**await load_plan_payload(s, plan))
 
 
 @router.get("/{session_id}/clarification", response_model=ClarificationInfo | None)
@@ -481,6 +486,8 @@ async def resolve_git_approval(
             approval_id=req.approval_id,
             choice=req.choice,
         )
+    except RunInProgress:
+        raise HTTPException(status_code=409, detail="本轮正在运行，请稍后重试") from None
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from None
     if data is None:

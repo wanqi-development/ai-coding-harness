@@ -535,7 +535,9 @@ export interface GitApprovalOption {
 }
 
 export interface GitApprovalInfo {
+  run_id?: string | null
   approval_id: string
+  kind?: 'git_approval' | 'plan_delete'
   request_hash: string
   tool_call_id: string
   command: string
@@ -545,6 +547,8 @@ export interface GitApprovalInfo {
   choice?: string | null
   options: GitApprovalOption[]
   details: {
+    plan_id?: number
+    plan_title?: string
     branch?: string
     head_sha?: string
     reason?: string
@@ -565,9 +569,11 @@ export interface ChatEvent {
   type:
     | 'ai'
     | 'reasoning'
+    | 'progress_text'
     | 'tool'
     | 'todos'
     | 'plan'
+    | 'plan_closed'
     | 'review'
     | 'usage'
     | 'changes'
@@ -587,6 +593,7 @@ export interface ChatEvent {
   items?: TodoItem[]
   error?: string
   plan?: PlanInfo
+  plan_id?: number
   review?: ReviewInfo
   clarification?: ClarificationInfo
   approval?: GitApprovalInfo
@@ -692,7 +699,7 @@ export async function getGitApproval(id: string): Promise<GitApprovalInfo | null
   return r.json()
 }
 
-/** Resolve the current approval. The existing SSE run resumes in place. */
+/** Resolve the current approval. The response identifies the continuation stream. */
 export async function resolveGitApproval(
   id: string,
   approvalId: string,
