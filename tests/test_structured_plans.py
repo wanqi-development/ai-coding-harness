@@ -27,7 +27,6 @@ from ai_coding_harness.db.dao.git_approvals import REQUEST_PLAN_CLOSE
 from ai_coding_harness.db.dao.structured_plans import validate_dependencies
 from ai_coding_harness.db.models import AgentSession, PlanStep
 from ai_coding_harness.db.standalone_schema import repair_standalone_schema
-from ai_coding_harness.safety.policy import policy_for
 from ai_coding_harness.server.service import HarnessService
 from ai_coding_harness.server.turn.approvals import TurnApprovalMixin
 from ai_coding_harness.server.turn.common import load_plan_payload
@@ -221,14 +220,14 @@ async def test_planner_delete_plan_resumes_through_turn_approval(plans):
         _call("task", "planner", subagent_type="planner", description="关闭方案 #1"),
         AIMessage(content="方案 #1 已关闭。"),
     ])
-    policy = policy_for("planning")
     manager = _close_test_manager(database)
     graph = build_agent(
         model=main, backend=None, tools=[], store=None, checkpointer=manager._checkpointer,
-        system_prompt="方案维护", policy=policy,
+        system_prompt="方案维护", middleware=graph_middleware("main", main, intent="plan"),
         subagents=build_subagents(
             tools_by_role={"planner": [_tools(database, session_id)["deletePlan"]]},
-            model_for=lambda _: planner, policies={"planner": policy},
+            model_for=lambda _: planner,
+            middleware_for=lambda role, model: graph_middleware(role, model, intent="plan"),
         ),
     )
     runtime = SimpleNamespace(backend=None)
