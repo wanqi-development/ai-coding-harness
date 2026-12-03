@@ -5,6 +5,7 @@ from __future__ import annotations
 from sqlalchemy import String, and_, case, cast, delete, func, literal, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from ai_coding_harness.config import DEFAULT_INTENT_HISTORY_TURNS
 from ai_coding_harness.db.models import (
     Plan,
     SessionRecord,
@@ -114,12 +115,12 @@ async def recent_user_summaries(
 
 
 async def recent_dialogue(
-    db: AsyncSession, *, session_id: int, rounds: int = 3
+    db: AsyncSession, *, session_id: int, rounds: int = DEFAULT_INTENT_HISTORY_TURNS
 ) -> list[tuple[str, str]]:
     """最近 ``rounds`` 个未中断完整轮次，外加窗口内的中断消息。
 
-    中断轮不占三个完整轮次的名额：从中断标记的 assistant 记录（``extra.partial``）
-    继续向前找，直到找到三个正常收尾的完整轮次。返回该窗口内全部 user / assistant /
+    中断轮不占完整轮次的名额：从中断标记的 assistant 记录（``extra.partial``）
+    继续向前找，直到找到指定数量的完整轮次。返回该窗口内全部 user / assistant /
     plan 引用；中断的 assistant 以 ``assistant_interrupted`` 角色返回。
     """
     rounds = max(1, rounds)

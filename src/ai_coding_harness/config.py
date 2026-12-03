@@ -23,6 +23,7 @@ logger = logging.getLogger(__name__)
 DEFAULT_AGENT_TOOL_CALL_LIMIT = 200
 DEFAULT_TURN_TOOL_CALL_LIMIT = 800
 DEFAULT_TURN_TOOL_CALL_WARNING = 780
+DEFAULT_INTENT_HISTORY_TURNS = 6
 
 DEPLOYMENT_MODES: tuple[str, ...] = ("multi", "standalone")
 SANDBOX_PROVIDERS: tuple[str, ...] = ("opensandbox", "wsl")
@@ -651,7 +652,7 @@ class Settings(BaseSettings):
     #: 追问量约 10%”的折中。
     intent_clarify_confidence: float = 0.55
     # 分类上下文里的完整用户轮次数（中断轮不计入，其中断消息仍会带上）
-    intent_history_turns: int = 3
+    intent_history_turns: int = DEFAULT_INTENT_HISTORY_TURNS
 
     # JEV（SystemOne，决策型模型）做意图判定 —— 二选一里的另一侧（见 server/intent.py）：
     # 强口令 → **JEV**；JEV 失败则转 qa 意图澄清。凭据来自界面上的「意图识别（JEV）」那一行

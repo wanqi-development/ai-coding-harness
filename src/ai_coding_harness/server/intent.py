@@ -106,10 +106,11 @@ _RULES: tuple[IntentRule, ...] = (
 
 @dataclass(frozen=True)
 class IntentSpec:
-    """给分类模型看的意图说明（意图清单只有这一份；判定要点另见 ``_BOUNDARY``）。"""
+    """给分类模型看的意图说明和场景示例。"""
 
     intent: str
     summary: str
+    examples: tuple[str, ...]
 
 
 # LLM 可判定的意图全集；每轮还会再按 PR 状态裁候选。
@@ -123,33 +124,55 @@ _INTENT_SPECS: tuple[IntentSpec, ...] = (
         "任务/计划完成了多少；"
         "改方案 —— 改正文 / 改标题 / 换步骤、修掉方案里的乱码、过时或重复的内容；"
         "删方案 —— 删掉 / 作废某一份方案。"
-        "常说的样子：「出个方案」「最新那份方案是什么」「把方案里的第 3 步改掉」"
-        "「方案正文有乱码，修一下」「删掉那份方案」。"
-        "**只管方案文本本身**：明确要求实施仓库变更或操作 PR 时，归 coding。",
+        "方案执行状态的修改和实施交给 coding。",
+        (
+            "给我出一个修复方案，先别动手",
+            "把方案 #10 的第 2 步验收标准改一下",
+            "方案 #10 现在完成多少了？",
+            "上一轮助手问「要把方案正文的乱码修一下吗？」→ 本轮「修复吧」",
+        ),
     ),
     # 2026-10-20 用户口径：**需求讨论归 qa**。句子里带功能名词、在补需求、在问「这样做
     # 行不行」，都不是 coding —— coding 的判据是有没有让动手。
     IntentSpec(
         "coding",
-        "明确要求执行会改变目标仓库工作区、Git 状态或交付状态的操作。"
+        "明确要求实施方案、改变方案执行状态、修改目标仓库、Git 状态或交付状态。"
         "包括增删改源码、测试、文档、配置和依赖，移动或重命名文件，执行格式化修复，"
         "创建或切换任务分支，提交、推送、撤销变更；纯 Git 操作同样属于 coding。"
-        "按已定方案实施、创建或关闭 PR、回复已有 PR 评论、修复审查问题也归 coding。"
-        "只讨论需求或只读核查归 qa；只要求方案或步骤归 plan。",
+        "按方案重置、重试、续跑、逐步实施或回写验收，以及创建或关闭 PR、"
+        "回复已有 PR 评论、修复审查问题，都归 coding。",
+        (
+            "方案重置下，然后重新执行",
+            "重置失败的方案 #10",
+            "按方案 #10 重跑第 2 步，完成后回写验收",
+            "先跑测试定位问题，然后修复失败项",
+            "上一轮助手问「现在开始实施方案 #10 吗？」→ 本轮「继续吧」",
+        ),
     ),
     IntentSpec(
         "review",
         "明确要求对代码改动做审查，交付有证据的问题、风险与审查结论。目标可以是当前工作区、"
         "当前分支的 diff 或指定 PR。要求先审查等确认再修，或审查后把结论发到 PR，仍归 review。"
         "只查询 PR 状态或已有评论归 qa。",
+        (
+            "审查当前 diff，列出问题和证据",
+            "审查 PR #42，等我确认后再修",
+            "把本轮代码审查结论发到 PR #42",
+        ),
     ),
     # qa 合并原 analysis：所有只读问答、解释、排查、仓库现状查询都归这里。
     IntentSpec(
         "qa",
-        "只读问答、解释与排查：对已有数据分析（仓库有哪些功能 / PR / 提交、"
-        "某个文件或记忆写了什么）、解释用户疑问、排查原因、回答基础问题。"
-        "**需求讨论 / 需求补充 / 需求澄清**（把要做什么说清楚，还没让动手）也归 qa。"
-        "**计划、方案、任务完成度一律归 plan**，不要因为是在“问”就归 qa。",
+        "问答、需求讨论、解释和排查。为回答问题而查日志、测连通性、"
+        "运行现有测试、构建或临时探针以获取证据，也归 qa。"
+        "按方案推进实施或更新执行状态归 coding；查询方案正文、步骤内容和进度归 plan。",
+        (
+            "跑一下当前测试，确认超时能不能复现",
+            "验证这个地址能否访问，解释连接失败的原因",
+            "为什么方案 #10 上次执行失败？",
+            "先查一下失败原因，等我确认后再重新执行方案",
+            "先不要重置方案，只核对已完成的步骤是否仍有证据",
+        ),
     ),
 )
 
@@ -220,7 +243,12 @@ def clarification_from_failure(reason: str) -> IntentDecision:
 # 否定语境：口令被否定就不算口令 ——「先不要动手改代码」不是在让你动手改。
 _NEGATORS: tuple[str, ...] = ("不", "无", "别", "勿", "甭", "毋", "莫", "免")
 _NEGATION_WINDOW = 4
-_AFTER_APPROVAL = re.compile(r"(?:等|待)(?:我|用户)?(?:确认|同意|批准)(?:后)?\s*再(?:动手|修|改|实施)")
+_PLAN_REFERENCE = r"(?:当前|这[个份]|该|失败的?)?方案(?:[ \t]*#?[1-9][0-9]{0,17})?"
+_AFTER_APPROVAL = re.compile(
+    r"(?:等|待)(?:我|用户)?(?:确认|同意|批准)(?:以后|后)?[ \t，,]*再[ \t]*"
+    rf"(?:按{_PLAN_REFERENCE}[ \t]*)?"
+    r"(?:动手|修|改|做|实施|重新执行|继续执行|执行|重置|重试|重跑|续跑)"
+)
 # 纯 Git 口令用全句匹配。带提问、引用或未确认要求的自然语言交由意图模型判断。
 _DIRECT_GIT_COMMAND = re.compile(
     r"(?:请(?:帮我)?|帮我)?\s*(?:"
@@ -229,6 +257,22 @@ _DIRECT_GIT_COMMAND = re.compile(
     r"只提交[，,]\s*(?:不要|别)推送|"
     r"(?:创建|新建|切换到)\s*分支\s+`?[a-z0-9][a-z0-9._/-]*`?"
     r")[。！!]*"
+)
+
+
+# 方案执行口令也要求整句匹配，避免用「重置」或「执行」误判询问和讨论。
+_PLAN_EXECUTION_ACTION = r"(?:重置|重试|重跑|续跑|重新执行|继续执行)"
+_PLAN_STEP_REFERENCE = r"(?:失败步骤|第[ \t]*[0-9一二三四五六七八九十]+[ \t]*步)"
+_DIRECT_PLAN_COMMAND = re.compile(
+    r"(?:请(?:帮我)?|帮我)?[ \t]*(?:先[ \t]*)?"
+    rf"(?:{_PLAN_EXECUTION_ACTION}[ \t]*{_PLAN_REFERENCE}"
+    rf"|(?:把[ \t]*)?{_PLAN_REFERENCE}[ \t]*{_PLAN_EXECUTION_ACTION}"
+    rf"|(?:重试|重跑)[ \t]*{_PLAN_STEP_REFERENCE}"
+    rf"|按{_PLAN_REFERENCE}[ \t]*(?:执行|实施|重试|重跑)(?:[ \t]*{_PLAN_STEP_REFERENCE})?)"
+    r"(?:一下|下)?"
+    rf"(?:[ \t]*[，,]?[ \t]*(?:然后(?:再)?|再|并)[ \t]*"
+    rf"(?:重新执行|继续执行|执行|实施|续跑)(?:[ \t]*{_PLAN_REFERENCE})?)?"
+    r"[ \t]*(?:吧|即可)?[。！!]*"
 )
 
 
@@ -255,9 +299,15 @@ def match_strong(
     不认否定就会命中 ``动手改`` 与 ``改代码``，一路判成 coding。
     """
     allowed = set(allowed_intents or TASK_TYPES)
-    text = message.lower()
+    text = message.strip().lower()
     if approval := _AFTER_APPROVAL.search(text):
-        text = text[:approval.start()]
+        text = text[:approval.start()].rstrip(" \t，,")
+    if (
+        "coding" in allowed
+        and not message.rstrip().endswith(("?", "？"))
+        and _DIRECT_PLAN_COMMAND.fullmatch(text)
+    ):
+        return "coding"
     for rule in _RULES:
         if rule.intent not in allowed:
             continue
@@ -315,10 +365,15 @@ _BOUNDARY: tuple[str, ...] = (
         "判据只有一条：这一轮有没有下达动手指令，不看句子里提到了多少功能。"
     ),
     (
+        "- 按操作的目的区分 qa 和 coding。为了分析或验证而查日志、测连通性、运行测试、构建"
+        "或临时探针，归 qa。为实施方案而操作工作区、推进步骤、回写验收或改变方案执行状态，"
+        "归 coding。用户只授权先验证、后续操作等待确认时，按当前授权的动作分类。"
+    ),
+    (
         "- plan 管的是**方案这个对象本身**，增删改查都归它：出方案（要计划 / 设计 / 步骤）、"
         "查方案（最新的是哪一份、某份方案的正文与步骤）、改方案（改正文 / 标题 / 步骤、修掉乱码"
-        "或过时内容）、删方案（删掉 / 作废某一份）。分界：**查仓库里的文件 / PR / 提交归 qa**；"
-        "**按方案执行仓库变更、创建或关闭 PR 归 coding**；方案本身的维护走 plan 意图，由 planner 处理。"
+        "或过时内容）、删方案（删掉 / 作废某一份）。重置失败方案、重试步骤、续跑、"
+        "重新执行和更新执行状态归 coding。查仓库文件、PR 或提交归 qa。"
     ),
     (
         "- coding 的常见说法：按这个方案做、把目录移到 docs/、把当前改动提交并推送、"
@@ -333,7 +388,7 @@ _BOUNDARY: tuple[str, ...] = (
     (
         "- qa 已合并原来的 analysis：解释功能、解释用户疑问、排查为什么、查已有数据，"
         "全部归 qa。"
-        "**计划、方案、任务完成度一律归 plan**，哪怕是“完成了多少”这种问法。"
+        "查询方案正文、步骤和任务完成度归 plan。分析某次执行为什么失败或停住归 qa。"
     ),
     (
         "- 审查的分界：本轮只要对 diff 或 PR 的审查结论，或把本轮审查结论发布到 PR，归 review。"
@@ -416,7 +471,10 @@ def _system_prompt(
     if repo_state:
         lines += [f"当前仓库状态：{repo_state}", ""]
     lines.extend(f"- {spec.intent}：{spec.summary}" for spec in specs)
-    lines += ["", *_BOUNDARY]
+    lines += ["", *_BOUNDARY, "", "分类示例："]
+    for spec in specs:
+        examples = "；".join(f"「{example}」" for example in spec.examples)
+        lines.append(f"- {spec.intent}：{examples}")
     options = " / ".join(spec.intent for spec in specs)
     lines += [
         "",
@@ -425,8 +483,9 @@ def _system_prompt(
         (
             "若本轮消息只是一个很短的肯定 / 否定 / 指代（如「修复吧」「好的」「来吧」「继续」），"
             "它很可能是在**回答助手上一轮的那个问题** —— 按那个问题所指的动作归类，"
-            "不要只看这一句的字面。"
+            "如明确指向更早的方案或动作，回看最近一次提到它的对话。"
         ),
+        "第一行的意图必须和理由一致。",
         "只输出四行，不要 Markdown、不要额外解释：",
         f"第一行：一个词（{options}）",
         "第二行：置信度（0~1 的小数，保留两位；拿不准可以低于 0.55）",
@@ -454,13 +513,12 @@ def _user_prompt(
     if previous_intent:
         parts.append(
             f"上一轮判定：{previous_intent}\n"
-            "如果本轮只是对上一轮动作的追问 / 质疑，先按上一轮意图理解；"
-            "不要仅因为出现「为什么」就判 analysis。"
+            "用上一轮判定和对话理解指代，再按本轮请求的动作分类。"
         )
     if dialogue:
         lines = [
             (
-                "最近三个未中断完整用户轮次，以及窗口内的中断消息"
+                "最近的完整用户轮次，以及窗口内的中断消息"
                 "（由远及近，以下正文未截断）："
             )
         ]
@@ -835,7 +893,7 @@ async def detect_intent(
     ``previous_intent`` 是上一轮的判定结果：对「你为什么不派 coder」「上一轮不是 coding
     吗」这类**追问**，它比字面里的「为什么」可靠得多。两条判定路径同样共用。
 
-    ``dialogue`` 是最近三个未中断完整用户轮次，外加窗口内的中断消息；用户、助手和
+    ``dialogue`` 是调用方按配置提供的最近完整轮次，外加窗口内的中断消息；用户、助手和
     方案引用会保留，主动中断的助手记录会明确标记。
     """
     candidates_allowed = _normalise_allowed(allowed_intents)

@@ -67,8 +67,6 @@ _PLANNING_TOOLS = (
     "get_pr_info",
     "list_pr_comments",
     "getPlanReference",
-    "updatePlanStatus",
-    "resetPlanStatus",
     "planExists",
     "read_repo_memory",
     "save_repo_memory",
