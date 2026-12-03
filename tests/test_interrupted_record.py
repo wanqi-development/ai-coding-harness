@@ -19,6 +19,7 @@ from contextlib import asynccontextmanager
 from types import SimpleNamespace
 
 import pytest
+from langchain_core.messages import AIMessage, ToolMessage
 
 from ai_coding_harness.agent.middleware import (
     ABORT_REASON,
@@ -40,9 +41,11 @@ from tests.v3_events import (
     FakeAgent,
     message_finish,
     message_start,
+    reasoning,
     todo_delta,
     todo_finish,
     todo_start,
+    tool_start,
 )
 from tests.v3_events import (
     text as text_delta,
@@ -129,16 +132,17 @@ def _with_text(part: str) -> list[dict]:
 
 class TestInterruptedRecord:
     async def test_partial_output_survives(self, records):
-        """有正文：正文留下，尾上挂标记与错误。"""
+        """Only the failure marker is visible; partial text has its own tag."""
         await _run_failing(ExplodingAgent(_with_text("前半段正文"), after=3))
 
         assert len(records) == 1
         rec = records[0]
         assert rec["type"] == "assistant"
-        assert rec["content"].startswith("前半段正文")
+        assert "前半段正文" not in rec["content"]
+        assert rec["extra"]["parts"][0] == {"kind": "progress_text", "content": "前半段正文"}
         assert INTERRUPTED_PARTIAL in rec["content"]
         assert "模型侧炸了" in rec["content"]
-        assert rec["summary"] == "前半段正文"
+        assert rec["summary"] == INTERRUPTED_PARTIAL
         assert rec["extra"]["partial"] is True
         assert isinstance(rec["extra"]["elapsed_ms"], int)
         assert rec["extra"]["error"]["type"] == "RuntimeError"
@@ -217,8 +221,9 @@ class TestCancelledRecord:
         assert len(records) == 1
         rec = records[0]
         assert rec["type"] == "assistant"
-        assert rec["content"] == f"前半段正文\n\n{CANCELLED_BY_USER}"
-        assert rec["summary"] == "前半段正文"
+        assert rec["content"] == CANCELLED_BY_USER
+        assert rec["summary"] == CANCELLED_BY_USER
+        assert rec["extra"]["parts"][0]["kind"] == "progress_text"
         assert rec["extra"]["partial"] is True
         assert isinstance(rec["extra"]["elapsed_ms"], int)
         assert rec["extra"]["cancelled"] is True
@@ -285,8 +290,9 @@ class TestLoopAbortRecord:
 
         assert len(records) == 1
         rec = records[0]
-        assert rec["content"] == f"前半段正文\n\n{LOOP_ABORT_MARKER}"
-        assert rec["summary"] == "前半段正文"
+        assert rec["content"] == LOOP_ABORT_MARKER
+        assert rec["summary"] == LOOP_ABORT_MARKER
+        assert rec["extra"]["parts"][0]["kind"] == "progress_text"
         assert rec["extra"]["partial"] is True
         assert isinstance(rec["extra"]["elapsed_ms"], int)
         assert rec["extra"]["aborted"] == ABORT_REASON
@@ -298,7 +304,7 @@ class TestLoopAbortRecord:
 
         assert events[-1] == {
             "type": "ai",
-            "content": f"前半段正文\n\n{LOOP_ABORT_MARKER}",
+            "content": LOOP_ABORT_MARKER,
         }
 
     async def test_stop_without_output_still_records(self, records):
@@ -324,11 +330,11 @@ class TestLoopAbortRecord:
 
         assert len(records) == 1
         rec = records[0]
-        assert rec["content"] == f"整段正文\n\n{LOOP_ABORT_MARKER}"
+        assert rec["content"] == LOOP_ABORT_MARKER
         assert rec["extra"]["aborted"] == ABORT_REASON
         assert events[-1] == {
             "type": "ai",
-            "content": f"整段正文\n\n{LOOP_ABORT_MARKER}",
+            "content": LOOP_ABORT_MARKER,
         }
 
     async def test_healthy_round_is_not_touched_by_the_flag(self, records):
@@ -337,3 +343,51 @@ class TestLoopAbortRecord:
 
         assert records[0]["content"] == "整段正文"
         assert "aborted" not in records[0]["extra"]
+
+
+async def test_progress_streams_now_and_only_final_reply_becomes_record_body(records):
+    events = await _drive(FakeAgent([
+        *_with_text("先检查日志。"),
+        tool_start("execute", call_id="call-progress"),
+        message_start(),
+        reasoning("read once"),
+        text_delta("测试通过。"),
+        message_finish(),
+    ]))
+    assert [event["content"] for event in events if event["type"] == "progress_text"] == [
+        "先检查日志。", "测试通过。",
+    ]
+    assert [event["content"] for event in events if event["type"] == "ai"] == ["测试通过。"]
+    assert records[0]["content"] == records[0]["summary"] == "测试通过。"
+    assert records[0]["extra"]["parts"] == [
+        {"kind": "progress_text", "content": "先检查日志。"},
+        {"kind": "text", "content": "测试通过。"},
+    ]
+    assert "read once" not in repr(records)
+
+
+async def test_tool_output_without_terminal_reply_remains_progress(records):
+    class Stream:
+        async def __aiter__(self):
+            for event in _with_text("准备检查。"):
+                yield event
+
+        async def output(self):
+            return {"messages": [
+                AIMessage(content="准备检查。", tool_calls=[
+                    {"name": "execute", "args": {}, "id": "inspection"},
+                ]),
+                ToolMessage(content="test result", tool_call_id="inspection"),
+            ]}
+
+    class Agent:
+        async def astream_events(self, *_args, **_kwargs):
+            return Stream()
+
+    events = await _drive(Agent())
+    assert [event["content"] for event in events if event["type"] == "progress_text"] == ["准备检查。"]
+    assert not [event for event in events if event["type"] == "ai"]
+    assert records[0]["content"] == ""
+    assert records[0]["extra"]["parts"] == [
+        {"kind": "progress_text", "content": "准备检查。"},
+    ]

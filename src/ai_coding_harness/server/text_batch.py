@@ -1,8 +1,8 @@
 """Batch adjacent assistant text frames before they enter the SSE run buffer.
 
 The model can emit one delta every few characters. Sending every delta through Redis and
-SSE adds transport overhead without improving what the user can see. Only contiguous
-``ai`` text frames are combined; every other frame is a flush boundary so tool calls,
+SSE adds transport overhead without improving what the user can see. Contiguous text frames with the same type and run identity are combined. Other frames
+form a flush boundary so tool calls,
 reasoning, todos, approvals, usage and completion keep their ordering.
 """
 
@@ -84,7 +84,7 @@ class TextFrameBatcher:
     @staticmethod
     def _is_batchable(frame: dict[str, Any]) -> bool:
         return (
-            frame.get("type") == "ai"
+            frame.get("type") in {"ai", "progress_text"}
             and isinstance(frame.get("content"), str)
             and bool(frame["content"])
         )

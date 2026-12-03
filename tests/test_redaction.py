@@ -474,13 +474,16 @@ class TestServiceOutputs:
         ]
 
         assert FAKE not in "\n".join(e.get("content", "") for e in out)
-        ai_events = [e for e in out if e["type"] == "ai"]
-        assert ai_events and REDACTED in ai_events[0]["content"]
+        progress = [e for e in out if e["type"] == "progress_text"]
+        assert progress and REDACTED in progress[0]["content"]
+        assert not [e for e in out if e["type"] == "ai"]
         thoughts = [e for e in out if e["type"] == "reasoning"]
         assert thoughts, "思考应当作为独立事件下发"
         assert FAKE not in thoughts[0]["content"]
         assert REDACTED in thoughts[0]["content"]
-        assert FAKE not in recorded[-1]["content"]
+        assert recorded[-1]["content"] == ""
+        assert FAKE not in str(recorded[-1]["extra"])
+        assert REDACTED in recorded[-1]["extra"]["parts"][0]["content"]
         assert "思考里带了" not in str(recorded[-1].get("extra"))
 
     async def test_error_text_is_masked(self, monkeypatch):

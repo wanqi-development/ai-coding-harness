@@ -4,8 +4,7 @@ Reasoning is useful as a live UI stream, but it has no portable meaning across
 models or protocols. A later request may be served by a different provider, so
 replaying ``reasoning_content``, Responses reasoning items, or Anthropic
 ``thinking`` blocks can either be rejected or leak an unrelated model's
-internal state. This module removes those fields from a request copy only; the
-checkpoint still retains the original messages for audit and replay.
+internal state. This module removes those fields from a message copy, preserving the provider's live stream.
 """
 
 from __future__ import annotations
@@ -45,8 +44,12 @@ def _without_reasoning(message: AIMessage) -> AIMessage | None:
     for key in removed_keys:
         kwargs.pop(key, None)
 
+    metadata = {
+        key: value for key, value in message.response_metadata.items()
+        if str(key).strip().lower() not in _REASONING_KEYS
+    }
     content = message.content
-    changed = bool(removed_keys)
+    changed = bool(removed_keys) or metadata != message.response_metadata
     if isinstance(content, list):
         filtered = [block for block in content if not _is_reasoning_block(block)]
         if len(filtered) != len(content):
@@ -59,6 +62,7 @@ def _without_reasoning(message: AIMessage) -> AIMessage | None:
         update={
             "content": content,
             "additional_kwargs": kwargs,
+            "response_metadata": metadata,
         }
     )
 

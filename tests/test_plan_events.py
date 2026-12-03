@@ -591,8 +591,8 @@ class TestUserVisibleStream:
         out = await _run([text_delta("我先看一下仓库。")])
 
         # 末尾那帧是本轮的账（见下一条用例的说明）
-        assert out[:1] == [{"type": "ai", "content": "我先看一下仓库。"}]
-        assert [e["type"] for e in out] == ["ai", "usage"]
+        assert out[:1] == [{"type": "progress_text", "content": "我先看一下仓库。"}]
+        assert [e["type"] for e in out] == ["progress_text", "ai", "usage"]
 
     async def test_reasoning_is_a_separate_transient_event(self, plan_reads):
         """思考单独下发（前端展示），但仍不是正文。"""
@@ -626,17 +626,20 @@ class TestUserVisibleStream:
                 todo_start(),
                 todo_delta('{"todos":[{"content":"读代码","status":"pending"}]}'),
                 todo_finish([{"content": "读代码", "status": "completed"}]),
-                text_delta("开始动手。"),
+                *_tool_call("write_todos"),
+                text_delta("执行完成。"),
             ]
         )
-        kinds = [(e["type"], e.get("items") or e.get("content")) for e in out]
+        kinds = [(e["type"], e.get("items") or e.get("content")) for e in out if e["type"] != "tool"]
         # 收尾那帧是权威值：状态从 pending 订正成 completed；同一棵树，整体替换
         # 最后那帧是本轮的账（usage）：不带 items / content，所以第二格是 None
         assert kinds == [
-            ("ai", "先列清单。"),
+            ("progress_text", "先列清单。"),
             ("todos", [{"content": "读代码", "status": "pending"}]),
             ("todos", [{"content": "读代码", "status": "completed"}]),
-            ("ai", "开始动手。"),
+            ("usage", None),
+            ("progress_text", "执行完成。"),
+            ("ai", "执行完成。"),
             ("usage", None),
         ]
 

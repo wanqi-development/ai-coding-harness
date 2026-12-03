@@ -383,7 +383,7 @@ def build_handoff_tools(ctx: HandoffContext) -> list[BaseTool]:
                                     parent_run_id=parent,
                                     agent=str(part.get("agent") or agent),
                                     content=str(part.get("content") or ""),
-                                    data={"part": kind},
+                                    data={"part": "progress_text" if kind == "ai" else kind},
                                 )
                         if event_name(event) == "message-finish":
                             emit(

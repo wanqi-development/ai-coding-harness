@@ -67,6 +67,7 @@ type Part =
   | { kind: 'text'; content: string; sealed?: boolean }
   /** 思考：只在前端存在、不落库；与正文同处 `parts`，按到达顺序交错。 */
   | { kind: 'reasoning'; agent: string; text: string }
+  | { kind: 'progress_text'; content: string }
   | { kind: 'todos'; items: TodoItem[] }
   /**
    * 方案：以**一条链接**出现在聊天流里，点开就地展开。
@@ -491,7 +492,8 @@ function flowEntries(m: Message): FlowEntry[] {
       out.push({ kind: 'reasoning', agent: p.agent, text: p.text })
       continue
     }
-    if (p.kind !== 'text') {
+    if (p.kind === 'progress_text' && m.at) continue
+    if (p.kind !== 'text' && p.kind !== 'progress_text') {
       current = null
       continue
     }
@@ -499,7 +501,7 @@ function flowEntries(m: Message): FlowEntry[] {
       current = []
       out.push({ kind: 'text', parts: current })
     }
-    current.push(p)
+    current.push(p.kind === 'text' ? p : { kind: 'text', content: p.content })
   }
   return out
 }
@@ -588,10 +590,14 @@ function partsOf(r: { content: string | null; summary: string | null; extra: any
   const saved = r.extra?.parts
   if (Array.isArray(saved) && saved.length) {
     return saved.flatMap((p: any): Part[] => {
+      if (p?.kind === 'progress_text' || p?.kind === 'reasoning') return []
       if (p?.kind === 'todos') return [{ kind: 'todos', items: todoItems(p.items) }]
       if (p?.kind === 'handoff' && Array.isArray(p.events) && p.events.length) {
         const tree = createRunTree(p.events[0])
-        for (const event of p.events.slice(1)) applyRunTrace(tree, event)
+        for (const event of p.events.slice(1)) {
+          if (event.node_kind === 'model' && event.data?.part === 'progress_text') continue
+          applyRunTrace(tree, event)
+        }
         return [{ kind: 'handoff', tree }]
       }
       return [{ kind: 'text', content: String(p?.content ?? '') }]
@@ -1595,15 +1601,15 @@ function attachStream(msg: Message) {
   // **必须是一条有序队列**：正文和思考各用一个缓冲的话，flush 时会把「先思考后正文」
   // 拼成「先正文后思考」——交错效果就没了。
   type PendingChunk =
-    | { kind: 'text'; text: string }
+    | { kind: 'text' | 'progress_text'; text: string }
     | { kind: 'reasoning'; agent: string; text: string }
   let pending: PendingChunk[] = []
   let timer = 0
-  const queueText = (text: string) => {
+  const queueText = (text: string, kind: 'text' | 'progress_text' = 'text') => {
     if (!text) return
     const last = pending[pending.length - 1]
-    if (last?.kind === 'text') last.text += text
-    else pending.push({ kind: 'text', text })
+    if (last?.kind === kind) last.text += text
+    else pending.push({ kind, text })
   }
   const queueReasoning = (agent: string, text: string) => {
     if (!text) return
@@ -1621,7 +1627,12 @@ function attachStream(msg: Message) {
     if (pending.length) {
       for (const chunk of pending) {
         if (chunk.kind === 'text') pushText(msg.parts, chunk.text)
-        else pushReasoning(msg.parts, chunk.agent, chunk.text)
+        else if (chunk.kind === 'reasoning') pushReasoning(msg.parts, chunk.agent, chunk.text)
+        else {
+          const last = msg.parts[msg.parts.length - 1]
+          if (last?.kind === 'progress_text') last.content += chunk.text
+          else msg.parts.push({ kind: 'progress_text', content: chunk.text })
+        }
       }
       pending = []
     }
@@ -1636,8 +1647,24 @@ function attachStream(msg: Message) {
     queueText(text)
     schedule()
   }
+  const clearTransient = () => {
+    pending = pending.filter((chunk) => chunk.kind === 'text')
+    msg.parts = msg.parts.filter((part) => part.kind !== 'progress_text' && part.kind !== 'reasoning')
+    for (const part of msg.parts) {
+      if (part.kind !== 'handoff') continue
+      for (const node of Object.values(part.tree.nodes)) {
+        node.progressText = ''
+        node.reasoning = ''
+      }
+    }
+  }
   const onEvent = (ev: ChatEvent) => {
-    if (ev.type === 'ai' && ev.content) {
+    if (ev.type === 'progress_text' && ev.content) {
+      activity.value = '正在处理'
+      queueText(ev.content, 'progress_text')
+      schedule()
+    } else if (ev.type === 'ai' && ev.content) {
+      clearTransient()
       activity.value = '正在生成回答'
       append(ev.content)
     } else if (ev.type === 'reasoning' && ev.content) {
@@ -1682,7 +1709,7 @@ function attachStream(msg: Message) {
       append(`\n[错误] ${ev.error}`)
     }
   }
-  return { onEvent, flush, append }
+  return { onEvent, flush, append, clearTransient }
 }
 
 /**
@@ -1698,7 +1725,7 @@ async function runStream(
   generation: number,
   signal?: AbortSignal,
 ) {
-  const { onEvent, flush, append } = attachStream(msg)
+  const { onEvent, flush, append, clearTransient } = attachStream(msg)
   const isCurrent = () =>
     generation === streamGeneration && currentId.value === id
   const previousAssistantId =
@@ -1722,7 +1749,8 @@ async function runStream(
   } finally {
     // 后台真被终止了，正文尾巴上补一句 —— 与落库的那条记录同一句，刷新前后看到的一样
     if (stopping.value && isCurrent()) append(`\n\n${TERMINATED}`)
-    // 收尾必须刷一次，否则最后一批会卡在定时器里
+    // 结束后的气泡只保留最终文本和结构化结果。
+    clearTransient()
     flush()
     // 数据库是这一轮的最终事实来源：正常拿完 done 后回填持久化记录；没拿到 done
     // 时也先查一次，能查到说明后端其实已经完成，只是最后几帧没送达。
