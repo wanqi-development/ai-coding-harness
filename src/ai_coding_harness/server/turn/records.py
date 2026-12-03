@@ -149,6 +149,7 @@ class TurnRecordsMixin:
         terms: tuple[str, ...],
         exc: BaseException | None = None,
         *,
+        progress: list[str] | None = None,
         closing: str | None = None,
         extra: Mapping[str, Any] | None = None,
         usage: dict[str, Any] | None = None,
@@ -176,7 +177,7 @@ class TurnRecordsMixin:
             marker: dict[str, Any] = dict(extra) if extra else {"cancelled": True}
         else:
             safe_error = redact(str(exc), terms)
-            head = INTERRUPTED_PARTIAL if (text or has_todos) else INTERRUPTED_EMPTY
+            head = INTERRUPTED_PARTIAL if (text or has_todos or progress) else INTERRUPTED_EMPTY
             note = f"{head}\n错误：{safe_error}"
             marker = {
                 "error": {"type": type(exc).__name__, "message": safe_error},
@@ -192,10 +193,13 @@ class TurnRecordsMixin:
             # 中止前已经建成的 PR 仍要展示改动（2026-10-20：reviewer 触发循环守卫后
             # 整块「本轮改动」消失，用户以为功能没了）
             fields["changes"] = changes
-        if has_todos:
+        if has_todos or progress:
             # 有 parts 时前端按 parts 回放、content 整段被忽略，标记得补进块序列尾部
             fields["parts"] = [
-                *_redacted_parts(translator.parts.data, terms),
+                *_redacted_parts([
+                    *({"kind": "progress_text", "content": part} for part in (progress or [])),
+                    *(part for part in translator.parts.data if not progress or part["kind"] == "todos"),
+                ], terms),
                 {"kind": "text", "content": note},
             ]
         await self._record(

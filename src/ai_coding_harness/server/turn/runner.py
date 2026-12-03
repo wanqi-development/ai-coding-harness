@@ -40,12 +40,14 @@ from ai_coding_harness.core.stream import (
     V3Translator,
     call_id_of,
     event_name,
-    last_ai_text,
+    is_internal_call,
     method_of,
+    namespace_of,
     parent_run_id_of,
     payload_of,
     run_id_of,
     subagent_name,
+    text_of_content,
 )
 from ai_coding_harness.db import dao
 from ai_coding_harness.observability.logging import MAIN_AGENT
@@ -560,6 +562,15 @@ class TurnRunnerMixin:
             session.public_id, intent, len(message),
             extra={"agent": MAIN_AGENT},
         )
+        text = ""
+        draft: list[str] = []
+        progress: list[str] = []
+
+        def close_draft() -> None:
+            if draft:
+                progress.append("".join(draft))
+                draft.clear()
+
         continuation = continuation or {}
         text = continuation.get("text", "")
         llm_calls = continuation.get("llm_calls", 0)
@@ -601,6 +612,12 @@ class TurnRunnerMixin:
                 method = method_of(event)
                 if method == "messages":
                     run_log.on_message(event)
+                    if (
+                        event_name(event) == "message-start"
+                        and not namespace_of(event)
+                        and not is_internal_call(event)
+                    ):
+                        close_draft()
                     if event_name(event) == "message-finish":
                         llm_calls += 1
                         # 账变了就推一帧（节流在 _live_usage 里）—— 数字跟着跑起来长，
@@ -612,15 +629,12 @@ class TurnRunnerMixin:
                     # 只有它的思考与 write_todos 会下发（思考不落库）
                     for part in translator.feed(event):
                         if part["type"] == "ai":
-                            # 先脱敏再累加：这一处同时管住 SSE、业务库记录与首段摘要
-                            answer = redact(part["content"], terms)
-                            if answer:
-                                text += answer
-                                if clarification is None:
-                                    yield _add_run_ids({
-                                        "type": "ai",
-                                        "content": answer,
-                                    }, part.get("run_id"), part.get("parent_run_id"))
+                            draft.append(part["content"])
+                            if clarification is None:
+                                yield _add_run_ids({
+                                    "type": "progress_text",
+                                    "content": redact(part["content"], terms),
+                                }, part.get("run_id"), part.get("parent_run_id"))
                         elif part["type"] == "reasoning":
                             # 思考只走 SSE：**不进 text / parts / 记录**。重连时能靠
                             # RunHub 的临时帧缓冲重放，库里不会留。
@@ -639,6 +653,8 @@ class TurnRunnerMixin:
                 elif method == "tools":
                     name = event_name(event)
                     if name == "tool-started":
+                        if not namespace_of(event):
+                            close_draft()
                         tool_calls += 1
                         # 委派要赶在子智能体的 write_todos 之前记下（树靠它认父项）
                         translator.note_delegation(event)
@@ -703,6 +719,23 @@ class TurnRunnerMixin:
                         ):
                             persistent_run_events.append(safe_run)
                         yield {"type": "run", "run": safe_run}
+            get_output = getattr(stream, "output", None)
+            if callable(get_output):
+                values = await get_output()
+                messages = (values or {}).get("messages") or []
+                last = messages[-1] if messages else None
+                if (
+                    getattr(last, "type", None) == "ai"
+                    and not getattr(last, "tool_calls", None)
+                ):
+                    text = text_of_content(last.content)
+            else:
+                # Compatibility for streams that only provide protocol events.
+                text = "".join(draft)
+            if "".join(draft).strip() != text.strip():
+                close_draft()
+            draft.clear()
+            text = redact(text, terms)
             if callable(getattr(stream, "interrupts", None)):
                 interrupts = await stream.interrupts()
                 for item in interrupts:
@@ -757,6 +790,7 @@ class TurnRunnerMixin:
                     yield {"type": "done", "paused": True}
                     return
         except asyncio.CancelledError:
+            close_draft()
             # 用户点了「终止」：RunHub 把这一轮的 task 取消了。补一条记录（不补的话库里
             # 就只剩一条用户消息空着，刷新后看不出这轮出过事），再原样抛出 —— 上层靠
             # 它区分「用户终止」与「故障」。这条 await 是安全的：task.cancel() 只投递
@@ -767,16 +801,18 @@ class TurnRunnerMixin:
                 llm_calls=llm_calls, tool_calls=tool_calls, chars=len(text),
             )
             await self._record_interrupted(
-                session, text, translator, intent, terms, usage=usage,
+                session, "", translator, intent, terms, usage=usage, progress=progress,
                 elapsed_ms=_elapsed_ms(started_at),
             )
             raise
         except TurnStop as stop:
+            close_draft()
             # 空转刹车（``middleware/guard.py``）：守卫抛出的信号，本轮到此为止。
             # 这里只把它落到 state 上，收尾在流外统一做 —— 那条路也兜住「异常被某层
             # 吃成了 ToolMessage、根本没抛到这里」的情形。
             state.aborted = stop
         except Exception as exc:
+            close_draft()
             # 下面那次 _record 在循环之外，异常一跳过它就永远不执行 —— 先补一条中断记录，
             # 再把异常原样抛给 chat()（error 帧的产生只留它那一处）。
             usage = self._turn_usage(session, intent, run_log, interrupted=True)
@@ -788,13 +824,15 @@ class TurnRunnerMixin:
                 llm_calls=llm_calls, tool_calls=tool_calls, chars=len(text),
             )
             await self._record_interrupted(
-                session, text, translator, intent, terms, exc,
+                session, "", translator, intent, terms, exc, progress=progress,
                 usage=usage, changes=changes, elapsed_ms=_elapsed_ms(started_at),
             )
             raise
 
         if state.aborted is not None:
             # 提前收尾：这一轮没跑完，不能落到下面那条「智能体完成」与正常记录里
+            if text:
+                progress.append(text)
             stop = state.aborted
             usage = self._turn_usage(session, intent, run_log, interrupted=True)
             changes = (
@@ -805,17 +843,16 @@ class TurnRunnerMixin:
                 llm_calls=llm_calls, tool_calls=tool_calls, chars=len(text),
             )
             await self._record_interrupted(
-                session, text, translator, intent, terms,
+                session, "", translator, intent, terms, progress=progress,
                 closing=stop.marker, extra=stop.extra,
                 usage=usage, changes=changes, elapsed_ms=_elapsed_ms(started_at),
             )
-            # 标记的写法与记录里的一致（``_record_interrupted`` 用空行分隔），
-            # 这样实时看到的东西和刷新后回放的一样
+            # 实时与历史都只显示中止标记，过程正文另存。
             if changes is not None:
                 yield {"type": "changes", "changes": changes}
             yield {
                 "type": "ai",
-                "content": f"{text}\n\n{stop.marker}" if text else stop.marker,
+                "content": stop.marker,
             }
             return
 
@@ -835,25 +872,6 @@ class TurnRunnerMixin:
             # 模型没按协议输出 / 落库失败：退回可读文本，绝不把协议 JSON 发给用户。
             if clarification_frame is None and text:
                 text = clarification_fallback_text(text, parsed)
-                yield {"type": "ai", "content": text}
-
-        if not text and clarification_frame is None:
-            # 流事件只带模型原始 delta；中间件在 handler 返回后补的正文（例如
-            # invalid tool call 的降级说明）没有对应 delta。正常结束后从最终
-            # state 补发一次，避免“模型明明回复了，前端却是 0 字”。
-            get_state = getattr(agent, "aget_state", None)
-            if callable(get_state):
-                try:
-                    snapshot = await get_state(config)
-                    final_messages = snapshot.values.get("messages") or []
-                except Exception:
-                    logger.warning("读取最终消息失败，跳过正文兜底", exc_info=True)
-                else:
-                    final_text = redact(last_ai_text(final_messages).strip(), terms)
-                    if final_text:
-                        text += final_text
-                        translator.parts.add_text(final_text)
-                        yield {"type": "ai", "content": final_text}
 
         logger.info(
             "智能体完成：public_id=%s intent=%s LLM %d 次 / 工具 %d 次 / 工具请求 %d 次 / 输出 %d 字",
@@ -872,11 +890,15 @@ class TurnRunnerMixin:
         }
         if clarification_frame is not None:
             extra["clarification"] = clarification_frame
-        # parts 只在真的出现过待办或 handoff run 树时才写；纯正文的回合 content 已够回放。
+        # 纯正文用 content 回放；过程正文、待办和交接过程使用带标签的块。
         if clarification_frame is None and (
-            translator.parts.has_todos or persistent_run_events
+            translator.parts.has_todos or persistent_run_events or progress
         ):
-            parts = _redacted_parts(translator.parts.data, terms)
+            parts = _redacted_parts([
+                *({"kind": "progress_text", "content": part} for part in progress),
+                *([{"kind": "text", "content": text}] if text else []),
+                *(part for part in translator.parts.data if part["kind"] == "todos"),
+            ], terms)
             if persistent_run_events:
                 parts.append({"kind": "handoff", "events": persistent_run_events})
             extra["parts"] = parts
@@ -888,6 +910,8 @@ class TurnRunnerMixin:
         await self._record(
             session, type="assistant", summary=text[:200], content=text, extra=extra,
         )
+        if text and clarification_frame is None:
+            yield {"type": "ai", "content": text}
         if clarification_frame is not None:
             yield {"type": "clarification", "clarification": clarification_frame}
         if changes is not None:

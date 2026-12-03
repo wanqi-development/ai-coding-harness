@@ -566,6 +566,7 @@ export interface ChatEvent {
   type:
     | 'ai'
     | 'reasoning'
+    | 'progress_text'
     | 'tool'
     | 'todos'
     | 'plan'

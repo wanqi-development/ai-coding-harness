@@ -50,6 +50,7 @@ function inputText(value: unknown): string {
     </div>
 
     <div v-if="node.reasoning" class="handoff-reasoning">{{ node.reasoning }}</div>
+    <div v-if="node.progressText" class="handoff-content">{{ node.progressText }}</div>
     <div v-if="node.content" class="handoff-content">{{ node.content }}</div>
 
     <details v-if="node.node_kind === 'tool'" class="handoff-tool">

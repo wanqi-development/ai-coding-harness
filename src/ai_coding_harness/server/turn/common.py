@@ -194,8 +194,8 @@ def _redacted_parts(parts: list[dict], terms: tuple[str, ...]) -> list[dict]:
     """
     safe: list[dict] = []
     for part in parts:
-        if part["kind"] == "text":
-            safe.append({"kind": "text", "content": redact(part["content"], terms)})
+        if part["kind"] in {"text", "progress_text"}:
+            safe.append({"kind": part["kind"], "content": redact(part["content"], terms)})
         else:
             safe.append({"kind": "todos", "items": _redacted_todos(part["items"], terms)})
     return safe

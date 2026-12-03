@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Awaitable, Callable
+from dataclasses import replace
 
 from langchain.agents.middleware import (
     AgentMiddleware,
@@ -15,12 +16,9 @@ from ai_coding_harness.agent.reasoning_history import strip_reasoning_history
 
 
 class ReasoningHistoryMiddleware(AgentMiddleware):
-    """Project a reasoning-free request without mutating graph state.
+    """Keep reasoning out of model requests and newly checkpointed responses.
 
-    The middleware is protocol-neutral: provider-specific thinking blocks and
-    third-party reasoning fields are all removed from the copy sent to the
-    model. The current response is untouched, so live reasoning events and
-    checkpoint history remain available outside the outbound request.
+    Provider stream events are emitted before the response is saved to graph state.
     """
 
     async def awrap_model_call(
@@ -31,4 +29,13 @@ class ReasoningHistoryMiddleware(AgentMiddleware):
         cleaned = strip_reasoning_history(request.messages)
         if cleaned is not None:
             request = request.override(messages=cleaned)
-        return await handler(request)
+        response = await handler(request)
+        extended = isinstance(response, ExtendedModelResponse)
+        result = response.model_response if extended else response
+        if not isinstance(result, ModelResponse):
+            return response
+        cleaned = strip_reasoning_history(result.result)
+        if cleaned is None:
+            return response
+        sanitized = replace(result, result=cleaned)
+        return replace(response, model_response=sanitized) if extended else sanitized
