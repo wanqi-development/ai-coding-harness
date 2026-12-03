@@ -182,6 +182,7 @@ class TestMainTools:
         assert {"save_repo_memory", "getPlanReference", "planExists"} <= names
         assert not names & {
             "createPlanDraft", "publishPlan", "getPlan", "get_unexecuted_plan",
+            "resetPlanStatus", "updatePlanStatus",
             "comment_pr", "create_pr", "openWorkTask", "updateWorkTask", "handoffTask",
         }
 

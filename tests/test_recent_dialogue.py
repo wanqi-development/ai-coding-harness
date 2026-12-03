@@ -1,20 +1,24 @@
-"""Intent context: three complete rounds plus interrupted messages in the window."""
+"""Intent context uses a configurable number of complete rounds."""
 
 from __future__ import annotations
 
 import uuid
 from contextlib import asynccontextmanager
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
+from ai_coding_harness.config import Settings
 from ai_coding_harness.db import Base, dao
 from ai_coding_harness.db.models import (
     AgentSession,
     SessionRecord,
     SessionRecordDetail,
 )
+from ai_coding_harness.server.intent import _user_prompt
+from ai_coding_harness.server.turn.intent import TurnIntentMixin
 
 
 @asynccontextmanager
@@ -127,3 +131,27 @@ async def test_recent_dialogue_skips_interrupted_round_limit_and_keeps_them(
     assert all("第三轮关联方案" not in text for text in content)
     assert any(role == "plan" and text.startswith("方案 #") for role, text in rows)
     assert [role for role, _text in rows].count("assistant_interrupted") == 2
+
+
+@pytest.mark.asyncio
+async def test_default_intent_context_includes_the_sixth_complete_round(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("INTENT_HISTORY_TURNS", raising=False)
+    async with _database(tmp_path) as (db, session_id):
+        for index in range(1, 8):
+            await _add(db, session_id, "user", f"问题 {index}")
+            reply = "方案 #10 执行到第 2 步时中断" if index == 2 else f"回答 {index}"
+            await _add(db, session_id, "assistant", reply)
+
+        intent = TurnIntentMixin()
+        intent._settings = Settings(_env_file=None)
+        intent._db = db
+        dialogue = await intent._dialogue(SimpleNamespace(db_id=session_id))
+
+    assert intent._settings.intent_history_turns == 6
+    prompt = _user_prompt("按之前说的从第 2 步继续", (), (), dialogue=dialogue)
+    assert "[用户] 问题 1" not in prompt
+    assert "[助手] 方案 #10 执行到第 2 步时中断" in prompt
+    assert "[助手] 回答 7" in prompt
+    assert "本轮消息：按之前说的从第 2 步继续" in prompt

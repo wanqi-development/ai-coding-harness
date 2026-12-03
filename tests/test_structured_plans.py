@@ -184,6 +184,7 @@ async def test_structured_plan_workflow_on_sqlite(plans):
     server._db = database
     session = SimpleNamespace(db_id=session_id)
     assert await server._confirm_requested_plan(session, "可以不确认实施吗？") is None
+    assert await server._confirm_requested_plan(session, "方案重置下，然后重新执行") is None
     with pytest.raises(ValueError, match="等待确认"):
         await server._confirm_requested_plan(session, f"续跑方案 #{plan_id}")
     with pytest.raises(ValueError, match="没有找到"):
