@@ -6,13 +6,15 @@ from datetime import UTC, datetime
 from typing import Any
 from uuid import uuid4
 
-from sqlalchemy import select, update
+from sqlalchemy import case, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ai_coding_harness.db.models import AgentSession, GitApproval
 
 PENDING = "pending"
 RESOLVED = frozenset({"approved", "denied", "terminated", "expired", "consumed"})
+PLAN_DELETE_ACTION = "deletePlan"
+REQUEST_PLAN_CLOSE = "request_plan_close"
 
 
 def _utc(value: datetime) -> datetime:
@@ -24,6 +26,7 @@ def approval_payload(row: GitApproval) -> dict[str, Any]:
     details = row.details if isinstance(row.details, dict) else {}
     return {
         "approval_id": row.id,
+        "kind": "plan_delete" if row.action == PLAN_DELETE_ACTION else "git_approval",
         "request_hash": row.request_hash,
         "tool_call_id": row.tool_call_id,
         "command": row.command,
@@ -130,9 +133,43 @@ async def resumable_approval(db: AsyncSession, *, session_id: int) -> GitApprova
     return await db.scalar(
         select(GitApproval)
         .where(GitApproval.session_id == session_id, *_unfinished_interrupt())
-        .order_by(GitApproval.created_at.desc(), GitApproval.id)
+        .order_by(
+            case((GitApproval.action == PLAN_DELETE_ACTION, 0), else_=1),
+            GitApproval.created_at.desc(),
+            GitApproval.id,
+        )
         .limit(1)
     )
+
+
+def paused_git_plan_id(row: GitApproval) -> int | None:
+    details = row.details
+    if (
+        row.action == PLAN_DELETE_ACTION or row.status != PENDING
+        or not details.get("_interrupt_id") or details.get("_resume_finished")
+    ):
+        return None
+    plan_id = ((details.get("_turn") or {}).get("state") or {}).get("plan_id")
+    return plan_id if isinstance(plan_id, int) else None
+
+
+async def abandon_plan_git_approval(
+    db: AsyncSession, *, row: GitApproval,
+) -> bool:
+    result = await db.execute(
+        update(GitApproval)
+        .where(
+            GitApproval.id == row.id,
+            GitApproval.session_id == row.session_id,
+            GitApproval.status == PENDING,
+            *_unfinished_interrupt(),
+        )
+        .values(
+            status="terminated", choice="terminate", resolved_at=datetime.now(UTC),
+            details={**row.details, "_resume_finished": "yes"},
+        )
+    )
+    return result.rowcount == 1
 
 
 async def sessions_with_git_interrupts(db: AsyncSession) -> list[str]:

@@ -1686,6 +1686,10 @@ function attachStream(msg: Message) {
     } else if (ev.type === 'plan') {
       // 后端每次推的都是全量快照：同一份方案只占一块，就地替换（`plan: null` = 方案被删）
       pushPlan(msg.parts, ev.plan ?? null)
+    } else if (ev.type === 'plan_closed' && ev.plan_id !== undefined) {
+      for (const message of messages.value) {
+        if (planPart(message)?.plan_id === ev.plan_id) pushPlan(message.parts, null)
+      }
     } else if (ev.type === 'review' && ev.review) {
       pushReview(msg.parts, ev.review)
       schedule()
@@ -1704,7 +1708,7 @@ function attachStream(msg: Message) {
     } else if (ev.type === 'approval' && ev.approval) {
       gitApproval.value = ev.approval
       gitApprovalOpen.value = true
-      activity.value = '等待 Git 操作确认'
+      activity.value = ev.approval.kind === 'plan_delete' ? '等待关闭方案确认' : '等待 Git 操作确认'
     } else if (ev.type === 'error') {
       append(`\n[错误] ${ev.error}`)
     }
@@ -1935,7 +1939,7 @@ async function submitGitApproval(choice: string) {
     abortCurrentStream()
     await attachRunning(id, resumed.run_id, true)
   } catch (e: any) {
-    setNotice(`Git 操作审批失败：${e?.message ?? e}`)
+    setNotice(`提交确认失败：${e?.message ?? e}`)
   } finally {
     gitApprovalBusy.value = false
   }
@@ -2568,7 +2572,7 @@ onUnmounted(() => {
           type="button"
           @click="gitApprovalOpen = true"
         >
-          有待确认的 Git 操作 · 打开审批
+          {{ gitApproval.kind === 'plan_delete' ? '方案待关闭 · 打开确认' : '有待确认的 Git 操作 · 打开审批' }}
         </button>
         <textarea
           v-model="input"

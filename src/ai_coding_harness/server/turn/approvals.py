@@ -5,14 +5,18 @@ from __future__ import annotations
 from collections.abc import AsyncIterator
 from functools import partial
 from typing import Any
+from uuid import uuid4
 
+from langchain_core.messages import AIMessage
 from langgraph.types import Command
 
 from ai_coding_harness.agent.profiles import profile_for
 from ai_coding_harness.agent.turn_state import PrReviewTarget, TurnState
 from ai_coding_harness.core.delivery_policy import DeliveryPreference, DeliveryRequest
 from ai_coding_harness.db import dao
-from ai_coding_harness.safety.redact import secret_terms
+from ai_coding_harness.db.dao import git_approvals
+from ai_coding_harness.db.models import GitApproval
+from ai_coding_harness.safety.redact import redact, secret_terms
 from ai_coding_harness.server.intent import TASK_TYPES
 from ai_coding_harness.session.manager import Session
 from ai_coding_harness.tools.delivery import DeliveryCandidate, DeliveryTurn, GitCandidate
@@ -20,8 +24,22 @@ from ai_coding_harness.tools.review import cleanup_pr_review_snapshots
 
 
 class TurnApprovalMixin:
+    async def _approval_payload(self, db, row: GitApproval) -> dict[str, Any]:
+        payload = dao.approval_payload(row)
+        if plan_id := git_approvals.paused_git_plan_id(row):
+            plan = await dao.get_plan(db, session_id=row.session_id, plan_id=plan_id)
+            if plan is not None and plan.status == "executing":
+                payload["options"] = [*payload["options"], {
+                    "id": git_approvals.REQUEST_PLAN_CLOSE,
+                    "label": f"放弃方案 #{plan_id}…",
+                    "description": "进入方案关闭确认。",
+                    "tone": "neutral",
+                }]
+        return payload
+
     async def _bind_git_interrupt(
-        self, session: Session, approval_id: str, interrupt_id: str, **continuation: Any
+        self, session: Session, approval_id: str, interrupt_id: str,
+        *, thread_id: str | None = None, **continuation: Any,
     ) -> dict[str, Any]:
         async with self._db.session() as db:
             row = await dao.get_approval(db, session_id=session.db_id, approval_id=approval_id)
@@ -31,17 +49,17 @@ class TurnApprovalMixin:
                 **row.details,
                 "_turn": {**(row.details.get("_turn") or {}), **continuation},
                 "_interrupt_id": interrupt_id,
-                "_resume_thread": self._manager.thread_id(session),
+                "_resume_thread": thread_id or self._manager.thread_id(session),
             }
             await db.flush()
-            return dao.approval_payload(row)
+            return await self._approval_payload(db, row)
 
     async def pending_git_approval(self, session: Session) -> dict[str, Any] | None:
         async with self._db.session() as db:
             row = await dao.resumable_approval(db, session_id=session.db_id)
             if row is None or not row.details.get("_interrupt_id"):
                 return None
-            payload = dao.approval_payload(row)
+            payload = await self._approval_payload(db, row)
         terms = secret_terms(
             session.repo.token,
             *self._settings.code_platform_secret_values(),
@@ -63,10 +81,29 @@ class TurnApprovalMixin:
         async with self._db.session() as db:
             row = await dao.get_approval(db, session_id=session.db_id, approval_id=approval_id)
             details = dict(row.details) if row is not None else {}
+            git_plan_id = git_approvals.paused_git_plan_id(row) if row is not None else None
+            plan_id = details.get("plan_id") if row is not None and row.action == git_approvals.PLAN_DELETE_ACTION else None
+        if choice == git_approvals.REQUEST_PLAN_CLOSE:
+            if git_plan_id is None:
+                yield {"type": "error", "error": "这条审批已失效，或没有对应的执行方案。"}
+                yield {"type": "done"}
+            else:
+                async for event in self._run_paused_plan_close(session, git_plan_id, approval_id):
+                    yield event
+            return
+        if plan_id is not None and (git_id := details.get("_git_approval_id")) and not details.get("_resume_finished"):
+            async for event in self._run_paused_plan_close(
+                session, plan_id, git_id, confirmation=(approval_id, choice, details),
+            ):
+                yield event
+            return
         turn = details.get("_turn")
         interrupt_id = details.get("_interrupt_id")
         thread_id = self._manager.thread_id(session)
-        if not turn or not interrupt_id or details.get("_resume_thread", details.get("thread_id")) != thread_id:
+        if (
+            not turn or not interrupt_id or details.get("_resume_finished")
+            or details.get("_resume_thread", details.get("thread_id")) != thread_id
+        ):
             yield {"type": "error", "error": "审批已失效或对应的轮次不存在。"}
             yield {"type": "done"}
             return
@@ -177,4 +214,73 @@ class TurnApprovalMixin:
         finally:
             if not paused and state.review_snapshot_dirs:
                 await cleanup_pr_review_snapshots(runtime.backend, state)
+        yield {"type": "done"}
+
+    async def _run_paused_plan_close(
+        self, session: Session, plan_id: int, git_id: str,
+        *, confirmation: tuple[str, str, dict[str, Any]] | None = None,
+    ) -> AsyncIterator[dict[str, Any]]:
+        # Keep the original Git checkpoint intact until deletePlan commits.
+        thread_id = f"{self._manager.thread_id(session)}:plan-close:{git_id}"
+        state = TurnState()
+        config = {"configurable": {
+            "thread_id": thread_id, "turn_state": state,
+            "allow_stopped_plan_close": True, "plan_close_git_approval": git_id,
+        }}
+        graph = self._manager.plan_close_graph(session)
+        if confirmation is None:
+            async with self._db.session() as db:
+                plan = await dao.get_plan(db, session_id=session.db_id, plan_id=plan_id)
+            if plan is None or plan.status != "executing":
+                yield {"type": "error", "error": "待关闭的方案状态已变化。"}
+                if pending := await self.pending_git_approval(session):
+                    yield {"type": "approval", "approval": pending}
+                yield {"type": "done"}
+                return
+            # A fresh tool ID allows retry after a previous denial.
+            graph_input = {"messages": [AIMessage(content="", tool_calls=[{
+                "id": str(uuid4()), "name": git_approvals.PLAN_DELETE_ACTION,
+                "args": {"plan_id": plan_id}, "type": "tool_call",
+            }])]}
+        else:
+            approval_id, choice, details = confirmation
+            interrupt_id = details.get("_interrupt_id")
+            snapshot = await graph.aget_state(config)
+            if details.get("_resume_thread") != thread_id or not any(
+                item.id == interrupt_id and item.value.get("approval_id") == approval_id
+                for item in snapshot.interrupts
+            ):
+                await self._finish_git_resume(session, approval_id)
+                yield {"type": "error", "error": "方案关闭确认已失效。"}
+                yield {"type": "done"}
+                return
+            async with self._db.session() as db:
+                row = await dao.resolve_approval(db, session_id=session.db_id, approval_id=approval_id, choice=choice)
+                decision = row.choice if row is not None and row.status != "expired" else None
+            graph_input = Command(resume={interrupt_id: {"approval_id": approval_id, "choice": decision}})
+
+        result = await graph.ainvoke(graph_input, config)
+        snapshot = await graph.aget_state(config)
+        if snapshot.interrupts:
+            for item in snapshot.interrupts:
+                await self._bind_git_interrupt(
+                    session, item.value["approval_id"], item.id, thread_id=thread_id,
+                )
+            yield {"type": "approval", "approval": await self.pending_git_approval(session)}
+            yield {"type": "done", "paused": True}
+            return
+
+        if confirmation is not None:
+            await self._finish_git_resume(session, confirmation[0])
+        terms = secret_terms(
+            session.repo.token, *self._settings.code_platform_secret_values(),
+            *self._settings.model_secret_values(),
+        )
+        reply = redact(result["messages"][-1].text, terms)
+        await self._record(session, type="assistant", summary=reply[:200], content=reply)
+        yield {"type": "ai", "content": reply}
+        for closed_plan_id in state.closed_plan_ids:
+            yield {"type": "plan_closed", "plan_id": closed_plan_id}
+        if pending := await self.pending_git_approval(session):
+            yield {"type": "approval", "approval": pending}
         yield {"type": "done"}

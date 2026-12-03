@@ -63,15 +63,16 @@ async def get_latest_plan(db: AsyncSession, *, session_id: int) -> Plan | None:
     )
 
 
-async def get_plan(db: AsyncSession, *, session_id: int, plan_id: int) -> Plan | None:
+async def get_plan(
+    db: AsyncSession, *, session_id: int, plan_id: int, for_update: bool = False,
+) -> Plan | None:
     """按 id 取本会话的一条方案。**含 closed / superseded** —— 归档只是状态变了。
 
     ``WHERE`` 里限定 ``session_id``：模型给的 plan_id 可能来自别的会话（或纯属猜的），
     跨会话读写方案是不该发生的事。
     """
-    return await db.scalar(
-        select(Plan).where(Plan.id == plan_id, Plan.session_id == session_id)
-    )
+    stmt = select(Plan).where(Plan.id == plan_id, Plan.session_id == session_id)
+    return await db.scalar(stmt.with_for_update() if for_update else stmt)
 
 
 async def plan_status(

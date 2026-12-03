@@ -8,14 +8,19 @@ planner 维护方案。主 Agent 读取指定方案清单并交给 coder，coder
 
 from __future__ import annotations
 
+import hashlib
 import json
 from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
 
+from langchain.tools import ToolRuntime
 from langchain_core.tools import BaseTool, tool
+from langgraph.types import interrupt
 from sqlalchemy import select
 
 from ai_coding_harness.agent.turn_state import TurnState
 from ai_coding_harness.db import Database, dao
+from ai_coding_harness.db.dao import git_approvals
 from ai_coding_harness.db.dao import structured_plans as structured
 from ai_coding_harness.db.models import PlanStep
 from ai_coding_harness.tools.context import get_configurable
@@ -30,6 +35,16 @@ class PlanContext:
     owner: str
     repo: str
     max_step_retries: int = 3
+
+
+_PLAN_CLOSE_OPTIONS = [
+    {"id": "deny", "label": "保留方案", "tone": "safe"},
+    {"id": "allow", "label": "确认关闭方案", "tone": "danger"},
+]
+
+
+class PlanCloseError(ValueError):
+    """The plan or its suspended execution no longer matches the confirmation."""
 
 
 def _format_plan(plan) -> str:
@@ -119,10 +134,10 @@ def build_plan_tools(database: Database, ctx: PlanContext) -> list[BaseTool]:
         return status == "pending"
 
     @tool
-    async def deletePlan(plan_id: int) -> str:
+    async def deletePlan(plan_id: int, runtime: ToolRuntime = None) -> str:  # type: ignore[assignment]
         """删除方案（**软删**：状态改为 closed；方案行保留，聊天进度入口同步移除）。
 
-        删除前必须先向用户说明是哪一份方案（plan_id / 标题）并拿到明确同意 —— 不得自行删除。
+        用户明确要求关闭指定方案时调用。工具暂停运行并请求用户确认，确认后才关闭。
 
         Args:
             plan_id: 方案 ID。
@@ -135,20 +150,63 @@ def build_plan_tools(database: Database, ctx: PlanContext) -> list[BaseTool]:
                 return f"方案 {plan_id} 之前已经删过（closed）。"
             if plan.status == "superseded":
                 return f"方案 {plan_id} 已被新方案替代（superseded），无需删除。"
-            if (
-                getattr(plan, "format_version", 1) == structured.STRUCTURED_FORMAT
-                and not await structured.lock_structured_plan(
-                    db, session_id=ctx.session_db_id, plan_id=plan_id,
-                    statuses=("draft", structured.AWAITING_CONFIRMATION, "pending", "done", "failed"),
-                )
-            ):
-                return "当前方案状态不允许关闭，请先结束执行或刷新状态。"
-            await dao.set_plan_status(
-                db, plan_id, "closed", session_id=ctx.session_db_id
+            allowed = {"draft", structured.AWAITING_CONFIRMATION, "pending", "done", "failed"}
+            if get_configurable("allow_stopped_plan_close") is True:
+                allowed.add("executing")
+            if plan.status not in allowed:
+                return "当前方案状态不允许关闭，请先结束执行。"
+            thread_id = get_configurable("thread_id")
+            call_id = getattr(runtime, "tool_call_id", None)
+            if not thread_id or not call_id:
+                return "关闭方案需要用户确认，请在会话中发起关闭。"
+            git_id = get_configurable("plan_close_git_approval")
+            reason = "关闭后将移除聊天进度卡片，保留方案正文和步骤记录。"
+            if git_id is not None:
+                reason += "此方案的待审批 Git 操作也会取消。"
+            approval = await dao.create_or_get_approval(
+                db, session_id=ctx.session_db_id,
+                request_hash=hashlib.sha256(repr((thread_id, call_id, "deletePlan", plan_id)).encode()).hexdigest(),
+                tool_call_id=call_id, command="", action=git_approvals.PLAN_DELETE_ACTION,
+                risk="plan_close", options=_PLAN_CLOSE_OPTIONS,
+                details={
+                    "plan_id": plan_id, "plan_title": plan.title or "实施方案", "reason": reason,
+                    "_plan_status": plan.status, "_plan_updated_at": plan.updated_at.isoformat(),
+                    "_git_approval_id": git_id, "_turn": get_configurable("git_approval_turn"),
+                },
+                expires_at=datetime.now(UTC) + timedelta(minutes=10),
             )
-            await dao.delete_plan_record(
-                db, session_id=ctx.session_db_id, plan_id=plan_id
-            )
+            await db.refresh(approval)
+            payload = dao.approval_payload(approval)
+
+        response = interrupt(payload)
+        if response != {"approval_id": payload["approval_id"], "choice": "allow"}:
+            return f"方案 {plan_id} 已保留，关闭未确认。"
+
+        try:
+            async with database.session() as db:
+                # Consuming first serializes SQLite writers; PostgreSQL also locks the plan row.
+                if not await dao.consume_approval(db, session_id=ctx.session_db_id, approval_id=approval.id):
+                    return "关闭确认已失效，请重新发起。"
+                plan = await dao.get_plan(db, session_id=ctx.session_db_id, plan_id=plan_id, for_update=True)
+                if (
+                    plan is None or plan.status != approval.details["_plan_status"]
+                    or plan.updated_at.isoformat() != approval.details["_plan_updated_at"]
+                ):
+                    return "方案状态已变化，请重新发起关闭确认。"
+                if git_id := approval.details.get("_git_approval_id"):
+                    pending = await dao.get_approval(db, session_id=ctx.session_db_id, approval_id=git_id)
+                    if (
+                        pending is None or git_approvals.paused_git_plan_id(pending) != plan_id
+                        or not await git_approvals.abandon_plan_git_approval(db, row=pending)
+                    ):
+                        raise PlanCloseError("原 Git 审批已变化，请刷新后重新关闭方案。")
+                await dao.set_plan_status(db, plan_id, "closed", session_id=ctx.session_db_id)
+                await dao.delete_plan_record(db, session_id=ctx.session_db_id, plan_id=plan_id)
+        except PlanCloseError as exc:
+            return str(exc)
+        state = get_configurable("turn_state")
+        if isinstance(state, TurnState):
+            state.closed_plan_ids.append(plan_id)
         return f"方案 {plan_id} 已删除（状态改为 closed）。"
 
     @tool

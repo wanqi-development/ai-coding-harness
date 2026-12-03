@@ -551,6 +551,8 @@ class TurnRunnerMixin:
                 "redact_terms": terms,
                 # 同上是逐轮的东西：循环守卫数重复、handoffTask 重判与交接都用它
                 "turn_state": state,
+                # RunHub grants one turn at a time. A planning turn has no active coder.
+                "allow_stopped_plan_close": profile.planning_only,
                 "git_approval_turn": {
                     "message": message, "intent": intent, "clarification": clarification,
                 },
@@ -706,6 +708,8 @@ class TurnRunnerMixin:
                                     # 首次生成时落一条记录，之后同 plan_id 不再追加（见该函数）
                                     await self._record_plan_once(session, latest)
                                 yield {"type": "plan", "plan": latest}
+                            while state.closed_plan_ids:
+                                yield {"type": "plan_closed", "plan_id": state.closed_plan_ids.pop(0)}
                 elif method == "custom":
                     payload = payload_of(event)
                     if (
@@ -740,7 +744,7 @@ class TurnRunnerMixin:
                 interrupts = await stream.interrupts()
                 for item in interrupts:
                     payload = item.value
-                    if not isinstance(payload, dict) or payload.get("kind") != "git_approval":
+                    if not isinstance(payload, dict) or payload.get("kind") not in {"git_approval", "plan_delete"}:
                         raise RuntimeError("Unsupported graph interrupt")
                     approval = await self._bind_git_interrupt(
                         session, payload["approval_id"], item.id,
