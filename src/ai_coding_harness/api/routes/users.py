@@ -1,10 +1,10 @@
-"""Administrator-only user lifecycle endpoints."""
+"""User lifecycle management and the authenticated user's preference document."""
 
 from __future__ import annotations
 
 from typing import NoReturn
 
-from fastapi import APIRouter, HTTPException, Request
+from fastapi import APIRouter, HTTPException, Request, Response
 
 from ai_coding_harness.api.schemas import (
     ManagedUserInfo,
@@ -17,6 +17,7 @@ from ai_coding_harness.auth.user_service import (
     UserAdminError,
     UserAdminService,
 )
+from ai_coding_harness.backends.user_preferences import UserPreferenceStore, render_preferences
 
 router = APIRouter(prefix="/users", tags=["users"])
 
@@ -42,6 +43,24 @@ def _service(request: Request) -> UserAdminService:
 
 def _raise(exc: UserAdminError) -> NoReturn:
     raise HTTPException(status_code=exc.status_code, detail=str(exc)) from None
+
+
+@router.get("/me/preferences", response_class=Response)
+async def get_my_preferences(request: Request) -> Response:
+    """Return the current account's preference.md."""
+    principal = getattr(request.state, "auth", None)
+    if principal is None:
+        raise HTTPException(status_code=401, detail="未登录或登录已失效")
+    preferences = UserPreferenceStore(request.app.state.store, int(principal.user.id))
+    return Response(
+        render_preferences(await preferences.list()),
+        media_type="text/markdown",
+        headers={
+            "Cache-Control": "private, no-store",
+            "Content-Disposition": 'inline; filename="preference.md"',
+            "X-Content-Type-Options": "nosniff",
+        },
+    )
 
 
 @router.get("", response_model=list[ManagedUserInfo])

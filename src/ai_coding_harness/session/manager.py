@@ -21,6 +21,7 @@ from typing import Any
 from uuid import uuid4
 
 from deepagents.backends import BackendProtocol
+from langchain.agents.middleware import AgentMiddleware
 from langchain_core.language_models.chat_models import BaseChatModel
 from langchain_core.tools import BaseTool
 from langgraph.checkpoint.base import BaseCheckpointSaver
@@ -28,16 +29,13 @@ from langgraph.graph.state import CompiledStateGraph
 from langgraph.store.base import BaseStore
 
 from ai_coding_harness.agent.graph import build_agent
-from ai_coding_harness.agent.middleware import (
-    FallbackMiddleware,
-    build_memory_middleware,
-)
-from ai_coding_harness.agent.middleware.summarization import build_summarization
+from ai_coding_harness.agent.middleware.assembly import MiddlewareContext, get_middleware
 from ai_coding_harness.agent.profiles import AgentProfile
 from ai_coding_harness.agent.prompts import build_main_prompt
 from ai_coding_harness.agent.subagents import build_subagents
 from ai_coding_harness.backends.composite import build_composite_backend
 from ai_coding_harness.backends.opensandbox_backend import OpenSandboxBackend
+from ai_coding_harness.backends.user_preferences import UserPreferenceStore
 from ai_coding_harness.config import Settings
 from ai_coding_harness.core.codeplatform import Platform, RepoSpec, parse_repo_url
 from ai_coding_harness.db import Database, dao
@@ -45,7 +43,6 @@ from ai_coding_harness.infra.circuit import CircuitStore
 from ai_coding_harness.observability.logging import MAIN_AGENT
 from ai_coding_harness.safety.git_approval import GitApprovalContext
 from ai_coding_harness.safety.permissions import CommandSafety
-from ai_coding_harness.safety.policy import policy_for
 from ai_coding_harness.sandbox.factory import build_sandbox_provider
 from ai_coding_harness.sandbox.proxy import OpenSandboxProxy
 from ai_coding_harness.sandbox.volumes import (
@@ -63,6 +60,7 @@ from ai_coding_harness.tools.handoff import HandoffContext
 from ai_coding_harness.tools.plan import PlanContext
 from ai_coding_harness.tools.register import build_main_tools, build_subagent_tools
 from ai_coding_harness.tools.repo_access import verify_repo_access
+from ai_coding_harness.tools.user_preferences import build_user_preference_tools
 
 logger = logging.getLogger(__name__)
 
@@ -172,16 +170,15 @@ class SessionManager:
     """管理会话（工作区运行时 + 多例智能体）的创建与销毁。
 
     共享依赖（``model_for`` / web_search / store / checkpointer / database）在应用
-    启动时构建一次；工作区按需构建并按会话缓存，各任务类型的智能体按需构建并缓存。
+    启动时构建一次；工作区按需构建并按会话缓存，智能体按本轮意图构建。
 
     ``model_for`` 是**按角色取模型**的工厂（路由表见 ``agent/llm.py``）：主智能体按
     形态取（``profile.form``），子智能体按角色取。模型构造很轻（只是建个客户端对象，
-    不发请求），且每会话每形态只建一次 —— 不必再缓存一层。
+    不发请求），每次装配为各角色解析一次。
 
-    ``fallback_for`` 是同口径的**兜底**模型工厂，``None`` ＝ 该角色没有兜底。它由这里
-    包成 ``FallbackMiddleware`` 再往下传（角色名与日志标注只有这一层同时知道）。
+    ``fallback_for`` 是同口径的**兜底**模型工厂，由中间件工厂按角色调用。
 
-    ``circuit_store`` 是熔断状态的存取（见 ``agent/circuit.py``）：不传就是进程内那份
+    ``circuit_store`` 是熔断状态的存取（见 ``infra/circuit.py``）：不传就是进程内那份
     模块级单例，配了 Redis 时由装配处换成跨 worker 共享的那份。
     """
 
@@ -489,26 +486,6 @@ echo "__HARNESS_RECOVERY_SAVED__ $recovery_dir/$stamp"
             return result.text.strip()
         return None
 
-    def _fallback_middleware(
-        self, role: str, agent: str, user_id: int | None = None
-    ) -> FallbackMiddleware | None:
-        """把 ``fallback_for(role)`` 给的模型包成兜底中间件；没兜底就是 ``None``。
-
-        角色名与日志标注（``%(agent)s`` 那一列）只有这一层同时知道：子智能体两者同值，
-        主控则是「形态名 + ``MAIN_AGENT``」。
-        """
-        model = self._fallback_for(role, user_id)
-        if model is None:
-            return None
-        return FallbackMiddleware(
-            role=role,
-            agent=agent,
-            fallback=model,
-            circuit_threshold=self._settings.fallback_circuit_threshold,
-            circuit_cooldown=self._settings.fallback_circuit_cooldown_seconds,
-            circuit=self._circuit_store,
-        )
-
     def get_agent(
         self, runtime: SessionRuntime, session: Session, profile: AgentProfile
     ) -> CompiledStateGraph:
@@ -522,6 +499,11 @@ echo "__HARNESS_RECOVERY_SAVED__ $recovery_dir/$stamp"
         """
         settings = self.settings_for(session)
         user_id = getattr(session, "user_id", None)
+        preference_tools = (
+            build_user_preference_tools(UserPreferenceStore(self._store, user_id))
+            if user_id is not None
+            else []
+        )
         repo_dir = (
             f"{settings.sandbox_project_dir.rstrip('/')}/{session.repo.repo}"
         )
@@ -531,6 +513,19 @@ echo "__HARNESS_RECOVERY_SAVED__ $recovery_dir/$stamp"
             repo_dir=repo_dir,
             backend=runtime.backend,
         )
+        middleware_context = MiddlewareContext(
+            settings=settings,
+            repo=session.repo,
+            backend=runtime.backend,
+            safety=self._safety,
+            git_approval=git_approval,
+            fallback_model_for=lambda role: self._fallback_for(role, user_id),
+            circuit_store=self._circuit_store,
+        )
+
+        def middleware_for(role: str, model: BaseChatModel) -> list[AgentMiddleware]:
+            return get_middleware(profile, model=model, context=middleware_context, role=role)
+
         plan_ctx = PlanContext(
             session_db_id=session.db_id,
             owner=session.repo.owner,
@@ -562,44 +557,22 @@ echo "__HARNESS_RECOVERY_SAVED__ $recovery_dir/$stamp"
         # 那个窗口算的（``agent/llm.py::_model_from`` 写进去的那一格）
         main_model = self._model_for(profile.form, user_id)
         subagents = build_subagents(
-            agent_tool_call_limit=settings.agent_tool_call_limit,
             tools_by_role={
                 role: build_subagent_tools(
                     role, settings, self._web_search, self._fetch_url,
                     session.repo, self._db, plan_ctx, runtime.backend,
                     review_only=profile.review_only,
-                )
+                ) + preference_tools
                 for role in profile.subagents
             },
             model_for=lambda role: self._model_for(role, user_id),
-            policies={
-                role: policy_for("planning" if profile.planning_only else role, settings)
-                for role in profile.subagents
-            },
-            safety=self._safety,
-            git_approval=git_approval,
-            fallbacks={
-                role: fb
-                for role in profile.subagents
-                if (fb := self._fallback_middleware(role, role, user_id)) is not None
-            },
-            # 子智能体也各挂一份记忆中间件（每次调用现给一个实例：它们可能并发跑）
-            memory_factory=lambda role: build_memory_middleware(
-                settings, session.repo, runtime.backend, role=role,
-                planning_only=profile.planning_only,
-            ),
-            # 压缩（含压缩线处的应急裁剪）：每个角色按**它自己那个模型**的窗口算触发线。
-            # 上游那份已在 ``agent/graph.py`` 里按类排掉，所以这里不给就是「这个角色不压缩」
-            summarization_for=lambda role, model: build_summarization(
-                model, runtime.backend, settings, agent=role
-            ),
+            middleware_for=middleware_for,
             review_only=profile.review_only,
         )
         agent = build_agent(
-            agent_tool_call_limit=settings.agent_tool_call_limit,
             model=main_model,
             backend=runtime.backend,
-            tools=main_tools,
+            tools=main_tools + preference_tools,
             store=self._store,
             checkpointer=self._checkpointer,
             system_prompt=build_main_prompt(
@@ -607,30 +580,9 @@ echo "__HARNESS_RECOVERY_SAVED__ $recovery_dir/$stamp"
                 planning_only=profile.planning_only,
                 review_only=profile.review_only,
             ),
-            # 边界按**形态**取（与模型、主工具同一根轴），子智能体按角色各取一份
-            policy=policy_for(
-                "planning" if profile.planning_only or profile.review_only else profile.form,
-                settings,
-            ),
-            safety=self._safety,
-            git_approval=git_approval,
-            fallback=self._fallback_middleware(profile.form, MAIN_AGENT, user_id),
-            # 规划轮只读注入仓库记忆。主控需要保存已核实事实时显式调用工具。
-            memory=build_memory_middleware(
-                settings, session.repo, runtime.backend, profile.form,
-                planning_only=profile.planning_only or profile.review_only,
-            ),
-            # 压缩（同一根开关，含压缩线处的应急裁剪）：上游那份已排掉，不传就是不压
-            summarization=build_summarization(
-                main_model,
-                runtime.backend,
-                settings,
-                agent=MAIN_AGENT,
-                form=profile.form,
-            ),
+            middleware=middleware_for(MAIN_AGENT, main_model),
             subagents=subagents,
             skills=[settings.sandbox_skills_dir],
-            delivery_review=profile.can_deliver,
         )
         logger.info(
             "主智能体构建完成：public_id=%s form=%s",

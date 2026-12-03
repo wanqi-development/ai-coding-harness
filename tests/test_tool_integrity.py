@@ -46,15 +46,10 @@ from ai_coding_harness.agent.middleware.tool_integrity import (
     MAX_INVALID_TOOL_RETRIES,
     repair_messages,
 )
-from ai_coding_harness.agent.profiles import ORCHESTRATE_FORM
 from ai_coding_harness.agent.subagents import build_subagents
-from ai_coding_harness.safety.policy import policy_for
+from tests.agent_middleware import graph_middleware
 
 # 这组用例只看工具配对自洽，边界取最宽的那个形态（不隐藏工具）以免混入别的变量
-_POLICY = policy_for(ORCHESTRATE_FORM)
-_SUBAGENT_POLICIES = {
-    role: policy_for(role) for role in ("planner", "coder", "reviewer")
-}
 
 # -- 造数据 -----------------------------------------------------------------
 
@@ -511,14 +506,15 @@ def _openai_shaped_model() -> BaseChatModel:
 
 
 def _agents(**kwargs: Any) -> Any:
+    model = kwargs.pop("model", None) or _openai_shaped_model()
     return build_agent(
-        model=kwargs.pop("model", _openai_shaped_model()),
+        model=model,
         backend=None,  # type: ignore[arg-type]
         tools=[],
         store=None,
         checkpointer=None,
         system_prompt="SYS",
-        policy=_POLICY,
+        middleware=graph_middleware("main", model),
         subagents=kwargs.pop("subagents", None),
         skills=None,
         **kwargs,
@@ -542,7 +538,7 @@ class TestWiring:
         specs = build_subagents(
             tools_by_role={"planner": [], "coder": [], "reviewer": []},
             model_for=lambda role: _openai_shaped_model(),
-            policies=_SUBAGENT_POLICIES,
+            middleware_for=graph_middleware,
         )
         assert len(specs) == 3
         for spec in specs:
@@ -562,7 +558,7 @@ class TestWiring:
         specs = build_subagents(
             tools_by_role={"planner": []},
             model_for=lambda role: _openai_shaped_model(),
-            policies=_SUBAGENT_POLICIES,
+            middleware_for=graph_middleware,
         )
         agent = _agents(subagents=specs)
         nodes = set(agent.get_graph().nodes)

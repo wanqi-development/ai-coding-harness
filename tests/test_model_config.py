@@ -1514,7 +1514,6 @@ class TestTextOnlyFilter:
         [
             "deepseek-v4-pro",
             "deepseek-v4.1-flash",
-            "gpt-5.6-luna",
             "gpt-5.4-mini",
             "gpt-4o",
             "doubao-seed-2-1-pro-260915",

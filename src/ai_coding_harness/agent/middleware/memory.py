@@ -127,12 +127,7 @@ class MemoryMiddleware(AgentMiddleware):
         request: ModelRequest,
         handler: Callable[[ModelRequest], Awaitable[ModelResponse]],
     ) -> ModelResponse:
-        """把记忆块追加到系统消息末尾（与 ``TurnContextMiddleware`` 同一套做法）。
-
-        注入只作用于本次模型调用，不写进对话历史与 checkpoint。``TurnContextMiddleware``
-        排在更内侧，它读到的是这里改过的系统消息，于是时间 / 意图块仍落在最贴近模型的
-        位置 —— 注入没有把「今天几号」挤到记忆后面去。
-        """
+        """把记忆块追加到本次模型调用的系统消息，不写进对话历史或 checkpoint。"""
         if self._memory is None:
             return await handler(request)
         base = request.system_message

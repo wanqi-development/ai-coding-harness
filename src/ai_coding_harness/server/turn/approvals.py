@@ -132,6 +132,10 @@ class TurnApprovalMixin:
             int(key): PrReviewTarget(**target) for key, target in review_targets.items()
         }
         if delivery is not None:
+            delivery = dict(delivery)
+            # Git approvals saved by older graphs may still contain these dispatch markers.
+            delivery.pop("review_todo_id", None)
+            delivery.pop("review_started_id", None)
             candidate = delivery.pop("candidate")
             if candidate is not None:
                 candidate = DeliveryCandidate(**{**candidate, "git": GitCandidate(**candidate["git"])})

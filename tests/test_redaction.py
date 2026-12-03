@@ -35,11 +35,9 @@ from ai_coding_harness.agent.middleware import (
     RedactionMiddleware,
     TurnState,
 )
-from ai_coding_harness.agent.profiles import ORCHESTRATE_FORM
 from ai_coding_harness.agent.subagents import build_subagents
 from ai_coding_harness.config import Settings
 from ai_coding_harness.observability.run_log import AgentRunLog
-from ai_coding_harness.safety.policy import policy_for
 from ai_coding_harness.safety.redact import (
     CRED_TERM,
     REDACTED,
@@ -52,6 +50,7 @@ from ai_coding_harness.server.intent import IntentDecision
 from ai_coding_harness.server.repo_state import PullSnapshot
 from ai_coding_harness.server.service import HarnessService
 from ai_coding_harness.tools.git import GiteeRepo
+from tests.agent_middleware import graph_middleware
 from tests.v3_events import FakeAgent, RunLogFeed, reasoning, tool_finish, tool_start
 from tests.v3_events import text as text_delta
 
@@ -320,8 +319,6 @@ def read_secret() -> str:
 
 class TestGraphWiring:
     # 这组用例只看脱敏，边界取最宽的那个形态（不隐藏工具）以免混入别的变量
-    _POLICY = policy_for(ORCHESTRATE_FORM)
-
     async def test_terms_from_config_reach_the_state(self):
         """值匹配这条腿只能靠 config 传进来（智能体是长期存活对象）。"""
         model = _ToolCaller()
@@ -332,7 +329,7 @@ class TestGraphWiring:
             store=None,
             checkpointer=None,
             system_prompt="SYS",
-            policy=self._POLICY,
+            middleware=graph_middleware("main", model),
             subagents=None,
             skills=None,
         )
@@ -354,7 +351,7 @@ class TestGraphWiring:
         specs = build_subagents(
             tools_by_role={"planner": [], "coder": [], "reviewer": []},
             model_for=lambda role: SimpleNamespace(),
-            policies={role: policy_for(role) for role in ("planner", "coder", "reviewer")},
+            middleware_for=graph_middleware,
         )
         assert len(specs) == 3
         for spec in specs:
@@ -365,14 +362,15 @@ class TestGraphWiring:
 
     async def test_model_output_lands_in_state_redacted(self):
         """模型自己写的正文同样进 state —— 只挡工具返回值时，这条出口是漏的。"""
+        model = _LeakyCaller()
         agent = build_agent(
-            model=_LeakyCaller(),
+            model=model,
             backend=None,  # type: ignore[arg-type]
             tools=[],
             store=None,
             checkpointer=None,
             system_prompt="SYS",
-            policy=self._POLICY,
+            middleware=graph_middleware("main", model),
             subagents=None,
             skills=None,
         )

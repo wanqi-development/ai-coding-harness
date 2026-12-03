@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import re
 import shlex
 from dataclasses import dataclass, field, replace
@@ -59,6 +60,14 @@ class DeliveryCandidate:
     waiver: str
     review_dir: str = ""
 
+    def review_target(self) -> dict[str, int | str]:
+        return {
+            "submission_id": self.submission_id,
+            "base_sha": self.git.base_sha,
+            "head_sha": self.commit_sha,
+            "review_dir": self.review_dir,
+        }
+
 
 @dataclass
 class DeliveryTurn:
@@ -68,8 +77,6 @@ class DeliveryTurn:
     initial_sha: str
     candidate: DeliveryCandidate | None = None
     submitted_id: int | None = None
-    review_todo_id: int | None = None
-    review_started_id: int | None = None
     review_snapshot_dirs: set[str] = field(default_factory=set)
 
 
@@ -319,9 +326,13 @@ async def authorized_delivery(
             directory = await _snapshot_candidate(
                 ctx, turn, candidate.git.base_sha, candidate.commit_sha,
             )
-    turn.candidate = replace(candidate, review_dir=directory) if directory else candidate
+    candidate = replace(candidate, review_dir=directory) if directory else candidate
+    turn.candidate = candidate
     if candidate.git.kind == "empty":
         raise DeliveryError("候选提交相对目标分支没有可交付的改动。")
     if candidate.needs_review:
-        raise DeliveryError("当前候选版本需要先完成审查；审查完成后可继续创建 PR。")
+        raise DeliveryError(
+            "当前候选版本需要先完成审查；审查完成后可继续创建 PR。\n"
+            f"review_target: {json.dumps(candidate.review_target())}"
+        )
     return candidate, source

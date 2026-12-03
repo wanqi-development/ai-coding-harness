@@ -21,6 +21,11 @@ from ai_coding_harness.agent.profiles import (
     profile_for,
 )
 from ai_coding_harness.agent.turn_state import TurnState, TurnStop
+from ai_coding_harness.backends.user_preferences import (
+    PREFERENCE_CONTEXT_MAX_CHARS,
+    UserPreferenceStore,
+    render_preferences,
+)
 from ai_coding_harness.core.delivery_policy import (
     parse_delivery_preference,
     parse_delivery_request,
@@ -515,6 +520,21 @@ class TurnRunnerMixin:
         resume: Command | None = None,
         continuation: dict[str, Any] | None = None,
     ) -> AsyncIterator[dict[str, Any]]:
+        # 装配形态按本轮意图定：qa / plan 单智能体，coding 挂三个子智能体
+        # （表见 agent/profiles.py）。同一会话换形态不影响历史 —— thread 是共享的。
+        user_id = getattr(session, "user_id", None)
+        store = getattr(self._manager, "store", None)
+        if user_id is not None and store is not None:
+            try:
+                entries = await UserPreferenceStore(store, user_id).list()
+                state.user_preferences = (
+                    render_preferences(entries, max_chars=PREFERENCE_CONTEXT_MAX_CHARS)
+                    if entries
+                    else ""
+                )
+            except Exception:  # noqa: BLE001 - a store failure must not interrupt the turn
+                logger.warning("加载用户偏好失败（本轮继续）")
+                state.user_preferences = "本轮未能加载用户偏好，需要时用 get_user_preferences 重试。"
         # 规划阶段使用 Coding 主控的 planner 子集，沿用会话线程。
         profile = profile_for(intent)
         agent = self._manager.get_agent(runtime, session, profile)
