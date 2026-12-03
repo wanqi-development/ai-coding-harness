@@ -115,7 +115,7 @@ def build_agent(
         middleware=[
             # 总量计所有请求；边界仍在实际工具与重复判定之前执行。
             ToolCallLimitMiddleware(run_limit=agent_tool_call_limit, exit_behavior="end"),
-            # ToolBudgetMiddleware(agent=MAIN_AGENT),
+            ToolBudgetMiddleware(agent=MAIN_AGENT),
             BoundaryMiddleware(policy, safety, git_approval),
             # 紧接着的这块答的是「本轮看不看得到仓库记忆」：闸门那条路在 before_agent
             # 就抛 TurnStop 结束本轮，它一响，下面这些中间件与模型都不会被碰到
