@@ -579,12 +579,7 @@ class TurnRunnerMixin:
         tool_calls = continuation.get("tool_calls", 0)
         last_plan: dict[str, Any] | None = None
         persistent_run_events = list(continuation.get("run_events", []))
-        run_log = AgentRunLog(
-            arg_limit=self._settings.log_tool_arg_max,
-            result_limit=self._settings.log_tool_result_max,
-            delegation_result_limit=self._settings.log_delegation_result_max,
-            terms=terms,
-        )
+        run_log = AgentRunLog()
         # 能力交接的内层那一轮把它的用量交回来：它的事件流被摘掉（见 tools/handoff.py），
         # 不接这一根，Token 面板会漏掉整段。
         state.usage_sink = run_log.merge_usage
@@ -674,11 +669,9 @@ class TurnRunnerMixin:
                             if role:
                                 delegated[call_id_of(event)] = role
                                 frame["agent"] = role
-                        run_log.on_tool_start(event, called)
                         yield frame
                     elif name == "tool-finished":
                         called = names.resolve(event)
-                        run_log.on_tool_end(event, called)
                         frame = _add_run_ids({
                             "type": "tool",
                             "name": called,

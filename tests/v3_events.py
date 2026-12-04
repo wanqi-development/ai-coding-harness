@@ -13,7 +13,7 @@ from __future__ import annotations
 from collections.abc import AsyncIterator
 from typing import Any
 
-from ai_coding_harness.core.stream import INTERNAL_CALL_KEY, ToolNames
+from ai_coding_harness.core.stream import INTERNAL_CALL_KEY
 
 MAIN_NS: tuple[str, ...] = ()
 SUB_NS = ("tools:7b1e4d2a-0000-4000-8000-000000000001",)
@@ -263,21 +263,10 @@ class ExplodingAgent:
 
 
 class RunLogFeed:
-    """照 service 的用法喂 ``AgentRunLog``：起止两帧按 ``tool_call_id`` 配对工具名。
-
-    v3 的 ``tool-finished`` 不带工具名，配对在调用方（``stream.ToolNames``）；这里走
-    同一条路，顺带把配对本身也测到。
-    """
+    """Feed model events into the event-layer token ledger."""
 
     def __init__(self, log: Any) -> None:
         self._log = log
-        self._names = ToolNames()
 
     def llm(self, event: dict) -> None:
         self._log.on_message(event)
-
-    def start(self, event: dict) -> None:
-        self._log.on_tool_start(event, self._names.remember(event))
-
-    def end(self, event: dict) -> None:
-        self._log.on_tool_end(event, self._names.resolve(event))

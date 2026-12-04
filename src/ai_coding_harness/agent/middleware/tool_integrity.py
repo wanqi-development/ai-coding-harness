@@ -19,7 +19,7 @@ provider 对历史的要求是「带 tool_calls 的 assistant 消息后面必须
    一个字节都不写。
 
 三个钩子各堵一头，缺一不可：``ToolCallIdMiddleware`` 在模型出口就把空 id 换成真 id，
-并把无法序列化的 invalid call 降级成普通文本；``ToolErrorGuardMiddleware`` 把工具异常
+并把无法序列化的 invalid call 降级成普通文本；``LoggingMiddleware`` 把工具异常
 变成 tool 响应；``HistoryRepairMiddleware`` 把已经坏掉的历史整表修好。
 
 **为什么是整表重写**：孤儿可能落在历史**中间**（后面还有人类消息），而往图输入里追加消息
@@ -43,7 +43,6 @@ from langchain.agents.middleware import (
     ExtendedModelResponse,
     ModelRequest,
     ModelResponse,
-    ToolCallRequest,
 )
 from langchain_core.messages import (
     AIMessage,
@@ -52,15 +51,8 @@ from langchain_core.messages import (
     SystemMessage,
     ToolMessage,
 )
-from langgraph.errors import GraphBubbleUp
 from langgraph.graph.message import REMOVE_ALL_MESSAGES
 from langgraph.runtime import Runtime
-from langgraph.types import Command
-
-from ai_coding_harness.agent.turn_state import TurnStop
-from ai_coding_harness.observability.logging import MAIN_AGENT
-from ai_coding_harness.safety.redact import redact
-from ai_coding_harness.tools.context import get_redact_terms
 
 logger = logging.getLogger(__name__)
 
@@ -69,7 +61,7 @@ TOOL_CALL = "tool_call"
 
 #: 异常正文写进日志的字符上限：够放一句上游的错误原文，又不至于把整段 traceback 灌进
 #: agent.log。**给模型的那条响应不截断** —— 它要照着这句话决定下一步。
-_ERROR_LOG_LIMIT = 500
+_ERROR_LOG_LIMIT = 1000
 
 #: invalid tool call 在模型出口最多重试几次。重试仍失败才降级为普通文本。
 MAX_INVALID_TOOL_RETRIES = 3
@@ -359,62 +351,6 @@ class ToolCallIdMiddleware(AgentMiddleware):
             response = await handler(_retry_request(request, invalid))
             invalid = _invalid_calls(response)
         return _normalize_response(response)
-
-
-class ToolErrorGuardMiddleware(AgentMiddleware):
-    """工具抛异常时补一条错误 tool 响应，别让它掀掉整个 superstep。
-
-    ``ToolNode`` 的默认错误处理只认参数校验失败（``_default_handle_tool_errors``
-    把 ``ToolInvocationError`` 转成 tool 响应，其它异常原样上抛）。沙箱掉线、网络抖动、
-    工具自己的 bug 都属于「其它异常」—— 上抛会连同这一批工具结果一起丢，留下的就是孤儿。
-
-    正文里的异常文本同样要过脱敏：``RedactionMiddleware`` 排在本中间件**外侧**，
-    拿到的是这条响应，会照常打码。
-
-    **这里还要记一条 WARNING**（署名 ``agent``）：这条响应是「工具为什么失败」唯一的记录，
-    而它进不了运行日志 —— 委派（``task``）失败时连 ``tool-finished`` 事件都没有，日志里
-    那行「子智能体完成」根本不会出现（2026-10-16 真机：28 次派发 0 条收尾行）。主控读到的
-    只有一句「工具 task 执行失败」，于是换个说法再派一次，4 分钟连派 20 次，谁都查不出原因。
-
-    ``TurnStop`` **不吞**：它是循环守卫「本轮到此为止」的语义，压成一条错误响应之后主控
-    只会接着派（那轮 20 连发就是这么来的）。让它冒到 service 层 —— 那一层收下并补一条
-    中断记录，用户当场看到中止原因。
-    """
-
-    def __init__(self, *, agent: str = MAIN_AGENT) -> None:
-        #: 这一份守卫替谁兜（主控还是某个子智能体角色），只用于日志署名。
-        self._agent = agent
-
-    async def awrap_tool_call(
-        self,
-        request: ToolCallRequest,
-        handler: Callable[[ToolCallRequest], Awaitable[ToolMessage | Command[Any]]],
-    ) -> ToolMessage | Command[Any]:
-        try:
-            return await handler(request)
-        except GraphBubbleUp:
-            # 中断不是错误：它要靠异常穿过工具节点冒到图上去
-            raise
-        except TurnStop:
-            # 循环守卫的中止也不是工具错误：吞了它，主控只会「换个说法再派一次」
-            raise
-        except Exception as exc:  # noqa: BLE001
-            call = request.tool_call
-            detail = f"{type(exc).__name__}: {exc}"
-            logger.warning(
-                "工具 %s 执行失败：%s",
-                call.get("name") or "unknown",
-                _clip(redact(detail, get_redact_terms())),
-                extra={"agent": self._agent},
-            )
-            return ToolMessage(
-                content=f"工具 {call.get('name')} 执行失败：{detail}",
-                name=call.get("name") or "unknown",
-                # 空 id 也只能写成空串（None 会让 ToolMessage 校验失败），
-                # 这条配对由下一轮的整表修复接上
-                tool_call_id=call.get("id") or "",
-                status="error",
-            )
 
 
 class HistoryRepairMiddleware(AgentMiddleware):

@@ -289,11 +289,7 @@ def finished_items(block: Any) -> list[dict[str, str]] | None:
 
 
 def subagent_name(raw: Any) -> str:
-    """从 ``task`` 工具入参里取子智能体名，认不出就给空串。
-
-    与 ``run_log._delegation_args`` 取的是同一个字段（那里的用途是日志署名，这里是
-    给挂不上主清单的子清单起容器名），畸形入参不抛异常。
-    """
+    """从 ``task`` 工具入参里取子智能体名，认不出就给空串。"""
     if isinstance(raw, dict):
         return str(raw.get("subagent_type") or raw.get("name") or "")
     return ""

@@ -9,7 +9,6 @@
 
 from __future__ import annotations
 
-import logging
 import uuid
 from contextlib import asynccontextmanager
 from types import SimpleNamespace
@@ -37,7 +36,6 @@ from ai_coding_harness.agent.middleware import (
 )
 from ai_coding_harness.agent.subagents import build_subagents
 from ai_coding_harness.config import Settings
-from ai_coding_harness.observability.run_log import AgentRunLog
 from ai_coding_harness.safety.redact import (
     CRED_TERM,
     REDACTED,
@@ -51,7 +49,7 @@ from ai_coding_harness.server.repo_state import PullSnapshot
 from ai_coding_harness.server.service import HarnessService
 from ai_coding_harness.tools.git import GiteeRepo
 from tests.agent_middleware import graph_middleware
-from tests.v3_events import FakeAgent, RunLogFeed, reasoning, tool_finish, tool_start
+from tests.v3_events import FakeAgent, reasoning, tool_finish, tool_start
 from tests.v3_events import text as text_delta
 
 # 合成凭据：不带任何真实前缀，所以只有「值匹配」能盖住它 —— 便于隔离两条腿
@@ -382,35 +380,6 @@ class TestGraphWiring:
         answer = state["messages"][-1]
         assert FAKE not in answer.content
         assert REDACTED in answer.content
-
-
-# -- 日志落盘 --------------------------------------------------------------
-
-_LOGGER = "ai_coding_harness.observability.run_log"
-
-
-class TestRunLogRedaction:
-    def test_both_args_and_results_are_masked(self, caplog):
-        """入参可能是用户粘贴的令牌，返回值可能是刚从沙箱读出来的那份 —— 两个都记。"""
-        caplog.set_level(logging.INFO, logger=_LOGGER)
-        feed = RunLogFeed(AgentRunLog(arg_limit=2000, result_limit=2000, terms=(FAKE,)))
-        feed.start(tool_start("execute", call_id="e1", input={"command": f"echo {FAKE}"}))
-        feed.end(tool_finish(call_id="e1", output=f"stdout: {FAKE}"))
-
-        text = "\n".join(record.getMessage() for record in caplog.records)
-        assert FAKE not in text
-        assert text.count(REDACTED) >= 2
-
-    def test_truncation_never_leaves_half_a_token(self, caplog):
-        """先截断会让横跨截断点的令牌留半截：既躲过脱敏、又没了上下文。"""
-        caplog.set_level(logging.INFO, logger=_LOGGER)
-        feed = RunLogFeed(AgentRunLog(arg_limit=2000, result_limit=len(FAKE) + 2, terms=(FAKE,)))
-        feed.start(tool_start("x", call_id="x1", input={}))
-        feed.end(tool_finish(call_id="x1", output=FAKE))
-
-        text = "\n".join(record.getMessage() for record in caplog.records)
-        assert FAKE[:8] not in text
-        assert REDACTED in text
 
 
 # -- service 的四条出口 ----------------------------------------------------

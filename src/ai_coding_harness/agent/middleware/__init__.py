@@ -75,7 +75,6 @@ from ai_coding_harness.agent.middleware.stream_usage import (
 from ai_coding_harness.agent.middleware.tool_integrity import (
     HistoryRepairMiddleware,
     ToolCallIdMiddleware,
-    ToolErrorGuardMiddleware,
 )
 from ai_coding_harness.agent.turn_state import (
     ABORT_REASON,
@@ -83,6 +82,8 @@ from ai_coding_harness.agent.turn_state import (
     TurnState,
     TurnStop,
 )
+
+from .logging import LoggingMiddleware
 
 __all__ = [
     "ABORT_REASON",
@@ -99,6 +100,7 @@ __all__ = [
     "DelegationGateMiddleware",
     "FallbackMiddleware",
     "HistoryRepairMiddleware",
+    "LoggingMiddleware",
     "LoopGuardMiddleware",
     "MemoryMiddleware",
     "ModelRedactionMiddleware",
@@ -107,7 +109,6 @@ __all__ = [
     "RedactionMiddleware",
     "StreamUsageMiddleware",
     "ToolCallIdMiddleware",
-    "ToolErrorGuardMiddleware",
     "TurnState",
     "TurnStop",
     "apply_context_trim_event",

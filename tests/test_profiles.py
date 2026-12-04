@@ -120,12 +120,12 @@ class TestMiddlewareAssembly:
             expected.append("DelegationGateMiddleware")
         expected.extend([
             "LoopGuardMiddleware", "ToolCallIdMiddleware", "PromptContextMiddleware",
-            "RedactionMiddleware", "ModelRedactionMiddleware", "ToolErrorGuardMiddleware",
+            "RedactionMiddleware", "ModelRedactionMiddleware",
             "HistoryRepairMiddleware",
         ])
         if role == "coder":
             expected.append("PlanStepContextMiddleware")
-        expected.extend(["ReasoningHistoryMiddleware", "StreamUsageMiddleware"])
+        expected.extend(["ReasoningHistoryMiddleware", "StreamUsageMiddleware", "LoggingMiddleware"])
 
         assert [type(middleware).__name__ for middleware in stack] == expected
         boundary, memory = stack[2:4]

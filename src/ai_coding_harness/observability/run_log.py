@@ -1,46 +1,20 @@
-"""智能体运行日志：给 ``astream_events(version="v3")`` 的每个事件标出「执行主角」。
-
-主智能体与子智能体的模型调用、工具调用在事件流里长得一模一样（``langgraph_node``
-同为 ``model``），能把它们分开的只有两处：
-
-* ``messages`` 事件带 metadata，其中 ``lc_agent_name`` 就是发起这次模型调用的智能体名
-  （主智能体是 ``graph.py`` 那个 ``name=``，即 ``MAIN_AGENT_NAME``；子智能体是名字）。
-  有些路径 / 版本不带这一格，值可能是字符串 ``"None"`` —— 那种当「没名字」，归主控。
-* ``tools`` 事件**不带 metadata**，只有 ``params["namespace"]``。所以顺手把
-  ``lc_agent_name`` 按 namespace 记下来（``on_message``），工具事件再按 namespace 反查；
-  查不到的一律算主智能体。
-
-（v2 时代靠「task 工具的 checkpoint_ns 就是子智能体整段运行的 ns」来推断，v3 下
-``task`` 的 ``tool-started`` 落在根 namespace，那条路已经不通了。）
-
-日志行本身走 ``extra={"agent": ...}`` 交给 ``observability.logging`` 的格式串渲染。
-
-工具**入参**也记在这里，所以落盘前必须过一遍脱敏：入参里可能是用户粘贴的令牌，返回值里
-更可能是模型刚从沙箱读出来的那份。
-
-**同一份事件流还用来记账**（``usage_snapshot``）：每次模型调用的 token 用量按执行主角
-累加，随本轮记录落到业务库，界面据此显示「这一轮的钱花在谁身上」。归属判定与日志共用
-``actor()``，所以账与日志不会各说各话。
-"""
+"""事件流的 token 记账、摘要调用日志与流式产出明细。"""
 
 from __future__ import annotations
 
 import logging
 import time
-from collections.abc import Mapping, Sequence
+from collections.abc import Mapping
 from typing import Any
 
 from ai_coding_harness.core.stream import (
-    TASK_TOOL,
     event_name,
     is_internal_call,
     metadata_of,
-    method_of,
     namespace_of,
     payload_of,
 )
 from ai_coding_harness.observability.logging import MAIN_AGENT, MAIN_AGENT_NAME
-from ai_coding_harness.safety.redact import redact
 
 logger = logging.getLogger(__name__)
 
@@ -79,39 +53,6 @@ def account_key(actor: str) -> str:
     记在了真名下，读的时候归一次，界面上就不会冒出一个英文名。
     """
     return MAIN_ACTOR if actor in _MAIN_NAMES else actor
-
-
-def brief(value: Any, limit: int) -> str:
-    """把工具参数压成一行短摘要，超过 ``limit`` 字符截断并加省略号。"""
-    text = str(value).replace("\n", " ")
-    return text[:limit] + ("…" if len(text) > limit else "")
-
-
-def result_text(output: Any) -> str:
-    """从工具返回值里取正文：``ToolMessage`` 取 ``content``，其余 ``str()``。
-
-    直接 ``str(ToolMessage)`` 会把 content/name/tool_call_id 一起打成 repr，
-    真正想看的返回值反而被埋在中间。
-    """
-    content = getattr(output, "content", None)
-    if content is None:
-        return str(output)
-    return content if isinstance(content, str) else str(content)
-
-
-def delegation_result_text(output: Any) -> str:
-    """取**委派**（``task``）返回的正文。
-
-    ``task`` 回的不是 ``ToolMessage`` 而是 ``Command(update={"messages": [ToolMessage(...)]})``
-    —— 上游 ``deepagents`` 要把子智能体那份状态一并带回来。直接 ``result_text`` 会拿到整个
-    ``Command`` 的 repr，真正的回报埋在中间；所以先把那条 ToolMessage 抠出来。
-    """
-    update = getattr(output, "update", None)
-    if isinstance(update, dict):
-        messages = update.get("messages")
-        if isinstance(messages, (list, tuple)) and messages:
-            return result_text(messages[-1])
-    return result_text(output)
 
 
 def usage_numbers(usage: Any) -> tuple[int, int] | None:
@@ -187,18 +128,6 @@ def usage_of(event: dict) -> str:
     return f"输入 {numbers[0]} / 输出 {numbers[1]} tokens"
 
 
-def _delegation_args(raw: Any) -> tuple[str, str]:
-    """从 task 工具入参里取（子智能体名, 委派描述）。
-
-    入参正常是 dict；模型给出畸形参数（不是 dict）时退回占位名，描述直接用原值，
-    宁可日志难看也别在这里抛异常打断对话。
-    """
-    if isinstance(raw, dict):
-        name = str(raw.get("subagent_type") or raw.get("name") or "?")
-        return name, str(raw.get("description") or "")
-    return "?", str(raw)
-
-
 class AgentRunLog:
     """把一次主智能体运行的事件流翻译成带执行主角的运行日志。
 
@@ -207,25 +136,7 @@ class AgentRunLog:
     两件事共用同一份事件流与同一个归属判定，所以账与日志不会各说各话。
     """
 
-    def __init__(
-        self,
-        *,
-        arg_limit: int,
-        result_limit: int,
-        delegation_result_limit: int | None = None,
-        terms: Sequence[str] = (),
-        prefix: str = "",
-    ) -> None:
-        self._arg_limit = arg_limit
-        self._result_limit = result_limit
-        #: 委派收尾那行的正文上限。单独一档是因为它记的是「一个子智能体这趟干成了什么」——
-        #: 那是整趟工作唯一的落盘记录，``result_limit``（300 字）连一份 PR 摘要都放不下；
-        #: 而它每轮只有几条，放宽也淹不了日志。``None`` ＝ 与普通工具返回同档。
-        self._delegation_result_limit = (
-            result_limit if delegation_result_limit is None else delegation_result_limit
-        )
-        # 本轮凭据词表：日志是四条出口里唯一「写下去就撤不回」的一条
-        self._terms = tuple(terms)
+    def __init__(self, *, prefix: str = "") -> None:
         #: 日志行前缀。默认空；能力交接的内层那一轮用 ``"handoff "`` —— 它跑在
         #: 同名 logger 上，不加前缀就与外层完全混在一起，事后分不清是谁的调用。
         self._prefix = prefix
@@ -233,12 +144,6 @@ class AgentRunLog:
         #: 写进正文而不是改全局日志格式，旧日志与现有格式串都不受影响。
         self._active_run_id = ""
         self._active_parent_run_id = ""
-        # namespace → 子智能体名（由 messages 事件的 lc_agent_name 登记，工具事件靠它反查）
-        self._ns_agents: dict[tuple[str, ...], str] = {}
-        # task 工具调用 id → 子智能体名（委派那两行日志的夹子）
-        self._delegations: dict[str, str] = {}
-        # 工具调用 id → 起始时刻，用于打印耗时
-        self._tool_starts: dict[str, float] = {}
         # (namespace, 是不是中间件内部调用) → 本次模型调用的起始时刻。
         # 主控与子智能体会并发调模型，所以按 namespace 各自配对；内部调用（摘要）
         # 会与主控撞同一个 namespace，再叠一层 internal 标记才分得开。
@@ -265,19 +170,6 @@ class AgentRunLog:
         #: 不是增量，所以取最大值而不是求和 —— 求和会把同一份 JSON 数好几遍。
         self._arg_chars: dict[tuple[tuple[str, ...], Any], int] = {}
 
-    def _safe(self, value: Any, limit: int) -> str:
-        """先脱敏再截断。
-
-        顺序不能反：先截断的话，横跨截断点的令牌会留下半截，既躲过脱敏又没了上下文。
-        """
-        return brief(redact(str(value), self._terms), limit)
-
-    @staticmethod
-    def _call_id(event: dict) -> str:
-        payload = payload_of(event)
-        return str(payload.get("tool_call_id") or "") if isinstance(payload, dict) else ""
-
-    # -- 归属 --------------------------------------------------------------
     @staticmethod
     def _named(event: dict) -> str | None:
         """``messages`` 事件里自报的智能体名；主智能体那份占位值当作没名字。"""
@@ -286,14 +178,8 @@ class AgentRunLog:
         return name if name and name not in _NO_AGENT else None
 
     def actor(self, event: dict) -> str:
-        """该事件的执行主角：子智能体名，或 ``MAIN_AGENT``。
-
-        纯查表，不在这里登记：``on_message`` 负责把 namespace → 名字填进来
-        （``actor`` 会在流里被反复调用，带副作用的话调用顺序就成了隐式依赖）。
-        """
-        if method_of(event) == "messages":
-            return self._named(event) or MAIN_AGENT
-        return self._ns_agents.get(namespace_of(event)) or MAIN_AGENT
+        """模型事件的执行主角，缺省时归主智能体。"""
+        return self._named(event) or MAIN_AGENT
 
     def set_run_context(self, run_id: str, parent_run_id: str = "") -> None:
         """标下一条日志的 run 父子关系；空串表示根层，不写标记。"""
@@ -472,16 +358,9 @@ class AgentRunLog:
 
     # -- 事件入口 ----------------------------------------------------------
     def on_message(self, event: dict) -> None:
-        """``messages`` 通道的每条事件都过这里：登记归属，收尾时记用量。
-
-        登记必须发生在这里而不是 ``actor()`` —— 工具事件不带 metadata，只有先把
-        namespace 与名字对上，之后那些工具事件才认得出是谁调的。
-        """
-        name = self._named(event)
-        if name:
-            self._ns_agents.setdefault(namespace_of(event), name)
+        """消费模型事件，保留流式产出、摘要日志和 token 记账。"""
         name = event_name(event)
-        if name == "message-start":
+        if name == "message-start" and is_internal_call(event):
             self._llm_starts[(namespace_of(event), is_internal_call(event))] = (
                 time.perf_counter()
             )
@@ -495,7 +374,7 @@ class AgentRunLog:
         # 产出明细**无条件取走**（顺带清零），只是不一定记 —— 见 ``_take_output_detail``
         detail = self._take_output_detail(event)
         # 中间件内部的调用（目前只见过摘要）单独署名：它是大输入大输出的一次调用，
-        # 混在「LLM 调用完成」里查账时看不出是谁花的 —— 正文那边则由 stream 丢掉。
+        # 独立记账，正文仍由 stream 过滤。
         if is_internal_call(event):
             self._accumulate(INTERNAL_ACTOR, numbers)
             self._compressions += 1
@@ -507,64 +386,7 @@ class AgentRunLog:
             )
         else:
             self._accumulate(self.actor(event), numbers)
-            self._log(
-                self.actor(event),
-                "LLM 调用完成：%s%s",
-                usage_of(event),
-                self._llm_elapsed(event, False),
-            )
         # 大调用补一行「产出明细」：输出 1 万 token 而可见正文只有几百字 —— 那 1 万
         # 花在哪（思考？被丢掉的旁白？工具参数？）只有这行能说清。
         if numbers is not None and numbers[1] >= DETAIL_OUTPUT_TOKENS:
             self._log(self.actor(event), "本次产出：%s", detail or "没有收到任何输出增量")
-
-    def on_tool_start(self, event: dict, name: str | None) -> None:
-        """``name`` 由调用方从 ``tool-started`` 取好传进来。
-
-        v3 的 ``tool-finished`` 不带工具名，收尾那条只能靠调用方配对；这里索性两个
-        入口都收名字，省得一半自取一半外传。
-        """
-        call_id = self._call_id(event)
-        self._tool_starts[call_id] = time.perf_counter()
-        payload = payload_of(event) or {}
-        if name == TASK_TOOL:
-            subagent, description = _delegation_args(payload.get("input"))
-            self._delegations[call_id] = subagent
-            # 委派行记在主智能体名下：这是它的动作，也正好把子智能体那一段日志夹起来
-            self._log(
-                MAIN_AGENT,
-                "委派子智能体 → %s：%s",
-                subagent,
-                self._safe(description, self._arg_limit),
-            )
-            return
-        self._log(
-            self.actor(event),
-            "工具调用 → %s 参数=%s",
-            name,
-            self._safe(payload.get("input"), self._arg_limit),
-        )
-
-    def on_tool_end(self, event: dict, name: str | None) -> None:
-        call_id = self._call_id(event)
-        cost = time.perf_counter() - self._tool_starts.pop(call_id, time.perf_counter())
-        subagent = self._delegations.pop(call_id, None)
-        output = (payload_of(event) or {}).get("output", "")
-        if subagent is not None:
-            returned = delegation_result_text(output)
-            self._log(
-                MAIN_AGENT,
-                "子智能体完成 ← %s %.0fms，返回 %d 字：%s",
-                subagent,
-                cost * 1000,
-                len(returned),
-                self._safe(returned, self._delegation_result_limit),
-            )
-            return
-        self._log(self.actor(event), "工具完成 ← %s %.0fms", name, cost * 1000)
-        self._log(
-            self.actor(event),
-            "工具返回 ← %s：%s",
-            name,
-            self._safe(result_text(output), self._result_limit),
-        )

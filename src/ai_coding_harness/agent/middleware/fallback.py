@@ -7,11 +7,6 @@ model_fallback.py:373``）：先 ``await handler(request)``，抛错就逐个
 模型上」。所以这里只覆写 ``awrap_model_call``：把 ``handler`` 包一层计数闭包，第 2 次
 被调用即「主导已失败、兜底接手」，此刻记一条 WARNING；重试循环仍旧交给 ``super()``。
 
-痕迹只记**异常类型与 HTTP 状态码**，不记异常原文：供应商的报错体可能把 api key 原样
-回显（``invalid api key: sk-…``），而这是条不落盘的红线。异常类型本身够判断 ——
-``RateLimitError`` / ``InternalServerError`` / ``APITimeoutError`` / ``APIConnectionError``
-四者已经指认了原因。
-
 再加一层**熔断**（自己写的状态机，没引依赖）：主导连续失败到阈值就开闸，冷却期内不再
 撞它 —— 省掉每一轮「先撞一次已死的模型」那段等待。这不是优化细节：智能体一轮对话要跑
 多次模型节点（model → tools → model …），主导死着的时候，**每一轮**都得先撞死一次才轮到
@@ -38,6 +33,7 @@ from langchain.agents.middleware import (
 from langchain_core.language_models.chat_models import BaseChatModel
 from langgraph.errors import GraphBubbleUp
 
+from ai_coding_harness.agent.middleware.logging import model_log_route, model_name
 from ai_coding_harness.infra.circuit import (
     CircuitState,
     CircuitStore,
@@ -55,11 +51,6 @@ CIRCUIT_LOG_TAG = "MODEL_CIRCUIT"
 
 # 时钟留成模块级名字，单测替换它就能验「冷却到点放探针」而不用真等 60 秒
 _now: Callable[[], float] = time.monotonic
-
-
-def _model_name(model: BaseChatModel) -> str:
-    """模型名。四家都经 ``init_chat_model`` 建成 ``ChatOpenAI``，取不到就退回类名。"""
-    return str(getattr(model, "model_name", None) or type(model).__name__)
 
 
 def _supplier_error_parts(payload: Any) -> tuple[str, list[str]]:
@@ -91,11 +82,7 @@ def _error_summary(exc: Exception | None) -> str:
     if exc is None:
         return "-"
     status = getattr(exc, "status_code", None)
-    summary = (
-        f"{type(exc).__name__}/{status}"
-        if isinstance(status, int)
-        else type(exc).__name__
-    )
+    summary = f"{type(exc).__name__}/{status}" if isinstance(status, int) else type(exc).__name__
     detail, metadata = _supplier_error_parts(getattr(exc, "body", None))
     response = getattr(exc, "response", None)
     if not detail and response is not None:
@@ -168,7 +155,7 @@ class FallbackMiddleware(ModelFallbackMiddleware):
         self._role = role
         self._agent = agent
         # 熔断期那行要报兜底是谁，而那一刻 handler 还没拿到兜底请求，所以先存下来
-        self._fallback_name = _model_name(fallback)
+        self._fallback_name = model_name(fallback)
         self._threshold = circuit_threshold
         self._cooldown = circuit_cooldown
         self._circuit = circuit or _MEMORY_CIRCUITS
@@ -178,7 +165,7 @@ class FallbackMiddleware(ModelFallbackMiddleware):
         request: ModelRequest,
         handler: Callable[[ModelRequest], Awaitable[ModelResponse]],
     ) -> ModelResponse | ExtendedModelResponse:
-        primary = _model_name(request.model)
+        primary = model_name(request.model)
         attempts = 0
         cause: Exception | None = None
         skipped = False
@@ -202,12 +189,13 @@ class FallbackMiddleware(ModelFallbackMiddleware):
                     FALLBACK_LOG_TAG,
                     self._role,
                     primary,
-                    _model_name(request_.model),
+                    model_name(request_.model),
                     _error_summary(cause),
                     extra={"agent": self._agent},
                 )
             try:
-                result = await handler(request_)
+                with model_log_route("主模型" if first else "备用模型"):
+                    result = await handler(request_)
             except GraphBubbleUp as exc:
                 # 控制流异常（暂停/恢复/嵌套图的跳转）不是供应商故障：原样抛、不计数，
                 # 但探针标志要放掉，否则这个熔断窗再也不会被探

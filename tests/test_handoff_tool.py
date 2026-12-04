@@ -139,7 +139,9 @@ def _llm(intent: str) -> IntentDecision:
     return IntentDecision(intent=intent, source=SOURCE_LLM)
 
 
-def _context(inner: _Inner, *, form: str = QA_FORM, settings: Settings | None = None) -> HandoffContext:
+def _context(
+    inner: _Inner, *, form: str = QA_FORM, settings: Settings | None = None
+) -> HandoffContext:
     return HandoffContext(
         manager=_Manager(inner),
         runtime=SimpleNamespace(sandbox=None, backend=None, agents={}),
@@ -263,7 +265,7 @@ class TestDispatch:
         assert "方案已经改完了" in out
 
     async def test_it_logs_the_inner_run_and_merges_usage(self, ambient, caplog):
-        """内层不再「隐形」：LLM/工具日志带 handoff 前缀，用量并回外层账。"""
+        """内层不再「隐形」：普通调用不在事件消费层重复打印，用量仍并回外层账。"""
         inner = _StreamingInner(
             [AIMessage("改完了")],
             [
@@ -283,8 +285,9 @@ class TestDispatch:
 
         assert "已交给「coding」形态完成" in out
         lines = [record.getMessage() for record in caplog.records]
-        assert any("handoff [run=" in line and "LLM 调用完成" in line for line in lines), lines
-        assert any("handoff [run=c1" in line and "工具调用 → read_file" in line for line in lines), lines
+        assert not any("LLM 调用完成" in line for line in lines), lines
+        # Tool logging is emitted by LoggingMiddleware; this event consumer only logs LLMs.
+        assert not any("handoff [run=c1" in line and "read_file" in line for line in lines), lines
         assert merged and merged[0]["totals"]["input"] == 120
 
     async def test_inner_events_form_a_run_tree_for_the_ui(self, ambient):

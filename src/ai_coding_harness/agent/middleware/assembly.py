@@ -14,6 +14,7 @@ from ai_coding_harness.agent.middleware.context_inject import PromptContextMiddl
 from ai_coding_harness.agent.middleware.delegation_gate import DelegationGateMiddleware
 from ai_coding_harness.agent.middleware.fallback import FallbackMiddleware
 from ai_coding_harness.agent.middleware.guard import LoopGuardMiddleware, ToolBudgetMiddleware
+from ai_coding_harness.agent.middleware.logging import LoggingMiddleware
 from ai_coding_harness.agent.middleware.memory import build_memory_middleware
 from ai_coding_harness.agent.middleware.plan_step_context import PlanStepContextMiddleware
 from ai_coding_harness.agent.middleware.read_guard import ReadGuardMiddleware
@@ -27,7 +28,6 @@ from ai_coding_harness.agent.middleware.summarization import build_summarization
 from ai_coding_harness.agent.middleware.tool_integrity import (
     HistoryRepairMiddleware,
     ToolCallIdMiddleware,
-    ToolErrorGuardMiddleware,
 )
 from ai_coding_harness.agent.profiles import AgentProfile
 from ai_coding_harness.config import Settings
@@ -97,7 +97,6 @@ def get_middleware(
             PromptContextMiddleware(is_main=is_main),
             RedactionMiddleware(),
             ModelRedactionMiddleware(),
-            ToolErrorGuardMiddleware(agent=role),
             HistoryRepairMiddleware(),
         ]
     )
@@ -122,5 +121,17 @@ def get_middleware(
                     circuit=context.circuit_store,
                 )
             )
-    middleware.extend([ReasoningHistoryMiddleware(), StreamUsageMiddleware(agent=role)])
+    middleware.extend(
+        [
+            ReasoningHistoryMiddleware(),
+            StreamUsageMiddleware(agent=role),
+            # Keep this innermost: rejected requests never enter the execution logger.
+            LoggingMiddleware(
+                agent=role,
+                arg_limit=settings.log_tool_arg_max,
+                result_limit=settings.log_tool_result_max,
+                delegation_result_limit=settings.log_delegation_result_max,
+            ),
+        ]
+    )
     return middleware

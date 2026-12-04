@@ -32,7 +32,7 @@ from ai_coding_harness.observability.run_log import (
     AgentRunLog,
     usage_numbers,
 )
-from tests.v3_events import MAIN_NS, RunLogFeed, message_finish, sub_ns, tool_start
+from tests.v3_events import MAIN_NS, RunLogFeed, message_finish, sub_ns
 
 #: 各「智能体行」给的窗口（2026-10-15 起窗口写在行里，不再是 ``.env`` 的逐家常量）
 WINDOW_GLM = 128_000
@@ -59,7 +59,7 @@ def _finish(
 
 
 def _log() -> AgentRunLog:
-    return AgentRunLog(arg_limit=100, result_limit=100)
+    return AgentRunLog()
 
 
 def _feed(log: AgentRunLog) -> RunLogFeed:
@@ -98,7 +98,6 @@ def test_usage_is_grouped_by_the_acting_agent(caplog: pytest.LogCaptureFixture) 
     coder_ns = sub_ns("task-1")
 
     feed.llm(_finish(inp=1000, outp=100))  # 主控
-    feed.start(tool_start("task", call_id="task-1"))  # 派 coder
     feed.llm(_finish(inp=2000, outp=200, ns=coder_ns, agent="coder"))
     feed.llm(_finish(inp=3000, outp=300, ns=coder_ns, agent="coder"))
     feed.llm(_finish(inp=500, outp=50))  # 主控再调一次
@@ -334,7 +333,6 @@ def test_the_peak_input_only_counts_the_main_agent() -> None:
     coder_ns = sub_ns("t1")
 
     feed.llm(_finish(inp=92000, outp=100))
-    feed.start(tool_start("task", call_id="t1"))
     feed.llm(_finish(inp=900000, outp=100, ns=coder_ns, agent="coder"))
 
     assert log.peak_input == 92000, "子智能体的 90 万不算进压力"

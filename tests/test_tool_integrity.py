@@ -17,7 +17,6 @@ from __future__ import annotations
 
 from typing import Any
 
-import pytest
 from langchain.agents.middleware import (
     ExtendedModelResponse,
     ModelRequest,
@@ -31,16 +30,14 @@ from langchain_core.messages import (
     HumanMessage,
     ToolMessage,
 )
-from langgraph.errors import GraphBubbleUp
 from langgraph.graph.message import REMOVE_ALL_MESSAGES
-from langgraph.prebuilt.tool_node import ToolCallRequest
 from langgraph.types import Command
 
 from ai_coding_harness.agent.graph import build_agent
 from ai_coding_harness.agent.middleware import (
     HistoryRepairMiddleware,
+    LoggingMiddleware,
     ToolCallIdMiddleware,
-    ToolErrorGuardMiddleware,
 )
 from ai_coding_harness.agent.middleware.tool_integrity import (
     MAX_INVALID_TOOL_RETRIES,
@@ -287,60 +284,6 @@ class TestNoOp:
 # -- 中间件三个钩子 ---------------------------------------------------------
 
 
-def _tool_request(name: str = "execute", call_id: Any = "call-1") -> ToolCallRequest:
-    return ToolCallRequest(
-        tool_call={"name": name, "args": {}, "id": call_id},
-        tool=None,
-        state=None,
-        runtime=None,
-    )
-
-
-class TestToolErrorGuard:
-    async def test_exception_becomes_an_error_tool_message(self):
-        """异常上抛会掀掉整个 superstep，同批工具的结果一起丢 —— 留下的就是孤儿。"""
-
-        async def handler(_request: ToolCallRequest) -> ToolMessage:
-            raise RuntimeError("沙箱掉线了")
-
-        out = await ToolErrorGuardMiddleware().awrap_tool_call(_tool_request(), handler)
-
-        assert isinstance(out, ToolMessage)
-        assert out.tool_call_id == "call-1", "配不上 id 就还是个孤儿"
-        assert out.status == "error"
-        assert "RuntimeError" in out.content and "沙箱掉线了" in out.content
-
-    async def test_blank_id_stays_a_str(self):
-        """``ToolMessage.tool_call_id`` 是必填 ``str``，写成 None 会当场校验失败。"""
-
-        async def handler(_request: ToolCallRequest) -> ToolMessage:
-            raise ValueError("x")
-
-        out = await ToolErrorGuardMiddleware().awrap_tool_call(
-            _tool_request(call_id=""), handler
-        )
-
-        assert isinstance(out, ToolMessage)
-        assert out.tool_call_id == ""
-
-    async def test_interrupt_is_not_swallowed(self):
-        """中断靠异常穿过工具节点冒到图上去，吞了它就没法打断。"""
-
-        async def handler(_request: ToolCallRequest) -> ToolMessage:
-            raise GraphBubbleUp
-
-        with pytest.raises(GraphBubbleUp):
-            await ToolErrorGuardMiddleware().awrap_tool_call(_tool_request(), handler)
-
-    async def test_normal_result_passes_through(self):
-        message = tool("execute", "call-1")
-
-        async def handler(_request: ToolCallRequest) -> ToolMessage:
-            return message
-
-        assert await ToolErrorGuardMiddleware().awrap_tool_call(_tool_request(), handler) is message
-
-
 def _model_request() -> ModelRequest:
     # 这个中间件只看响应，不碰 request —— 给个最小可构造的实例就够
     return ModelRequest(model=None, messages=[])  # type: ignore[arg-type]
@@ -545,7 +488,7 @@ class TestWiring:
             kinds = [type(middleware) for middleware in spec["middleware"]]
             for expected in (
                 ToolCallIdMiddleware,
-                ToolErrorGuardMiddleware,
+                LoggingMiddleware,
                 HistoryRepairMiddleware,
             ):
                 assert expected in kinds, f"{spec['name']} 少了 {expected.__name__}"

@@ -61,7 +61,7 @@ from tests.v3_events import (
 #: 上下文那两行也跟着**运行期配置**走（设置页可改），所以从同一份 Settings 取，别手抄
 _DEFAULTS = Settings()
 EMPTY_USAGE = {
-    **AgentRunLog(arg_limit=100, result_limit=100).usage_snapshot(
+    **AgentRunLog().usage_snapshot(
         context={
             "input": 0,
             "window": 128_000,
