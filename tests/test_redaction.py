@@ -434,7 +434,7 @@ class TestServiceOutputs:
 
         out = [
             e
-            async for e in svc._run_agent(
+            async for e in svc._executor.execute(
                 session, SimpleNamespace(sandbox=None, backend=None),
                 "做点事", "coding", (FAKE,),
                 state=TurnState(message="做点事"),
@@ -508,7 +508,7 @@ async def test_regular_turns_do_not_fetch_or_inject_pull_status(monkeypatch, int
         database=_FakeDb(),
     )
     classify = AsyncMock(return_value=IntentDecision(intent, SOURCE_KEYWORD, "test"))
-    monkeypatch.setattr(service, "_detect_intent", classify)
+    monkeypatch.setattr(service._intents, "detect", classify)
     session = _session_with_token(FAKE)
     events = [event async for event in service.chat(session, "本轮任务")]
     assert events[-1]["type"] == "done"

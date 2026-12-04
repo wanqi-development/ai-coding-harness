@@ -5,14 +5,18 @@ from __future__ import annotations
 import asyncio
 import sqlite3
 from pathlib import Path
+from unittest.mock import AsyncMock
 
 import pytest
 from sqlalchemy import select
 
+from ai_coding_harness.api import app as app_module
 from ai_coding_harness.auth.security import hash_password
 from ai_coding_harness.config import Settings
 from ai_coding_harness.db import Database, dao
 from ai_coding_harness.db.models import User
+from ai_coding_harness.server.run_store import MemoryRunBuffer, MemoryRunLock
+from ai_coding_harness.session.session_cache import MemorySessionCache
 from ai_coding_harness.session.state import (
     build_checkpointer,
     build_store,
@@ -89,27 +93,46 @@ def test_standalone_rejects_postgres(tmp_path: Path) -> None:
         settings.validate_deployment()
 
 
-def test_multi_requires_redis_and_opensandbox() -> None:
-    with pytest.raises(ValueError, match="REDIS_URL"):
-        Settings(_env_file=None, deployment_mode="multi").validate_deployment()
-
-    # Existing deployments may already have REDIS_URL but predate REDIS_REQUIRED.
-    # Redis remains enabled; the explicit flag only controls fail-closed behavior.
+def test_only_distributed_requires_a_redis_url() -> None:
     Settings(
-        _env_file=None,
-        deployment_mode="multi",
+        _env_file=None, deployment_mode="multi", run_execution_mode="inline", redis_url="",
+    ).validate_deployment()
+    with pytest.raises(ValueError, match="REDIS_URL"):
+        Settings(
+            _env_file=None, deployment_mode="multi", run_execution_mode="distributed", redis_url="",
+        ).validate_deployment()
+    Settings(
+        _env_file=None, deployment_mode="multi", run_execution_mode="distributed",
         redis_url="redis://127.0.0.1:6379/0",
     ).validate_deployment()
 
+
+def test_multi_still_requires_opensandbox() -> None:
     settings = Settings(
-        _env_file=None,
-        deployment_mode="multi",
-        redis_url="redis://127.0.0.1:6379/0",
-        redis_required=True,
-        sandbox_provider="wsl",
+        _env_file=None, deployment_mode="multi", run_execution_mode="inline", sandbox_provider="wsl",
     )
     with pytest.raises(ValueError, match="opensandbox"):
         settings.validate_deployment()
+
+
+async def test_inline_startup_does_not_connect_to_configured_redis(tmp_path, monkeypatch) -> None:
+    settings = _standalone(tmp_path).model_copy(update={
+        "redis_url": "redis://127.0.0.1:1/0", "redis_required": True,
+    })
+    connect = AsyncMock(side_effect=AssertionError("inline must not connect to Redis"))
+    monkeypatch.setattr(app_module, "build_redis", connect)
+    monkeypatch.setattr(app_module, "setup_logging", lambda _settings: None)
+    monkeypatch.setattr(app_module, "setup_tracing", lambda _settings: None)
+    settings.validate_deployment()
+
+    app = app_module.create_app(settings)
+    async with app.router.lifespan_context(app):
+        assert app.state.redis is None and app.state.run_jobs is None
+        assert isinstance(app.state.session_cache, MemorySessionCache)
+        assert isinstance(app.state.runs._buffer, MemoryRunBuffer)
+        assert isinstance(app.state.runs._lock, MemoryRunLock)
+        assert app.state.manager._circuit_store is None
+    connect.assert_not_awaited()
 
 
 def test_standalone_stays_on_inline_execution(tmp_path: Path) -> None:

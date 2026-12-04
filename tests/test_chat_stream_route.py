@@ -74,6 +74,11 @@ class _Client:
         return next(m["status"] for m in self.sent if m["type"] == "http.response.start")
 
     @property
+    def run_id(self) -> str:
+        headers = next(m["headers"] for m in self.sent if m["type"] == "http.response.start")
+        return dict(headers)[b"x-run-id"].decode()
+
+    @property
     def events(self) -> list[dict[str, Any]]:
         """SSE 响应拆成事件；注释（ping）与无 data 的块直接跳过。"""
         body = b"".join(
@@ -101,6 +106,7 @@ async def test_post_streams_numbered_frames() -> None:
     client = _Client("POST", "/chat/s-1", body=b'{"message":"hi"}')
     await client.run(app)
     assert client.status == 200
+    assert re.fullmatch(r"[0-9a-f]{32}", client.run_id)
     assert [e["id"] for e in client.events] == ["1", "2"]
     assert [e["data"]["type"] for e in client.events] == ["ai", "done"]
 
@@ -148,19 +154,29 @@ async def test_a_client_disconnect_does_not_kill_the_round() -> None:
     await client.run(app)
 
     assert await app.state.runs.is_running("s-1")
-    await svc.advance(3)
+    await svc.advance(1)
+    resumed = _Client("GET", "/chat/s-1/stream", query=f"run_id={client.run_id}&after=0")
+    reconnect = asyncio.create_task(resumed.run(app))
     await settle()
+    assert not reconnect.done(), "正在运行的 B 轮要接上继续等剩余帧"
+    await svc.advance(2)
+    await reconnect
     assert not await app.state.runs.is_running("s-1")
-    assert [seq async for seq, _ in app.state.runs.subscribe("s-1", 0)] == [1, 2, 3]
+    assert resumed.run_id == client.run_id
+    assert [event["id"] for event in resumed.events] == ["1", "2", "3"]
 
 
 async def test_get_stream_replays_from_the_cursor() -> None:
     svc = ScriptedService([{"type": "ai", "content": str(i)} for i in range(3)])
     app = _app(svc)
-    await app.state.runs.start("s-1", StubSession(), "hi")
+    run_id = await app.state.runs.start("s-1", StubSession(), "hi")
     await settle()
 
-    client = _Client("GET", "/chat/s-1/stream", query="after=2")
+    missing_id = _Client("GET", "/chat/s-1/stream", query="after=2")
+    await missing_id.run(app)
+    assert missing_id.status == 409
+
+    client = _Client("GET", "/chat/s-1/stream", query=f"run_id={run_id}&after=2")
     await client.run(app)
     assert [(e["id"], e["data"]["content"]) for e in client.events] == [("3", "2")]
 

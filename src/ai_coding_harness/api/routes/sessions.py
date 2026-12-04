@@ -331,7 +331,7 @@ async def archive_and_continue(session_id: str, request: Request) -> SessionResp
         async with transaction as db:
             pending = await dao.resumable_approval(db, session_id=source.id)
         if pending is not None or await state.runs.is_busy_for_archive(
-            session_id, distributed=not state.settings.is_standalone
+            session_id, distributed=state.settings.run_execution_mode == "distributed"
         ):
             raise HTTPException(status_code=409, detail="请等当前轮次结束后再归档")
         if source.workspace_status != WORKSPACE_READY:

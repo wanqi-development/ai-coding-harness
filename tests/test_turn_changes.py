@@ -16,15 +16,15 @@ import pytest
 
 from ai_coding_harness.config import Settings
 from ai_coding_harness.server import service as service_mod
-from ai_coding_harness.server.service import HarnessService, _pr_refs
+from ai_coding_harness.server.service import _pr_refs
+from ai_coding_harness.server.turn.changes import TurnChanges
 from ai_coding_harness.tools.git import GiteeRepo
 
 
-def _service() -> HarnessService:
-    return HarnessService(
+def _service() -> TurnChanges:
+    return TurnChanges(
         settings=Settings(_env_file=None),
         manager=SimpleNamespace(),
-        database=SimpleNamespace(),
     )
 
 
@@ -74,7 +74,7 @@ class TestCollectingTheChanges:
         monkeypatch.setattr(service_mod.repo_cache, "is_cloned", lambda *a: False)
         service = _service()
 
-        assert await service._changes_for_round(_session(), {"base": "master", "head": "x"}) is None
+        assert await service.for_round(_session(), {"base": "master", "head": "x"}) is None
 
     async def test_it_lists_what_the_pull_request_touched(self, monkeypatch):
         monkeypatch.setattr(service_mod.repo_cache, "is_cloned", lambda *a: True)
@@ -85,7 +85,7 @@ class TestCollectingTheChanges:
 
         monkeypatch.setattr(service_mod.repo_cache, "compare", fake_compare)
 
-        payload = await _service()._changes_for_round(
+        payload = await _service().for_round(
             _session(), {"base": "master", "head": "feat/x"}
         )
 
@@ -114,7 +114,7 @@ class TestCollectingTheChanges:
         monkeypatch.setattr(service_mod.repo_cache, "compare", fake_compare)
         monkeypatch.setattr(service_mod.repo_cache, "sync", fake_sync)
 
-        payload = await _service()._changes_for_round(
+        payload = await _service().for_round(
             _session(), {"base": "master", "head": "feat/x"}
         )
 
@@ -129,7 +129,7 @@ class TestCollectingTheChanges:
 
         monkeypatch.setattr(service_mod.repo_cache, "compare", boom)
 
-        assert await _service()._changes_for_round(
+        assert await _service().for_round(
             _session(), {"base": "master", "head": "x"}
         ) is None
 
@@ -143,7 +143,7 @@ class TestCollectingTheChanges:
 
         monkeypatch.setattr(service_mod.repo_cache, "compare", fake_compare)
 
-        payload = await _service()._changes_for_round(
+        payload = await _service().for_round(
             _session(), {"base": "master", "head": "x"}
         )
 
@@ -165,7 +165,7 @@ async def test_the_round_streams_the_changes_frame(monkeypatch):
         assert pr_refs == {"base": "master", "head": "feat/x"}
         return {"base": "master", "head": "feat/x", "files": [{"path": "a.py", "added": 1, "deleted": 0, "status": "M"}]}
 
-    monkeypatch.setattr(HarnessService, "_changes_for_round", fake_changes)
+    monkeypatch.setattr(TurnChanges, "for_round", fake_changes)
 
     state = TurnState()
     state.pr = 1
@@ -194,7 +194,7 @@ async def test_a_round_without_a_pull_request_has_no_changes_frame(monkeypatch):
     async def fake_changes(self, session, pr_refs):
         called["n"] += 1
 
-    monkeypatch.setattr(HarnessService, "_changes_for_round", fake_changes)
+    monkeypatch.setattr(TurnChanges, "for_round", fake_changes)
 
     out = await _run([*_tool_call("execute")])
 
@@ -214,7 +214,7 @@ async def test_rework_uses_the_target_pull_refs_for_changes(monkeypatch):
             "files": [{"path": "b.py", "added": 2, "deleted": 1, "status": "M"}],
         }
 
-    monkeypatch.setattr(HarnessService, "_changes_for_round", fake_changes)
+    monkeypatch.setattr(TurnChanges, "for_round", fake_changes)
 
     out = await _run(
         [],

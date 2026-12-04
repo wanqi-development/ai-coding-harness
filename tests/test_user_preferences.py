@@ -22,7 +22,7 @@ from ai_coding_harness.backends.user_preferences import (
 )
 from ai_coding_harness.config import Settings
 from ai_coding_harness.core.codeplatform import Platform, RepoSpec
-from ai_coding_harness.server.turn.runner import TurnRunnerMixin
+from ai_coding_harness.server.turn.runner import TurnExecutor
 from ai_coding_harness.session import manager as manager_module
 from ai_coding_harness.tools.user_preferences import build_user_preference_tools
 
@@ -153,23 +153,23 @@ async def test_runner_reloads_next_turn_across_repositories():
         for item in ():
             yield item
 
-    runner = TurnRunnerMixin()
-    runner._manager = SimpleNamespace(
-        store=store,
-        get_agent=lambda *_args: SimpleNamespace(astream_events=stream),
-        thread_id=lambda session: session.public_id,
+    runner = TurnExecutor(
+        manager=SimpleNamespace(
+            store=store,
+            get_agent=lambda *_args: SimpleNamespace(astream_events=stream),
+            thread_id=lambda session: session.public_id,
+        ),
+        settings=SimpleNamespace(agent_recursion_limit=10),
+        approvals=SimpleNamespace(),
+        changes=SimpleNamespace(),
+        clarifications=SimpleNamespace(),
+        usage=SimpleNamespace(snapshot=Mock(return_value={}), log_cost=Mock()),
+        records=SimpleNamespace(record=AsyncMock()),
     )
-    runner._settings = SimpleNamespace(
-        agent_recursion_limit=10, log_tool_arg_max=100, log_tool_result_max=100,
-        log_delegation_result_max=100,
-    )
-    runner._turn_usage = Mock(return_value={})
-    runner._log_turn_cost = Mock()
-    runner._record = AsyncMock()
 
     for repo in ("first", "second"):
         session = SimpleNamespace(public_id=repo, user_id=1, repo=repo)
-        async for _ in runner._run_agent(session, None, "继续", "qa", (), state=TurnState()):
+        async for _ in runner.execute(session, None, "继续", "qa", (), state=TurnState()):
             pass
 
     assert _RULE in snapshots[0] and _NEW_RULE not in snapshots[0]

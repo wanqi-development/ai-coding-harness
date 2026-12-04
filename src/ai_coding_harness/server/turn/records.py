@@ -7,10 +7,7 @@ import re
 from collections.abc import Mapping
 from typing import Any
 
-from ai_coding_harness.core.stream import (
-    V3Translator,
-)
-from ai_coding_harness.db import dao
+from ai_coding_harness.db import Database, dao
 from ai_coding_harness.db.dao import structured_plans as structured
 from ai_coding_harness.safety.redact import (
     redact,
@@ -68,10 +65,13 @@ def _parse_pr_summaries(text: str) -> dict[int, PrMemorySummary]:
     return out
 
 
-class TurnRecordsMixin:
-    """records 相关方法（由 HarnessService 组合）。"""
+class TurnRecords:
+    """Business records and plan lookup for a session."""
 
-    async def _record(
+    def __init__(self, *, database: Database) -> None:
+        self._db = database
+
+    async def record(
         self,
         session: Session,
         *,
@@ -90,7 +90,7 @@ class TurnRecordsMixin:
         except Exception:
             logger.exception("写会话记录失败（不影响主流程）")
 
-    async def _record_plan_once(self, session: Session, plan: dict[str, Any]) -> None:
+    async def record_plan_once(self, session: Session, plan: dict[str, Any]) -> None:
         """把「方案已生成」写进聊天流（``type='plan'``），**同一份方案只写一条**。
 
         方案发布后会多次更新步骤进度和整体状态；每次改都追加一条记录，
@@ -110,7 +110,7 @@ class TurnRecordsMixin:
         except Exception:
             logger.exception("查方案记录失败（不影响主流程）")
             return
-        await self._record(
+        await self.record(
             session,
             type="plan",
             summary=plan.get("title") or "实施计划",
@@ -124,11 +124,11 @@ class TurnRecordsMixin:
             },
         )
 
-    async def _record_interrupted(
+    async def record_interrupted(
         self,
         session: Session,
         text: str,
-        translator: V3Translator,
+        parts: list[dict],
         intent: str,
         terms: tuple[str, ...],
         exc: BaseException | None = None,
@@ -155,7 +155,7 @@ class TurnRecordsMixin:
         这条路默认的措辞是用户终止，另外两种情形用 ``closing`` 换措辞、``extra`` 换
         ``extra`` 里的分流标记（见 ``middleware/guard.py`` 的 ``TurnStop``）。
         """
-        has_todos = translator.parts.has_todos
+        has_todos = any(part["kind"] == "todos" for part in parts)
         if exc is None:
             head = note = closing or CANCELLED_BY_USER
             marker: dict[str, Any] = dict(extra) if extra else {"cancelled": True}
@@ -182,11 +182,11 @@ class TurnRecordsMixin:
             fields["parts"] = [
                 *_redacted_parts([
                     *({"kind": "progress_text", "content": part} for part in (progress or [])),
-                    *(part for part in translator.parts.data if not progress or part["kind"] == "todos"),
+                    *(part for part in parts if not progress or part["kind"] == "todos"),
                 ], terms),
                 {"kind": "text", "content": note},
             ]
-        await self._record(
+        await self.record(
             session,
             type="assistant",
             summary=text[:200] or head,
@@ -194,7 +194,7 @@ class TurnRecordsMixin:
             extra=fields,
         )
 
-    async def _name_session(self, session: Session, message: str) -> None:
+    async def name_session(self, session: Session, message: str) -> None:
         """用首条用户消息命名会话（已有标题的会话不受影响）。"""
         try:
             async with self._db.session() as db:
@@ -204,7 +204,7 @@ class TurnRecordsMixin:
         except Exception:
             logger.exception("写会话标题失败（不影响主流程）")
 
-    async def _plan_snapshot(self, session: Session) -> dict[str, Any] | None:
+    async def plan_snapshot(self, session: Session) -> dict[str, Any] | None:
         """读该会话最新方案并序列化；无方案或读库失败返回 None（不打断对话）。"""
         try:
             async with self._db.session() as db:
@@ -213,7 +213,7 @@ class TurnRecordsMixin:
         except Exception:
             logger.exception("读方案失败（不影响主流程）")
             return None
-    async def _confirm_requested_plan(self, session: Session, message: str) -> int | None:
+    async def confirm_requested_plan(self, session: Session, message: str) -> int | None:
         """Only an explicit user message can authorize a published structured plan."""
         match = _CONFIRM_PLAN.fullmatch(message.strip())
         if match is None:

@@ -206,17 +206,58 @@ async def test_a_second_round_on_the_same_session_is_rejected() -> None:
     await settle()
 
 
-async def test_a_new_round_replaces_the_previous_buffer() -> None:
-    svc = ScriptedService([{"type": "ai", "content": "old"}])
+async def test_a_cursor_stays_on_its_run_after_the_next_run_starts() -> None:
+    svc = ScriptedService([{"type": "ai", "content": text} for text in ("old-1", "old-2")])
     hub = RunHub(svc)
-    await hub.start("s", StubSession(), "one")
-    await settle()
-    assert _texts(await _drain(hub, "s")) == ["old"]
+    first = await hub.start("s", StubSession(), "one")
+    await hub.wait("s")
 
     svc.frames = [{"type": "ai", "content": "new"}]
-    await hub.start("s", StubSession(), "two")
-    await settle()
+    second = await hub.start("s", StubSession(), "two")
+    assert first != second
+    assert await hub.is_running("s")
+    assert await hub.latest_run_id("s") == second
+    assert [item async for item in hub.subscribe("s", after=1, run_id=first)] == [
+        (2, {"type": "ai", "content": "old-2"}),
+    ]
+    await hub.wait("s")
     assert _texts(await _drain(hub, "s")) == ["new"]
+
+
+async def test_a_second_start_cannot_enter_during_approval_lookup() -> None:
+    entered, resume = asyncio.Event(), asyncio.Event()
+
+    class Service(ScriptedService):
+        async def pending_git_approval(self, session):
+            entered.set()
+            await resume.wait()
+
+    hub = RunHub(Service([{"type": "done"}]))
+    first = asyncio.create_task(hub.start("s", StubSession(), "first"))
+    await asyncio.wait_for(entered.wait(), timeout=1)
+    try:
+        with pytest.raises(RunInProgress):
+            await hub.start("s", StubSession(), "duplicate")
+    finally:
+        resume.set()
+        await first
+        await hub.wait("s")
+
+
+async def test_cancel_before_pump_starts_keeps_run_owned_until_finalized() -> None:
+    hub = RunHub(ScriptedService([{"type": "ai", "content": "must not execute"}]))
+    first = await hub.start("s", StubSession(), "first")
+    assert await hub.cancel("s") is True
+    assert await hub.cancel("s") is False
+    with pytest.raises(RunInProgress):
+        await hub.start("s", StubSession(), "too soon")
+    with pytest.raises(asyncio.CancelledError):
+        await hub.wait("s")
+    assert [frame async for _, frame in hub.subscribe("s", run_id=first)] == [
+        {"type": "done", "cancelled": True},
+    ]
+    assert await hub.start("s", StubSession(), "after cleanup") != first
+    await hub.wait("s")
 
 
 async def test_a_crash_inside_the_service_surfaces_a_fixed_message() -> None:
@@ -234,8 +275,8 @@ async def test_subscribing_to_an_idle_session_ends_at_once() -> None:
     assert await _drain(hub, "nope") == []
 
 
-async def test_cancel_stops_the_run_and_drops_the_buffer() -> None:
-    svc = GatedService([{"type": "done"}, {"type": "done"}])
+async def test_cancel_stops_the_run_but_retains_published_frames() -> None:
+    svc = GatedService([{"type": "ai", "content": "published"}, {"type": "done"}])
     hub = RunHub(svc)
     await hub.start("s", StubSession(), "hi")
     await svc.advance(1)
@@ -244,7 +285,10 @@ async def test_cancel_stops_the_run_and_drops_the_buffer() -> None:
     await hub.cancel("s")
     await settle()
     assert not await hub.is_running("s")
-    assert await _drain(hub, "s") == []
+    assert [frame for _, frame in await _drain(hub, "s")] == [
+        {"type": "ai", "content": "published"},
+        {"type": "done", "cancelled": True},
+    ]
 
 
 async def test_cancel_reports_whether_a_round_was_really_running() -> None:
@@ -293,13 +337,14 @@ async def test_cancel_ends_an_attached_stream_without_an_error_frame() -> None:
 
     assert await hub.cancel("s") is True
     await asyncio.wait_for(task, timeout=5)
-    assert _texts(got) == ["a"]
+    assert _texts(got) == ["a", None]
+    assert got[-1][1] == {"type": "done", "cancelled": True}
     assert RUN_ERROR_MESSAGE not in str(got)
 
 
 async def test_shutdown_cancels_the_in_flight_runs() -> None:
     """退出前必须收干净：不然它们会在连接池拆掉之后还去写库。"""
-    svc = GatedService([{"type": "done"}, {"type": "done"}])
+    svc = GatedService([{"type": "ai", "content": "published"}, {"type": "done"}])
     hub = RunHub(svc)
     await hub.start("s", StubSession(), "hi")
     await svc.advance(1)
@@ -307,7 +352,10 @@ async def test_shutdown_cancels_the_in_flight_runs() -> None:
 
     await asyncio.wait_for(hub.shutdown(), timeout=5)
     assert not await hub.is_running("s")
-    assert await _drain(hub, "s") == []
+    assert await _drain(hub, "s") == [
+        (1, {"type": "ai", "content": "published"}),
+        (2, {"type": "done", "cancelled": True}),
+    ]
     assert len(svc.recovery_calls) == 1, "优雅重启前必须保存工作区"
 
 

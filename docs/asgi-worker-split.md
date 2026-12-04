@@ -6,8 +6,12 @@
 RUN_EXECUTION_MODE=inline
 ```
 
-保持旧的单进程执行：API 和 Agent run 都在同一个进程。`standalone` 固定使用该模式，
-单机 `multi` 不配置时也使用该模式。
+API 和 Agent run 都在同一个进程。必须以单个应用进程运行；它不会连接 Redis，即使配置了
+`REDIS_URL`。`standalone` 固定使用该模式，`multi` 也默认使用该模式。
+
+Inline 为每轮分配独立 `run_id`，帧保留在内存中。断开浏览器不会取消执行；重连用
+`run_id + after` 回到原轮次。配置 `RUN_BUFFER_TTL_SECONDS` 控制收尾后的保留期，
+`RUN_BUFFER_MAX_FRAMES` 限制单轮帧数；服务进程重启后从已落库的聊天记录恢复。
 
 ```text
 RUN_EXECUTION_MODE=distributed
@@ -40,15 +44,16 @@ bash scripts/linux/start-worker.sh
 ```
 
 Worker 不暴露 HTTP 端口，只消费 `RUN_JOB_STREAM`，执行 LangGraph / 模型 / 工具 / 沙箱，
-并把事件写入共享 Redis RunBuffer。
+并把事件写入共享 Redis Streams。
 
 ## Redis 数据
 
 - `harness:agent-jobs`：Redis Stream，consumer group 为 `harness:agent-workers`；
 - `harness:queued:<session>`：同一会话只允许一个待执行 job；
 - `harness:active-job:<session>`：worker 心跳，防止长任务被误判为失效后重复领取；
-- `harness:run:<session>:frames/seq/done`：SSE 帧与续传游标；
-- `harness:run-lock:*`：执行权租约。
+- `harness:output:{<session>}:<run_id>:frames/state/cancel`：按轮次保存的输出和状态；
+- `harness:output:{<session>}::latest`：会话当前最新轮次；
+- `harness:run:<session>:lock`：执行权租约。
 
 Worker 每 30 秒续一次 job heartbeat。进程崩溃后，pending message 在
 `RUN_JOB_CLAIM_IDLE_MS` 与 active TTL 都过期后由其他 worker 领取。
@@ -59,7 +64,7 @@ Worker 每 30 秒续一次 job heartbeat。进程崩溃后，pending message 在
 - Redis 只承担队列、唤醒、帧流和租约；
 - worker 每次执行 job 前重新加载模型配置和用户运行期设置；
 - Gateway 读取 SSE 时只依赖 RunBuffer，不关心 job 最终由哪个 worker 执行；
-- 前端 API 和 SSE 协议不变，仍使用 `after` 游标重连。
+- 两种模式的 SSE 初始响应都带 `X-Run-ID`；前端使用 `run_id` 和 `after` 精确续读。
 
 ## 扩容
 

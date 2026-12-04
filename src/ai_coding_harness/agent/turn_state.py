@@ -9,7 +9,7 @@ from __future__ import annotations
 import asyncio
 import json
 from collections.abc import Awaitable, Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
 from ai_coding_harness.config import DEFAULT_TURN_TOOL_CALL_LIMIT, DEFAULT_TURN_TOOL_CALL_WARNING
@@ -55,6 +55,14 @@ class TurnStop(Exception):
         self.extra: dict[str, Any] = dict(extra or {})
 
 
+@dataclass(slots=True)
+class TurnAccounting:
+    """Token accounting and live frame throttling for a single turn."""
+
+    intent_usage: dict[str, int] = field(default_factory=dict)
+    last_usage_frame: float | None = None
+
+
 class TurnState:
     """一轮的运行时状态：请求、仓库快照、交接、PR、方案与中止标记。
 
@@ -81,8 +89,10 @@ class TurnState:
         confirmed_plan_id: int | None = None,
         pr: int | None = None,
         work_task_payload: Mapping[str, Any] | None = None,
+        accounting: TurnAccounting | None = None,
     ) -> None:
         self.message = message
+        self.accounting = accounting if accounting is not None else TurnAccounting()
         self.history: tuple[str, ...] = tuple(history)
         self.delivery: DeliveryTurn | None = None
         self.user_preferences: str | None = None

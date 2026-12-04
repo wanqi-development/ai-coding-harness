@@ -18,7 +18,7 @@ from ai_coding_harness.db.models import (
     SessionRecordDetail,
 )
 from ai_coding_harness.server.intent import _user_prompt
-from ai_coding_harness.server.turn.intent import TurnIntentMixin
+from ai_coding_harness.server.turn.intent import TurnContext, TurnIntent
 
 
 @asynccontextmanager
@@ -144,14 +144,57 @@ async def test_default_intent_context_includes_the_sixth_complete_round(
             reply = "方案 #10 执行到第 2 步时中断" if index == 2 else f"回答 {index}"
             await _add(db, session_id, "assistant", reply)
 
-        intent = TurnIntentMixin()
-        intent._settings = Settings(_env_file=None)
-        intent._db = db
-        dialogue = await intent._dialogue(SimpleNamespace(db_id=session_id))
+        intent = TurnIntent(settings=Settings(_env_file=None), database=db)
+        context = await intent.load_context(SimpleNamespace(db_id=session_id))
 
     assert intent._settings.intent_history_turns == 6
-    prompt = _user_prompt("按之前说的从第 2 步继续", (), (), dialogue=dialogue)
+    prompt = _user_prompt("按之前说的从第 2 步继续", (), (), dialogue=context.dialogue)
     assert "[用户] 问题 1" not in prompt
     assert "[助手] 方案 #10 执行到第 2 步时中断" in prompt
     assert "[助手] 回答 7" in prompt
     assert "本轮消息：按之前说的从第 2 步继续" in prompt
+
+
+async def test_turn_context_shares_session_and_recovers_after_one_failed_query(monkeypatch):
+    events: list[str] = []
+
+    async def rollback():
+        events.append("rollback")
+
+    connection = SimpleNamespace(rollback=rollback)
+
+    @asynccontextmanager
+    async def session():
+        events.append("open")
+        yield connection
+        events.append("close")
+
+    def query(name, result):
+        async def select(db, *, session_id, **kwargs):
+            assert db is connection and session_id == 1
+            events.append(name)
+            if isinstance(result, Exception):
+                raise result
+            return result
+
+        return select
+
+    monkeypatch.setattr(dao, "recent_user_summaries", query("history", ["问题"]))
+    monkeypatch.setattr(dao, "latest_assistant_tail", query("reply", RuntimeError("query failed")))
+    monkeypatch.setattr(dao, "latest_assistant_intent", query("intent", "qa"))
+    monkeypatch.setattr(dao, "recent_dialogue", query("dialogue", [("user", "问题")]))
+    service = TurnIntent(
+        settings=SimpleNamespace(intent_history_turns=6),
+        database=SimpleNamespace(session=session),
+    )
+
+    context = await service.load_context(SimpleNamespace(db_id=1))
+    assert context == TurnContext(
+        history=["问题"], previous_intent="qa", dialogue=[{"role": "user", "content": "问题"}],
+    )
+    assert events == ["open", "history", "reply", "rollback", "intent", "dialogue", "close"]
+
+    service._settings.intent_history_turns = 0
+    events.clear()
+    assert await service.load_context(SimpleNamespace(db_id=1)) == TurnContext()
+    assert not events

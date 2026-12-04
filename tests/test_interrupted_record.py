@@ -103,7 +103,7 @@ async def _drive(
     runtime = SimpleNamespace(sandbox=None, backend=None, agents={})
     return [
         event
-        async for event in svc._run_agent(
+        async for event in svc._executor.execute(
             session, runtime, "做点事", "coding", terms,
             state=state if state is not None else TurnState(message="做点事"),
         )
