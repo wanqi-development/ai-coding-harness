@@ -12,6 +12,7 @@
   --border: #dde3ee;
   --text: #16202e;
   --text-muted: #667085;
+  --reasoning-bg: #f3f0ea;
   --accent: #3b5bdb;
   --accent-hover: #3250c4;
   --accent-soft: rgba(59, 91, 219, 0.1);
@@ -664,7 +665,14 @@ body.resizing {
   flex: 1;
   min-height: 0;
   overflow-y: auto;
-  padding: 24px 0;
+}
+
+/* 消息保留上下留白，吸顶标题贴齐滚动区上沿。 */
+.messages::before,
+.messages::after {
+  content: '';
+  display: block;
+  height: 24px;
 }
 
 .jump-latest {
@@ -817,23 +825,27 @@ body.resizing {
   white-space: pre-wrap;
   word-break: break-word;
 }
-/* 思考与正文按到达顺序交错：浅色小字、始终展开；只在前端存在，不落库。 */
 .ai-part.reasoning-inline {
-  margin: 2px 0 2px 2px;
-  padding-left: 12px;
-  border-left: 2px solid var(--border);
+  margin-block: var(--s-2);
+  padding: var(--s-2) var(--s-3);
+  border-radius: var(--r-sm);
+  background: var(--reasoning-bg);
 }
-.reasoning-inline-head {
-  margin-bottom: 2px;
-  font-size: 11px;
+.ai-part.reasoning-inline + .ai-part:not(.reasoning-inline) {
+  margin-top: 0;
+}
+.reasoning-inline-agent {
+  margin-bottom: var(--s-1);
   color: var(--text-muted);
+  font-size: 12px;
+  overflow-wrap: anywhere;
 }
 .reasoning-inline-text {
   white-space: pre-wrap;
-  word-break: break-word;
-  font-size: 13px;
+  overflow-wrap: anywhere;
+  font-size: 14px;
   line-height: 1.65;
-  color: var(--text-muted);
+  color: var(--text);
 }
 .ai-part.todos {
   margin: 0;
@@ -3753,6 +3765,7 @@ body.resizing .changes-tree-grip::before {
   --border: #2a3241;
   --text: #e6ebf4;
   --text-muted: #98a4b8;
+  --reasoning-bg: #1b2432;
   --accent: #8aa4ff;
   --accent-hover: #a6bbff;
   --accent-soft: rgba(138, 164, 255, 0.16);

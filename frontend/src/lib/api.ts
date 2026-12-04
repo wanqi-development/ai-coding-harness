@@ -583,6 +583,8 @@ export interface ChatEvent {
     | 'done'
     | 'error'
   content?: string
+  run_id?: string
+  cancelled?: boolean
   name?: string
   /**
    * `reasoning` 帧：产出这段思考的角色（`main` / `planner` / `coder` / `reviewer`）。
@@ -1365,7 +1367,7 @@ async function readStream(
 }
 
 /**
- * 读一条流；只有收到 `done` 才算成功结束。
+ * 读一条流；只有收到 `done` 才算成功结束。审批暂停结束的是当前订阅，等用户确认后由新的流继续。
  *
  * 长任务可能被代理或连接层以**正常 EOF** 截断。此时 `reader.read()` 不会抛错，
  * 但本轮并没有完成；必须带着游标再接一次。两次都拿不到 `done` 时返回 false，
@@ -1380,6 +1382,11 @@ export async function consumeStream(
   const cursor = { last: 0 }
   const runId = first.headers.get('X-Run-ID')
   let resp = first
+  let awaitingApproval = false
+  const handleEvent = (event: ChatEvent) => {
+    if (event.type === 'approval' && event.approval) awaitingApproval = true
+    onEvent(event)
+  }
   const resume = async () => {
     try {
       return await resumeChat(id, cursor.last, signal, runId)
@@ -1390,9 +1397,9 @@ export async function consumeStream(
   }
   for (let attempt = 0; ; attempt++) {
     try {
-      if (await readStream(resp, onEvent, cursor)) return true
+      if (await readStream(resp, handleEvent, cursor)) return true
     } catch (e) {
-      if (e instanceof StreamExpired) return false
+      if (e instanceof StreamExpired || awaitingApproval) return false
       // 用户自己点的终止：本地主动断的，不是传输故障 —— 再重连一次就白跑一个请求
       if (signal?.aborted) throw e
       if (attempt >= 1) throw e
@@ -1401,7 +1408,7 @@ export async function consumeStream(
       resp = next
       continue
     }
-    if (attempt >= 1) return false
+    if (awaitingApproval || attempt >= 1) return false
     const next = await resume()
     if (!next) return false
     resp = next

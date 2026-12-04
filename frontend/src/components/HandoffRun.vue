@@ -5,7 +5,11 @@ import type { RunNode, RunTree } from '../lib/runs'
 defineOptions({ name: 'HandoffRun' })
 
 const props = withDefaults(
-  defineProps<{ node: RunNode; tree?: RunTree; depth?: number }>(),
+  defineProps<{
+    node: RunNode
+    tree?: RunTree
+    depth?: number
+  }>(),
   { depth: 0 },
 )
 
@@ -49,8 +53,6 @@ function inputText(value: unknown): string {
       <span class="handoff-status">{{ node.status || 'running' }}</span>
     </div>
 
-    <div v-if="node.reasoning" class="handoff-reasoning">{{ node.reasoning }}</div>
-    <div v-if="node.progressText" class="handoff-content">{{ node.progressText }}</div>
     <div v-if="node.content" class="handoff-content">{{ node.content }}</div>
 
     <details v-if="node.node_kind === 'tool'" class="handoff-tool">
@@ -119,13 +121,6 @@ function inputText(value: unknown): string {
   margin-top: 8px;
   white-space: pre-wrap;
   line-height: 1.65;
-}
-.handoff-reasoning {
-  margin-top: 8px;
-  white-space: pre-wrap;
-  color: var(--text-dim);
-  font-size: 12px;
-  line-height: 1.55;
 }
 .handoff-tool,
 .handoff-logs {
