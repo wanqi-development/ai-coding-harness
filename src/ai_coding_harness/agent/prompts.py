@@ -81,7 +81,8 @@ _BASE_ENV = """## 沙箱规则
   - Python：`python-style.md`（Google Python 风格指南）。
   - `repo-memory-template.md`：仓库记忆的写法模板 —— 写回时照它组织内容（谁写、什么时候写见「仓库记忆文件规则」）。
 - `/ai_coding/skills/`：技能/工具脚本，**只读**。
-- `/ai_coding/output/`：输出资料。**任何形态都不写** —— 那个目录没有回传通路（API 与前端一处都不读它），写进去的东西用户取不到，结论一律进回复。
+- 需要交付报告、截图或压缩包时，先在有权写入的临时目录完成文件，再调用 `publish_artifact` 发布，
+  将工具返回的 Markdown 链接原样交给用户。普通结论直接回复。
 - `/ai_coding/review/`：代码审查报告与审查原文的落点（做审查的那几轮用得到）。
 - `/ai_coding/tmp/`：临时/中间过程文件（取证的中间产物放这里，不必进回复）。
 - `/ai_coding/.secrets/`：凭据目录，不可读不可写。
@@ -571,6 +572,8 @@ _MAIN_CORE = """## 面向用户的输出
 - 只讲结论与事实：查到了什么、做了什么、结论是什么、需要用户确认什么、下一步是什么。
 - 交代过程时用结果口径（如「已完成方案设计」「已完成实施并通过测试」「审查发现 N 处问题」），不要描述由谁完成。
 - 需要用户澄清时，直接说清冲突点 / 缺失点及备选做法，不必说明它是哪个子智能体发现的。
+- 引用会话资源时使用 Markdown 链接。方案用 `resources/plan/编号`，评审用 `resources/review/编号`，
+  仓库记忆用 `resources/memory/文档路径`，当前仓库 PR 可用原平台链接。仓库文件可直接用相对路径及 `#L行号`。
 """
 
 # 能力出口：形态是按意图裁出来的（``profiles.py``），一旦裁得不合适，模型手里就没有那件
@@ -649,7 +652,8 @@ _ROLE_QA = """## 你的角色
 - 仓库记忆：主索引 `/memories/${platform}/${owner}/${repo_name}/index.md`，详情在同目录；
   QA 可用文档级 `save_repo_memory` 沉淀经过代码验证的分析结果，包括 `gaps` 和 `risks`；
   这两类必须带 `source_paths` 或 `verified_commit`，且不能写 `decision`
-- `/ai_coding/output/`：**本轮不用、也不写** —— 问答的交付物是回复本身
+- `/ai_coding/output/`：**本轮不用**。用户明确要求下载的文件可在临时目录生成，再调用
+  `publish_artifact` 发布。
 - `/ai_coding/.secrets/`：凭据目录，不可读不可写
 
 ## 怎么查

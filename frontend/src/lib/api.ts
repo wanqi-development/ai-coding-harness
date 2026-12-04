@@ -1,5 +1,7 @@
 // 后端 API 客户端。聊天用 POST + 手写 SSE 解析（EventSource 不支持 POST）。
 
+import { resourceUrl, type ResourceLink } from './resourceLinks.ts'
+
 type UnauthorizedHandler = () => void
 let unauthorizedHandler: UnauthorizedHandler | null = null
 let csrfCookieName = 'harness_csrf'
@@ -685,6 +687,29 @@ export async function getPlan(id: string): Promise<PlanInfo | null> {
   const r = await fetch(`/sessions/${id}/plan`)
   if (!r.ok) throw new Error(`方案加载失败：${r.status}`)
   return r.json()
+}
+
+export interface ResourcePreview {
+  title: string
+  format: 'markdown' | 'text' | 'image' | 'binary'
+  content: string
+  size: number | null
+  offset: number
+  next_offset: number | null
+  first_line: number
+  version: string | null
+  message: string | null
+  download_url: string | null
+  source_url: string | null
+  changes: ChangesInfo | null
+}
+
+export async function getResource(
+  id: string, link: ResourceLink, options: { offset?: number; version?: string; signal: AbortSignal },
+): Promise<ResourcePreview> {
+  const response = await fetch(resourceUrl(id, link, options.offset, options.version), { signal: options.signal })
+  if (!response.ok) throw new Error(await errorDetail(response, `资源加载失败（${response.status}）`))
+  return response.json()
 }
 
 /** 当前待回答的意图澄清（刷新后恢复弹窗用）；没有就是 null。 */

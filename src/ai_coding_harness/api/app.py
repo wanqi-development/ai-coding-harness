@@ -18,6 +18,7 @@ from ai_coding_harness.api.routes import (
     me,
     model_config,
     repo,
+    resources,
     sessions,
     users,
 )
@@ -421,6 +422,7 @@ def create_app(settings: Settings) -> FastAPI:
     app.include_router(sessions.router)
     app.include_router(chat.router)
     app.include_router(repo.router)
+    app.include_router(resources.router)
     app.include_router(model_config.router)
     app.include_router(app_settings.router)
     return app

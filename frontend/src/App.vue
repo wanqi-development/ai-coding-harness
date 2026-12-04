@@ -51,6 +51,7 @@ import SettingsPage from './components/settings/SettingsPage.vue'
 import ClarificationDialog from './components/ClarificationDialog.vue'
 import GitApprovalDialog from './components/GitApprovalDialog.vue'
 import HandoffRun from './components/HandoffRun.vue'
+import ResourcePanel from './components/panels/ResourcePanel.vue'
 import ReasoningBlock from './components/ReasoningBlock.vue'
 import LoginPage from './components/LoginPage.vue'
 import PasswordChangeGate from './components/PasswordChangeGate.vue'
@@ -61,6 +62,7 @@ import { applyRunTrace, createRunTree, handoffNarration, type RunTree } from './
 import { shouldShowTodos } from './lib/todos'
 import { readView, watchView, writeView, type AppView, type SettingsPanel } from './lib/viewState'
 import { draftFor, withDraft, type SessionDrafts } from './lib/sessionDrafts'
+import { parseResourceLink, resourceKey, resourceTitle, type ResourceLink } from './lib/resourceLinks'
 
 type ReasoningPart = { kind: 'reasoning'; id: number; agent: string; content: string }
 type ProgressPart = { kind: 'progress_text'; content: string; source: string }
@@ -151,6 +153,33 @@ function toggleUsage(index: number) {
  * 再点同一个角标会关掉它（返回原来的标签）。
  */
 const changesPage = ref<ChangesInfo | null>(null)
+const resourceTabs = ref<{ key: string; link: ResourceLink; title: string }[]>([])
+const activeResource = ref<string | null>(null)
+
+function selectResource(key: string) {
+  activeResource.value = key
+  changesPage.value = null
+  panelCollapsed.value = false
+}
+
+function openResource(link: ResourceLink) {
+  const key = resourceKey(link)
+  const existing = resourceTabs.value.find((tab) => tab.key === key)
+  if (existing) existing.link = link
+  else resourceTabs.value.push({ key, link, title: resourceTitle(link) })
+  selectResource(key)
+}
+
+function closeResource(key: string) {
+  const index = resourceTabs.value.findIndex((tab) => tab.key === key)
+  if (index < 0) return
+  resourceTabs.value.splice(index, 1)
+  if (activeResource.value === key) {
+    activeResource.value = resourceTabs.value[index]?.key ?? resourceTabs.value[index - 1]?.key ?? null
+    changesPage.value = null
+  }
+}
+
 
 function openChanges(info: ChangesInfo) {
   if (changesPage.value === info && !panelCollapsed.value) {
@@ -847,7 +876,6 @@ const view = ref<AppView>(initialView.view)
 const settingsPanel = ref<SettingsPanel>(initialView.panel)
 watch([view, settingsPanel], () => writeView(view.value, settingsPanel.value))
 // 从计划步骤点「涉及文件」跳过来时用：at 只用来区分同一路径的重复点击（否则 watch 不触发）
-const codeTarget = ref<{ ref: string; path: string; at: number } | null>(null)
 
 // 流式进行中的活动提示：请求跑完前一直转，用户据此判断「还在跑 / 已经跑完」
 const activity = ref('正在思考')
@@ -1456,8 +1484,9 @@ const panelTabs = computed<
  * 「本轮改动」内嵌页开着时，点任意标签先关掉那一页、再切过去。
  */
 function selectTab(tab: 'code' | 'memory' | 'pulls' | 'logs' | 'usage') {
-  if (changesPage.value) {
+  if (changesPage.value || activeResource.value) {
     changesPage.value = null
+    activeResource.value = null
     rightTab.value = tab
     panelCollapsed.value = false
     return
@@ -1467,6 +1496,13 @@ function selectTab(tab: 'code' | 'memory' | 'pulls' | 'logs' | 'usage') {
     return
   }
   rightTab.value = tab
+  panelCollapsed.value = false
+}
+
+function selectCodeTab() {
+  activeResource.value = null
+  changesPage.value = null
+  rightTab.value = 'code'
   panelCollapsed.value = false
 }
 
@@ -1513,14 +1549,14 @@ function planPathToRepoPath(path: string): string {
 
 // 方案步骤里的「涉及文件」→ 切到代码标签并打开它（同一路径连点两次也重开）
 function openCodeFile(path: string) {
-  rightTab.value = 'code'
-  panelCollapsed.value = false
-  codeTarget.value = { ref: '', path: planPathToRepoPath(path), at: Date.now() }
+  openResource({ kind: 'workspace', path: planPathToRepoPath(path), ref: '', line: null })
 }
 
 /** 切会话时把面板与各种「展开态」复位：跳转目标、方案步骤、待办折叠。 */
 function resetPanels() {
-  codeTarget.value = null
+  resourceTabs.value = []
+  activeResource.value = null
+  changesPage.value = null
   expandedSteps.value = []
   // 折叠态按「消息下标 + 文本」记，跨会话留着会让新会话的同位项莫名是展开的
   todoOpen.value = {}
@@ -1566,7 +1602,10 @@ async function copyRepo(s: SessionItem) {
  */
 async function onMessagesClick(e: MouseEvent) {
   const btn = (e.target as HTMLElement | null)?.closest<HTMLButtonElement>('.code-copy')
-  if (!btn) return
+  if (!btn) {
+    onResourceLink(e)
+    return
+  }
   const code = btn.closest('.code-block')?.querySelector('code')?.textContent ?? ''
   const ok = await copyText(code)
   btn.textContent = ok ? '已复制 ✓' : '复制失败'
@@ -1581,6 +1620,18 @@ async function onMessagesClick(e: MouseEvent) {
       btn.dataset.timer = '0'
     }, 1200),
   )
+}
+
+function onResourceLink(event: MouseEvent) {
+  if (event.defaultPrevented || event.button !== 0 || event.ctrlKey || event.metaKey ||
+      event.shiftKey || event.altKey || !currentId.value) return
+  const anchor = (event.target as Element | null)?.closest<HTMLAnchorElement>('a[href]')
+  if (!anchor || anchor.hasAttribute('download') || anchor.hasAttribute('data-open-original')) return
+  const repoUrl = sessions.value.find((session) => session.session_id === currentId.value)?.repo_url
+  const link = parseResourceLink(anchor.getAttribute('href') ?? '', currentId.value, repoUrl, location.origin)
+  if (!link) return
+  event.preventDefault()
+  openResource(link)
 }
 
 /** 流式渲染节流间隔：分片先进缓冲，显示层最多这么频繁地整篇重渲染一次。 */
@@ -2665,10 +2716,10 @@ onUnmounted(() => {
 
     <!-- 右侧栏：**竖排标签条** + 内容。收起＝收内容，标签留着（点一下就展开到那个标签） -->
     <aside
-      v-if="currentId && !readOnlyChat && !pendingRepo"
+      v-if="currentId && (!readOnlyChat || resourceTabs.length > 0) && !pendingRepo"
       v-show="view === 'chat'"
       class="right-panel"
-      :class="{ collapsed: panelCollapsed, fullscreen: panelFullscreen }"
+      :class="{ collapsed: panelCollapsed, fullscreen: panelFullscreen, 'resource-open': activeResource }"
       :style="panelCollapsed || panelFullscreen ? null : { width: `${rightWidth}px` }"
     >
       <nav class="panel-tabs">
@@ -2708,10 +2759,10 @@ onUnmounted(() => {
           </svg>
         </button>
         <button
-          v-for="tab in panelTabs"
+          v-for="tab in (readOnlyChat ? [] : panelTabs)"
           :key="tab.key"
           class="panel-tab"
-          :class="{ active: activeTab === tab.key }"
+          :class="{ active: !activeResource && activeTab === tab.key }"
           :title="tab.label"
           @click="selectTab(tab.key)"
         >
@@ -2720,7 +2771,23 @@ onUnmounted(() => {
         </button>
       </nav>
 
-      <div v-if="!panelCollapsed" class="panel-body">
+      <div v-if="!panelCollapsed" class="panel-body" @click="onResourceLink">
+        <nav v-if="resourceTabs.length" class="resource-tabs" aria-label="打开的资源">
+          <button v-if="!readOnlyChat" type="button" class="resource-tab"
+            :class="{ active: !activeResource && activeTab === 'code' }"
+            @click="selectCodeTab">代码</button>
+          <div v-for="tab in resourceTabs" :key="tab.key" class="resource-tab"
+            :class="{ active: activeResource === tab.key }">
+            <button type="button" class="resource-tab-title" :title="tab.title"
+              :aria-pressed="activeResource === tab.key" @click="selectResource(tab.key)">{{ tab.title }}</button>
+            <button type="button" class="resource-tab-close" :aria-label="'关闭 ' + tab.title"
+              @click="closeResource(tab.key)">×</button>
+          </div>
+        </nav>
+        <ResourcePanel v-for="tab in resourceTabs" v-show="!changesPage && activeResource === tab.key"
+          :key="tab.key" :session-id="currentId" :link="tab.link"
+          :active="!changesPage && activeResource === tab.key"
+          @title="tab.title = $event" @changes="openChanges" />
 
         <!-- 本轮改动：从聊天流的角标点进来的内嵌页（盖在当前标签上，不占竖标签） -->
         <ChangesPanel
@@ -2731,19 +2798,18 @@ onUnmounted(() => {
         />
         <!-- 代码：本机那份只读缓存（与沙箱无关）。方案不再是标签 —— 它进了聊天流 -->
         <RepoPanel
-          v-else-if="activeTab === 'code'"
+          v-else-if="!activeResource && activeTab === 'code'"
           :session-id="currentId"
-          :target="codeTarget"
         />
         <!-- 记忆：StoreBackend 上那份仓库记忆（只读；正文由 coding / review 收尾写） -->
-        <MemoryPanel v-else-if="activeTab === 'memory'" :session-id="currentId" />
+        <MemoryPanel v-else-if="!activeResource && activeTab === 'memory'" :session-id="currentId" />
         <!-- PR：本仓库的 PR 列表（查不到会显示成错误，不是空列表） -->
-        <PrPanel v-else-if="activeTab === 'pulls'" :session-id="currentId" />
+        <PrPanel v-else-if="!activeResource && activeTab === 'pulls'" :session-id="currentId" />
         <!-- 日志：这个会话自己的日志（面板只显示尾部；整份走「下载」） -->
-        <LogPanel v-else-if="activeTab === 'logs'" :session-id="currentId" />
+        <LogPanel v-else-if="!activeResource && activeTab === 'logs'" :session-id="currentId" />
         <!-- Token：本会话消耗（只读聚合；缺数据的轮次会如实说出来，不显示成 0） -->
         <UsagePanel
-          v-else
+          v-else-if="!activeResource"
           v-model:show-usage="showUsage"
           :session-id="currentId"
         />

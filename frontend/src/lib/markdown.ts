@@ -3,8 +3,15 @@ import { marked } from 'marked'
 import 'highlight.js/styles/github.css'
 import { highlightCode } from './highlight'
 import { fenceClosed } from './streamblocks'
+import { normalizeFileLineLink } from './resourceLinks'
 
 marked.setOptions({ gfm: true, breaks: true })
+
+DOMPurify.addHook('uponSanitizeAttribute', (node, attribute) => {
+  if (node.nodeName === 'A' && attribute.attrName === 'href') {
+    attribute.attrValue = normalizeFileLineLink(attribute.attrValue)
+  }
+})
 
 // 外链一律新窗口打开；rel 防止新标签页拿到 window.opener
 DOMPurify.addHook('afterSanitizeAttributes', (node) => {

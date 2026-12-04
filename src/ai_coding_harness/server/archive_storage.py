@@ -54,6 +54,9 @@ class LocalArchiveStore:
     def open(self, key: str, size: int):
         return self.path(key).open("rb")
 
+    def size(self, key: str) -> int:
+        return self.path(key).stat().st_size
+
     def remove(self, key: str) -> None:
         self.path(key).unlink(missing_ok=True)
 
@@ -114,8 +117,10 @@ class MinioArchiveStore:
             secure=settings.archive_minio_secure,
         )
 
-    def save(self, key: str, source: Path, sha256: str) -> None:
-        self._client.fput_object(self._bucket, key, str(source), content_type="application/zip")
+    def save(
+        self, key: str, source: Path, sha256: str, *, content_type: str = "application/zip",
+    ) -> None:
+        self._client.fput_object(self._bucket, key, str(source), content_type=content_type)
         response = self._client.get_object(self._bucket, key)
         try:
             digest = hashlib.sha256()
@@ -137,6 +142,9 @@ class MinioArchiveStore:
                 response.release_conn()
 
         return _ObjectReader(size, fetch)
+
+    def size(self, key: str) -> int:
+        return self._client.stat_object(self._bucket, key).size
 
     def download_url(self, key: str) -> str:
         return self._client.presigned_get_object(

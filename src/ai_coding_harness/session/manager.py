@@ -32,7 +32,7 @@ from langgraph.store.base import BaseStore
 
 from ai_coding_harness.agent.graph import build_agent
 from ai_coding_harness.agent.middleware.assembly import MiddlewareContext, get_middleware
-from ai_coding_harness.agent.profiles import AgentProfile
+from ai_coding_harness.agent.profiles import QA_FORM, AgentProfile
 from ai_coding_harness.agent.prompts import build_main_prompt
 from ai_coding_harness.agent.subagents import build_subagents
 from ai_coding_harness.backends.composite import build_composite_backend
@@ -57,6 +57,7 @@ from ai_coding_harness.session.user_runtime import (
     load_user_runtime_settings,
     settings_for_user,
 )
+from ai_coding_harness.tools.artifacts import build_artifact_tool
 from ai_coding_harness.tools.fetch_url import build_fetch_url_tool
 from ai_coding_harness.tools.handoff import HandoffContext
 from ai_coding_harness.tools.plan import PlanContext, build_plan_tools
@@ -566,6 +567,13 @@ echo "__HARNESS_RECOVERY_SAVED__ $recovery_dir/$stamp"
                 form=profile.form,
             ),
         )
+        sandbox = getattr(runtime, "sandbox", None)
+        artifact_tools = (
+            [build_artifact_tool(self._settings, sandbox, session.public_id)]
+            if sandbox is not None and user_id is not None else []
+        )
+        if profile.can_deliver or profile.form == QA_FORM:
+            main_tools.extend(artifact_tools)
         # 主控的模型只建一次：压缩中间件要用**同一个实例** —— 触发线是按它 profile 上
         # 那个窗口算的（``agent/llm.py::_model_from`` 写进去的那一格）
         main_model = self._model_for(profile.form, user_id)
@@ -576,7 +584,7 @@ echo "__HARNESS_RECOVERY_SAVED__ $recovery_dir/$stamp"
                     session.repo, self._db, plan_ctx, runtime.backend,
                     review_only=profile.review_only,
                     store=self._store,
-                ) + preference_tools
+                ) + preference_tools + (artifact_tools if role in {"coder", "reviewer"} else [])
                 for role in profile.subagents
             },
             model_for=lambda role: self._model_for(role, user_id),
