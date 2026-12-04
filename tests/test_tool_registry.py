@@ -108,7 +108,6 @@ def test_main_can_read_and_post_pr_comments():
         "getPlanReference",
         "get_unexecuted_plan",
         "updatePlanStatus",
-        "resetPlanStatus",
         "planExists",
         "save_repo_memory",
         "read_repo_memory",
@@ -120,11 +119,12 @@ def test_main_cannot_merge_pr():
     assert "merge_pr" not in _main()
 
 
-def test_only_main_agents_can_write_memory():
+def test_main_agents_and_planner_can_write_memory():
     assert "save_repo_memory" in _main()
     assert "save_repo_memory" in _main_with_handoff(QA_FORM)
     assert "save_repo_memory" in _main_with_handoff(ORCHESTRATE_FORM, planning_only=True)
-    for role in ("planner", "coder", "reviewer"):
+    assert "save_repo_memory" in _subagent("planner")
+    for role in ("coder", "reviewer"):
         assert "save_repo_memory" not in _subagent(role)
 
 
@@ -167,6 +167,7 @@ def test_planner_gets_no_pr_tools():
         "fetch_url_tool",
         "createPlanDraft",
         "getPlanDraft",
+        "revisePlan",
         "savePlanSteps",
         "publishPlan",
         "getPlan",
@@ -174,6 +175,7 @@ def test_planner_gets_no_pr_tools():
         "getExecutionEnvironment",
         "updatePlanStatus",
         "read_repo_memory",
+        "save_repo_memory",
     }
 
 
@@ -181,7 +183,7 @@ def test_planning_main_does_not_get_plan_crud_tools():
     names = _main_with_handoff(ORCHESTRATE_FORM, planning_only=True)
 
     for name in (
-        "createPlanDraft", "savePlanSteps", "publishPlan",
+        "createPlanDraft", "revisePlan", "savePlanSteps", "publishPlan",
         "getPlan", "deletePlan",
     ):
         assert name not in names, name
@@ -211,7 +213,7 @@ def test_orchestrate_can_look_up_an_unexecuted_plan_but_not_edit_one():
     assert {"getPlanReference", "get_unexecuted_plan"} <= names
     assert not (
         names & {
-            "createPlanDraft", "savePlanSteps", "publishPlan",
+            "createPlanDraft", "revisePlan", "savePlanSteps", "publishPlan",
             "getPlan", "deletePlan",
         }
     )

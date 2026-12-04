@@ -115,20 +115,22 @@ class IntentSpec:
 
 # LLM 可判定的意图全集；每轮还会再按 PR 状态裁候选。
 _INTENT_SPECS: tuple[IntentSpec, ...] = (
-    # plan 意图进入 Coding 的规划阶段，方案内容由 planner 维护。
+    # plan 意图由独立 Plan 管理方案。
     IntentSpec(
         "plan",
-        "方案这个对象本身的增删改查（都还没动代码）："
+        "由独立 Plan 处理方案本身的增删改查（都还没动代码）："
         "出方案 —— 要计划 / 设计 / 步骤；"
         "查方案 —— 最新的是哪一份、某份方案的正文与步骤、某一步写了什么、"
         "任务/计划完成了多少；"
         "改方案 —— 改正文 / 改标题 / 换步骤、修掉方案里的乱码、过时或重复的内容；"
-        "删方案 —— 删掉 / 作废某一份方案。"
-        "方案执行状态的修改和实施交给 coding。",
+        "删方案 —— 删掉 / 作废某一份方案；只重置失败方案或先重置、稍后再确认实施也归 plan。"
+        "当前轮明确要求实施或重跑步骤归 coding。",
         (
             "给我出一个修复方案，先别动手",
             "把方案 #10 的第 2 步验收标准改一下",
             "方案 #10 现在完成多少了？",
+            "重置失败的方案 #10",
+            "先重置方案 #10，等我确认后再重新执行",
             "上一轮助手问「要把方案正文的乱码修一下吗？」→ 本轮「修复吧」",
         ),
     ),
@@ -139,11 +141,10 @@ _INTENT_SPECS: tuple[IntentSpec, ...] = (
         "明确要求实施方案、改变方案执行状态、修改目标仓库、Git 状态或交付状态。"
         "包括增删改源码、测试、文档、配置和依赖，移动或重命名文件，执行格式化修复，"
         "创建或切换任务分支，提交、推送、撤销变更；纯 Git 操作同样属于 coding。"
-        "按方案重置、重试、续跑、逐步实施或回写验收，以及创建或关闭 PR、"
+        "按方案重试、续跑、逐步实施或回写验收，以及创建或关闭 PR、"
         "回复已有 PR 评论、修复审查问题，都归 coding。",
         (
             "方案重置下，然后重新执行",
-            "重置失败的方案 #10",
             "按方案 #10 重跑第 2 步，完成后回写验收",
             "先跑测试定位问题，然后修复失败项",
             "上一轮助手问「现在开始实施方案 #10 吗？」→ 本轮「继续吧」",
@@ -261,17 +262,27 @@ _DIRECT_GIT_COMMAND = re.compile(
 
 
 # 方案执行口令也要求整句匹配，避免用「重置」或「执行」误判询问和讨论。
-_PLAN_EXECUTION_ACTION = r"(?:重置|重试|重跑|续跑|重新执行|继续执行)"
+_PLAN_EXECUTION_ACTION = r"(?:重试|重跑|续跑|重新执行|继续执行)"
 _PLAN_STEP_REFERENCE = r"(?:失败步骤|第[ \t]*[0-9一二三四五六七八九十]+[ \t]*步)"
+_PLAN_COMMAND_PREFIX = r"(?:请(?:帮我)?|帮我)?[ \t]*(?:先[ \t]*)?"
+_PLAN_RESET_ACTION = (
+    rf"(?:重置(?:一下)?[ \t]*{_PLAN_REFERENCE}|(?:把[ \t]*)?{_PLAN_REFERENCE}[ \t]*重置)"
+    r"(?:一下|下)?"
+)
+_PLAN_CONTINUE = (
+    rf"[ \t]*[，,]?[ \t]*(?:然后(?:再)?|再|并)[ \t]*"
+    rf"(?:重新执行|继续执行|执行|实施|续跑)(?:[ \t]*{_PLAN_REFERENCE})?"
+)
+_DIRECT_PLAN_RESET = re.compile(
+    rf"{_PLAN_COMMAND_PREFIX}(?:只|仅)?{_PLAN_RESET_ACTION}[ \t]*(?:吧|即可)?[。！!]*"
+)
 _DIRECT_PLAN_COMMAND = re.compile(
-    r"(?:请(?:帮我)?|帮我)?[ \t]*(?:先[ \t]*)?"
-    rf"(?:{_PLAN_EXECUTION_ACTION}[ \t]*{_PLAN_REFERENCE}"
+    rf"{_PLAN_COMMAND_PREFIX}(?:{_PLAN_RESET_ACTION}{_PLAN_CONTINUE}"
+    rf"|(?:{_PLAN_EXECUTION_ACTION}[ \t]*{_PLAN_REFERENCE}"
     rf"|(?:把[ \t]*)?{_PLAN_REFERENCE}[ \t]*{_PLAN_EXECUTION_ACTION}"
     rf"|(?:重试|重跑)[ \t]*{_PLAN_STEP_REFERENCE}"
     rf"|按{_PLAN_REFERENCE}[ \t]*(?:执行|实施|重试|重跑)(?:[ \t]*{_PLAN_STEP_REFERENCE})?)"
-    r"(?:一下|下)?"
-    rf"(?:[ \t]*[，,]?[ \t]*(?:然后(?:再)?|再|并)[ \t]*"
-    rf"(?:重新执行|继续执行|执行|实施|续跑)(?:[ \t]*{_PLAN_REFERENCE})?)?"
+    rf"(?:一下|下)?(?:{_PLAN_CONTINUE})?)"
     r"[ \t]*(?:吧|即可)?[。！!]*"
 )
 
@@ -302,12 +313,11 @@ def match_strong(
     text = message.strip().lower()
     if approval := _AFTER_APPROVAL.search(text):
         text = text[:approval.start()].rstrip(" \t，,")
-    if (
-        "coding" in allowed
-        and not message.rstrip().endswith(("?", "？"))
-        and _DIRECT_PLAN_COMMAND.fullmatch(text)
-    ):
-        return "coding"
+    if not message.rstrip().endswith(("?", "？")):
+        if _DIRECT_PLAN_RESET.fullmatch(text):
+            return "plan" if "plan" in allowed else None
+        if "coding" in allowed and _DIRECT_PLAN_COMMAND.fullmatch(text):
+            return "coding"
     for rule in _RULES:
         if rule.intent not in allowed:
             continue
@@ -372,8 +382,8 @@ _BOUNDARY: tuple[str, ...] = (
     (
         "- plan 管的是**方案这个对象本身**，增删改查都归它：出方案（要计划 / 设计 / 步骤）、"
         "查方案（最新的是哪一份、某份方案的正文与步骤）、改方案（改正文 / 标题 / 步骤、修掉乱码"
-        "或过时内容）、删方案（删掉 / 作废某一份）。重置失败方案、重试步骤、续跑、"
-        "重新执行和更新执行状态归 coding。查仓库文件、PR 或提交归 qa。"
+        "或过时内容）、删方案（删掉 / 作废某一份）。只重置失败方案，或先重置并等待后续实施确认，归 plan。"
+        "本轮明确要求重试、续跑、重新执行或回写执行状态归 coding。查仓库文件、PR 或提交归 qa。"
     ),
     (
         "- coding 的常见说法：按这个方案做、把目录移到 docs/、把当前改动提交并推送、"

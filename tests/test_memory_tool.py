@@ -6,12 +6,12 @@ from types import SimpleNamespace
 
 import pytest
 
-from ai_coding_harness.agent.profiles import ORCHESTRATE_FORM, QA_FORM
+from ai_coding_harness.agent.profiles import ORCHESTRATE_FORM, PLAN_FORM, QA_FORM
 from ai_coding_harness.backends.composite import memory_path
 from ai_coding_harness.config import Settings
 from ai_coding_harness.tools import memory as memory_mod
 from ai_coding_harness.tools.git import GiteeRepo
-from ai_coding_harness.tools.register import build_main_tools
+from ai_coding_harness.tools.register import build_main_tools, build_subagent_tools
 
 REPO = GiteeRepo(owner="acme", repo="demo", token="test-token")
 INDEX = "/memories/gitee/acme/demo/index.md"
@@ -76,7 +76,7 @@ def clock(monkeypatch) -> str:
     return STAMP
 
 
-def _tools(backend: _FakeBackend, form: str = ORCHESTRATE_FORM, *, planning_only: bool = False):
+def _tools(backend: _FakeBackend, form: str = ORCHESTRATE_FORM):
     return build_main_tools(
         Settings(_env_file=None),
         SimpleNamespace(name="web_search_tool"),  # type: ignore[arg-type]
@@ -84,7 +84,6 @@ def _tools(backend: _FakeBackend, form: str = ORCHESTRATE_FORM, *, planning_only
         REPO,
         backend,  # type: ignore[arg-type]
         form=form,
-        planning_only=planning_only,
     )
 
 
@@ -282,7 +281,8 @@ async def test_qa_can_write_verified_gaps_and_risks_but_not_decisions():
     assert "当前角色不能写 kind=decision" in decision
 
 
-async def test_planning_read_does_not_migrate_and_explicit_write_is_limited(clock):
+@pytest.mark.parametrize("role", [PLAN_FORM, "planner"])
+async def test_planning_read_does_not_migrate_and_explicit_write_is_limited(clock, role):
     backend = _FakeBackend()
     legacy = """# 仓库记忆：acme/demo
 
@@ -300,7 +300,15 @@ async def test_planning_read_does_not_migrate_and_explicit_write_is_limited(cloc
 ## 四、长期约束
 """
     backend.files[INDEX] = legacy
-    tools = {tool.name: tool for tool in _tools(backend, planning_only=True)}
+    available = (
+        _tools(backend, PLAN_FORM)
+        if role == PLAN_FORM
+        else build_subagent_tools(
+            role, Settings(), SimpleNamespace(name="search"), SimpleNamespace(name="fetch"),
+            REPO, backend=backend,
+        )
+    )
+    tools = {tool.name: tool for tool in available}
     text = await tools["read_repo_memory"].ainvoke({"path": "index"})
 
     assert "## 二、目录与模块" in text

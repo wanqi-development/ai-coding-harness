@@ -9,24 +9,11 @@ from ai_coding_harness.server.pr_workspace import (
     pull_refs,
     sync_command,
     sync_pull_workspace,
-    target_pull,
 )
 
 
 def _pull(number: int, *, ref: str = "feature/x", sha: str = "a" * 40) -> dict:
     return {"number": number, "head": {"ref": ref, "sha": sha}, "state": "open"}
-
-
-def test_target_prefers_an_explicit_number() -> None:
-    pulls = (_pull(18), _pull(24))
-
-    assert target_pull("修复 PR #24", pulls)["number"] == 24
-    assert target_pull("看 https://gitee.com/a/b/pulls/18", pulls)["number"] == 18
-
-
-def test_target_uses_the_only_open_pull_without_an_explicit_number() -> None:
-    assert target_pull("按评论修一下", (_pull(24),))["number"] == 24
-    assert target_pull("按评论修一下", (_pull(18), _pull(24))) is None
 
 
 def test_sync_command_quotes_user_controlled_branch_names() -> None:

@@ -23,6 +23,7 @@ from ai_coding_harness.agent.turn_state import PrReviewTarget, TurnState
 from ai_coding_harness.core.codeplatform import Platform
 from ai_coding_harness.db import Database, dao
 from ai_coding_harness.db.models import AgentSession, TaskSubmissionDelivery
+from ai_coding_harness.server.pull_tracking import PullTracker
 from ai_coding_harness.tools.context import get_configurable
 from ai_coding_harness.tools.delivery import REVIEW_SNAPSHOT_PREFIX, lock_delivery_scope
 from ai_coding_harness.tools.pr_client import PrClient, pull_state, pull_summary
@@ -47,6 +48,7 @@ class ReviewContext:
     backend: BackendProtocol
     plan_id: int | None = None
     pr_client: PrClient | None = None
+    pull_tracker: PullTracker | None = None
 
 
 @dataclass(frozen=True)
@@ -104,6 +106,8 @@ fi
 async def _register_review_pr(
     ctx: ReviewContext, number: int, pull: dict, base_ref: str, head_ref: str, head_sha: str
 ) -> int:
+    if ctx.pull_tracker is not None:
+        return (await ctx.pull_tracker.record(pull)).id
     key = {"platform": ctx.platform, "owner": ctx.owner, "repo": ctx.repo, "number": number}
     async with ctx.database.session() as db:
         row = await dao.get_pull_request(db, **key)

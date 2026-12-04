@@ -2,16 +2,10 @@
 
 from __future__ import annotations
 
-import re
 import shlex
 from dataclasses import dataclass
 from datetime import timedelta
 from typing import Any
-
-_EXPLICIT_PR = re.compile(
-    r"(?:#|(?:^|\s)pr\s*#?|/(?:pulls?|pull)/)(\d+)\b",
-    re.IGNORECASE,
-)
 
 
 @dataclass(frozen=True)
@@ -20,22 +14,6 @@ class PullSyncResult:
     message: str = ""
     pull: dict[str, Any] | None = None
     preserved: bool = False
-
-
-def target_pull(
-    message: str, pulls: tuple[dict[str, Any], ...]
-) -> dict[str, Any] | None:
-    """有明确编号就按编号选；否则只有一个 open PR 时才自动选它。"""
-    match = _EXPLICIT_PR.search(message)
-    if match is not None:
-        wanted = int(match.group(1))
-        return next(
-            (pull for pull in pulls if int(str(pull.get("number") or 0)) == wanted),
-            None,
-        )
-    if len(pulls) == 1:
-        return pulls[0]
-    return None
 
 
 def pull_head(pull: dict[str, Any]) -> tuple[str, str]:

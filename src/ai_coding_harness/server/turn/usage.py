@@ -32,6 +32,7 @@ class TurnUsageMixin:
         run_log: AgentRunLog,
         *,
         commit: bool = True,
+        model_role: str | None = None,
     ) -> dict[str, Any]:
         """上下文压力那一格：**最近一次主控调用**的输入 / 窗口 / 占比 / 压缩次数。
 
@@ -58,7 +59,7 @@ class TurnUsageMixin:
         if commit:
             self._context_state[key] = [latest, compressions]
         user_id = getattr(session, "user_id", None)
-        window = _main_window(self._settings, intent, user_id)
+        window = _main_window(self._settings, intent, user_id, model_role=model_role)
         return {
             # ``input`` 是**最近一次主控调用**的输入；老记录里这一格叫 ``max_input``，
             # 前端读 ``input ?? max_input`` 兼容它们。
@@ -81,6 +82,7 @@ class TurnUsageMixin:
         *,
         interrupted: bool = False,
         commit_context: bool = True,
+        model_role: str | None = None,
     ) -> dict[str, Any]:
         """本轮 token 账：智能体链路（按主角）+ 意图判定那笔 + 上下文压力，合成一份。
 
@@ -91,10 +93,12 @@ class TurnUsageMixin:
         """
         snapshot = run_log.usage_snapshot(
             interrupted=interrupted,
-            context=self._turn_context(session, intent, run_log, commit=commit_context),
+            context=self._turn_context(
+                session, intent, run_log, commit=commit_context, model_role=model_role,
+            ),
         )
         snapshot["model"] = _main_model(
-            self._settings, intent, getattr(session, "user_id", None)
+            self._settings, intent, getattr(session, "user_id", None), model_role=model_role,
         )
         if self._intent_usage.get("calls"):
             call = {
@@ -112,7 +116,7 @@ class TurnUsageMixin:
         return snapshot
 
     def _live_usage(
-        self, session: Session, intent: str, run_log: AgentRunLog
+        self, session: Session, intent: str, run_log: AgentRunLog, *, model_role: str | None = None,
     ) -> dict[str, Any] | None:
         """跑动中把这一轮的账推给前端；距上一次不足 ``_USAGE_FRAME_MIN_GAP`` 秒就跳过。
 
@@ -123,7 +127,9 @@ class TurnUsageMixin:
         if stamp - self._last_usage_frame < _USAGE_FRAME_MIN_GAP:
             return None
         self._last_usage_frame = stamp
-        return self._turn_usage(session, intent, run_log, commit_context=False)
+        return self._turn_usage(
+            session, intent, run_log, commit_context=False, model_role=model_role,
+        )
 
     def _log_turn_cost(
         self,

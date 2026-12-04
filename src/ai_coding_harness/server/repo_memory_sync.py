@@ -1,4 +1,4 @@
-"""每轮 PR → 仓库记忆的增量同步（真实落盘）。"""
+"""把已查询的 PR 增量同步到仓库记忆。"""
 
 from __future__ import annotations
 
@@ -14,6 +14,7 @@ from ai_coding_harness.agent.middleware.memory_reconcile import (
     memory_pull_state,
     newest_recorded_pull,
     reconcile,
+    recorded_pull_numbers,
     strip_legacy,
 )
 from ai_coding_harness.agent.middleware.memory_sections import (
@@ -112,6 +113,7 @@ async def sync_repo_memory(
     pulls: Sequence[Mapping[str, Any]],
     now: str,
     summarize: PrSummaryFn | None = None,
+    partial: bool = False,
 ) -> MemorySyncResult:
     """把 PR 摘要写入历史子文档，并同步主索引的 PR 头行。"""
     old = await _read_text(backend, path)
@@ -120,7 +122,14 @@ async def sync_repo_memory(
         if old is not None
         else empty_sidecar(f"变更记录：{owner}/{repo}", SECTION_CHANGES)
     )
-    fresh = new_pulls(base, pulls)
+    if partial:
+        recorded = recorded_pull_numbers(base)
+        fresh = tuple(
+            dict(pull) for pull in pulls
+            if (number := _number(pull)) is not None and str(number) not in recorded
+        )
+    else:
+        fresh = new_pulls(base, pulls)
 
     summaries: Mapping[int, PrMemorySummary] = {}
     if fresh and summarize is not None:
@@ -151,14 +160,14 @@ async def sync_repo_memory(
         added.append(str(number))
 
     rendered = render_memory(doc)
-    result: Reconciled = reconcile(rendered, pulls, now=now)
+    result: Reconciled = reconcile(rendered, pulls, now=now, partial=partial)
     changed = result.changed or bool(added) or old is None
     if changed:
         await _write_text(backend, path, old, result.text)
     if index_path is not None:
         index_old = await _read_text(backend, index_path)
         if index_old is not None:
-            index_result = reconcile(index_old, pulls, now=now)
+            index_result = reconcile(index_old, pulls, now=now, partial=partial)
             if index_result.changed:
                 await _write_text(
                     backend,

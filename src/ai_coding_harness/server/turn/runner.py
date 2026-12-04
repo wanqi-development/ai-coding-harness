@@ -18,6 +18,7 @@ from ai_coding_harness.agent.clarification import (
 )
 from ai_coding_harness.agent.profiles import (
     QA_FORM,
+    AgentProfile,
     profile_for,
 )
 from ai_coding_harness.agent.turn_state import TurnState, TurnStop
@@ -33,7 +34,6 @@ from ai_coding_harness.core.delivery_policy import (
     save_delivery_preference,
 )
 from ai_coding_harness.core.stream import (
-    CREATE_PR_TOOL,
     RUN_EVENT_KIND,
     TASK_TOOL,
     ToolNames,
@@ -64,8 +64,6 @@ from ai_coding_harness.server.intent import (
     IntentDecision,
     clarification_decision,
 )
-from ai_coding_harness.server.pr_workspace import pull_refs, sync_pull_workspace
-from ai_coding_harness.server.repo_state import describe_snapshot
 from ai_coding_harness.session.manager import (
     Session,
     SessionRuntime,
@@ -79,7 +77,6 @@ logger = logging.getLogger(__name__)
 from .common import (
     _PLAN_TOOLS,
     WORKSPACE_ERROR_MESSAGE,
-    _pr_refs,
     _redacted_parts,
     _redacted_todos,
     credential_refusal,
@@ -201,8 +198,6 @@ class TurnRunnerMixin:
         previous_intent = await self._last_intent(session)
         # 最近三个用户轮次的完整会话：判断“继续/修正/解释上一轮”要看它
         dialogue = await self._dialogue(session)
-        # 每轮实时查一次全量 PR；同一份列表用于记忆同步与意图候选。
-        snapshot = await self._repo_snapshot(session)
         active_work: dict[str, Any] | None = None
         if user_id is not None:
             scope = dao.WorkTaskScope(
@@ -238,7 +233,6 @@ class TurnRunnerMixin:
                 yield {"type": "ai", "content": reply}
                 yield {"type": "done"}
                 return
-        repo_status = describe_snapshot(snapshot)
         # 每轮一份：累加器挂在服务实例上（重判要跨调用累加），所以必须逐轮清零 ——
         # 不清就会把上一轮的判定开销带到这一轮的账上。
         self._intent_usage = {}
@@ -272,7 +266,6 @@ class TurnRunnerMixin:
                 previous_intent,
                 dialogue,
                 allowed_intents=TASK_TYPES,
-                repo_state=repo_status,
                 user_id=user_id,
             )
         # 低置信度：先转 qa 向用户确认，避免拿一个猜出来的形态直接干活。
@@ -288,19 +281,11 @@ class TurnRunnerMixin:
                 "candidates": list(clarified.candidates),
             }
         intent = decision.intent
-        profile = profile_for(intent)
-        # 规划阶段显式更新记忆，审查阶段只持久化审查结果。
-        if snapshot is not None and not (profile.planning_only or profile.review_only):
-            try:
-                await self._sync_repo_memory_before_turn(session, snapshot.pulls)
-            except Exception:
-                logger.exception("轮前仓库记忆同步失败（本轮继续）")
         logger.info(
-            "意图分析：intent=%s source=%s 理由=%s pr_state=%s public_id=%s",
+            "意图分析：intent=%s source=%s 理由=%s public_id=%s",
             intent,
             decision.source,
             decision.reason or "-",
-            repo_status,
             session.public_id,
         )
         if chosen is not None:
@@ -333,10 +318,6 @@ class TurnRunnerMixin:
             repeats=self._settings.loop_guard_repeats,
             tool_call_limit=self._settings.turn_tool_call_limit,
             tool_call_warning=self._settings.turn_tool_call_warning,
-            open_prs=(
-                tuple(snapshot.owned_open_prs) if snapshot is not None else ()
-            ),
-            pr_state_known=snapshot is not None,
             allowed_intents=TASK_TYPES,
             plan_id=confirmed_plan_id,
             confirmed_plan_id=confirmed_plan_id,
@@ -350,7 +331,6 @@ class TurnRunnerMixin:
                 previous_intent=previous_intent,
                 dialogue=dialogue,
                 allowed_intents=TASK_TYPES,
-                repo_state=repo_status,
             ),
         )
         if user_id is not None:
@@ -381,77 +361,6 @@ class TurnRunnerMixin:
             f"{self._settings.sandbox_project_dir.rstrip('/')}/{session.repo.repo}"
         )
 
-        active_pr_refs: dict[str, str] | None = None
-        active_pull_id = (
-            int(active_work.get("pull_request_id"))
-            if active_work is not None and active_work.get("pull_request_id")
-            else None
-        )
-        if (
-            not (profile.planning_only or profile.review_only)
-            and not (delivery_request.candidate_only and delivery_request.create_pr is True)
-            and active_pull_id is not None
-            and snapshot is not None
-        ):
-            target = next(
-                (
-                    pull
-                    for pull in snapshot.owned_open_prs
-                    if int(pull.get("_pull_id") or 0) == active_pull_id
-                ),
-                None,
-            )
-            if target is not None:
-                synced = await sync_pull_workspace(
-                    runtime,
-                    repo_url=session.repo_url,
-                    repo_dir=(
-                        f"{self._settings.sandbox_project_dir.rstrip('/')}/"
-                        f"{session.repo.repo}"
-                    ),
-                    pull=target,
-                )
-                if not synced.ok:
-                    await self._record(
-                        session,
-                        type="assistant",
-                        summary=synced.message,
-                        content=synced.message,
-                        extra={"intent": intent, "aborted": "pr_workspace_sync"},
-                    )
-                    yield {"type": "ai", "content": synced.message}
-                    yield {"type": "done"}
-                    return
-                pull_id = target.get("_pull_id")
-                head_sha = str((target.get("head") or {}).get("sha") or "")
-                if isinstance(pull_id, int) and head_sha:
-                    try:
-                        async with self._db.session() as db:
-                            await dao.mark_pull_synced(
-                                db, pull_id=pull_id, head_sha=head_sha
-                            )
-                    except Exception:
-                        logger.exception(
-                            "PR 工作区已同步但更新同步水位失败：public_id=%s pr=%s",
-                            session.public_id,
-                            target.get("number"),
-                        )
-                if synced.preserved:
-                    logger.info(
-                        "当前任务保留重启前未提交工作：public_id=%s pr=%s head=%s",
-                        session.public_id,
-                        target.get("number"),
-                        head_sha[:8],
-                    )
-                else:
-                    logger.info(
-                        "当前任务工作区已同步：public_id=%s pr=%s head=%s",
-                        session.public_id,
-                        target.get("number"),
-                        head_sha[:8],
-                    )
-                active_pr_refs = pull_refs(target)
-
         paused = False
         try:
             async for event in self._run_agent(
@@ -462,16 +371,12 @@ class TurnRunnerMixin:
                 terms,
                 state=state,
                 clarification=clarification,
-                initial_pr_refs=active_pr_refs,
                 started_at=started_at,
             ):
                 paused |= event["type"] == "approval"
                 yield event
             if paused:
                 return
-            # 轮末打底：只有 coding orchestrate 形态才有要沉淀的事实。
-            if profile.can_deliver:
-                await self._refresh_repo_memory(session, runtime)
         except Exception as exc:
             # exception() 自带堆栈，别再把 exc 塞进 msg（TRY401）
             logger.exception("处理失败")
@@ -521,6 +426,7 @@ class TurnRunnerMixin:
         started_at: float | None = None,
         resume: Command | None = None,
         continuation: dict[str, Any] | None = None,
+        profile: AgentProfile | None = None,
     ) -> AsyncIterator[dict[str, Any]]:
         # 装配形态按本轮意图定：qa / plan 单智能体，coding 挂三个子智能体
         # （表见 agent/profiles.py）。同一会话换形态不影响历史 —— thread 是共享的。
@@ -537,8 +443,7 @@ class TurnRunnerMixin:
             except Exception:  # noqa: BLE001 - a store failure must not interrupt the turn
                 logger.warning("加载用户偏好失败（本轮继续）")
                 state.user_preferences = "本轮未能加载用户偏好，需要时用 get_user_preferences 重试。"
-        # 规划阶段使用 Coding 主控的 planner 子集，沿用会话线程。
-        profile = profile_for(intent)
+        profile = profile or profile_for(intent)
         agent = self._manager.get_agent(runtime, session, profile)
         if started_at is None:
             started_at = time.perf_counter()
@@ -555,6 +460,7 @@ class TurnRunnerMixin:
                 "allow_stopped_plan_close": profile.planning_only,
                 "git_approval_turn": {
                     "message": message, "intent": intent, "clarification": clarification,
+                    "agent_form": profile.form,
                 },
             },
             recursion_limit=self._settings.agent_recursion_limit,
@@ -595,8 +501,9 @@ class TurnRunnerMixin:
         # 才说得出「正在编码」而不是笼统的「正在处理子任务」。收尾那帧也得带 —— 不带的话
         # 子智能体一返回，提示就翻回泛化文案，而主智能体还要想几秒才开口。
         delegated: dict[str, str] = {}
-        # 当前任务已有 PR 时在进入 Agent 前由目标 PR 快照提供参照。
-        pr_refs = dict(initial_pr_refs) if initial_pr_refs else None
+        # 恢复时沿用审批快照里的参照；本轮新绑定或创建的目标由工具登记。
+        if initial_pr_refs is not None and state.pr_refs is None:
+            state.pr_refs = dict(initial_pr_refs)
 
         # v3 的 astream_events 返回的是协程，得先 await 出流（v2 直接就是流）
         try:
@@ -619,7 +526,7 @@ class TurnRunnerMixin:
                         llm_calls += 1
                         # 账变了就推一帧（节流在 _live_usage 里）—— 数字跟着跑起来长，
                         # 不用等这一轮收尾。纯文本问答没有工具调用，这里是它唯一的进度点。
-                        live = self._live_usage(session, intent, run_log)
+                        live = self._live_usage(session, intent, run_log, model_role=profile.form)
                         if live is not None:
                             yield {"type": "usage", "usage": live}
                     # 正文 / 思考 / 待办树都走这里；子智能体的正文在 translate 里被丢掉，
@@ -661,8 +568,6 @@ class TurnRunnerMixin:
                             "name": called,
                             "content": "",
                         }, run_id_of(event) or call_id_of(event), parent_run_id_of(event))
-                        if called == CREATE_PR_TOOL:
-                            pr_refs = _pr_refs((payload_of(event) or {}).get("input")) or pr_refs
                         if called == TASK_TOOL:
                             # 「派给谁」只有这帧拿得到（入参在这儿），收尾帧回头查
                             role = subagent_name((payload_of(event) or {}).get("input"))
@@ -685,7 +590,7 @@ class TurnRunnerMixin:
                         if role:
                             frame["agent"] = role
                         yield frame
-                        live = self._live_usage(session, intent, run_log)
+                        live = self._live_usage(session, intent, run_log, model_role=profile.form)
                         if live is not None:
                             yield {"type": "usage", "usage": live}
                         if called == SAVE_REVIEW_TOOL and state.review_payload:
@@ -743,8 +648,6 @@ class TurnRunnerMixin:
                         session, payload["approval_id"], item.id,
                         state={
                             "history": list(state.history),
-                            "open_prs": list(state.open_prs),
-                            "pr_state_known": state.pr_state_known,
                             "plan_id": state.plan_id,
                             "confirmed_plan_id": state.confirmed_plan_id,
                             "pr": state.pr,
@@ -775,7 +678,7 @@ class TurnRunnerMixin:
                             } if state.delivery is not None else None,
                         },
                         text=text,
-                        pr_refs=pr_refs,
+                        pr_refs=state.pr_refs,
                         parts=_redacted_parts(translator.parts.data, terms),
                         run_events=persistent_run_events,
                         usage=run_log.usage_snapshot(),
@@ -792,7 +695,7 @@ class TurnRunnerMixin:
             # 就只剩一条用户消息空着，刷新后看不出这轮出过事），再原样抛出 —— 上层靠
             # 它区分「用户终止」与「故障」。这条 await 是安全的：task.cancel() 只投递
             # 一次；除非期间又被取消一次，那时这条标记会丢（丢了也只是个标记）。
-            usage = self._turn_usage(session, intent, run_log, interrupted=True)
+            usage = self._turn_usage(session, intent, run_log, interrupted=True, model_role=profile.form)
             self._log_turn_cost(
                 session, intent, usage,
                 llm_calls=llm_calls, tool_calls=tool_calls, chars=len(text),
@@ -812,9 +715,9 @@ class TurnRunnerMixin:
             close_draft()
             # 下面那次 _record 在循环之外，异常一跳过它就永远不执行 —— 先补一条中断记录，
             # 再把异常原样抛给 chat()（error 帧的产生只留它那一处）。
-            usage = self._turn_usage(session, intent, run_log, interrupted=True)
+            usage = self._turn_usage(session, intent, run_log, interrupted=True, model_role=profile.form)
             changes = (
-                await self._changes_for_round(session, pr_refs) if pr_refs else None
+                await self._changes_for_round(session, state.pr_refs) if state.pr_refs else None
             )
             self._log_turn_cost(
                 session, intent, usage,
@@ -831,9 +734,9 @@ class TurnRunnerMixin:
             if text:
                 progress.append(text)
             stop = state.aborted
-            usage = self._turn_usage(session, intent, run_log, interrupted=True)
+            usage = self._turn_usage(session, intent, run_log, interrupted=True, model_role=profile.form)
             changes = (
-                await self._changes_for_round(session, pr_refs) if pr_refs else None
+                await self._changes_for_round(session, state.pr_refs) if state.pr_refs else None
             )
             self._log_turn_cost(
                 session, intent, usage,
@@ -875,7 +778,7 @@ class TurnRunnerMixin:
             session.public_id, intent, llm_calls, tool_calls, state.tool_attempts, len(text),
             extra={"agent": MAIN_AGENT},
         )
-        usage = self._turn_usage(session, intent, run_log)
+        usage = self._turn_usage(session, intent, run_log, model_role=profile.form)
         self._log_turn_cost(
             session, intent, usage,
             llm_calls=llm_calls, tool_calls=tool_calls, chars=len(text),
@@ -901,7 +804,8 @@ class TurnRunnerMixin:
             extra["parts"] = parts
         # 「这一轮改了什么」：只有本轮**建过 PR** 才算数（用户口径：这就是「写完 + 提了 PR」的场景）。
         # 算不出来（本地没缓存过这个仓库 / 缺分支）就整块不出现 —— 宁可不显示，也不显示半份。
-        changes = await self._changes_for_round(session, pr_refs) if pr_refs else None
+        refs = state.pr_refs
+        changes = await self._changes_for_round(session, refs) if refs else None
         if changes is not None:
             extra["changes"] = changes
         await self._record(

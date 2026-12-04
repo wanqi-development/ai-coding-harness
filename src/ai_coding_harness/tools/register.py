@@ -4,13 +4,16 @@ from __future__ import annotations
 
 from deepagents.backends.protocol import BackendProtocol
 from langchain_core.tools import BaseTool
+from langgraph.store.base import BaseStore
 
 from ai_coding_harness.agent.profiles import (
     ORCHESTRATE_FORM,
+    PLAN_FORM,
     QA_FORM,
 )
 from ai_coding_harness.config import Settings
 from ai_coding_harness.db import Database, dao
+from ai_coding_harness.server.pull_tracking import PullTracker
 from ai_coding_harness.tools.delivery import DeliveryContext
 from ai_coding_harness.tools.environment import build_environment_tools
 from ai_coding_harness.tools.git import RepoSpec, build_git_client, build_pr_tools
@@ -24,7 +27,7 @@ from ai_coding_harness.tools.memory import (
 from ai_coding_harness.tools.plan import PlanContext, build_plan_tools
 from ai_coding_harness.tools.repo_sync import RepoSyncContext, build_repo_sync_tools
 from ai_coding_harness.tools.review import ReviewContext, build_review_tools
-from ai_coding_harness.tools.structured_plan import PLANNER_TOOLS
+from ai_coding_harness.tools.structured_plan import DRAFT_TOOLS, PLANNER_TOOLS
 from ai_coding_harness.tools.work_task import WorkTaskContext, build_work_task_tools
 
 # 形态 → 主控除联网工具外还能拿到什么。形态名与 ``agent/profiles.py`` 一一对应：
@@ -51,7 +54,6 @@ _FORM_TOOLS: dict[str, tuple[str, ...]] = {
         "getPlanReference",
         "get_unexecuted_plan",
         "updatePlanStatus",
-        "resetPlanStatus",
         # 首先核对方案引用，用户确认后由主 Agent 读取执行清单并传给 coder。
         "planExists",
         "save_repo_memory",
@@ -70,6 +72,14 @@ _PLANNING_TOOLS = (
     "planExists",
     "read_repo_memory",
     "save_repo_memory",
+)
+_PLAN_MAIN_TOOLS = (
+    *_PLANNING_TOOLS,
+    *DRAFT_TOOLS,
+    "getPlan",
+    "deletePlan",
+    "resetPlanStatus",
+    "getExecutionEnvironment",
 )
 _REVIEWING_TOOLS = (
     "get_pr_info",
@@ -98,15 +108,19 @@ def build_main_tools(
     handoff: HandoffContext | None = None,
     planning_only: bool = False,
     review_only: bool = False,
+    store: BaseStore | None = None,
 ) -> list[BaseTool]:
     """主智能体工具：联网 + 该形态该有的那几个（表见 ``_FORM_TOOLS``）。
 
-    仓库记忆由主控写入。方案写入与正文读取由 planner 负责。
+    仓库记忆由主控写入。独立 Plan 直接使用现有规划工具。
 
     交接工具由 ``handoff`` 提供。规划阶段保留本轮只读边界，关闭交接出口。
     """
+    planning_only = planning_only or form == PLAN_FORM
     if review_only:
         wanted = _REVIEWING_TOOLS
+    elif form == PLAN_FORM:
+        wanted = _PLAN_MAIN_TOOLS
     else:
         wanted = _PLANNING_TOOLS if planning_only else _FORM_TOOLS[form]
     online = [web_search_tool, fetch_url_tool]
@@ -129,6 +143,14 @@ def build_main_tools(
         if database is not None and user_id is not None
         else None
     )
+    pulls = (
+        PullTracker(
+            settings, database, repo, plan_ctx.session_db_id, build_git_client(settings, repo),
+            store=store, runtime=handoff.runtime if handoff is not None else None,
+            repo_url=f"{repo.web_url}.git",
+        )
+        if database is not None and plan_ctx is not None else None
+    )
     work_task_ctx = (
         WorkTaskContext(
             database,
@@ -137,6 +159,7 @@ def build_main_tools(
                 database, scope, backend, f"{settings.sandbox_project_dir.rstrip('/')}/{repo.repo}",
                 f"{repo.web_url}.git",
             ) if form == ORCHESTRATE_FORM and not (planning_only or review_only) else None,
+            pulls=pulls,
         )
         if database is not None and scope is not None
         else None
@@ -151,6 +174,7 @@ def build_main_tools(
             session_id=plan_ctx.session_db_id if plan_ctx is not None else None,
             work_task_ctx=work_task_ctx,
             review_only=review_only,
+            pull_tracker=pulls,
         )
     }
     memory_kinds = (
@@ -172,10 +196,13 @@ def build_main_tools(
         )
     )
     pool.update({tool.name: tool for tool in memory_tools})
-    if form == ORCHESTRATE_FORM:
+    if form in (ORCHESTRATE_FORM, PLAN_FORM):
         pool.update(
             {t.name: t for t in build_plan_tools(database, plan_ctx)}
         )
+    if form == PLAN_FORM:
+        repo_dir = f"{settings.sandbox_project_dir.rstrip('/')}/{repo.repo}"
+        pool.update({t.name: t for t in build_environment_tools(backend, repo_dir)})
     if review_ctx is not None:
         pool.update({t.name: t for t in build_review_tools(review_ctx)})
     if work_task_ctx is not None:
@@ -214,19 +241,25 @@ def build_subagent_tools(
     backend: BackendProtocol | None = None,
     *,
     review_only: bool = False,
+    store: BaseStore | None = None,
 ) -> list[BaseTool]:
     """子智能体工具：
 
-    - planner: 方案草稿、查询与维护工具
+    - planner: 方案草稿、查询与维护工具，以及有证据的仓库记忆读写
     - coder: readPlanStep + recordPlanStep + list_pr_comments
       （**只读**评论；写代码、commit、push 归 coder，建 PR 归主控）
     - reviewer: list_pr_comments + get_pr_info + 本地审查记录工具
     """
+    pulls = (
+        PullTracker(settings, database, repo, plan_ctx.session_db_id, build_git_client(settings, repo), store)
+        if database is not None and plan_ctx is not None else None
+    )
     pr_tools = build_pr_tools(
         settings,
         repo,
         database=database,
         session_id=plan_ctx.session_db_id if plan_ctx is not None else None,
+        pull_tracker=pulls,
     )
     plan_tools = build_plan_tools(database, plan_ctx) if (database and plan_ctx) else []
     review_tools = (
@@ -241,6 +274,7 @@ def build_subagent_tools(
                 backend=backend,
                 plan_id=None,
                 pr_client=build_git_client(settings, repo) if review_only else None,
+                pull_tracker=pulls,
             )
         )
         if database is not None and plan_ctx is not None and backend is not None
@@ -254,7 +288,7 @@ def build_subagent_tools(
                 repo=repo.repo,
                 backend=backend,
                 prefix=settings.memories_prefix,
-                allowed_kinds=frozenset(),
+                allowed_kinds=QA_KINDS if role == "planner" else frozenset(),
                 persist_migration=False,
             )
         )
@@ -275,6 +309,7 @@ def build_subagent_tools(
             [web_search_tool, fetch_url_tool]
             + [plan_tool for plan_tool in plan_tools if plan_tool.name in PLANNER_TOOLS]
             + memory_reads
+            + _by_name(memory_tools, "save_repo_memory")
             + environment_tools
         )
     if role == "coder":

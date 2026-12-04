@@ -248,19 +248,9 @@ def build_plan_tools(database: Database, ctx: PlanContext) -> list[BaseTool]:
             if plan is None:
                 return "未找到本会话的方案。"
             if getattr(plan, "format_version", 1) == structured.STRUCTURED_FORMAT:
-                state = get_configurable("turn_state")
                 if plan.status == status:
                     return f"方案 {plan_id} 已处于 {status} 状态。"
-                if status == "executing":
-                    expected = ("pending",)
-                    if (
-                        plan.status == "failed"
-                        and isinstance(state, TurnState)
-                        and state.confirmed_plan_id == plan_id
-                    ):
-                        expected = ("failed",)
-                else:
-                    expected = ("executing",)
+                expected = ("pending",) if status == "executing" else ("executing",)
                 if not await structured.lock_structured_plan(
                     db, session_id=ctx.session_db_id, plan_id=plan_id, statuses=expected
                 ):

@@ -359,6 +359,7 @@ def test_exports_plan_tools():
         "updatePlanStatus",
         "createPlanDraft",
         "getPlanDraft",
+        "revisePlan",
         "savePlanSteps",
         "publishPlan",
         "readPlanStep",

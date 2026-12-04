@@ -367,6 +367,7 @@ class Plan(Base):
         Boolean, nullable=False, default=False, server_default=sa_false()
     )
     parallel_validation: Mapped[dict | None] = mapped_column(_JSON, nullable=True)
+    replaces_plan_id: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
     status: Mapped[str] = mapped_column(
         Text,
         nullable=False,

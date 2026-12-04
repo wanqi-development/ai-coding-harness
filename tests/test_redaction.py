@@ -45,7 +45,6 @@ from ai_coding_harness.safety.redact import (
 )
 from ai_coding_harness.server import service as service_mod
 from ai_coding_harness.server.intent import IntentDecision
-from ai_coding_harness.server.repo_state import PullSnapshot
 from ai_coding_harness.server.service import HarnessService
 from ai_coding_harness.tools.git import GiteeRepo
 from tests.agent_middleware import graph_middleware
@@ -470,10 +469,6 @@ class TestServiceOutputs:
             database=_FakeDb(),
         )
 
-        async def empty_snapshot(_session: Any) -> PullSnapshot:
-            return PullSnapshot(())
-
-        monkeypatch.setattr(svc, "_repo_snapshot", empty_snapshot)
         session = SimpleNamespace(
             public_id=uuid.uuid4(),
             db_id=1,
@@ -492,6 +487,35 @@ class TestServiceOutputs:
 
 async def _noop_record(*args: Any, **kwargs: Any) -> None:
     return None
+
+
+@pytest.mark.parametrize("intent", ["qa", "plan", "coding"])
+async def test_regular_turns_do_not_fetch_or_inject_pull_status(monkeypatch, intent):
+    from unittest.mock import AsyncMock
+
+    from ai_coding_harness.server.intent import SOURCE_KEYWORD, IntentDecision
+    from ai_coding_harness.tools.gitee_client import GiteeClient
+
+    methods = ("all_pulls", "open_pulls", "get_pull", "list_pull_comments")
+    requests = [AsyncMock() for _ in methods]
+    for name, mock in zip(methods, requests, strict=True):
+        monkeypatch.setattr(GiteeClient, name, mock)
+    monkeypatch.setattr(service_mod.dao, "add_record", _noop_record)
+    monkeypatch.setattr(service_mod.dao, "set_session_title_if_empty", _noop_record)
+    service = HarnessService(
+        settings=Settings(intent_history_turns=0),
+        manager=_FakeManager([]),
+        database=_FakeDb(),
+    )
+    classify = AsyncMock(return_value=IntentDecision(intent, SOURCE_KEYWORD, "test"))
+    monkeypatch.setattr(service, "_detect_intent", classify)
+    session = _session_with_token(FAKE)
+    events = [event async for event in service.chat(session, "本轮任务")]
+    assert events[-1]["type"] == "done"
+    assert not any(event["type"] == "error" for event in events)
+    assert "repo_state" not in classify.await_args.kwargs
+    for mock in requests:
+        mock.assert_not_awaited()
 
 
 class _TrackingManager(_FakeManager):
@@ -590,10 +614,6 @@ class TestEntryRejection:
         message = "实现一个 /hello 接口"
         svc = _service(manager)
 
-        async def empty_snapshot(_session: Any) -> PullSnapshot:
-            return PullSnapshot(())
-
-        monkeypatch.setattr(svc, "_repo_snapshot", empty_snapshot)
         out = [e async for e in svc.chat(_session_with_token(FAKE), message)]
 
         assert manager.requested == 1

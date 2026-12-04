@@ -5,10 +5,8 @@ API 路由只做 HTTP 转换，业务逻辑集中在这一层。
 
 from typing import Any
 
-from deepagents.backends import StoreBackend
 from langchain_core.language_models.chat_models import BaseChatModel
 
-from ai_coding_harness.backends.composite import MEMORIES_NAMESPACE
 from ai_coding_harness.config import Settings
 from ai_coding_harness.db import Database, dao
 from ai_coding_harness.infra import repo_cache
@@ -92,19 +90,6 @@ class HarnessService(
         #: 上一次推 usage 帧的时刻（``time.monotonic()``；0 ＝ 本轮还没推过）。
         #: 逐轮清零，好让每轮的第一个进度点就能把账推出去。
         self._last_usage_frame = 0.0
-        #: 仓库记忆在沙箱准备前也要读写：直连 StoreBackend，路径用 store key。
-        store = getattr(manager, "store", None)
-        self._memory_backend = (
-            StoreBackend(
-                store=store,
-                namespace=lambda _runtime: MEMORIES_NAMESPACE,
-            )
-            if store is not None
-            else None
-        )
-        #: 新 PR 批量摘要模型；只在新 PR 出现时懒建 / 调用。
-        self._memory_models: dict[int, BaseChatModel] = {}
-
     async def aclose(self) -> None:
         """Release per-user JEV clients and any legacy decider."""
         deciders = list(self._intent_jev_by_user.values())

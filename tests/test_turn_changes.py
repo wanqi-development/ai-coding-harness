@@ -156,6 +156,7 @@ class TestCollectingTheChanges:
 
 async def test_the_round_streams_the_changes_frame(monkeypatch):
     """建了 PR 的轮次：收尾推一帧 `changes`（在 usage 之前），并落进这一轮的记录。"""
+    from ai_coding_harness.agent.turn_state import TurnState
     from tests.test_plan_events import _run
     from tests.v3_events import tool_finish, tool_start
 
@@ -166,11 +167,15 @@ async def test_the_round_streams_the_changes_frame(monkeypatch):
 
     monkeypatch.setattr(HarnessService, "_changes_for_round", fake_changes)
 
+    state = TurnState()
+    state.pr = 1
+    state.pr_refs = {"base": "master", "head": "feat/x"}
     out = await _run(
         [
             tool_start("create_pr", call_id="t1", input={"head": "feat/x", "base": "master"}),
             tool_finish(call_id="t1", output="PR 已创建"),
-        ]
+        ],
+        state=state,
     )
 
     kinds = [e["type"] for e in out]

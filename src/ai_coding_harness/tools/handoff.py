@@ -43,7 +43,7 @@ from langchain_core.tools import BaseTool, tool
 from langgraph.errors import GraphInterrupt
 from langgraph.types import Command, interrupt
 
-from ai_coding_harness.agent.profiles import profile_for
+from ai_coding_harness.agent.profiles import profile_for, profile_for_resume
 from ai_coding_harness.agent.turn_state import TurnState
 from ai_coding_harness.core.stream import (
     RUN_EVENT_KIND,
@@ -194,7 +194,7 @@ def build_handoff_tools(ctx: HandoffContext) -> list[BaseTool]:
         if pending is not None and pending["tool_call_id"] == tool_call_id:
             ordinal = pending["ordinal"]
             target_intent = pending["intent"]
-            target = profile_for(target_intent)
+            target = profile_for_resume(target_intent, pending.get("agent_form"))
         else:
             # 额度扣在**尝试**上而不是**成功**上：被拒之后还要再试的，多半是在原地甩锅
             # （重判结果不会在同一轮里翻盘），扣掉正好收住。
@@ -421,6 +421,7 @@ def build_handoff_tools(ctx: HandoffContext) -> list[BaseTool]:
                         "tool_call_id": tool_call_id,
                         "ordinal": ordinal,
                         "intent": target_intent,
+                        "agent_form": target.form,
                         "payload": item.value,
                         "interrupt_id": item.id,
                         "previous": ([*pending.get("previous", []), pending["payload"]] if resume_input is not None else []),

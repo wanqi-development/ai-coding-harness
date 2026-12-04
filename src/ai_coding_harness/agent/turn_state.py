@@ -76,8 +76,6 @@ class TurnState:
         tool_call_warning: int = DEFAULT_TURN_TOOL_CALL_WARNING,
         max_handoffs: int = 1,
         rejudge: Callable[[str, Sequence[str]], Awaitable[Any]] | None = None,
-        open_prs: Sequence[Mapping[str, Any]] = (),
-        pr_state_known: bool = True,
         allowed_intents: Sequence[str] = (),
         plan_id: int | None = None,
         confirmed_plan_id: int | None = None,
@@ -106,12 +104,10 @@ class TurnState:
         self.validation_version = ""
         self.last_validation: str | None = None
         self.max_handoffs = max_handoffs
-        #: 本轮仓库状态快照：中间件只读，不负责刷新或拦业务。
-        self.open_prs: tuple[dict[str, Any], ...] = tuple(dict(pull) for pull in open_prs)
-        self.pr_state_known = pr_state_known
         self.allowed_intents: tuple[str, ...] = tuple(allowed_intents)
         #: 本轮真实创建 / 复用的 PR 编号；没有就是 ``None``。
         self.pr: int | None = pr
+        self.pr_refs: dict[str, str] | None = None
         #: 本轮正在处理的方案编号；由 plan 工具写入。
         self.plan_id: int | None = plan_id
         self.confirmed_plan_id = confirmed_plan_id

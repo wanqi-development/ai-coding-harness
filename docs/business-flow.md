@@ -73,11 +73,10 @@ flowchart TD
 | 2. JEV 或大模型 | 强口令没命中时只走设置页选中的一侧 | 上下文默认包含最近六个完整轮次、窗口内的中断消息和本轮消息，可通过 `INTENT_HISTORY_TURNS` 调整 |
 | 失败 | 未配置 / 超时 / 报错 / 非法标签 / 低置信度 | 直接进入 `qa` 意图澄清，不使用弱关键字兜底，没有默认意图 |
 
-PR 快照只提供事实用于工具执行，不参与意图分类，也不再作为授权门禁。
+意图分类使用消息和会话历史。PR 事实在操作指定 PR 时按需获取。
 
 `qa` 对仓库工作区只读、不改变 PR，但可把经过代码验证的分析结论、缺口和风险写入仓库记忆，
-其中缺口与风险必须带代码路径或验证提交，因此在任何 PR 状态下都执行。非本 Harness 登记的 open PR
-只在快照中提示，不会自动阻断 coding。
+其中缺口与风险必须带代码路径或验证提交。
 
 形状与工具子集（`agent/profiles.py` + `tools/register.py`）：
 
@@ -91,15 +90,13 @@ PR 快照只提供事实用于工具执行，不参与意图分类，也不再�
 
 ## 三、PR 同步与任务冲突
 
-轮首查最近 10 条全部状态 PR 与完整 open PR：前者用于记忆，新于记忆水印的 PR 用一次模型调用
-批量摘要；后者用于 `pull_requests` 归属、方案关联、评论状态和工作区同步。已有 PR 按平台状态
-对账，有变化就真实写回 StoreBackend。coding 轮末再走同一套同步。
+轮前读取当前代码任务和会话历史。写代码前，主控调用 `openWorkTask` 给出
+`same / new / unclear`。没有活跃任务就可以登记新需求。已有活跃任务绑定 PR 时，
+`new` 按该 PR 编号核对远端状态，远端合并或关闭后可登记新任务。
 
-外部 / 归属未知的 open PR 不再在分类前终止本轮。写代码前，主控调用 `openWorkTask`
-给出 `same / new / unclear`：已有 active task 时，`same` 绑定当前任务；`new` 会被拒绝并
-提示先完成当前任务、创建并合并 PR；`unclear` 只向用户确认一次。当前任务已有 PR，或用户
-明确写 `#N` 时，平台先把工作区安全同步到 PR 最新 `head_sha`。`MemoryMiddleware` 只负责
-加载同步后的记忆并注入。
+`same` 续接当前任务绑定的 PR，或使用用户指定的 `pr_number`。工具查询这一个 PR 后，
+在派发 Coder 之前按已核对的 `head_sha` 安全同步工作区。创建、关闭和定点读取 PR 时
+同步对应的本地记录与仓库记忆。`MemoryMiddleware` 加载已有记忆。
 
 ### Git 中断审批
 
@@ -200,22 +197,20 @@ sequenceDiagram
     SVC->>SVC: 意图分类（口令 → LLM → 回落）→ coding
     SVC->>DB: 写 user 记录（extra.intent=coding）
     SVC->>SBX: ensure_runtime
-    SVC->>MW: 读记忆；有要核对的 PR 才查 Gitee
-    MW->>GIT: all_pulls（仅当记忆里有待核对的 PR）
-    MW->>DB: 按实况刷新记忆（文件头 / PR 状态）
+    SVC->>MW: 读已有的仓库记忆
     SVC->>DB: 读取当前 active work task
-    SVC->>MW: 注入任务快照与 PR 状态；按形态裁工具（越界调用当场拒）
+    SVC->>MW: 注入当前代码任务；按形态裁工具（越界调用当场拒）
     end
 
     rect rgb(245, 245, 245)
     Note over U,GIT: ④ 跑这一轮（模型 ↔ 工具，直到收尾）
     loop 模型 ↔ 工具循环（受 recursion limit 与循环守卫约束）
-        SVC->>LLM: astream_events（系统提示 + 记忆 + 任务/PR 快照）
+        SVC->>LLM: astream_events（系统提示 + 记忆 + 当前代码任务）
         LLM-->>SVC: 正文 / 工具调用
         SVC->>TOOL: 执行工具（脱敏、错误兜底）
     end
     SVC->>TOOL: openWorkTask(relation=same/new/unclear)
-    TOOL->>DB: 新建或绑定 work task；新任务在当前任务未合并时拒绝
+    TOOL->>DB: 新建或绑定 work task；续接时按目标 PR 安全同步
     SVC->>TOOL: get_unexecuted_plan（主控先查有没有可执行的方案）
     alt 有未执行的方案
         SVC->>SUB: task → coder
@@ -287,11 +282,10 @@ sequenceDiagram
 
 | 时机 | 谁做 | 动什么 |
 | --- | --- | --- |
-| 每轮**开工前** | 平台（`repo_state` / `repo_memory_sync`） | 查最近 10 条全部 PR 与完整 open PR；同步 PR 归属 / head 水位，新增 PR 批量摘要，已有 PR 修正状态 |
+| 创建、关闭或定点读取 PR | 平台（`pull_tracking` / `repo_memory_sync`） | 增量更新这一条 PR 的本地状态和记忆 |
 | coding **收尾** | 模型（文档级 `save_repo_memory`） | 主索引的基本信息/目录/架构摘要；缺口、约束、功能流程和时序 |
-| coding **轮末** | 平台（`_refresh_repo_memory`） | 再走同一套最近 10 条 + open 全量同步，并更新 PR 表与记忆 |
 
-`plan` 回合不触发记忆迁移、PR 记忆同步或详情写入；读取旧格式时只在内存中转换视图。
+`plan` 回合入口不刷新 PR 记忆。显式读取 PR 时，按需记录该条 PR。
 
 主索引只保留基本信息、语义目录、压缩架构和记忆目录；功能流程图、时序图、接口与历史在
 子文档中按需加载。「当前缺口」用于判断下一轮该做什么；「变更记录」以 PR 为角度，
@@ -306,7 +300,7 @@ PR 没建成就不写这条。
 | 消息里含凭据 | 整条拒收：不进库（存脱敏版）、不发模型、不建沙箱 | `service.chat` 入口 |
 | 同一会话已有在跑的一轮 | 409；配了 Redis 时**跨 worker 也拦得住** | `RunHub.start` + `RedisRunLock` |
 | 工作区建不出来 / 重连失败 | error 帧「代码工作区不可用」+ done（可点重试） | `ensure_runtime` |
-| Gitee 查询失败 | 分类与问答继续；记录失败状态，不能声称 PR 现状已知 | `repo_state` / 轮首同步 |
+| 目标 PR 查询失败 | 回报所请求的 PR 无法核对，活跃代码任务保留原状态 | `pull_tracking` / `openWorkTask` |
 | 主导模型挂了 | 切兜底模型（`FALLBACK_PROVIDER`）；连续失败到阈值**熔断**，冷却期内不再撞主导 | `FallbackMiddleware` |
 | 模型全败 | error 帧；原始异常只进日志（脱敏） | `_run_agent` |
 | 同一工具同参数反复调用 | 先警告一次；再重复即本轮收尾 | `LoopGuardMiddleware` |

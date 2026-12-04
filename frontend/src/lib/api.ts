@@ -719,7 +719,7 @@ export async function resolveGitApproval(
 /**
  * 该会话的仓库记忆全文（**只读**）。
  *
- * 记忆正文只在 coding / review 的收尾由主控写，文件头由平台每轮开工前按 PR 实况重算 ——
+ * 记忆正文由授权的智能体写入，PR 相关字段由平台在处理对应 PR 时增量更新 ——
  * 所以这里只有读，没有写。
  */
 export async function getMemory(id: string): Promise<MemorySnapshot> {

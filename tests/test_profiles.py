@@ -8,6 +8,7 @@ import pytest
 
 from ai_coding_harness.agent import profiles as profiles_module
 from ai_coding_harness.agent.middleware.assembly import MiddlewareContext, get_middleware
+from ai_coding_harness.agent.profiles import PLAN_FORM
 from ai_coding_harness.agent.prompts import (
     CODER_PROMPT,
     ORCHESTRATE_FORM,
@@ -60,13 +61,13 @@ def _main_tools(
 class TestIntentToProfile:
     def test_mapping_table(self) -> None:
         assert profiles_module.profile_for("qa").form == QA_FORM
-        assert profiles_module.profile_for("plan").form == ORCHESTRATE_FORM
+        assert profiles_module.profile_for("plan").form == PLAN_FORM
         assert profiles_module.profile_for("plan").planning_only
         assert profiles_module.profile_for("coding").form == ORCHESTRATE_FORM
 
-    def test_only_coding_mounts_subagents(self) -> None:
+    def test_qa_and_plan_run_without_subagents(self) -> None:
         assert profiles_module.profile_for("qa").subagents == ()
-        assert profiles_module.profile_for("plan").subagents == ("planner",)
+        assert profiles_module.profile_for("plan").subagents == ()
         review = profiles_module.profile_for("review")
         assert review.form == ORCHESTRATE_FORM
         assert review.subagents == ("reviewer",)
@@ -91,7 +92,6 @@ class TestMiddlewareAssembly:
         [
             ("qa", "main", "qa", True),
             ("plan", "main", "planning", False),
-            ("plan", "planner", "planning", False),
             ("review", "main", "planning", False),
             ("review", "reviewer", "reviewer", True),
             ("coding", "main", "orchestrate", True),
@@ -173,15 +173,24 @@ class TestMainTools:
             "close_pr",
             "create_pr",
             "publishPlan",
+            "revisePlan",
             "task",
         ):
             assert name not in names
 
-    def test_planning_only_has_a_configured_subset_of_coding_tools(self) -> None:
+    def test_independent_plan_has_planning_but_no_execution_tools(self) -> None:
+        assert set(_main_tools(PLAN_FORM)) == {
+            "web_search_tool", "fetch_url_tool", "get_pr_info", "list_pr_comments",
+            "getPlanReference", "planExists", "read_repo_memory", "save_repo_memory",
+            "createPlanDraft", "getPlanDraft", "revisePlan", "savePlanSteps", "publishPlan", "getPlan",
+            "deletePlan", "resetPlanStatus", "getExecutionEnvironment",
+        }
+
+    def test_legacy_plan_coordinator_keeps_its_resume_tools(self) -> None:
         names = set(_main_tools(ORCHESTRATE_FORM, planning_only=True))
         assert {"save_repo_memory", "getPlanReference", "planExists"} <= names
         assert not names & {
-            "createPlanDraft", "publishPlan", "getPlan", "get_unexecuted_plan",
+            "createPlanDraft", "revisePlan", "publishPlan", "getPlan", "get_unexecuted_plan",
             "resetPlanStatus", "updatePlanStatus",
             "comment_pr", "create_pr", "openWorkTask", "updateWorkTask", "handoffTask",
         }
@@ -236,11 +245,12 @@ class TestPrompts:
         assert "分析、解释与排查" in prompt
         assert "`/ai_coding/output/`：**本轮不用" in prompt
 
-    def test_planning_prompt_delegates_and_saves_verified_memory(self) -> None:
-        prompt = build_main_prompt("https://gitee.com/o/r.git", planning_only=True)
+    def test_plan_form_builds_the_standalone_prompt(self) -> None:
+        prompt = build_main_prompt("https://gitee.com/o/r.git", form=PLAN_FORM, planning_only=True)
 
-        assert "再委派 `planner`" in prompt
-        assert "可用 `save_repo_memory` 增量写回" in prompt
+        assert "你是独立的方案智能体 Plan" in prompt
+        assert "再委派 `planner`" not in prompt
+        assert "https://gitee.com/o/r.git" in prompt
 
     def test_review_prompt_delegates_without_defining_an_implementation_flow(self) -> None:
         prompt = build_main_prompt("https://gitee.com/o/r.git", review_only=True)

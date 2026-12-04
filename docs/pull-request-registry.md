@@ -20,30 +20,17 @@ PR 创建者显示的是 token 所属账号；人工和 Agent 共用同一个 to
 ## 2. 归属规则
 
 - `create_pr` 新建或复用 PR 成功后立即登记为 `agent`，同时写本轮 `plan_id` 和 head SHA。
-- 历史 PR 首次成为 open PR 时，平台读取 commits：
-  - 所有 commit 的 author name/email 都匹配沙箱静态 git 身份：`legacy_agent`；
-  - 明确不匹配：`external`；
-  - 查询失败或无提交：`unknown`。
-- 以后只读数据库中的 `source`，不反复查询 commits。
-- 外部或未知的 open PR 会在意图识别前硬停止，防止基于无法确认的仓库状态继续 coding /
-  plan / coding。
+- 已有的归属记录持续保留。首次按编号读取的历史 PR 仍可登记为 `unknown`。
 
-## 3. 每轮 PR 查询
+## 3. 按需 PR 查询
 
-轮首分别查询：
-
-1. `state=all` 最近 10 条：用于仓库记忆增量同步；
-2. `state=open` 全量分页：用于 PR 表、归属闸门、评论状态与工作区同步。
-
-最近 10 条如果与 PR 表上一轮最大编号完全没有重叠，说明两轮之间新增超过一页，会继续向
-后翻页直到覆盖旧水位；正常情况下仍只请求 10 条。
-
-不做跨轮接口缓存。查询失败时本轮只保留只读 `qa` 候选，不能把失败当成“没有 PR”。
+普通轮次从会话历史和当前代码任务获取上下文。创建、关闭、指定查询或续接 PR 时，
+平台更新该条 PR 的镜像与对应记忆。只有当前活跃任务绑定了 PR 时，开始新任务前才按编号核对
+它是否已经合并或关闭。
 
 ## 4. 用户向 PR 追加提交
 
-平台比较平台最新 `head_sha` 与数据库 `synced_head_sha`。当前 coding work task 有关联 PR，或用户明确
-写出 `#N` 时，Agent 启动前执行：
+续接任务时，`openWorkTask` 按已绑定或用户明确指定的 PR 编号查询，随后在派发 Coder 前执行：
 
 1. 检查工作区是否干净；
 2. `git fetch origin <head_ref>`；
@@ -52,14 +39,14 @@ PR 创建者显示的是 token 所属账号；人工和 Agent 共用同一个 to
 5. 切到 PR 的 `head_sha`；
 6. 成功后更新 `synced_head_sha`。
 
-工作区有未提交修改、force-push 后分叉、同步期间 head 再变化或 fetch 失败时，本轮不会进入
-Agent。禁止用 reset / rebase / 强推覆盖用户提交。
+工作区无法安全同步时，工具回报原因，本轮不会派发代码修改。当前分支已在目标 SHA 的
+未提交工作可以继续保留。
 
 ## 5. 相关代码
 
 - ORM：`src/ai_coding_harness/db/models.py`
 - DAO：`src/ai_coding_harness/db/dao/pull_requests.py`
-- 轮首快照与归属：`src/ai_coding_harness/server/repo_state.py`
+- 指定 PR 的查询、归属登记与记忆同步：`src/ai_coding_harness/server/pull_tracking.py`
 - 工作区同步：`src/ai_coding_harness/server/pr_workspace.py`
 - PR 创建登记：`src/ai_coding_harness/tools/git.py`
-- 意图前拦截：`src/ai_coding_harness/server/turn/runner.py`
+- 新任务冲突与 PR 续接：`src/ai_coding_harness/tools/work_task.py`

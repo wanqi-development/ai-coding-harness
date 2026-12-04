@@ -119,11 +119,10 @@ async def active_work_task(
         if task.pull_request_id is None:
             return task, await submissions_for(db, task.id)
         pull = await db.get(PullRequest, task.pull_request_id)
-        if pull is None or pull.state == "open":
+        if pull is None or pull.state not in {"merged", "closed"}:
             return task, await submissions_for(db, task.id)
-        if pull.state in {"merged", "closed"}:
-            task.status = "merged" if pull.state == "merged" else "closed"
-            task.finished_at = datetime.now(UTC)
+        task.status = "merged" if pull.state == "merged" else "closed"
+        task.finished_at = datetime.now(UTC)
     return None
 
 

@@ -7,17 +7,6 @@ import re
 from collections.abc import Mapping
 from typing import Any
 
-from langchain_core.messages import HumanMessage, SystemMessage
-
-from ai_coding_harness.agent.llm import build_model
-from ai_coding_harness.agent.middleware.context_inject import now_stamp
-from ai_coding_harness.agent.middleware.repo_memory_pack import ensure_memory_pack
-from ai_coding_harness.backends.composite import (
-    memory_document_path,
-    memory_document_store_key,
-    memory_path,
-    memory_store_key,
-)
 from ai_coding_harness.core.stream import (
     V3Translator,
 )
@@ -28,15 +17,10 @@ from ai_coding_harness.safety.redact import (
 )
 from ai_coding_harness.server.repo_memory_sync import (
     PrMemorySummary,
-    sync_repo_memory,
 )
-from ai_coding_harness.server.repo_state import load_pull_snapshot
 from ai_coding_harness.session.manager import (
     Session,
-    SessionRuntime,
 )
-from ai_coding_harness.tools.git import PrLookupError
-from ai_coding_harness.tools.pr_client import pull_summary
 
 logger = logging.getLogger(__name__)
 
@@ -220,153 +204,6 @@ class TurnRecordsMixin:
         except Exception:
             logger.exception("写会话标题失败（不影响主流程）")
 
-    async def _summarize_new_pulls(
-        self, session: Session, pulls: tuple[dict[str, Any], ...]
-    ) -> dict[int, PrMemorySummary]:
-        """用一次模型调用批量摘要本轮新出现的 PR。"""
-        user_id = getattr(session, "user_id", None)
-        user_key = int(user_id or 0)
-        model = self._memory_models.get(user_key)
-        if model is None:
-            model = build_model(self._settings, role="qa", user_id=user_id)
-            self._memory_models[user_key] = model
-        compact = []
-        for pull in pulls:
-            summary = pull_summary(pull)
-            compact.append(
-                {
-                    "number": summary["number"],
-                    "title": summary["title"],
-                    "state": summary["state"],
-                    "branch": summary["branch"],
-                    "url": summary["url"],
-                    "body": str(pull.get("body") or "").strip()[:800],
-                }
-            )
-        reply = await model.ainvoke(
-            [
-                SystemMessage(
-                    content=(
-                        "你在维护仓库记忆。根据给定的新 PR，为每个 PR 生成一条中文摘要。"
-                        "只输出 JSON 数组，不要 Markdown。格式："
-                        '[{"number": 12, "kind": "新增|修改|删除|修复", '
-                        '"summary": "不超过80字的一行摘要"}]。'
-                        "kind 根据 PR 标题和正文判断；无法判断时用“修改”。"
-                    )
-                ),
-                HumanMessage(
-                    content=json.dumps(compact, ensure_ascii=False)
-                ),
-            ]
-        )
-        content = getattr(reply, "content", "")
-        return _parse_pr_summaries(content if isinstance(content, str) else str(content))
-
-    async def _sync_memory(
-        self,
-        session: Session,
-        backend: Any,
-        path: str,
-        index_path: str,
-        pulls: tuple[dict[str, Any], ...],
-    ):
-        """共享写入口：新 PR 摘要 + 状态对账 + 真实落盘。"""
-        return await sync_repo_memory(
-            backend,
-            path,
-            index_path=index_path,
-            owner=session.repo.owner,
-            repo=session.repo.repo,
-            pulls=pulls,
-            now=now_stamp(),
-            summarize=lambda new_pulls: self._summarize_new_pulls(session, new_pulls),
-        )
-
-    async def _sync_repo_memory_before_turn(
-        self, session: Session, pulls: tuple[dict[str, Any], ...]
-    ) -> Any:
-        """每轮拦截点：在沙箱准备前直接读写持久 Store。"""
-        if self._memory_backend is None:
-            return None
-        index_path = memory_store_key(
-            session.repo.platform.value,
-            session.repo.owner,
-            session.repo.repo,
-            self._settings.memories_prefix,
-        )
-        await ensure_memory_pack(
-            self._memory_backend,
-            index_path=index_path,
-            owner=session.repo.owner,
-            repo=session.repo.repo,
-            now=now_stamp(),
-        )
-        path = memory_document_store_key(
-            session.repo.platform.value,
-            session.repo.owner,
-            session.repo.repo,
-            "history/changes.md",
-            self._settings.memories_prefix,
-        )
-        result = await self._sync_memory(
-            session, self._memory_backend, path, index_path, pulls
-        )
-        logger.info(
-            "仓库记忆轮前同步：new=%s restated=%s pending=%s changed=%s",
-            result.new_prs,
-            result.restated,
-            [pull.number for pull in result.pending],
-            result.changed,
-        )
-        return result
-
-    async def _refresh_repo_memory(
-        self, session: Session, runtime: SessionRuntime
-    ) -> None:
-        """coding 轮末再查一次 PR 并走同一套记忆同步。"""
-        index_path = memory_path(
-            session.repo.platform.value,
-            session.repo.owner,
-            session.repo.repo,
-            self._settings.memories_prefix,
-        )
-        await ensure_memory_pack(
-            runtime.backend,
-            index_path=index_path,
-            owner=session.repo.owner,
-            repo=session.repo.repo,
-            now=now_stamp(),
-        )
-        path = memory_document_path(
-            session.repo.platform.value,
-            session.repo.owner,
-            session.repo.repo,
-            "history/changes.md",
-            self._settings.memories_prefix,
-        )
-        try:
-            settings = self._manager.settings_for(session)
-            snapshot = await load_pull_snapshot(
-                settings,
-                session.repo,
-                database=self._db,
-                session_id=session.db_id,
-            )
-            result = await self._sync_memory(
-                session, runtime.backend, path, index_path, snapshot.pulls
-            )
-            logger.info(
-                "仓库记忆轮末同步：new=%s restated=%s pending=%s changed=%s",
-                result.new_prs,
-                result.restated,
-                [pull.number for pull in result.pending],
-                result.changed,
-            )
-        except PrLookupError as exc:
-            logger.warning("查询仓库 PR 失败，仓库记忆本轮未刷新：%s", exc)
-        except Exception:
-            logger.exception("刷新仓库记忆失败（不影响本轮结论）")
-
     async def _plan_snapshot(self, session: Session) -> dict[str, Any] | None:
         """读该会话最新方案并序列化；无方案或读库失败返回 None（不打断对话）。"""
         try:
@@ -404,7 +241,14 @@ class TurnRecordsMixin:
                 if plan.status == "pending":
                     return plan.id
                 raise ValueError(f"方案 #{plan.id} 当前不可实施，状态为 {plan.status}。")
-            if plan.status in ("pending", "failed"):
+            if plan.status == "failed":
+                if match["resume"]:
+                    raise ValueError(f"方案 #{plan.id} 已失败，请回复「确认实施 #{plan.id}」重置并重试。")
+                await structured.reset_failed_plan(
+                    db, session_id=session.db_id, plan_id=plan.id, confirmed=True,
+                )
+                return plan.id
+            if plan.status == "pending":
                 return plan.id
             if await structured.confirm_plan(db, session_id=session.db_id, plan_id=plan.id):
                 return plan.id

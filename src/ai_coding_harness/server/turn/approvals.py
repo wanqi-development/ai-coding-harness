@@ -10,7 +10,7 @@ from uuid import uuid4
 from langchain_core.messages import AIMessage
 from langgraph.types import Command
 
-from ai_coding_harness.agent.profiles import profile_for
+from ai_coding_harness.agent.profiles import profile_for_resume
 from ai_coding_harness.agent.turn_state import PrReviewTarget, TurnState
 from ai_coding_harness.core.delivery_policy import DeliveryPreference, DeliveryRequest
 from ai_coding_harness.db import dao
@@ -109,7 +109,7 @@ class TurnApprovalMixin:
             return
         runtime = await self._manager.ensure_runtime(session)
         intent = turn["intent"]
-        profile = profile_for(intent)
+        profile = profile_for_resume(intent, turn.get("agent_form"))
         agent = self._manager.get_agent(runtime, session, profile)
         snapshot = await agent.aget_state({"configurable": {"thread_id": thread_id}})
         if not any(
@@ -130,6 +130,8 @@ class TurnApprovalMixin:
 
         message = turn["message"]
         saved = dict(turn.get("state") or {})
+        saved.pop("open_prs", None)
+        saved.pop("pr_state_known", None)
         attempts = saved.pop("tool_attempts", 0)
         attempt_ids = set(saved.pop("tool_attempt_ids", []))
         repeat_ids = set(saved.pop("repeat_call_ids", []))
@@ -200,6 +202,7 @@ class TurnApprovalMixin:
                 clarification=turn.get("clarification"),
                 initial_pr_refs=turn.get("pr_refs"),
                 continuation=turn,
+                profile=profile,
                 resume=Command(resume={
                     interrupt_id: {"approval_id": approval_id, "choice": decision}
                 }),
@@ -209,8 +212,6 @@ class TurnApprovalMixin:
             await self._finish_git_resume(session, approval_id)
             if paused:
                 return
-            if profile.can_deliver:
-                await self._refresh_repo_memory(session, runtime)
         finally:
             if not paused and state.review_snapshot_dirs:
                 await cleanup_pr_review_snapshots(runtime.backend, state)

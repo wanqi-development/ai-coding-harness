@@ -26,6 +26,7 @@ from ai_coding_harness.core.codeplatform import (
 )
 from ai_coding_harness.db import Database, dao
 from ai_coding_harness.db.models import TaskSubmissionDelivery
+from ai_coding_harness.server.pull_tracking import PullTracker
 from ai_coding_harness.tools.context import get_configurable
 from ai_coding_harness.tools.delivery import DeliveryError, authorized_delivery, verify_remote_head
 from ai_coding_harness.tools.gitee_client import GiteeClient
@@ -37,7 +38,6 @@ from ai_coding_harness.tools.pr_client import (
     _format_pr_comments,
     _format_pr_list,
     pull_state,
-    pull_summary,
 )
 from ai_coding_harness.tools.work_task import WorkTaskContext
 
@@ -103,9 +103,13 @@ def build_pr_tools(
     session_id: int | None = None,
     work_task_ctx: WorkTaskContext | None = None,
     review_only: bool = False,
+    pull_tracker: PullTracker | None = None,
 ) -> list[BaseTool]:
     """Build the ``create_pr`` / ``comment_pr`` / ``list_pr_comments`` tools bound to a session repo."""
     client = build_git_client(settings, repo)
+    tracker = pull_tracker
+    if tracker is None and database is not None and session_id is not None:
+        tracker = PullTracker(settings, database, repo, session_id, client)
 
     async def register_pull(
         data: dict[str, Any],
@@ -114,7 +118,7 @@ def build_pr_tools(
         mark_synced: bool = False,
     ) -> tuple[str | None, int | None]:
         """把平台事实写进 PR 表；返回给模型看的失败提示。"""
-        if database is None or session_id is None:
+        if tracker is None:
             return None, None
         try:
             number = int(data.get("number") or 0)
@@ -122,31 +126,10 @@ def build_pr_tools(
             return "PR 已创建，但登记失败：平台返回的 PR 编号不合法。", None
         if number <= 0:
             return "PR 已创建，但登记失败：平台没有返回 PR 编号。", None
-        summary = pull_summary(data)
-        head = data.get("head") if isinstance(data.get("head"), dict) else {}
-        base = data.get("base") if isinstance(data.get("base"), dict) else {}
         state = get_configurable("turn_state")
         plan_id = state.plan_id if isinstance(state, TurnState) else None
         try:
-            async with database.session() as db:
-                pull = await dao.upsert_pull_request(
-                    db,
-                    platform=repo.platform.value,
-                    owner=repo.owner,
-                    repo=repo.repo,
-                    number=number,
-                    title=summary["title"],
-                    state=pull_state(data),
-                    url=summary["url"],
-                    author=summary["author"],
-                    head_ref=str(head.get("ref") or ""),
-                    head_sha=str(head.get("sha") or ""),
-                    base_ref=str(base.get("ref") or ""),
-                    source=source,
-                    session_id=session_id,
-                    plan_id=plan_id,
-                    mark_synced=mark_synced and bool(head.get("sha")),
-                )
+            pull = await tracker.record(data, source=source, plan_id=plan_id, mark_synced=mark_synced)
         except Exception:
             logger.exception("PR 已创建但登记失败：%s/%s#%s", repo.owner, repo.repo, number)
             return f"PR 已创建，但登记到归属表失败（#{number}）。请检查数据库。", None
@@ -260,6 +243,7 @@ def build_pr_tools(
                 return f"PR #{number or '?'} 的平台 head 与已授权候选提交不同，请核对平台上的 PR。"
         if number > 0 and isinstance(state, TurnState):
             state.pr = number
+            state.pr_refs = {"head": head, "base": base}
         warning, pull_id = await register_pull(data, mark_synced=True)
         if work_task_ctx is not None and work_task_id is not None and pull_id is not None:
             async with work_task_ctx.database.session() as db:
@@ -355,6 +339,13 @@ def build_pr_tools(
                 return f"获取 PR 失败：HTTP {exc.response.status_code} {exc.response.text[:300]}"
             if isinstance(data, dict) and "error" in data:
                 return f"获取 PR 失败：{data['error']}"
+            if (
+                tracker is not None and platform is repo.platform
+                and owner.casefold() == repo.owner.casefold()
+                and name.casefold() == repo.repo.casefold()
+                and isinstance(data, dict)
+            ):
+                await tracker.observe(data)
             return _format_pr(data)
 
         # 2) 仓库 → PR 列表
@@ -401,20 +392,10 @@ def build_pr_tools(
             return f"关闭 PR 失败：HTTP {exc.response.status_code} {exc.response.text[:500]}"
         if isinstance(data, dict) and "error" in data:
             return f"关闭 PR 失败：{data['error']}"
-        if database is not None and session_id is not None:
-            try:
-                async with database.session() as db:
-                    row = await dao.get_pull_request(
-                        db,
-                        platform=repo.platform.value,
-                        owner=repo.owner,
-                        repo=repo.repo,
-                        number=number,
-                    )
-                    if row is not None:
-                        row.state = "closed"
-            except Exception:
-                logger.exception("PR 已关闭但本地状态更新失败：%s", number)
+        if tracker is not None:
+            await tracker.observe({
+                **data, "number": number, "state": "merged" if pull_state(data) == "merged" else "closed",
+            })
         return f"PR #{number} 已关闭"
 
     return [create_pr, comment_pr, list_pr_comments, get_pr_info, close_pr]

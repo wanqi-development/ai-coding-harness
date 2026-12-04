@@ -503,8 +503,8 @@ echo "__HARNESS_RECOVERY_SAVED__ $recovery_dir/$stamp"
     ) -> CompiledStateGraph:
         """构建本会话的主智能体 —— **每次现建，不缓存**。
 
-        工具与子智能体按本轮意图装配。Coding 的规划与审查阶段分别只挂 planner 与 reviewer，
-        子智能体使用各自的模型。thread 与 checkpointer 按会话共享，跨轮对话连续。
+        工具与子智能体按本轮意图装配。Plan 直接使用规划模型和工具，Coding 与审查按角色委派。
+        thread 与 checkpointer 按会话共享，跨轮对话连续。
 
         **为什么不缓存**（2026-10-14 用户口径）：模型与上下文窗口是建实例时读的，缓存住之后
         在设置页改完要重启才生效。每轮现建的代价是一次装配（毫秒级），换来的是「改完立刻生效」。
@@ -556,6 +556,7 @@ echo "__HARNESS_RECOVERY_SAVED__ $recovery_dir/$stamp"
             database=self._db,
             plan_ctx=plan_ctx,
             user_id=user_id,
+            store=self._store,
             # 规划阶段由工具注册表排除交接出口。
             handoff=HandoffContext(
                 manager=self,
@@ -574,6 +575,7 @@ echo "__HARNESS_RECOVERY_SAVED__ $recovery_dir/$stamp"
                     role, settings, self._web_search, self._fetch_url,
                     session.repo, self._db, plan_ctx, runtime.backend,
                     review_only=profile.review_only,
+                    store=self._store,
                 ) + preference_tools
                 for role in profile.subagents
             },

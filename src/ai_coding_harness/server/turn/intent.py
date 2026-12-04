@@ -16,10 +16,6 @@ from ai_coding_harness.server.intent import (
     detect_intent,
     tail_excerpt,
 )
-from ai_coding_harness.server.repo_state import (
-    PullSnapshot,
-    load_pull_snapshot,
-)
 from ai_coding_harness.session.manager import (
     Session,
 )
@@ -64,20 +60,6 @@ class TurnIntentMixin:
             if cached is not None:
                 self._intent_jev_by_user[user_id] = cached
         return cached
-
-    async def _repo_snapshot(self, session: Session) -> PullSnapshot | None:
-        """每轮实时查一次 PR 列表；失败时只保留只读问答候选。"""
-        try:
-            settings = self._manager.settings_for(session)
-            return await load_pull_snapshot(
-                settings,
-                session.repo,
-                database=self._db,
-                session_id=session.db_id,
-            )
-        except Exception:
-            logger.exception("仓库 PR 状态查询失败（本轮只保留只读问答候选）")
-            return None
 
     async def _intent_history(self, session: Session) -> list[str]:
         """最近几轮用户消息（由远及近）。读库失败只降级成「不带上下文」，不打断本轮。
@@ -169,7 +151,6 @@ class TurnIntentMixin:
         previous_intent: str | None = None,
         dialogue: Sequence[Mapping[str, str]] = (),
         allowed_intents: Sequence[str] | None = None,
-        repo_state: str | None = None,
         user_id: int | None = None,
     ) -> IntentDecision:
         """判定本轮意图：强口令 → 所选 JEV / 大模型；失败转 qa 意图澄清。
@@ -189,7 +170,6 @@ class TurnIntentMixin:
             previous_intent=previous_intent,
             dialogue=dialogue,
             allowed_intents=allowed_intents,
-            repo_state=repo_state,
             # 意图识别走哪一关：jev（三关，默认）/ llm（三关，不碰 JEV）—— 见 intent.detect_intent
             mode=mode,
         )
@@ -204,7 +184,6 @@ class TurnIntentMixin:
         previous_intent: str | None = None,
         dialogue: Sequence[Mapping[str, str]] | None = None,
         allowed_intents: Sequence[str] | None = None,
-        repo_state: str | None = None,
     ) -> IntentDecision:
         """跳过口令层重判一次意图（``handoffTask`` 用，签名与它约定好）。
 
@@ -240,6 +219,5 @@ class TurnIntentMixin:
             previous_intent=previous_intent,
             dialogue=dialogue or (),
             allowed_intents=allowed_intents,
-            repo_state=repo_state,
             mode=intent_mode_for(self._settings, user_id),
         )

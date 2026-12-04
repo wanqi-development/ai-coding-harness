@@ -89,6 +89,33 @@ MEMORY = """# 仓库记忆：owner/repo
 
 
 class TestSync:
+    async def test_first_explicit_read_of_an_older_pull_records_it(self) -> None:
+        path = "/owner/repo/history/changes.md"
+        original = MEMORY.replace("#1]", "#9]").replace("/pulls/1)", "/pulls/9)")
+        backend = _MultiBackend({path: original})
+        result = await sync_repo_memory(
+            backend, path, owner="owner", repo="repo",
+            pulls=(_pull(4, title="较早的 PR", state="closed"),),
+            now="2026-10-22 12:00", partial=True,
+        )
+        assert result.new_prs == ("4",)
+        assert "最近 PR：[#9]" in backend.files[path]
+        assert "[#4](https://gitee.com/owner/repo/pulls/4)　｜　**状态**：已关闭" in backend.files[path]
+
+    async def test_refreshing_an_older_pull_keeps_the_latest_memory_header(self) -> None:
+        path, index = "/owner/repo/history/changes.md", "/owner/repo/index.md"
+        original = MEMORY.replace("最近 PR：[#1]", "最近 PR：[#9]").replace("/pulls/1)\n\n## 一", "/pulls/9)\n\n## 一")
+        backend = _MultiBackend({path: original, index: original})
+        result = await sync_repo_memory(
+            backend, path, index_path=index, owner="owner", repo="repo",
+            pulls=(_pull(1, title="旧功能", state="merged"),),
+            now="2026-10-22 12:00", partial=True,
+        )
+        assert result.restated == ("1",)
+        for text in backend.files.values():
+            assert "最近 PR：[#9](https://gitee.com/owner/repo/pulls/9)" in text
+            assert "**状态**：已合并" in text
+
     async def test_history_and_index_are_updated_separately(self) -> None:
         history = MEMORY
         index = """# 仓库记忆：owner/repo
