@@ -57,12 +57,13 @@ import PasswordChangeGate from './components/PasswordChangeGate.vue'
 import { usePanelWidth } from './lib/splitter'
 import { splitLongText } from './lib/streamblocks'
 import { clarificationAnswerLabels, clarificationSteps } from './lib/clarification'
-import { applyRunTrace, createRunTree, type RunTree } from './lib/runs'
+import { applyRunTrace, createRunTree, handoffNarration, type RunTree } from './lib/runs'
 import { shouldShowTodos } from './lib/todos'
 import { readView, watchView, writeView, type AppView, type SettingsPanel } from './lib/viewState'
 import { draftFor, withDraft, type SessionDrafts } from './lib/sessionDrafts'
 
-type ReasoningPart = { kind: 'reasoning'; id: string; agent: string; text: string }
+type ReasoningPart = { kind: 'reasoning'; id: number; agent: string; content: string }
+type ProgressPart = { kind: 'progress_text'; content: string; source: string }
 
 /** AI 消息里的结构化块；用户消息恒为单个 text 块。待办树固定渲染在回复最下边。 */
 type Part =
@@ -70,7 +71,7 @@ type Part =
   | { kind: 'text'; content: string; sealed?: boolean }
   /** 思考：只在前端存在、不落库；与正文同处 `parts`，按到达顺序交错。 */
   | ReasoningPart
-  | { kind: 'progress_text'; content: string }
+  | ProgressPart
   | { kind: 'todos'; items: TodoItem[] }
   /**
    * 方案：以**一条链接**出现在聊天流里，点开就地展开。
@@ -89,6 +90,8 @@ interface Message {
   recordId?: number
   /** 该条消息的时间，ISO 串（历史来自记录，实时取本地钟）；流没结束时是空串。 */
   at: string
+  /** 用于重放同一轮时替换未确认完成的消息。 */
+  runId?: string
   /**
    * 这一轮的 token 账（只有 AI 消息有）。历史来自记录里的 `usage` 字段，实时来自 SSE 的
    * `usage` 帧 —— **两者同一份形状**，所以一条渲染路径。
@@ -169,39 +172,7 @@ function reasoningAgentLabel(agent: string): string {
   return REASONING_AGENT_LABEL[agent] ?? (agent || '子智能体')
 }
 
-/** 待办等帧可以插在思考分片之间，同一思考块仍按 ID 合并。 */
-function pushReasoning(parts: Part[], block: ReasoningPart) {
-  const existing = parts.find((part) => part.kind === 'reasoning' && part.id === block.id)
-  if (existing?.kind === 'reasoning') existing.text += block.text
-  else parts.push(block)
-}
-
 let reasoningSequence = 0
-const activeReasoningId = ref<string | null>(null)
-const expandedReasoningId = ref<string | null>(null)
-
-function followReasoning(id: string | null) {
-  // 同一块的增量不能覆盖用户手动选中的展开状态。
-  if (id === activeReasoningId.value) return
-  activeReasoningId.value = id
-  expandedReasoningId.value = id
-}
-
-function finishReasoning() {
-  activeReasoningId.value = null
-  expandedReasoningId.value = null
-}
-
-async function toggleReasoning(id: string, event: MouseEvent) {
-  const header = event.currentTarget as HTMLElement
-  const box = msgBox.value
-  const offset = box ? header.getBoundingClientRect().top - box.getBoundingClientRect().top : 0
-  expandedReasoningId.value = expandedReasoningId.value === id ? null : id
-  await nextTick()
-  if (!box || msgBox.value !== box || !header.isConnected) return
-  box.scrollTop += header.getBoundingClientRect().top - box.getBoundingClientRect().top - offset
-  onMessagesScroll()
-}
 
 /** 明细行：`主控 12.3k / coder 4.0k`（按用量从大到小，最多显示 4 项）。 */
 function usageRows(u: UsageDetail): { label: string; value: number }[] {
@@ -496,9 +467,8 @@ function showsTodos(m: Message): boolean {
 type TextPart = Extract<Part, { kind: 'text' }>
 
 /**
- * 一条消息的「正文 / 思考」流：**连续**的 text 块合成一组（一组渲染成一个气泡），
- * 思考块在运行中原样插在它到达的位置 —— 于是渲染出来就是「思考 → 正文 → 思考 → 正文」；
- * 跑完后把思考折叠在正文之前，避免被思考分隔的 Markdown 因此断开。
+ * 正文、进度与思考在同一条流里。待办、方案等独立组件不切断相邻正文，
+ * 临时块移除后，同一份正式回复也可以连续渲染为 Markdown。
  *
  * 为什么要分组：流式分块（见 streamblocks.ts）会把一段长回复切成多块，块与块之间只是
  * 「这一帧哪些内容要重渲染」的界限，视觉上必须还是一条连续正文 —— 每块各占一个气泡的话，
@@ -507,44 +477,29 @@ type TextPart = Extract<Part, { kind: 'text' }>
 type FlowEntry =
   | { kind: 'text'; parts: TextPart[] }
   | ReasoningPart
+  | ProgressPart
+
+function isFlowPart(part: Part): part is TextPart | ReasoningPart | ProgressPart {
+  return part.kind === 'text' || part.kind === 'reasoning' || part.kind === 'progress_text'
+}
 
 function flowEntries(m: Message): FlowEntry[] {
   const out: FlowEntry[] = []
-  const finishedReasoning: ReasoningPart[] = []
   let current: TextPart[] | null = null
   for (const p of m.parts) {
-    if (p.kind === 'reasoning') {
-      if (m.at) finishedReasoning.push(p)
-      else {
-        current = null
-        out.push(p)
-      }
-      continue
-    }
-    if (p.kind === 'progress_text' && m.at) continue
-    if (p.kind !== 'text' && p.kind !== 'progress_text') {
+    if (!isFlowPart(p)) continue
+    if (p.kind !== 'text') {
       current = null
+      out.push(p)
       continue
     }
     if (!current) {
       current = []
       out.push({ kind: 'text', parts: current })
     }
-    current.push(p.kind === 'text' ? p : { kind: 'text', content: p.content })
+    current.push(p)
   }
-  return [...finishedReasoning, ...out]
-}
-
-function keepStreamedReasoning(streamed: Message, persisted: Message) {
-  persisted.parts.unshift(...streamed.parts.filter((p) => p.kind === 'reasoning'))
-  const liveRuns = new Map(handoffParts(streamed).map((run) => [run.root_id, run]))
-  for (const run of handoffParts(persisted)) {
-    const live = liveRuns.get(run.root_id)
-    if (!live) continue
-    for (const node of Object.values(run.nodes)) {
-      node.reasoning = live.nodes[node.run_id]?.reasoning ?? node.reasoning
-    }
-  }
+  return out
 }
 
 /**
@@ -636,7 +591,7 @@ function partsOf(r: { content: string | null; summary: string | null; extra: any
       if (p?.kind === 'handoff' && Array.isArray(p.events) && p.events.length) {
         const tree = createRunTree(p.events[0])
         for (const event of p.events.slice(1)) {
-          if (event.node_kind === 'model' && event.data?.part === 'progress_text') continue
+          if (handoffNarration(event)) continue
           applyRunTrace(tree, event)
         }
         return [{ kind: 'handoff', tree }]
@@ -807,7 +762,6 @@ let streamGeneration = 0
  * 右侧面板的普通接口就只能在浏览器里 pending。切会话、回首页和卸载时必须先断。
  */
 function abortCurrentStream(): void {
-  finishReasoning()
   const controller = streamAbort
   streamAbort = null
   streamSessionId = ''
@@ -1640,39 +1594,14 @@ const RENDER_INTERVAL_MS = 100
  */
 function attachStream(msg: Message, isCurrent: () => boolean) {
   // 分片先攒着，按间隔统一落进消息里：每来一个分片就把整篇重渲染太费。
-  // **必须是一条有序队列**：正文和思考各用一个缓冲的话，flush 时会把「先思考后正文」
-  // 拼成「先正文后思考」——交错效果就没了。
-  type PendingChunk =
-    | { kind: 'text'; text: string }
-    | { kind: 'progress_text'; text: string }
-    | ReasoningPart
-    | { kind: 'reasoning-focus'; id: string | null }
+  type PendingChunk = TextPart | ProgressPart | Omit<ReasoningPart, 'id'>
   let pending: PendingChunk[] = []
   let timer = 0
-  let activityAgent = 'main'
-  let reasoningId: string | null = null
-  const switchActivity = (agent: string) => {
-    if (agent === activityAgent) return
-    activityAgent = agent
-    reasoningId = null
-    pending.push({ kind: 'reasoning-focus', id: null })
-  }
-  const queueText = (text: string, kind: 'text' | 'progress_text' = 'text') => {
-    if (!text) return
-    const last = pending[pending.length - 1]
-    if (last?.kind === kind) {
-      last.text += text
-      return
+  const lastPart = () => {
+    for (let index = msg.parts.length - 1; index >= 0; index--) {
+      const part = msg.parts[index]
+      if (part && isFlowPart(part)) return part
     }
-    reasoningId = null
-    pending.push({ kind: 'reasoning-focus', id: null }, { kind, text })
-  }
-  const queueReasoning = (agent: string, text: string) => {
-    switchActivity(agent)
-    reasoningId ??= `chat-reasoning-${++reasoningSequence}`
-    const last = pending[pending.length - 1]
-    if (last?.kind === 'reasoning' && last.id === reasoningId) last.text += text
-    else pending.push({ kind: 'reasoning', id: reasoningId, agent, text })
   }
   const flush = () => {
     if (timer) {
@@ -1682,21 +1611,20 @@ function attachStream(msg: Message, isCurrent: () => boolean) {
     // 先判断用户还在不在底部：下面一置底，scrollTop 就到底了，事后再读永远算「在底部」
     const current = isCurrent()
     const stick = current && nearBottom()
-    if (pending.length) {
-      for (const chunk of pending) {
-        if (chunk.kind === 'text') {
-          pushText(msg.parts, chunk.text)
-        } else if (chunk.kind === 'progress_text') {
-          const last = msg.parts[msg.parts.length - 1]
-          if (last?.kind === 'progress_text') last.content += chunk.text
-          else msg.parts.push({ kind: 'progress_text', content: chunk.text })
-        } else {
-          if (chunk.kind === 'reasoning') pushReasoning(msg.parts, chunk)
-          if (current) followReasoning(chunk.id)
-        }
+    for (const chunk of pending) {
+      const last = lastPart()
+      if (chunk.kind === 'text') {
+        pushText(msg.parts, chunk.content)
+      } else if (chunk.kind === 'reasoning') {
+        if (last?.kind === 'reasoning' && last.agent === chunk.agent) last.content += chunk.content
+        else msg.parts.push({ ...chunk, id: ++reasoningSequence })
+      } else if (last?.kind === 'progress_text' && last.source === chunk.source) {
+        last.content += chunk.content
+      } else {
+        msg.parts.push(chunk)
       }
-      pending = []
     }
+    pending = []
     // 这一块太长了就在安全点封口，下一帧只重渲染新块；不封口的话整条回复每 100ms 重渲染一次
     splitLongText(msg.parts)
     scrollToBottom(stick)
@@ -1704,34 +1632,36 @@ function attachStream(msg: Message, isCurrent: () => boolean) {
   const schedule = () => {
     if (!timer) timer = window.setTimeout(flush, RENDER_INTERVAL_MS)
   }
-  const append = (text: string) => {
-    queueText(text)
+  const queue = (chunk: PendingChunk) => {
+    pending.push(chunk)
     schedule()
   }
-  const clearProgress = () => {
-    pending = pending.filter((chunk) => chunk.kind !== 'progress_text')
-    msg.parts = msg.parts.filter((part) => part.kind !== 'progress_text')
-    for (const run of handoffParts(msg)) {
-      for (const node of Object.values(run.nodes)) node.progressText = ''
-    }
+  const append = (content: string) => queue({ kind: 'text', content })
+  const clearTemporary = () => {
+    pending = pending.filter((chunk) => chunk.kind === 'text')
+    msg.parts = msg.parts.filter((part) => part.kind !== 'progress_text' && part.kind !== 'reasoning')
+    flush()
   }
   const onEvent = (ev: ChatEvent) => {
     if (ev.type === 'progress_text' && ev.content) {
       activity.value = '正在处理'
-      queueText(ev.content, 'progress_text')
-      schedule()
+      queue({ kind: 'progress_text', source: `main:${ev.run_id ?? ''}`, content: ev.content })
     } else if (ev.type === 'ai' && ev.content) {
-      clearProgress()
-      switchActivity('main')
       activity.value = '正在生成回答'
+      // 正式回复可能与刚展示的草稿相同，只替换这段重复的尾部进度。
+      flush()
+      const last = lastPart()
+      if (last?.kind === 'progress_text' && last.source.startsWith('main:') &&
+          last.content.trim() === ev.content.trim()) {
+        msg.parts.splice(msg.parts.indexOf(last), 1)
+      }
       append(ev.content)
     } else if (ev.type === 'reasoning' && ev.content) {
       // 思考只在前端攒着，后端不落库；主控与子智能体都发，按角色分段
       const agent = ev.agent || 'main'
       activity.value =
         agent === 'main' ? '正在思考' : `正在思考（${reasoningAgentLabel(agent)}）`
-      queueReasoning(agent, ev.content)
-      schedule()
+      queue({ kind: 'reasoning', agent, content: ev.content })
     } else if (ev.type === 'todos') {
       // 待办树永远画在正文下面，这里不用抢在正文前头落地
       pushTodos(msg.parts, ev.items ?? [])
@@ -1741,11 +1671,6 @@ function attachStream(msg: Message, isCurrent: () => boolean) {
       // 委派帧带了角色就先按角色说（「正在编码」），其余照工具名说，不认识再退回泛化文案
       activity.value =
         SUBAGENT_ACTIVITY[ev.agent ?? ''] ?? TOOL_ACTIVITY[ev.name ?? ''] ?? '正在处理'
-      if (ev.agent) {
-        // 委派开始帧无结果，完成帧带工具结果。普通工具属于当前活动。
-        switchActivity(ev.content ? 'main' : ev.agent)
-        schedule()
-      }
     } else if (ev.type === 'plan') {
       // 后端每次推的都是全量快照：同一份方案只占一块，就地替换（`plan: null` = 方案被删）
       pushPlan(msg.parts, ev.plan ?? null)
@@ -1759,15 +1684,11 @@ function attachStream(msg: Message, isCurrent: () => boolean) {
     } else if (ev.type === 'run' && ev.run) {
       pushRun(msg.parts, ev.run)
       const run = ev.run
-      if (run.node_kind === 'model' && run.data?.part === 'reasoning' && run.content) {
-        pending.push({ kind: 'reasoning-focus', id: `handoff-reasoning-${run.run_id}` })
-        schedule()
-      } else if (
-        (run.node_kind === 'model' && run.phase === 'start') ||
-        (run.node_kind === 'handoff' && run.phase === 'finish')
-      ) {
-        pending.push({ kind: 'reasoning-focus', id: null })
-        schedule()
+      const kind = handoffNarration(run)
+      if (kind === 'reasoning' && run.content) {
+        queue({ kind, agent: run.agent || run.name || '子智能体', content: run.content })
+      } else if (kind === 'progress_text' && run.content) {
+        queue({ kind, source: `handoff:${run.run_id}`, content: run.content })
       }
     } else if (ev.type === 'usage') {
       // 本轮的账：后端落在正文之后发，所以它天然贴在回复末尾。不参与「正文/待办」的块序列
@@ -1779,19 +1700,16 @@ function attachStream(msg: Message, isCurrent: () => boolean) {
     } else if (ev.type === 'clarification') {
       clarification.value = ev.clarification ?? null
       activity.value = '等待确认'
-      pending.push({ kind: 'reasoning-focus', id: null })
-      schedule()
     } else if (ev.type === 'approval' && ev.approval) {
       gitApproval.value = ev.approval
       gitApprovalOpen.value = true
       activity.value = ev.approval.kind === 'plan_delete' ? '等待关闭方案确认' : '等待 Git 操作确认'
-      pending.push({ kind: 'reasoning-focus', id: null })
-      schedule()
+      flush()
     } else if (ev.type === 'error') {
       append(`\n[错误] ${ev.error}`)
     }
   }
-  return { onEvent, flush, append, clearProgress }
+  return { onEvent, flush, append, clearTemporary }
 }
 
 /**
@@ -1809,51 +1727,60 @@ async function runStream(
 ) {
   const isCurrent = () =>
     generation === streamGeneration && currentId.value === id
-  const { onEvent, flush, append, clearProgress } = attachStream(msg, isCurrent)
+  const { onEvent, flush, append, clearTemporary } = attachStream(msg, isCurrent)
+  const runId = resp.headers.get('X-Run-ID')
+  if (runId) msg.runId = runId
   const previousAssistantId =
     [...messages.value]
       .reverse()
       .find((item) => item !== msg && item.role === 'assistant' && item.recordId)?.recordId ?? 0
   let completed = false
+  let paused = false
+  let failed = false
+  let cancelled = false
   let persisted: Message | null = null
   try {
     completed = await consumeStream(
       id,
       resp,
       (ev) => {
-        if (isCurrent()) onEvent(ev)
+        if (!isCurrent()) return
+        if (ev.type === 'approval' && ev.approval) paused = true
+        if (ev.type === 'error') failed = true
+        if (ev.type === 'done') cancelled = ev.cancelled === true
+        onEvent(ev)
       },
       signal,
     )
   } catch (e: any) {
     // 用户点的终止：AbortError 不是故障，那行「错误」不发，收尾标记在下面补
-    if (!stopping.value) append(`\n[错误] ${e.message ?? e}`)
+    if (isCurrent() && !paused && !stopping.value) append(`\n[错误] ${e.message ?? e}`)
   } finally {
-    // 后台真被终止了，正文尾巴上补一句 —— 与落库的那条记录同一句，刷新前后看到的一样
-    if (stopping.value && isCurrent()) append(`\n\n${TERMINATED}`)
-    // 临时进度在收尾时清除，思考块保留在当前页面供回看。
-    clearProgress()
-    flush()
-    if (isCurrent()) finishReasoning()
-    // 数据库是这一轮的最终事实来源：正常拿完 done 后回填持久化记录；没拿到 done
-    // 时也先查一次，能查到说明后端其实已经完成，只是最后几帧没送达。
-    try {
-      const runId = resp.headers.get('X-Run-ID')
-      const latest = runId ? (await getSession(id)).run_id : null
-      if (!latest || latest === runId) {
-        const page = await getRecords(id)
-        persisted =
-          [...page.items]
-            .reverse()
-            .filter((item) => item.type === 'assistant' && item.id > previousAssistantId)
-            .map(recordToMessage)
-            .find((item): item is Message => item !== null) ?? null
+    cancelled ||= isCurrent() && stopping.value && signal?.aborted === true
+    const pausedForApproval = paused && !cancelled && !failed
+    const ended = !pausedForApproval && (completed || cancelled || failed)
+    if (cancelled) append(`\n\n${TERMINATED}`)
+    if (ended) clearTemporary()
+    else flush()
+    // 暂停仍属于同一轮。只有确认结束或已读到最终记录才清理临时内容。
+    if (isCurrent() && !pausedForApproval) {
+      try {
+        const latest = runId ? (await getSession(id)).run_id : null
+        if (!latest || latest === runId) {
+          const page = await getRecords(id)
+          persisted =
+            [...page.items]
+              .reverse()
+              .filter((item) => item.type === 'assistant' && item.id > previousAssistantId)
+              .map(recordToMessage)
+              .find((item): item is Message => item !== null) ?? null
+        }
+      } catch {
+        persisted = null
       }
-    } catch {
-      persisted = null
     }
-    if (persisted) {
-      keepStreamedReasoning(msg, persisted)
+    if (persisted && isCurrent()) {
+      clearTemporary()
       if (persisted.elapsedMs === undefined && msg.startedAt) {
         const endedAt = Date.parse(persisted.at)
         if (Number.isFinite(endedAt)) {
@@ -1862,11 +1789,11 @@ async function runStream(
       }
       const at = messages.value.indexOf(msg)
       if (at >= 0) messages.value[at] = persisted
-    } else if (!completed && !stopping.value && isCurrent()) {
+    } else if (!ended && !pausedForApproval && isCurrent()) {
       append('\n\n[连接在完成帧前中断，本轮可能仍在后台运行。请刷新页面接回。]')
+      flush()
     }
-    // AI 那条的时间＝流结束时刻（失败/中断也补上，否则这条会一直没有时间）
-    if (!persisted) {
+    if (!persisted && ended) {
       msg.at = new Date().toISOString()
       // 计时收尾：从开跑那一刻算起，冻结下来（之后刷新回放也照实显示这个数）
       if (msg.startedAt) msg.elapsedMs = Date.now() - msg.startedAt
@@ -2050,20 +1977,22 @@ function otherClarification() {
  * 终止正在跑的这一轮。
  *
  * 两件事都得做，缺一不可：`cancelChat` 让后端把那一轮的 task 取消掉（只断本地连接是没用的
- * —— 按后端的约定，请求断了断的只是订阅，运行照跑、token 照烧）；`abort` 让本地立刻松手，
- * 不等后端收尾那一刻。后端没收到取消指令也照停本地，但得说清「那一轮可能还在跑」。
+ * —— 按后端的约定，请求断了断的只是订阅，运行照跑）。后端确认取消后再断开本地流，
+ * 请求失败时继续接收该轮的事件。
  */
 async function stopRun() {
   const id = currentId.value
   if (!id || !loading.value || stopping.value) return
   stopping.value = true
   activity.value = '正在终止'
+  const controller = streamAbort
   try {
-    await cancelChat(id)
+    if (await cancelChat(id) && streamAbort === controller) controller?.abort()
   } catch {
     setNotice('终止请求没能送达后端，那一轮可能仍在运行')
+  } finally {
+    if (streamAbort === controller && !controller?.signal.aborted) stopping.value = false
   }
-  streamAbort?.abort()
 }
 
 /**
@@ -2101,12 +2030,18 @@ async function attachRunning(id: string, runId?: string | null, continuation = f
   const startedAt = lastUser ? Date.parse(lastUser.at) : NaN
   const last = messages.value[messages.value.length - 1]
   if (!continuation || last?.role !== 'assistant') {
-    messages.value.push({
+    const resumedRunId = resp.headers.get('X-Run-ID') || runId
+    const placeholder: Message = {
       role: 'assistant',
       parts: [],
       at: '',
       startedAt: Number.isFinite(startedAt) ? startedAt : Date.now(),
-    })
+    }
+    if (resumedRunId && last?.role === 'assistant' && !last.at && last.runId === resumedRunId) {
+      messages.value[messages.value.length - 1] = placeholder
+    } else {
+      messages.value.push(placeholder)
+    }
   }
   const msg = messages.value[messages.value.length - 1]
   loading.value = true
@@ -2390,21 +2325,17 @@ onUnmounted(() => {
               :key="`${ri}:${run.root_id}`"
               :node="run.root"
               :tree="run"
-              :active-reasoning-id="activeReasoningId"
-              :expanded-reasoning-id="expandedReasoningId"
-              @toggle-reasoning="toggleReasoning"
             />
-            <!-- 思考正文仅在当前页面保留。结束后折叠，答案仍按完整 Markdown 渲染。 -->
-            <template v-for="(entry, ei) in flowEntries(m)" :key="entry.kind === 'reasoning' ? entry.id : ei">
+            <template v-for="(entry, ei) in flowEntries(m)"
+              :key="entry.kind === 'reasoning' ? `reasoning:${entry.id}` : `${entry.kind}:${ei}`">
               <ReasoningBlock
                 v-if="entry.kind === 'reasoning'"
-                :id="entry.id"
                 :label="reasoningAgentLabel(entry.agent)"
-                :text="entry.text"
-                :active="activeReasoningId === entry.id"
-                :expanded="expandedReasoningId === entry.id"
-                @toggle="toggleReasoning"
+                :text="entry.content"
               />
+              <div v-else-if="entry.kind === 'progress_text'" class="ai-part text streaming-text">
+                {{ entry.content }}
+              </div>
               <div
                 v-else
                 class="ai-part text"

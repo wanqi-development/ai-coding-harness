@@ -1,7 +1,6 @@
 <script setup lang="ts">
 import { computed } from 'vue'
 import type { RunNode, RunTree } from '../lib/runs'
-import ReasoningBlock from './ReasoningBlock.vue'
 
 defineOptions({ name: 'HandoffRun' })
 
@@ -10,13 +9,9 @@ const props = withDefaults(
     node: RunNode
     tree?: RunTree
     depth?: number
-    activeReasoningId: string | null
-    expandedReasoningId: string | null
   }>(),
   { depth: 0 },
 )
-const emit = defineEmits<{ toggleReasoning: [id: string, event: MouseEvent] }>()
-const reasoningId = computed(() => `handoff-reasoning-${props.node.run_id}`)
 
 const fromForm = computed(() => String(props.node.toolInput ?? ''))
 const handoffMeta = computed(() => {
@@ -58,16 +53,6 @@ function inputText(value: unknown): string {
       <span class="handoff-status">{{ node.status || 'running' }}</span>
     </div>
 
-    <ReasoningBlock
-      v-if="node.reasoning"
-      :id="reasoningId"
-      :label="node.agent || node.name || '子智能体'"
-      :text="node.reasoning"
-      :active="activeReasoningId === reasoningId"
-      :expanded="expandedReasoningId === reasoningId"
-      @toggle="(id, event) => emit('toggleReasoning', id, event)"
-    />
-    <div v-if="node.progressText" class="handoff-content">{{ node.progressText }}</div>
     <div v-if="node.content" class="handoff-content">{{ node.content }}</div>
 
     <details v-if="node.node_kind === 'tool'" class="handoff-tool">
@@ -89,9 +74,6 @@ function inputText(value: unknown): string {
         :node="child"
         :tree="tree"
         :depth="(depth ?? 0) + 1"
-        :active-reasoning-id="activeReasoningId"
-        :expanded-reasoning-id="expandedReasoningId"
-        @toggle-reasoning="(id, event) => emit('toggleReasoning', id, event)"
       />
     </div>
 

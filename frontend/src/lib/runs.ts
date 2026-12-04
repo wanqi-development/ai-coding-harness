@@ -10,8 +10,6 @@ export interface RunNode {
   agent: string
   status: string
   content: string
-  reasoning: string
-  progressText: string
   toolInput?: unknown
   toolOutput: string
   todos: TodoItem[]
@@ -25,6 +23,12 @@ export interface RunTree {
   nodes: Record<string, RunNode>
 }
 
+export function handoffNarration(trace: RunTrace): 'reasoning' | 'progress_text' | undefined {
+  if (trace.node_kind !== 'model') return
+  const part = trace.data?.part
+  if (part === 'reasoning' || part === 'progress_text') return part
+}
+
 function nodeOf(trace: RunTrace): RunNode {
   return {
     run_id: trace.run_id,
@@ -35,8 +39,6 @@ function nodeOf(trace: RunTrace): RunNode {
     agent: trace.agent || '',
     status: trace.status || '',
     content: '',
-    reasoning: '',
-    progressText: '',
     toolInput:
       trace.node_kind === 'tool'
         ? trace.data?.input
@@ -90,12 +92,8 @@ export function applyRunTrace(tree: RunTree, trace: RunTrace): void {
   node.name = trace.name || node.name
   node.agent = trace.agent || node.agent
   node.status = trace.status || node.status
-  if (trace.content) {
-    if (trace.node_kind === 'model' && trace.data?.part === 'reasoning') {
-      node.reasoning += trace.content
-    } else if (trace.node_kind === 'model' && trace.data?.part === 'progress_text') {
-      node.progressText += trace.content
-    } else if (trace.phase === 'finish' && trace.node_kind === 'tool') {
+  if (trace.content && !handoffNarration(trace)) {
+    if (trace.phase === 'finish' && trace.node_kind === 'tool') {
       node.toolOutput += trace.content
     } else {
       node.content += trace.content

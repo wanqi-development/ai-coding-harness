@@ -12,6 +12,7 @@
   --border: #dde3ee;
   --text: #16202e;
   --text-muted: #667085;
+  --reasoning-bg: #f3f0ea;
   --accent: #3b5bdb;
   --accent-hover: #3250c4;
   --accent-soft: rgba(59, 91, 219, 0.1);
@@ -825,63 +826,26 @@ body.resizing {
   word-break: break-word;
 }
 .ai-part.reasoning-inline {
-  margin: var(--s-1) 0;
-  min-width: min(100%, 220px);
-  border: 1px solid var(--border);
-  border-radius: var(--r-sm);
-}
-.reasoning-inline-head {
-  display: flex;
-  align-items: center;
-  gap: var(--s-2);
-  width: 100%;
+  margin-block: var(--s-2);
   padding: var(--s-2) var(--s-3);
-  border: 0;
   border-radius: var(--r-sm);
-  background: var(--surface);
-  font: inherit;
-  font-size: 13px;
-  text-align: left;
-  color: var(--text);
-  cursor: pointer;
+  background: var(--reasoning-bg);
 }
-.reasoning-inline.expanded > .reasoning-inline-head {
-  position: sticky;
-  top: 0;
-  z-index: 2;
-  border-bottom: 1px solid var(--border);
-  border-radius: var(--r-sm) var(--r-sm) 0 0;
+.ai-part.reasoning-inline + .ai-part:not(.reasoning-inline) {
+  margin-top: 0;
 }
-.reasoning-inline-head:hover .reasoning-inline-action {
-  color: var(--accent);
-}
-.reasoning-inline-head:focus-visible {
-  outline: 2px solid var(--accent);
-  outline-offset: -2px;
-}
-.reasoning-inline-caret {
-  flex: 0 0 6px;
-  height: 6px;
-  margin-right: 3px;
-  border-right: 1.5px solid currentColor;
-  border-bottom: 1.5px solid currentColor;
-  transform: rotate(-45deg);
-}
-.reasoning-inline-head[aria-expanded='true'] .reasoning-inline-caret {
-  transform: rotate(45deg);
-}
-.reasoning-inline-action {
-  margin-left: auto;
+.reasoning-inline-agent {
+  margin-bottom: var(--s-1);
   color: var(--text-muted);
-  white-space: nowrap;
+  font-size: 12px;
+  overflow-wrap: anywhere;
 }
 .reasoning-inline-text {
-  padding: var(--s-2) var(--s-3);
   white-space: pre-wrap;
-  word-break: break-word;
-  font-size: 13px;
+  overflow-wrap: anywhere;
+  font-size: 14px;
   line-height: 1.65;
-  color: var(--text-muted);
+  color: var(--text);
 }
 .ai-part.todos {
   margin: 0;
@@ -3801,6 +3765,7 @@ body.resizing .changes-tree-grip::before {
   --border: #2a3241;
   --text: #e6ebf4;
   --text-muted: #98a4b8;
+  --reasoning-bg: #1b2432;
   --accent: #8aa4ff;
   --accent-hover: #a6bbff;
   --accent-soft: rgba(138, 164, 255, 0.16);
