@@ -74,6 +74,8 @@ EMPTY_USAGE = {
         }
     ),
     "model": service_mod._main_model(FAKE_SETTINGS, "coding"),
+    "tool_calls": 0,
+    "calls_by_role": {},
 }
 
 

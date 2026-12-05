@@ -87,8 +87,14 @@ def _ok(text: str) -> ModelResponse:
 
 class TestFallbackMiddleware:
     async def test_primary_failure_switches_to_the_fallback_and_logs(
-        self, caplog: pytest.LogCaptureFixture
+        self, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch,
     ):
+        from ai_coding_harness.agent.turn_state import TurnState
+
+        turn = TurnState()
+        monkeypatch.setattr(
+            "ai_coding_harness.agent.middleware.logging.get_configurable", lambda _: turn,
+        )
         primary, fallback = _model("glm-5.3-flash"), _model("deepseek-v4-pro")
         middleware = FallbackMiddleware(
             role="plan", agent=MAIN_AGENT, fallback=fallback
@@ -112,6 +118,7 @@ class TestFallbackMiddleware:
 
         assert [m.content for m in out.result] == ["兜底答的"]
         assert tried == ["glm-5.3-flash", "deepseek-v4-pro"], "先主导、后兜底"
+        assert turn.accounting.calls_by_role == {MAIN_AGENT: (1, 0)}
         failed, succeeded = [
             r.getMessage() for r in caplog.records if r.getMessage().startswith("调用模型 ")
         ]

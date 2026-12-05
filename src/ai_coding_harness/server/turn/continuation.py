@@ -38,7 +38,7 @@ class TurnContinuation:
             pr_refs=details.get("pr_refs"),
             stream={
                 name: details[name]
-                for name in ("text", "parts", "run_events", "usage", "llm_calls", "tool_calls")
+                for name in ("text", "parts", "run_events", "usage")
                 if name in details
             },
         )
@@ -59,6 +59,8 @@ class TurnContinuation:
                 "pr": state.pr,
                 "work_task_payload": state.work_task_payload,
                 "intent_usage": dict(state.accounting.intent_usage),
+                "calls_by_role": dict(state.accounting.calls_by_role),
+                "counted_tool_calls": sorted(state.accounting.counted_tool_calls),
                 "tool_attempts": state.tool_attempts,
                 "tool_attempt_ids": sorted(state.tool_attempt_ids),
                 "repeat_call_ids": sorted(state.repeat_call_ids),
@@ -86,8 +88,6 @@ class TurnContinuation:
                 "parts": _redacted_parts(result.parts, terms),
                 "run_events": result.run_events,
                 "usage": collector.run_log.usage_snapshot(),
-                "llm_calls": collector.llm_calls,
-                "tool_calls": collector.tool_calls,
             },
         )
 
@@ -105,7 +105,14 @@ class TurnContinuation:
         saved = dict(self.state)
         saved.pop("open_prs", None)
         saved.pop("pr_state_known", None)
-        accounting = TurnAccounting(intent_usage=dict(saved.pop("intent_usage", {}) or {}))
+        accounting = TurnAccounting(
+            intent_usage=dict(saved.pop("intent_usage", {}) or {}),
+            calls_by_role={
+                role: (models, tools)
+                for role, (models, tools) in saved.pop("calls_by_role", {}).items()
+            },
+            counted_tool_calls=set(saved.pop("counted_tool_calls", ())),
+        )
         attempts = saved.pop("tool_attempts", 0)
         attempt_ids = set(saved.pop("tool_attempt_ids", []))
         repeat_ids = set(saved.pop("repeat_call_ids", []))

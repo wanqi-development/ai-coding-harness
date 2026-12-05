@@ -524,6 +524,11 @@ class UsageDetail(BaseModel):
 
     totals: UsageTokens = Field(default_factory=UsageTokens)
     by_actor: dict[str, UsageTokens] = Field(default_factory=dict)
+    #: None 表示这条历史记录早于调用计数，0 表示本轮确实没有执行工具。
+    tool_calls: int | None = Field(default=None, exclude_if=lambda value: value is None)
+    calls_by_role: dict[str, tuple[int, int]] | None = Field(
+        default=None, exclude_if=lambda value: value is None,
+    )
     #: 这一轮**主控**解析出来的模型名（界面标在这条回答的最下边）。空 ＝ 解析不到，不显示那一格。
     #: **只标解析值**：真走了兜底这里不体现 —— 兜底是运行时的第二跳，账与调用都记在同一个角色名下。
     model: str = ""

@@ -107,6 +107,9 @@ class TurnUsage:
         snapshot["model"] = _main_model(
             self._settings, intent, getattr(session, "user_id", None), model_role=model_role,
         )
+        if accounting is not None:
+            snapshot["calls_by_role"] = dict(accounting.calls_by_role)
+            snapshot["tool_calls"] = sum(tools for _, tools in accounting.calls_by_role.values())
         intent_usage = accounting.intent_usage if accounting is not None else {}
         if intent_usage.get("calls"):
             call = {
@@ -147,8 +150,6 @@ class TurnUsage:
         intent: str,
         usage: Mapping[str, Any],
         *,
-        llm_calls: int,
-        tool_calls: int,
         chars: int,
     ) -> None:
         """一轮结束打一条**一眼可见**的成本账；超过阈值再单独记一条 WARNING。
@@ -160,14 +161,12 @@ class TurnUsage:
         context = usage.get("context") or {}
         total_in = int(totals.get("input", 0))
         logger.info(
-            "本轮成本：public_id=%s intent=%s 输入 %d / 输出 %d / 调用 %d / 工具 %d "
+            "本轮成本：public_id=%s intent=%s 输入 %d / 输出 %d "
             "/ 主控最近上下文 %d / 输出 %d 字",
             session.public_id,
             intent,
             total_in,
             int(totals.get("output", 0)),
-            llm_calls,
-            tool_calls,
             int(context.get("input", 0)),
             chars,
             extra={"agent": MAIN_AGENT},

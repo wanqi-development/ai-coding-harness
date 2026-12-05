@@ -20,24 +20,27 @@ from langchain.agents.middleware import (
 from langchain_core.language_models.chat_models import BaseChatModel
 from langchain_core.messages import ToolMessage
 from langgraph.errors import GraphBubbleUp
+from langgraph.runtime import Runtime
 from langgraph.types import Command
 
-from ai_coding_harness.agent.turn_state import TurnStop
+from ai_coding_harness.agent.turn_state import TurnAccounting, TurnState, TurnStop
 from ai_coding_harness.observability.logging import MAIN_AGENT
 from ai_coding_harness.observability.run_log import usage_numbers
 from ai_coding_harness.safety.redact import redact
-from ai_coding_harness.tools.context import get_redact_terms
+from ai_coding_harness.tools.context import get_configurable, get_redact_terms
 
 logger = logging.getLogger(__name__)
 
 
-_model_route: ContextVar[str] = ContextVar("model_log_route", default="主模型")
+_model_route: ContextVar[tuple[str, bool]] = ContextVar(
+    "model_log_route", default=("主模型", True),
+)
 
 
 @contextmanager
-def model_log_route(route: str) -> Iterator[None]:
-    """Scope the route to one fallback attempt, including any inner retries."""
-    token = _model_route.set(route)
+def model_log_route(route: str, *, count_call: bool = True) -> Iterator[None]:
+    """Tag an attempt and mark whether it starts a new logical model call."""
+    token = _model_route.set((route, count_call))
     try:
         yield
     finally:
@@ -76,6 +79,26 @@ def _tool_messages(result: Any, call_id: str) -> list[ToolMessage]:
     return []
 
 
+def log_turn_calls(accounting: TurnAccounting, *, interrupted: bool = False) -> None:
+    """Log one summary for the outer turn, including delegated calls."""
+    if accounting.calls_logged:
+        return
+    accounting.calls_logged = True
+    counts = accounting.calls_by_role
+    roles = sorted(counts, key=lambda role: (role != MAIN_AGENT, role))
+    details = " · ".join(
+        f"{role} 模型 {counts[role][0]} 次 / 工具 {counts[role][1]} 次" for role in roles
+    )
+    logger.info(
+        "本轮调用汇总：模型 %d 次 · 工具 %d 次%s%s",
+        sum(models for models, _ in counts.values()),
+        sum(tools for _, tools in counts.values()),
+        "（中断）" if interrupted else "",
+        f" · {details}" if details else "",
+        extra={"agent": MAIN_AGENT},
+    )
+
+
 class LoggingMiddleware(AgentMiddleware):
     """Log execution attempts; tool exceptions become replies, model exceptions propagate."""
 
@@ -93,6 +116,13 @@ class LoggingMiddleware(AgentMiddleware):
         self.delegation_result_limit = (
             result_limit if delegation_result_limit is None else delegation_result_limit
         )
+
+    async def aafter_agent(self, state: dict, runtime: Runtime[Any]) -> None:
+        if self.agent != MAIN_AGENT or not get_configurable("log_outer_turn_calls"):
+            return
+        turn = get_configurable("turn_state")
+        if isinstance(turn, TurnState):
+            log_turn_calls(turn.accounting, interrupted=turn.aborted is not None)
 
     @staticmethod
     def _trace(request: ToolCallRequest, call_id: str) -> str:
@@ -118,6 +148,10 @@ class LoggingMiddleware(AgentMiddleware):
         args = self._safe(call.get("args", {}), self.arg_limit, terms)
         limit = self.delegation_result_limit if name == "task" else self.result_limit
         started = time.perf_counter()
+        turn = get_configurable("turn_state")
+        if isinstance(turn, TurnState):
+            task_id = getattr(request.runtime.execution_info, "task_id", "")
+            turn.accounting.count_tool(self.agent, call_id, task_id=task_id)
 
         def write(status: str, output: Any = "", *, stack: str = "") -> None:
             elapsed = (time.perf_counter() - started) * 1000
@@ -165,7 +199,10 @@ class LoggingMiddleware(AgentMiddleware):
         request: ModelRequest,
         handler: Callable[[ModelRequest], Awaitable[ModelResponse]],
     ) -> ModelResponse | ExtendedModelResponse:
-        route = _model_route.get()
+        route, count_call = _model_route.get()
+        turn = get_configurable("turn_state")
+        if count_call and isinstance(turn, TurnState):
+            turn.accounting.count_model(self.agent)
         started = time.perf_counter()
 
         def write(

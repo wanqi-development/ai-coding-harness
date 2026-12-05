@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import re
 import sqlite3
 import uuid
@@ -254,12 +255,13 @@ async def test_plan_delete_resumes_through_turn_approval(plans):
     assert {"type": "plan_closed", "plan_id": 1} in after
     usage = [event["usage"] for event in after if event["type"] == "usage"][-1]
     assert usage["model"] == "plan-model"
+    assert usage["tool_calls"] == 1 and usage["calls_by_role"] == {"main": (2, 1)}
     assert await service.pending_git_approval(session) is None
     async with database.session() as db:
         assert await dao.plan_status(db, session_id=session_id, plan_id=1) == "closed"
 
 
-async def test_planner_returns_summary_and_preserves_prior_tool_history(plans):
+async def test_planner_returns_summary_and_preserves_prior_tool_history(plans, caplog):
     database, session_id, _ = plans
     tools = _tools(database, session_id)
     draft = "SENTINEL_DRAFT_CONTENT"
@@ -295,16 +297,23 @@ async def test_planner_returns_summary_and_preserves_prior_tool_history(plans):
             middleware_for=lambda role, model: graph_middleware(role, model, profile=profile),
         ),
     )
+    state = TurnState(work_task_payload={"task_id": 1})
     config = {"configurable": {
         "thread_id": "plan-session",
-        "turn_state": TurnState(work_task_payload={"task_id": 1}),
+        "turn_state": state,
+        "log_outer_turn_calls": True,
     }}
     old = _call("updatePlanStatus", "prior", plan_id=9, status="executing")
-    result = await graph.ainvoke({"messages": [
-        HumanMessage("旧方案"), old,
-        ToolMessage(receipt, name="updatePlanStatus", tool_call_id="prior"),
-        HumanMessage("只出新方案"),
-    ]}, config=config)
+    with caplog.at_level(logging.INFO, logger="ai_coding_harness.agent.middleware.logging"):
+        result = await graph.ainvoke({"messages": [
+            HumanMessage("旧方案"), old,
+            ToolMessage(receipt, name="updatePlanStatus", tool_call_id="prior"),
+            HumanMessage("只出新方案"),
+        ]}, config=config)
+    assert state.accounting.calls_by_role == {"main": (3, 2), "planner": (4, 3)}
+    [summary] = [record.message for record in caplog.records if "本轮调用汇总" in record.message]
+    assert "模型 7 次 · 工具 5 次" in summary
+    config["configurable"]["turn_state"] = TurnState()
     await graph.ainvoke({"messages": [HumanMessage("继续讨论")]}, config=config)
 
     transitions = [message for message in result["messages"] if isinstance(message, ToolMessage)]
@@ -708,6 +717,8 @@ async def test_independent_plan_publishes_before_coding_executes(plans, tmp_path
     }
     [published] = [frame["plan"] for frame in frames if frame["type"] == "plan"]
     assert published["plan_id"] == 1 and published["status"] == "awaiting_confirmation"
+    usage = [frame["usage"] for frame in frames if frame["type"] == "usage"][-1]
+    assert usage["tool_calls"] == 3 and usage["calls_by_role"] == {"main": (4, 3)}
     assert await service._executor._records.confirm_requested_plan(session, "确认实施 #1") == 1
 
     graph = manager.get_agent(runtime, session, profile_for("coding"))

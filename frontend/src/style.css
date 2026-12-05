@@ -2222,16 +2222,19 @@ button.resource-tab { padding: var(--s-1) var(--s-2); cursor: pointer; }
   margin: 0;
   padding: 4px 8px;
   border-left: 2px solid var(--border);
-  display: flex;
-  flex-wrap: wrap;
-  gap: 4px 14px;
+  display: grid;
+  gap: 4px;
   font-size: 11px;
   color: var(--text-muted);
 }
+.msg-usage-detail > li {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+}
 .msg-usage-detail b {
-  font-family: 'Cascadia Mono', Consolas, monospace;
   color: var(--text);
-  margin-left: 4px;
+  flex: 0 0 auto;
 }
 
 /* ---- 这一轮改了什么（只有建成 PR 的轮次才有）-----------------------------------

@@ -298,6 +298,8 @@ export interface UsageDetail {
   totals: UsageTokens
   /** 归类名 → 该主角在这一轮的用量（`main` / `planner` / `coder` / `reviewer` / `internal` / `intent`） */
   by_actor: Record<string, UsageTokens>
+  tool_calls?: number
+  calls_by_role?: Record<string, [models: number, tools: number]>
   /** 这一轮**主控**解析出来的模型名（标在这条回答的最下边）；空 ＝ 解析不到，不显示那一格 */
   model: string
   /** 平台没回用量的调用次数 —— 账上的缺口，如实显示而不是当 0 */

@@ -36,7 +36,6 @@ def test_parallel_tools_keep_their_names_and_emit_signals_after_their_frames():
     assert items[3:5] == [StreamSignal.USAGE_CHANGED, ToolFinished("read_file")]
     assert items[5]["agent"] == "coder"
     assert items[6:] == [StreamSignal.USAGE_CHANGED, ToolFinished("task")]
-    assert collector.tool_calls == 2
 
 
 def test_final_output_is_separate_from_progress_and_reasoning_is_not_persisted():
@@ -66,6 +65,8 @@ def test_approval_snapshot_round_trip_restores_usage_and_replay_state():
     list(collector.feed(tool_start("execute", call_id="resume-call")))
     state = TurnState(message="继续", history=("旧消息",), plan_id=7)
     state.accounting.intent_usage.update(input=20, output=2, calls=1)
+    state.accounting.count_model("main")
+    state.accounting.count_tool("coder", "resume-call", task_id="first-task")
     state.accounting.last_usage_frame = 123.0
     state.pr_refs = {"base": "main", "head": "feature/test"}
     state.tool_attempts = 1
@@ -109,6 +110,10 @@ def test_approval_snapshot_round_trip_restores_usage_and_replay_state():
     )
     assert restored.history == ("旧消息",) and restored.plan_id == 7
     assert restored.accounting.intent_usage == {"input": 20, "output": 2, "calls": 1}
+    restored.accounting.count_tool("coder", "resume-call", task_id="first-task")
+    restored.accounting.count_tool("coder", "resume-call", task_id="second-task")
+    restored.accounting.count_tool("planner", "resume-call")
+    assert restored.accounting.calls_by_role == {"main": (1, 0), "coder": (0, 2), "planner": (0, 1)}
     assert restored.accounting.last_usage_frame is None
     assert restored.replaying_tool_attempts == restored.replaying_repeat_calls == {"resume-call"}
     assert restored.review_targets == state.review_targets
@@ -116,5 +121,4 @@ def test_approval_snapshot_round_trip_restores_usage_and_replay_state():
     assert restored.delivery.review_snapshot_dirs is restored.review_snapshot_dirs
     assert resumed.pr_refs == state.pr_refs
     continued = _collector(saved=resumed.stream)
-    assert continued.llm_calls == continued.tool_calls == 1
     assert continued.run_log.usage_snapshot()["totals"] == {"input": 10, "output": 2, "calls": 1}

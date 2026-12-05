@@ -13,6 +13,7 @@ from ai_coding_harness.agent.clarification import (
     clarification_fallback_text,
     parse_clarification,
 )
+from ai_coding_harness.agent.middleware.logging import log_turn_calls
 from ai_coding_harness.agent.profiles import (
     PLAN_FORM,
     QA_FORM,
@@ -123,6 +124,7 @@ class TurnExecutor:
                 "redact_terms": terms,
                 # 同上是逐轮的东西：循环守卫数重复、handoffTask 重判与交接都用它
                 "turn_state": state,
+                "log_outer_turn_calls": True,
                 # RunHub grants one turn at a time. A planning turn has no active coder.
                 "allow_stopped_plan_close": profile.form == PLAN_FORM,
                 "git_approval_turn": {
@@ -160,6 +162,7 @@ class TurnExecutor:
             stop: TurnStop | None = None,
             include_changes: bool = False,
         ) -> dict[str, Any] | None:
+            log_turn_calls(state.accounting, interrupted=True)
             result = collector.snapshot()
             progress = result.progress
             if stop is not None and result.text:
@@ -180,8 +183,6 @@ class TurnExecutor:
                 session,
                 intent,
                 usage,
-                llm_calls=collector.llm_calls,
-                tool_calls=collector.tool_calls,
                 chars=len(result.text),
             )
             await self._records.record_interrupted(
@@ -303,11 +304,9 @@ class TurnExecutor:
                 text = clarification_fallback_text(text, parsed)
 
         logger.info(
-            "智能体完成：public_id=%s intent=%s LLM %d 次 / 工具 %d 次 / 工具请求 %d 次 / 输出 %d 字",
+            "智能体完成：public_id=%s intent=%s 工具请求 %d 次 / 输出 %d 字",
             session.public_id,
             intent,
-            collector.llm_calls,
-            collector.tool_calls,
             state.tool_attempts,
             len(text),
             extra={"agent": MAIN_AGENT},
@@ -319,8 +318,6 @@ class TurnExecutor:
             session,
             intent,
             usage,
-            llm_calls=collector.llm_calls,
-            tool_calls=collector.tool_calls,
             chars=len(text),
         )
         extra: dict[str, Any] = {

@@ -169,9 +169,10 @@ class FallbackMiddleware(ModelFallbackMiddleware):
         attempts = 0
         cause: Exception | None = None
         skipped = False
+        started_call = False
 
         async def counted(request_: ModelRequest) -> ModelResponse:
-            nonlocal attempts, cause, skipped
+            nonlocal attempts, cause, skipped, started_call
             attempts += 1
             first = attempts == 1
             if first:
@@ -194,7 +195,8 @@ class FallbackMiddleware(ModelFallbackMiddleware):
                     extra={"agent": self._agent},
                 )
             try:
-                with model_log_route("主模型" if first else "备用模型"):
+                with model_log_route("主模型" if first else "备用模型", count_call=not started_call):
+                    started_call = True
                     result = await handler(request_)
             except GraphBubbleUp as exc:
                 # 控制流异常（暂停/恢复/嵌套图的跳转）不是供应商故障：原样抛、不计数，

@@ -102,8 +102,6 @@ class TurnStreamCollector:
         self._progress: list[str] = []
         self._text = saved.get("text", "")
         self._run_events = list(saved.get("run_events", []))
-        self.llm_calls = saved.get("llm_calls", 0)
-        self.tool_calls = saved.get("tool_calls", 0)
         self.run_log = AgentRunLog()
         self.run_log.merge_usage(saved.get("usage", {}))
         self._translator = V3Translator(allow_todos=allow_todos)
@@ -138,7 +136,6 @@ class TurnStreamCollector:
         if name == "message-start" and not namespace_of(event) and not is_internal_call(event):
             self.close_draft()
         if name == "message-finish":
-            self.llm_calls += 1
             yield StreamSignal.USAGE_CHANGED
         for part in self._translator.feed(event):
             if part["type"] == "ai":
@@ -174,7 +171,6 @@ class TurnStreamCollector:
         if name == "tool-started":
             if not namespace_of(event):
                 self.close_draft()
-            self.tool_calls += 1
             self._translator.note_delegation(event)
             called = self._names.remember(event)
             content = ""

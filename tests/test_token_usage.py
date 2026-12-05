@@ -14,6 +14,7 @@
 from __future__ import annotations
 
 import logging
+import uuid
 from contextlib import asynccontextmanager
 from types import SimpleNamespace
 from typing import Any
@@ -25,6 +26,8 @@ from fastapi import FastAPI
 from ai_coding_harness.agent.turn_state import TurnAccounting
 from ai_coding_harness.api.routes import sessions as sessions_route
 from ai_coding_harness.config import ModelConfig, Settings
+from ai_coding_harness.db import Database
+from ai_coding_harness.db.models import AgentSession
 from ai_coding_harness.observability.logging import MAIN_AGENT_NAME
 from ai_coding_harness.observability.run_log import (
     INTENT_ACTOR,
@@ -555,6 +558,48 @@ async def _get(
         return await client.get(path)
 
 
+async def test_history_preserves_persisted_tool_counts(tmp_path) -> None:
+    settings = Settings(
+        _env_file=None, deployment_mode="standalone", sqlite_path=str(tmp_path / "usage.sqlite"),
+    )
+    database = Database(settings)
+    await database.prepare()
+    try:
+        async with database.session() as db:
+            row = AgentSession(public_id=uuid.UUID(SESSION))
+            db.add(row)
+            await db.flush()
+            session = SimpleNamespace(public_id=SESSION, db_id=row.id, user_id=None)
+
+        recorder = TurnRecords(database=database)
+        usage_service = _usage_service()
+        accounting = TurnAccounting(calls_by_role={"main": (2, 1), "coder": (1, 2)})
+        for content, counts in (("旧消息", None), ("零次", TurnAccounting()), ("有调用", accounting)):
+            usage = usage_service.snapshot(session, "coding", _log(), accounting=counts)
+            await recorder.record(session, type="assistant", content=content, extra={"usage": usage})
+
+        app = _app()
+        app.state.database = database
+        app.state.settings = settings
+        app.state.sessions[SESSION] = session
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://test",
+        ) as client:
+            response = await client.get(f"/sessions/{SESSION}/records")
+
+        assert response.status_code == 200
+        records = {item["content"]: item for item in response.json()["items"]}
+        assert "tool_calls" not in records["旧消息"]["usage"]
+        assert "calls_by_role" not in records["旧消息"]["usage"]
+        assert records["零次"]["usage"]["tool_calls"] == 0
+        recorded_usage = records["有调用"]["usage"]
+        assert recorded_usage["tool_calls"] == 3
+        assert recorded_usage["calls_by_role"] == {"main": [2, 1], "coder": [1, 2]}
+        assert recorded_usage["calls_by_role"] == records["有调用"]["extra"]["usage"]["calls_by_role"]
+    finally:
+        await database.dispose()
+
+
 def _record(
     *,
     kind: str = "assistant",
@@ -809,7 +854,7 @@ async def test_an_invalid_session_id_is_400(monkeypatch: pytest.MonkeyPatch) -> 
 
 
 class TestTurnCostLog:
-    """一轮结束必须有一行「输入 / 输出 / 调用 / 峰值」，超阈值再单独告警。"""
+    """一轮结束记录输入、输出和上下文，超阈值再单独告警。"""
 
     def _run(self, caplog, *, warn: int = 1000) -> None:
         service = TurnUsage(settings=SimpleNamespace(turn_cost_warn_tokens=warn))
@@ -826,8 +871,6 @@ class TestTurnCostLog:
                 SimpleNamespace(public_id="p-1"),
                 "coding",
                 usage,
-                llm_calls=2,
-                tool_calls=1,
                 chars=5,
             )
 

@@ -285,6 +285,7 @@ def build_handoff_tools(ctx: HandoffContext) -> list[BaseTool]:
                 "redact_terms": get_redact_terms(),
                 # 同一个 TurnState：内层的重复计数与外层合账，``handoffTask`` 的额度也共用
                 "turn_state": state,
+                "log_outer_turn_calls": False,
                 "git_approval_turn": get_configurable("git_approval_turn"),
             },
             recursion_limit=ctx.settings.agent_recursion_limit,

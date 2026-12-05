@@ -120,11 +120,19 @@ interface Message {
   elapsedMs?: number
 }
 
-/** 账目里一组计数的可读写法：`输入 12.3k · 输出 0.9k · 8 次调用`。 */
-function usageSummary(u: UsageDetail): string {
+function formatUsageCounts(input: number, output: number, models: number, tools?: number): string {
   const k = (n: number) => (n >= 1000 ? `${(n / 1000).toFixed(1)}k` : String(n))
-  const calls = Object.values(u.by_actor ?? {}).reduce((sum, a) => sum + (a.calls ?? 0), 0)
-  return `输入 ${k(u.totals.input)} · 输出 ${k(u.totals.output)} · ${calls} 次调用`
+  const summary = `输入 ${k(input)} · 输出 ${k(output)} · 模型 ${models} 次`
+  return tools === undefined ? summary : `${summary} · 工具 ${tools} 次`
+}
+
+function usageSummary(u: UsageDetail): string {
+  const calls = u.calls_by_role ?? {}
+  const agentModels = Object.values(calls).reduce((sum, [models]) => sum + models, 0)
+  const otherModels = Object.entries(u.by_actor ?? {}).reduce(
+    (sum, [actor, tokens]) => sum + (calls[actor] ? 0 : (tokens.calls ?? 0)), 0,
+  )
+  return formatUsageCounts(u.totals.input, u.totals.output, agentModels + otherModels, u.tool_calls)
 }
 
 /** 角色名（账里的归类名 → 中文），与 Token 面板同一张表。 */
@@ -203,15 +211,21 @@ function reasoningAgentLabel(agent: string): string {
 
 let reasoningSequence = 0
 
-/** 明细行：`主控 12.3k / coder 4.0k`（按用量从大到小，最多显示 4 项）。 */
-function usageRows(u: UsageDetail): { label: string; value: number }[] {
-  return Object.entries(u.by_actor ?? {})
-    .map(([key, item]) => ({
-      label: usageActorLabel(key),
-      value: (item.input ?? 0) + (item.output ?? 0),
-    }))
-    .sort((a, b) => b.value - a.value)
-    .slice(0, 4)
+function usageRows(u: UsageDetail): { actor: string; label: string; summary: string }[] {
+  const usage = u.by_actor ?? {}
+  const calls = u.calls_by_role ?? {}
+  const actors = [...new Set([...Object.keys(usage), ...Object.keys(calls)])]
+  actors.sort((a, b) => Number(b === 'main') - Number(a === 'main') || a.localeCompare(b))
+  return actors.map((actor) => {
+    const tokens = usage[actor]
+    const models = calls[actor]?.[0] ?? tokens?.calls ?? 0
+    const tools = u.tool_calls === undefined ? undefined : (calls[actor]?.[1] ?? 0)
+    return {
+      actor,
+      label: usageActorLabel(actor),
+      summary: formatUsageCounts(tokens?.input ?? 0, tokens?.output ?? 0, models, tools),
+    }
+  })
 }
 
 /**
@@ -2542,9 +2556,9 @@ onUnmounted(() => {
               </span>
             </button>
             <ul v-if="usageOpen[hiddenCount + i]" class="msg-usage-detail">
-              <li v-for="row in usageRows(m.usage)" :key="row.label">
-                <span>{{ row.label }}</span>
-                <b>{{ row.value.toLocaleString('en-US') }}</b>
+              <li v-for="row in usageRows(m.usage)" :key="row.actor">
+                <b>{{ row.label }}</b>
+                <span>{{ row.summary }}</span>
               </li>
             </ul>
           </div>
