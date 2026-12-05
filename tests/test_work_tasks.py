@@ -60,7 +60,8 @@ def _tool(db, user_id: int, name: str, state: TurnState):
 
 
 @pytest.mark.asyncio
-async def test_new_task_does_not_query_unrelated_open_pull_requests(tmp_path):
+@pytest.mark.parametrize("relation", ["new", "unclear"])
+async def test_creating_task_does_not_query_unrelated_open_pull_requests(tmp_path, relation):
     async with _database(tmp_path) as (db, user_id):
         async with db.session() as sql:
             await dao.upsert_pull_request(
@@ -77,7 +78,9 @@ async def test_new_task_does_not_query_unrelated_open_pull_requests(tmp_path):
         open_task = next(t for t in build_work_task_tools(
             WorkTaskContext(db, scope, pulls=tracker),
         ) if t.name == "openWorkTask")
-        assert '"task_id"' in await open_task.ainvoke({"requirement_summary": "另一个需求", "relation": "new"})
+        assert '"task_id"' in await open_task.ainvoke({
+            "requirement_summary": "另一个需求", "relation": relation,
+        })
         client.get_pull.assert_not_awaited()
 
 
