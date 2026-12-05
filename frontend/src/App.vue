@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
+import { computed, nextTick, onMounted, onUnmounted, ref, shallowRef, watch } from 'vue'
 import {
   cancelChat,
   consumeStream,
@@ -1574,6 +1574,22 @@ async function copyText(text: string): Promise<boolean> {
   }
 }
 
+const replyCopyFeedback = shallowRef<{ message: Message; copied: boolean } | null>(null)
+
+function canCopyReply(message: Message): boolean {
+  return message.role === 'assistant' && Boolean(message.at) &&
+    message.parts.some((part) => part.kind === 'text' && Boolean(part.content.trim()))
+}
+
+async function copyReply(message: Message) {
+  const text = groupText(message.parts.filter((part) => part.kind === 'text'))
+  const feedback = { message, copied: await copyText(text) }
+  replyCopyFeedback.value = feedback
+  window.setTimeout(() => {
+    if (replyCopyFeedback.value === feedback) replyCopyFeedback.value = null
+  }, 1200)
+}
+
 // 复制会话的仓库地址（地址行短暂显示 ✓）
 const copiedId = ref('')
 
@@ -2548,8 +2564,37 @@ onUnmounted(() => {
               <span v-if="formatMessageTime(m.at)" class="msg-meta-sep">·</span>
             </template>
             {{ formatMessageTime(m.at) }}
+            <button
+              v-if="canCopyReply(m)"
+              type="button"
+              class="msg-copy"
+              title="复制回复"
+              aria-label="复制回复"
+              @click.stop="copyReply(m)"
+            >
+              <svg
+                width="16" height="16" viewBox="0 0 16 16" fill="none"
+                stroke="currentColor" stroke-width="1.4" stroke-linecap="round"
+                stroke-linejoin="round" aria-hidden="true"
+              >
+                <template v-if="replyCopyFeedback?.message === m">
+                  <path v-if="replyCopyFeedback.copied" d="m3.5 8 3 3 6-6" />
+                  <template v-else>
+                    <circle cx="8" cy="8" r="6" />
+                    <path d="M8 5v3.5m0 2.5h.01" />
+                  </template>
+                </template>
+                <template v-else>
+                  <rect x="5.5" y="5.5" width="8.5" height="8.5" rx="1.5" />
+                  <path d="M10.5 5.5v-2A1.5 1.5 0 0 0 9 2H3.5A1.5 1.5 0 0 0 2 3.5V9a1.5 1.5 0 0 0 1.5 1.5h2" />
+                </template>
+              </svg>
+            </button>
           </div>
         </div>
+        <span class="msg-copy-status" role="status">
+          {{ replyCopyFeedback ? (replyCopyFeedback.copied ? '已复制' : '复制失败') : '' }}
+        </span>
         <!-- 流式进行中的提示：请求没结束就一直转，结束时连同 loading 一起消失 -->
         <div v-if="loading" class="thinking">
           <span class="thinking-dots"><i></i><i></i><i></i></span>
