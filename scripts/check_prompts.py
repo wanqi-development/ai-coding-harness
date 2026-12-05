@@ -122,12 +122,11 @@ def _scan(forms: dict[str, str], profiles, policy) -> list[str]:
                 if step in text:
                     flag("C4 越界写命令", name, f"拿到写仓库的命令「{step}」")
 
-        # 5. 记忆正文只在 coding / rework 收尾时写：出方案轮不能声称自己会写记忆
-        if name == "主控/plan":
-            if "不写仓库记忆" not in text:
-                flag("C5 plan 记忆", name, "没写清出方案轮不写仓库记忆")
-            if "（StoreBackend，**只读**）" not in text:
-                flag("C5 plan 记忆", name, "没写清仓库记忆是只读的")
+        # 5. 两种规划形态均使用带证据的分析记忆写入规则。
+        if name in ("主控/plan", "子/planner"):
+            required = ("`save_repo_memory", "经过代码验证", "`source_paths`", "`verified_commit`")
+            if any(rule not in text for rule in required):
+                flag("C5 规划记忆", name, "没写清分析记忆的工具与证据要求")
 
         # 6. 提示词里的「可写」必须与 policy 的实际写根一致
         identity = name.split("/", 1)[1]

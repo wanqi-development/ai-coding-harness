@@ -122,15 +122,19 @@ class TestStrongKeywords:
     def test_explicit_plan_execution_operations_route_to_coding(self) -> None:
         for message in (
             "方案重置下，然后重新执行",
-            "重置失败的方案 #10",
             "把方案 #10 重置一下，然后再重新执行",
             "继续执行方案 #10",
             "重试失败步骤",
             "按方案 #10 重跑第 2 步",
-            "先重置方案 #10，等我确认后再重新执行",
         ):
             assert match_strong(message) == "coding", message
-        assert match_strong("重置方案 #10", allowed_intents=("qa", "plan")) is None
+    def test_reset_without_execution_routes_to_plan(self) -> None:
+        for message in (
+            "重置方案 #10", "重置失败的方案 #10", "只重置方案 #10",
+            "先重置方案 #10，等我确认后再重新执行",
+        ):
+            assert match_strong(message, allowed_intents=("qa", "plan")) == "plan", message
+            assert match_strong(message, allowed_intents=("qa", "coding")) is None, message
 
     def test_plan_verification_questions_and_conditions_do_not_force_coding(self) -> None:
         for message in (

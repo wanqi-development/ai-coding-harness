@@ -45,7 +45,7 @@ async def test_distributed_start_only_opens_buffer_and_enqueues() -> None:
         lock=MemoryRunLock(),
     )
 
-    await hub.start(
+    run_id = await hub.start(
         "session-1",
         SimpleNamespace(public_id="session-1"),
         "hello",
@@ -59,6 +59,7 @@ async def test_distributed_start_only_opens_buffer_and_enqueues() -> None:
             "clarification_id": None,
             "choice": None,
             "answers": None,
+            "run_id": run_id,
         }
     ]
     assert await hub.is_running("session-1")

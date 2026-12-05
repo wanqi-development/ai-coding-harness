@@ -35,6 +35,7 @@ _PLAN_TOOLS = frozenset(
     {
         "deletePlan",
         "resetPlanStatus",
+        "confirmRevisedPlan",
         "updatePlanStatus",
         "publishPlan",
         "recordPlanStep",
@@ -101,7 +102,7 @@ async def load_plan_payload(db, plan: Any) -> dict[str, Any]:
 
 
 def _main_window(
-    settings: Settings, intent: str, user_id: int | None = None
+    settings: Settings, intent: str, user_id: int | None = None, *, model_role: str | None = None,
 ) -> int:
     """本轮**主控模型**的上下文窗口（tokens）；取不到配置时返回 0。
 
@@ -113,7 +114,7 @@ def _main_window(
     没有压力提示远好过整轮失败。
     """
     try:
-        return resolve_window(settings, profile_for(intent).form, user_id)
+        return resolve_window(settings, model_role or profile_for(intent).form, user_id)
     except Exception:
         logger.exception("读上下文窗口失败（本轮不做压力提醒）")
         return 0
@@ -125,7 +126,7 @@ def _ratio(peak: int, window: int) -> float:
 
 
 def _main_model(
-    settings: Settings, intent: str, user_id: int | None = None
+    settings: Settings, intent: str, user_id: int | None = None, *, model_role: str | None = None,
 ) -> str:
     """本轮**主控模型**的名字（与 ``_main_window`` 同一个解析口径）；取不到回空串。
 
@@ -133,7 +134,7 @@ def _main_model(
     解析失败只是不显示那一格，不该让这一轮跑不起来。
     """
     try:
-        return resolve_model(settings, profile_for(intent).form, user_id)
+        return resolve_model(settings, model_role or profile_for(intent).form, user_id)
     except Exception:
         logger.exception("读主控模型名失败（本轮不标模型）")
         return ""

@@ -6,6 +6,8 @@ import time
 from collections.abc import Mapping
 from typing import Any
 
+from ai_coding_harness.agent.turn_state import TurnAccounting
+from ai_coding_harness.config import Settings
 from ai_coding_harness.observability.logging import MAIN_AGENT
 from ai_coding_harness.observability.run_log import INTENT_ACTOR, AgentRunLog
 from ai_coding_harness.session.manager import (
@@ -22,8 +24,12 @@ from .common import (
 )
 
 
-class TurnUsageMixin:
-    """usage 相关方法（由 HarnessService 组合）。"""
+class TurnUsage:
+    """Summarize a turn and keep cross-turn context pressure per session."""
+
+    def __init__(self, *, settings: Settings) -> None:
+        self._settings = settings
+        self._context_state: dict[str, list[int]] = {}
 
     def _turn_context(
         self,
@@ -32,6 +38,7 @@ class TurnUsageMixin:
         run_log: AgentRunLog,
         *,
         commit: bool = True,
+        model_role: str | None = None,
     ) -> dict[str, Any]:
         """上下文压力那一格：**最近一次主控调用**的输入 / 窗口 / 占比 / 压缩次数。
 
@@ -58,7 +65,7 @@ class TurnUsageMixin:
         if commit:
             self._context_state[key] = [latest, compressions]
         user_id = getattr(session, "user_id", None)
-        window = _main_window(self._settings, intent, user_id)
+        window = _main_window(self._settings, intent, user_id, model_role=model_role)
         return {
             # ``input`` 是**最近一次主控调用**的输入；老记录里这一格叫 ``max_input``，
             # 前端读 ``input ?? max_input`` 兼容它们。
@@ -73,14 +80,16 @@ class TurnUsageMixin:
             "alert_ratio": float(getattr(self._settings, "context_alert_ratio", 0.8) or 0),
         }
 
-    def _turn_usage(
+    def snapshot(
         self,
         session: Session,
         intent: str,
         run_log: AgentRunLog,
         *,
+        accounting: TurnAccounting | None = None,
         interrupted: bool = False,
         commit_context: bool = True,
+        model_role: str | None = None,
     ) -> dict[str, Any]:
         """本轮 token 账：智能体链路（按主角）+ 意图判定那笔 + 上下文压力，合成一份。
 
@@ -91,16 +100,22 @@ class TurnUsageMixin:
         """
         snapshot = run_log.usage_snapshot(
             interrupted=interrupted,
-            context=self._turn_context(session, intent, run_log, commit=commit_context),
+            context=self._turn_context(
+                session, intent, run_log, commit=commit_context, model_role=model_role,
+            ),
         )
         snapshot["model"] = _main_model(
-            self._settings, intent, getattr(session, "user_id", None)
+            self._settings, intent, getattr(session, "user_id", None), model_role=model_role,
         )
-        if self._intent_usage.get("calls"):
+        if accounting is not None:
+            snapshot["calls_by_role"] = dict(accounting.calls_by_role)
+            snapshot["tool_calls"] = sum(tools for _, tools in accounting.calls_by_role.values())
+        intent_usage = accounting.intent_usage if accounting is not None else {}
+        if intent_usage.get("calls"):
             call = {
-                "input": int(self._intent_usage.get("input", 0)),
-                "output": int(self._intent_usage.get("output", 0)),
-                "calls": int(self._intent_usage["calls"]),
+                "input": int(intent_usage.get("input", 0)),
+                "output": int(intent_usage.get("output", 0)),
+                "calls": int(intent_usage["calls"]),
             }
             snapshot["by_actor"][INTENT_ACTOR] = call
             # 总数也要跟着涨：它问的是「这一轮一共花了多少」，把判定那一笔排除在外，
@@ -111,28 +126,30 @@ class TurnUsageMixin:
             totals["calls"] = int(totals.get("calls", 0)) + call["calls"]
         return snapshot
 
-    def _live_usage(
-        self, session: Session, intent: str, run_log: AgentRunLog
+    def live(
+        self, session: Session, intent: str, run_log: AgentRunLog, *,
+        accounting: TurnAccounting, model_role: str | None = None,
     ) -> dict[str, Any] | None:
         """跑动中把这一轮的账推给前端；距上一次不足 ``_USAGE_FRAME_MIN_GAP`` 秒就跳过。
 
-        与收尾那一帧同源（同一个 ``_turn_usage``），唯一区别是**不落上下文累计**
+        与收尾那一帧同源（同一个 ``snapshot``），唯一区别是**不落上下文累计**
         （中间帧可能发很多次，`+=` 会被重复累加）。
         """
         stamp = time.monotonic()
-        if stamp - self._last_usage_frame < _USAGE_FRAME_MIN_GAP:
+        last_frame = accounting.last_usage_frame
+        if last_frame is not None and stamp - last_frame < _USAGE_FRAME_MIN_GAP:
             return None
-        self._last_usage_frame = stamp
-        return self._turn_usage(session, intent, run_log, commit_context=False)
+        accounting.last_usage_frame = stamp
+        return self.snapshot(
+            session, intent, run_log, accounting=accounting, commit_context=False, model_role=model_role,
+        )
 
-    def _log_turn_cost(
+    def log_cost(
         self,
         session: Session,
         intent: str,
         usage: Mapping[str, Any],
         *,
-        llm_calls: int,
-        tool_calls: int,
         chars: int,
     ) -> None:
         """一轮结束打一条**一眼可见**的成本账；超过阈值再单独记一条 WARNING。
@@ -144,14 +161,12 @@ class TurnUsageMixin:
         context = usage.get("context") or {}
         total_in = int(totals.get("input", 0))
         logger.info(
-            "本轮成本：public_id=%s intent=%s 输入 %d / 输出 %d / 调用 %d / 工具 %d "
+            "本轮成本：public_id=%s intent=%s 输入 %d / 输出 %d "
             "/ 主控最近上下文 %d / 输出 %d 字",
             session.public_id,
             intent,
             total_in,
             int(totals.get("output", 0)),
-            llm_calls,
-            tool_calls,
             int(context.get("input", 0)),
             chars,
             extra={"agent": MAIN_AGENT},

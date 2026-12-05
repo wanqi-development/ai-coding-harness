@@ -8,11 +8,6 @@ from dataclasses import dataclass
 from datetime import timedelta
 from typing import Any
 
-_EXPLICIT_PR = re.compile(
-    r"(?:#|(?:^|\s)pr\s*#?|/(?:pulls?|pull)/)(\d+)\b",
-    re.IGNORECASE,
-)
-
 
 @dataclass(frozen=True)
 class PullSyncResult:
@@ -20,22 +15,7 @@ class PullSyncResult:
     message: str = ""
     pull: dict[str, Any] | None = None
     preserved: bool = False
-
-
-def target_pull(
-    message: str, pulls: tuple[dict[str, Any], ...]
-) -> dict[str, Any] | None:
-    """有明确编号就按编号选；否则只有一个 open PR 时才自动选它。"""
-    match = _EXPLICIT_PR.search(message)
-    if match is not None:
-        wanted = int(match.group(1))
-        return next(
-            (pull for pull in pulls if int(str(pull.get("number") or 0)) == wanted),
-            None,
-        )
-    if len(pulls) == 1:
-        return pulls[0]
-    return None
+    local_head_sha: str | None = None
 
 
 def pull_head(pull: dict[str, Any]) -> tuple[str, str]:
@@ -57,7 +37,7 @@ def pull_refs(pull: dict[str, Any]) -> dict[str, str] | None:
 
 
 def sync_command(*, repo_url: str, repo_dir: str, head_ref: str, head_sha: str) -> str:
-    """生成只允许快进的安全同步脚本；脏工作区或分叉时主动失败。"""
+    """快进落后分支，保留已包含 PR head 的本地提交。"""
     return f"""set -eu
 repo_url={shlex.quote(repo_url)}
 repo_dir={shlex.quote(repo_dir)}
@@ -77,35 +57,40 @@ if [ "$remote_sha" != "$head_sha" ]; then
   echo "__HARNESS_HEAD_MOVED__"
   exit 43
 fi
-worktree_dirty=0
-if [ -n "$(git status --porcelain)" ]; then
-  worktree_dirty=1
-fi
+worktree_status=$(git status --porcelain)
 current_sha=$(git rev-parse HEAD)
-if [ "$worktree_dirty" -eq 1 ] && [ "$current_sha" = "$head_sha" ]; then
-  # Restarted mid-run: the persistent workspace volume contains work that has not
-  # been committed yet, but HEAD is already exactly the target PR revision. Do
-  # not discard it and do not attempt a checkout.
-  echo "__HARNESS_WORKTREE_PRESERVED__"
-  echo "__HARNESS_SYNCED__"
-  exit 0
-fi
-if [ "$worktree_dirty" -eq 1 ]; then
+if [ -n "$worktree_status" ]; then
+  if [ "$current_sha" = "$head_sha" ]; then
+    echo "__HARNESS_WORKTREE_PRESERVED__"
+    echo "__HARNESS_SYNCED__ $current_sha"
+    exit 0
+  fi
   echo "__HARNESS_WORKTREE_DIRTY__"
   exit 42
 fi
-if git show-ref --verify --quiet "refs/heads/$head_ref"; then
-  if ! git merge-base --is-ancestor "refs/heads/$head_ref" "$head_sha"; then
-    echo "__HARNESS_DIVERGED__"
-    exit 44
+target_sha=$head_sha
+local_ref="refs/heads/$head_ref"
+if git show-ref --verify --quiet "$local_ref"; then
+  local_sha=$(git rev-parse "$local_ref")
+  if ! git merge-base --is-ancestor "$local_sha" "$head_sha"; then
+    if ! git merge-base --is-ancestor "$head_sha" "$local_sha"; then
+      echo "__HARNESS_DIVERGED__"
+      exit 44
+    fi
+    target_sha=$local_sha
   fi
 fi
-git checkout -B "$head_ref" "$head_sha"
-if [ "$(git rev-parse HEAD)" != "$head_sha" ]; then
+if [ "$target_sha" = "$head_sha" ]; then
+  git checkout -B "$head_ref" "$head_sha"
+else
+  git checkout "$head_ref" --
+fi
+current_sha=$(git rev-parse HEAD)
+if [ "$current_sha" != "$target_sha" ]; then
   echo "__HARNESS_HEAD_MISMATCH__"
   exit 45
 fi
-echo "__HARNESS_SYNCED__"
+echo "__HARNESS_SYNCED__ $current_sha"
 """
 
 
@@ -119,12 +104,12 @@ def _failure_message(output: str, number: int) -> str:
     elif "__HARNESS_HEAD_MOVED__" in output:
         reason = "同步期间 PR head 又发生了变化"
     elif "__HARNESS_HEAD_MISMATCH__" in output:
-        reason = "同步后的本地 HEAD 与 PR head 不一致"
+        reason = "同步后的本地 HEAD 与预期提交不一致"
     else:
         reason = "git fetch / checkout 失败"
     return (
         f"PR #{number} 的最新提交无法安全同步到工作区：{reason}。"
-        "本轮未进入 Agent，请先检查工作区或 PR 分支后重试。"
+        "本轮未绑定代码任务，请先检查工作区或 PR 分支后重试。"
     )
 
 
@@ -157,11 +142,15 @@ async def sync_pull_workspace(
     except Exception as exc:  # noqa: BLE001
         return PullSyncResult(
             False,
-            f"PR #{number} 同步工作区失败：{type(exc).__name__}。本轮未进入 Agent。",
+            f"PR #{number} 同步工作区失败：{type(exc).__name__}。本轮未绑定代码任务。",
             pull,
         )
     output = "\n".join(part for part in (result.stdout, result.stderr) if part)
-    if result.exit_code != 0 or "__HARNESS_SYNCED__" not in output:
+    synced = re.search(
+        r"^__HARNESS_SYNCED__ ([0-9a-f]{40}(?:[0-9a-f]{24})?)\r?$",
+        result.stdout or "", re.MULTILINE,
+    )
+    if result.exit_code != 0 or synced is None:
         return PullSyncResult(False, _failure_message(output, number), pull)
     if "__HARNESS_WORKTREE_PRESERVED__" in output:
         return PullSyncResult(
@@ -169,5 +158,6 @@ async def sync_pull_workspace(
             f"PR #{number} 已位于目标 head，保留了重启前未提交的工作区改动。",
             pull,
             preserved=True,
+            local_head_sha=synced[1],
         )
-    return PullSyncResult(True, pull=pull)
+    return PullSyncResult(True, pull=pull, local_head_sha=synced[1])

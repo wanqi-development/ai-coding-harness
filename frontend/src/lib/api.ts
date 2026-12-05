@@ -1,5 +1,7 @@
 // 后端 API 客户端。聊天用 POST + 手写 SSE 解析（EventSource 不支持 POST）。
 
+import { resourceUrl, type ResourceLink } from './resourceLinks.ts'
+
 type UnauthorizedHandler = () => void
 let unauthorizedHandler: UnauthorizedHandler | null = null
 let csrfCookieName = 'harness_csrf'
@@ -296,6 +298,8 @@ export interface UsageDetail {
   totals: UsageTokens
   /** 归类名 → 该主角在这一轮的用量（`main` / `planner` / `coder` / `reviewer` / `internal` / `intent`） */
   by_actor: Record<string, UsageTokens>
+  tool_calls?: number
+  calls_by_role?: Record<string, [models: number, tools: number]>
   /** 这一轮**主控**解析出来的模型名（标在这条回答的最下边）；空 ＝ 解析不到，不显示那一格 */
   model: string
   /** 平台没回用量的调用次数 —— 账上的缺口，如实显示而不是当 0 */
@@ -640,6 +644,16 @@ export async function destroySession(id: string): Promise<void> {
   await fetch(`/sessions/${id}`, { method: 'DELETE' })
 }
 
+export async function renameSession(id: string, title: string): Promise<string> {
+  const r = await fetch(`/sessions/${encodeURIComponent(id)}/title`, {
+    method: 'PATCH',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ title }),
+  })
+  if (!r.ok) throw new Error(await errorDetail(r, '会话改名失败'))
+  return (await r.json()).title
+}
+
 export async function archiveAndContinue(id: string): Promise<string> {
   const r = await fetch(`/sessions/${encodeURIComponent(id)}/archive-and-continue`, {
     method: 'POST',
@@ -687,6 +701,29 @@ export async function getPlan(id: string): Promise<PlanInfo | null> {
   return r.json()
 }
 
+export interface ResourcePreview {
+  title: string
+  format: 'markdown' | 'text' | 'image' | 'binary'
+  content: string
+  size: number | null
+  offset: number
+  next_offset: number | null
+  first_line: number
+  version: string | null
+  message: string | null
+  download_url: string | null
+  source_url: string | null
+  changes: ChangesInfo | null
+}
+
+export async function getResource(
+  id: string, link: ResourceLink, options: { offset?: number; version?: string; signal: AbortSignal },
+): Promise<ResourcePreview> {
+  const response = await fetch(resourceUrl(id, link, options.offset, options.version), { signal: options.signal })
+  if (!response.ok) throw new Error(await errorDetail(response, `资源加载失败（${response.status}）`))
+  return response.json()
+}
+
 /** 当前待回答的意图澄清（刷新后恢复弹窗用）；没有就是 null。 */
 export async function getClarification(id: string): Promise<ClarificationInfo | null> {
   const r = await fetch(`/sessions/${id}/clarification`)
@@ -719,7 +756,7 @@ export async function resolveGitApproval(
 /**
  * 该会话的仓库记忆全文（**只读**）。
  *
- * 记忆正文只在 coding / review 的收尾由主控写，文件头由平台每轮开工前按 PR 实况重算 ——
+ * 记忆正文由授权的智能体写入，PR 相关字段由平台在处理对应 PR 时增量更新 ——
  * 所以这里只有读，没有写。
  */
 export async function getMemory(id: string): Promise<MemorySnapshot> {

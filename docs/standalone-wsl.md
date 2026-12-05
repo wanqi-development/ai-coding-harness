@@ -256,14 +256,15 @@ WSL 路径只存在于 Linux 侧。
 
 ```env
 DEPLOYMENT_MODE=multi
+RUN_EXECUTION_MODE=distributed
 REDIS_URL=redis://127.0.0.1:6379/0
 REDIS_REQUIRED=true
 SANDBOX_PROVIDER=opensandbox
 ```
 
 PostgreSQL 地址继续由 `POSTGRES_*` 或 `DATABASE_URL` 提供。multi 模式要求
-PostgreSQL、Redis URL 与 OpenSandbox；`REDIS_REQUIRED=true` 用于要求 Redis 故障时
-直接阻止启动，存量部署只配置 `REDIS_URL` 也能运行。multi 的管理员创建由具体运维人员
+PostgreSQL 和 OpenSandbox；`distributed` 还要求可用的 Redis，`inline` 则不连接 Redis。
+multi 的管理员创建由具体运维人员
 执行 `create-admin`，不会自动生成密码，也不会把凭据写入文件。
 
 ## 数据库

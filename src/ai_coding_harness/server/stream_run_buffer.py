@@ -112,10 +112,6 @@ class RedisStreamRunBuffer:
         if resolved:
             await self._redis.set(self._key(resolved, "state"), "done", keepttl=True, xx=True)
 
-    async def clear(self, key: str) -> None:
-        # A completed run stays readable until retention expires.
-        await self.finish(key)
-
     async def request_cancel(self, key: str) -> None:
         resolved = await self._resolve(key)
         if resolved:

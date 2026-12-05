@@ -6,7 +6,7 @@ from collections.abc import Mapping, Sequence
 from typing import Any
 
 from ai_coding_harness.agent.clarification import CLARIFY_INTENTS
-from ai_coding_harness.db import dao
+from ai_coding_harness.db import Database, dao
 from ai_coding_harness.session.manager import (
     Session,
 )
@@ -15,8 +15,11 @@ logger = logging.getLogger(__name__)
 
 
 
-class TurnClarifyMixin:
-    """clarify 相关方法（由 HarnessService 组合）。"""
+class TurnClarifications:
+    """Read and update the structured clarification for a session."""
+
+    def __init__(self, *, database: Database) -> None:
+        self._db = database
 
     @staticmethod
     def _clarification_steps(row: Any) -> list[dict[str, Any]]:
@@ -52,7 +55,7 @@ class TurnClarifyMixin:
             "allow_other": True,
         }
 
-    async def _clear_clarification(self, session: Session) -> None:
+    async def clear(self, session: Session) -> None:
         """任何普通用户消息到达时调用：旧澄清立刻失效。"""
         try:
             async with self._db.session() as db:
@@ -60,7 +63,7 @@ class TurnClarifyMixin:
         except Exception:
             logger.exception("清理待澄清状态失败（不影响本轮）")
 
-    async def _consume_clarification(
+    async def consume(
         self,
         session: Session,
         *,
@@ -162,7 +165,7 @@ class TurnClarifyMixin:
                 return index
         return None
 
-    async def _save_clarification(
+    async def save(
         self,
         session: Session,
         *,

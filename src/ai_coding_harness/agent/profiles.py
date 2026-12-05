@@ -1,4 +1,4 @@
-"""按本轮意图装配 QA 或 Coding，并为规划与审查收窄 Coding 的能力。"""
+"""按本轮意图装配 QA、Plan、Coding 和只读审查。"""
 
 from __future__ import annotations
 
@@ -6,6 +6,7 @@ from dataclasses import dataclass
 
 # 主控形态名同时用于模型路由和工具装配。
 QA_FORM = "qa"
+PLAN_FORM = "plan"
 ORCHESTRATE_FORM = "orchestrate"
 
 # 子智能体的固定顺序（deepagents 会把清单写进 `task` 工具描述，顺序稳定便于对照）
@@ -18,19 +19,17 @@ class AgentProfile:
 
     form: str
     subagents: tuple[str, ...] = ()
-    planning_only: bool = False
     review_only: bool = False
 
     @property
     def can_deliver(self) -> bool:
-        return self.form == ORCHESTRATE_FORM and not (self.planning_only or self.review_only)
+        return self.form == ORCHESTRATE_FORM and not self.review_only
 
 # 键是**意图名**（与 ``server/intent.py`` 的 ``TASK_TYPES`` 同名），值才是形态
 _PROFILES: dict[str, AgentProfile] = {
     # 问答：只读、自己答，产出只进回复
     "qa": AgentProfile(QA_FORM),
-    # 方案意图使用同一个 Coding 主控，只装配规划所需的能力。
-    "plan": AgentProfile(ORCHESTRATE_FORM, subagents=("planner",), planning_only=True),
+    "plan": AgentProfile(PLAN_FORM),
     "review": AgentProfile(ORCHESTRATE_FORM, subagents=("reviewer",), review_only=True),
     # 编码：全流程
     "coding": AgentProfile(ORCHESTRATE_FORM, subagents=_SUBAGENT_ORDER),
@@ -51,6 +50,6 @@ def profile_for(intent: str | None) -> AgentProfile:
     未知意图按**全量**装配：不知道用户要干什么时，少给能力的代价（这轮做不了）比
     多给能力的代价（可能误用）更难挽回。
 
-    plan、review 和 coding 复用 Coding 主控，分别装配规划、审查或完整交付能力。
+    Plan 独立处理方案，review 复用 Coding 主控并仅装配审查能力。
     """
     return _PROFILES.get(intent or "", _FULL)

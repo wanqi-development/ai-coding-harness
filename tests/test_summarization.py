@@ -368,8 +368,11 @@ class TestPlacement:
         )
         stack = self._captured_stack(monkeypatch, context)
 
-        assert isinstance(stack[-4], HarnessSummarizationMiddleware)
-        assert isinstance(stack[-3], FallbackMiddleware)
+        summary_and_fallback = [
+            type(middleware) for middleware in stack
+            if isinstance(middleware, (HarnessSummarizationMiddleware, FallbackMiddleware))
+        ]
+        assert summary_and_fallback == [HarnessSummarizationMiddleware, FallbackMiddleware]
 
     def test_the_main_agent_list_carries_only_ours(self, monkeypatch):
         context = MiddlewareContext(settings=_settings(), backend=_backend())

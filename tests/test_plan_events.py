@@ -38,6 +38,7 @@ FAKE_SETTINGS = Settings(_env_file=None, agent_models=FAKE_MODEL_ROWS)
 from ai_coding_harness.observability.run_log import AgentRunLog
 from ai_coding_harness.server import service as service_mod
 from ai_coding_harness.server.service import HarnessService, plan_payload
+from ai_coding_harness.server.turn.records import TurnRecords
 from tests.v3_events import (
     SUB_NS,
     FakeAgent,
@@ -61,7 +62,7 @@ from tests.v3_events import (
 #: 上下文那两行也跟着**运行期配置**走（设置页可改），所以从同一份 Settings 取，别手抄
 _DEFAULTS = Settings()
 EMPTY_USAGE = {
-    **AgentRunLog(arg_limit=100, result_limit=100).usage_snapshot(
+    **AgentRunLog().usage_snapshot(
         context={
             "input": 0,
             "window": 128_000,
@@ -73,6 +74,8 @@ EMPTY_USAGE = {
         }
     ),
     "model": service_mod._main_model(FAKE_SETTINGS, "coding"),
+    "tool_calls": 0,
+    "calls_by_role": {},
 }
 
 
@@ -213,7 +216,7 @@ async def _run(
     # 这里直接调私有方法就绕过那一层，得自己补一个同形状的
     return [
         e
-        async for e in svc._run_agent(
+        async for e in svc._executor.execute(
             session, runtime, "做点事", intent, terms,
             state=state or TurnState(message="做点事"),
             initial_pr_refs=initial_pr_refs,
@@ -262,7 +265,7 @@ class TestPlanEventWiring:
         async def fake_record(self, session, **kwargs):
             records.append(kwargs)
 
-        monkeypatch.setattr(HarnessService, "_record", fake_record)
+        monkeypatch.setattr(TurnRecords, "record", fake_record)
 
         await _run([_run_event()])
 
@@ -279,7 +282,7 @@ class TestPlanEventWiring:
         async def fake_record(self, session, **kwargs):
             records.append(kwargs)
 
-        monkeypatch.setattr(HarnessService, "_record", fake_record)
+        monkeypatch.setattr(TurnRecords, "record", fake_record)
         thought = _run_event(
             node_kind="model",
             phase="delta",

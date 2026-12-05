@@ -42,7 +42,8 @@ def validate_dependencies(graph: dict[str, list[str]]) -> None:
 
 
 async def lock_structured_plan(
-    db: AsyncSession, *, session_id: int, plan_id: int, statuses: Sequence[str]
+    db: AsyncSession, *, session_id: int, plan_id: int, statuses: Sequence[str],
+    touch: bool = True,
 ) -> bool:
     """Serialize mutations for this plan on both SQLite and PostgreSQL."""
     result = await db.execute(
@@ -53,7 +54,7 @@ async def lock_structured_plan(
             Plan.format_version == STRUCTURED_FORMAT,
             Plan.status.in_(statuses),
         )
-        .values(updated_at=_now())
+        .values(updated_at=_now() if touch else Plan.updated_at)
     )
     return bool(result.rowcount)
 
@@ -116,6 +117,50 @@ async def confirm_plan(
         .values(status="pending", updated_at=_now())
     )
     return bool(result.rowcount)
+
+
+async def reset_failed_plan(
+    db: AsyncSession, *, session_id: int, plan_id: int, confirmed: bool,
+) -> dict:
+    """Reset failed steps and keep completed evidence in the current transaction."""
+    if not await lock_structured_plan(
+        db, session_id=session_id, plan_id=plan_id, statuses=("failed",),
+    ):
+        raise ValueError("只能重置本会话中状态为 failed 的结构化方案。")
+    plan = await db.get(Plan, plan_id)
+    assert plan is not None
+    steps = await list_plan_steps(db, plan_id)
+    running = [step.step_id for step in steps if step.status == "running"]
+    if running:
+        raise ValueError(f"方案仍有 running 步骤，不能重置：{', '.join(running)}。")
+
+    reset_at = _now().isoformat()
+    reset_steps = []
+    for step in steps:
+        if step.status != "failed":
+            continue
+        evidence = dict(step.evidence or {})
+        history = [item for item in (evidence.pop("reset_history", None) or []) if isinstance(item, dict)]
+        history.append({"reset_at": reset_at, "evidence": evidence})
+        step.status = "pending"
+        step.evidence = {"reset_history": history}
+        reset_steps.append(step.step_id)
+
+    plan.status = "pending" if confirmed else AWAITING_CONFIRMATION
+    plan.started_at = None
+    plan.finished_at = None
+    plan.parallel_validation = None
+    return {
+        "plan_id": plan_id,
+        "status": plan.status,
+        "reset_steps": reset_steps,
+        "preserved_done_steps": [step.step_id for step in steps if step.status == "done"],
+        "next_action": (
+            ("retry_failed_steps" if reset_steps else "rerun_final_validation")
+            if confirmed else "confirm_implementation"
+        ),
+        "requires_confirmation": not confirmed,
+    }
 
 
 def plan_document(plan: Plan, steps: Sequence[PlanStep]) -> str:

@@ -1,3 +1,4 @@
+from datetime import datetime
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 from uuid import uuid4
@@ -9,7 +10,7 @@ from httpx import ASGITransport, AsyncClient
 from ai_coding_harness.api.routes import chat, sessions
 from ai_coding_harness.config import Settings
 from ai_coding_harness.db import Database, dao
-from ai_coding_harness.db.models import AgentSession, User
+from ai_coding_harness.db.models import AgentSession, SessionRecord, User
 
 
 @pytest.mark.asyncio
@@ -32,6 +33,9 @@ async def test_session_owner_and_read_only_admin_access(tmp_path):
                 session, session_id=row.id, owner="owner", name="repo",
                 url="https://github.com/owner/repo", platform="github",
             )
+            session.add(SessionRecord(
+                session_id=row.id, type="assistant", created_at=datetime.fromisoformat("2026-12-05T10:30:00"),
+            ))
 
         async def subscribe(session_id, after, **kwargs):
             assert session_id == str(public_id)
@@ -63,7 +67,9 @@ async def test_session_owner_and_read_only_admin_access(tmp_path):
             assert listing[0]["read_only"] and listing[0]["user_id"] == 1
             assert not (await client.get(base, headers=owner)).json()["read_only"]
             assert (await client.get(base, headers=admin)).json()["read_only"]
-            assert (await client.get(f"{base}/records", headers=admin)).status_code == 200
+            records = await client.get(f"{base}/records", headers=admin)
+            assert records.status_code == 200
+            assert records.json()["items"][0]["created_at"] == "2026-12-05T10:30:00Z"
             assert (await client.get(stream, headers=other)).status_code == 404
             assert '"type": "done"' in (await client.get(stream, headers=admin)).text
             assert (await client.post(f"{base}/workspace", headers=admin)).status_code == 404
@@ -71,5 +77,18 @@ async def test_session_owner_and_read_only_admin_access(tmp_path):
             assert (await client.delete(base, headers=admin)).status_code == 404
             blocked = await client.post(f"/chat/{public_id}", headers=admin, json={"message": "hi"})
             assert blocked.status_code == 404
+
+            rename_url = f"{base}/title"
+            for invalid in ("", "2ops", "有空格", "has space", "ops\n"):
+                response = await client.patch(rename_url, headers=owner, json={"title": invalid})
+                assert response.status_code == 422
+            for read_only in (other, admin):
+                response = await client.patch(rename_url, headers=read_only, json={"title": "ops-2"})
+                assert response.status_code == 404
+            response = await client.patch(rename_url, headers=owner, json={"title": "_Ops-2"})
+            assert response.status_code == 200
+            assert response.json() == {"title": "_Ops-2"}
+            assert (await client.get(base, headers=owner)).json()["title"] == "_Ops-2"
+            assert (await client.get("/sessions", headers=owner)).json()[0]["title"] == "_Ops-2"
     finally:
         await db.dispose()

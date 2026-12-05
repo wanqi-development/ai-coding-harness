@@ -2,10 +2,10 @@
 
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import UTC, datetime
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 
 class LoginRequest(BaseModel):
@@ -156,6 +156,10 @@ class SessionListItem(BaseModel):
     read_only: bool = False
     user_id: int | None = None
     created_at: datetime
+
+
+class SessionTitle(BaseModel):
+    title: str = Field(pattern=r"^[A-Za-z_-][A-Za-z0-9_-]*$")
 
 
 class MemoryDocumentRef(BaseModel):
@@ -524,6 +528,11 @@ class UsageDetail(BaseModel):
 
     totals: UsageTokens = Field(default_factory=UsageTokens)
     by_actor: dict[str, UsageTokens] = Field(default_factory=dict)
+    #: None 表示这条历史记录早于调用计数，0 表示本轮确实没有执行工具。
+    tool_calls: int | None = Field(default=None, exclude_if=lambda value: value is None)
+    calls_by_role: dict[str, tuple[int, int]] | None = Field(
+        default=None, exclude_if=lambda value: value is None,
+    )
     #: 这一轮**主控**解析出来的模型名（界面标在这条回答的最下边）。空 ＝ 解析不到，不显示那一格。
     #: **只标解析值**：真走了兜底这里不体现 —— 兜底是运行时的第二跳，账与调用都记在同一个角色名下。
     model: str = ""
@@ -585,6 +594,12 @@ class RecordItem(BaseModel):
     #: 从 ``extra["usage"]`` 提出来单列：聊天里那条消息的角标读它，前端不必知道内层形状。
     usage: UsageDetail | None = None
     created_at: datetime
+
+    @field_validator("created_at")
+    @classmethod
+    def _created_at_utc(cls, value: datetime) -> datetime:
+        # SQLite and older archives may omit the offset from a UTC timestamp.
+        return value.replace(tzinfo=UTC) if value.tzinfo is None else value.astimezone(UTC)
 
 
 class RecordPage(BaseModel):

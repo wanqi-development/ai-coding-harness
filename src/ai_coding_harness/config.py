@@ -576,11 +576,8 @@ class Settings(BaseSettings):
         os.getenv("FALLBACK_CIRCUIT_COOLDOWN_SECONDS", "60")
     )
 
-    # Redis（**可选**）：多 worker 时的跨进程旁路状态 —— 运行缓冲（刷新后接回哪一轮、
-    # 以游标重放）、会话运行权（同一会话不许两个 worker 同时跑）、模型熔断状态。
-    # 留空 `REDIS_URL` = 全部留在进程内，就是 2026-09-26 之前的行为（单 worker 够用）。
-    # `REDIS_REQUIRED=true` 时连不上直接启动失败 —— 多 worker 部署该开：静默退回进程内
-    # 意味着「你以为共享的东西其实各 worker 一份」，比启动失败更难查（见 infra/redis_cache.py）。
+    # Redis only for distributed: queue, output replay, run locks and shared side state.
+    # Inline always uses local state, even if a URL is set.
     redis_url: str = os.getenv("REDIS_URL", "")
     # 密码单独一个键（而不是塞进 URL）：① URL 会被日志原样打出来，密码进去就跟着泄；
     # ② 两边都写时以这个键为准（见 infra/redis_cache.default_client_factory）。
@@ -1072,8 +1069,6 @@ class Settings(BaseSettings):
                 raise ValueError("standalone 必须使用单一 SQLite 文件，不能使用 :memory:")
             if provider != "wsl":
                 raise ValueError("standalone 当前只支持 SANDBOX_PROVIDER=wsl")
-            if self.redis_required:
-                raise ValueError("standalone 不能开启 REDIS_REQUIRED")
             if self.database_url and self.sqlite_path:
                 database_path = make_url(self.database_url).database
                 if database_path and Path(database_path).expanduser().resolve() != (
@@ -1085,8 +1080,8 @@ class Settings(BaseSettings):
             return
         if not url.startswith("postgresql"):
             raise ValueError("multi 必须使用 PostgreSQL DATABASE_URL")
-        if not self.redis_url:
-            raise ValueError("multi 必须配置 REDIS_URL")
+        if self.run_execution_mode == "distributed" and not self.redis_url:
+            raise ValueError("distributed 必须配置 REDIS_URL")
         if provider != "opensandbox":
             raise ValueError("multi 当前只支持 SANDBOX_PROVIDER=opensandbox")
 

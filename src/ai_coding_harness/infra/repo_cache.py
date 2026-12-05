@@ -195,8 +195,8 @@ async def compare(settings: Settings, spec: RepoSpec, *, base: str, head: str) -
     ``RepoViewError``（调用方决定是提示还是先 clone）。
     """
     directory = await _require_cloned(settings, spec)
-    base_ref = await _resolve_ref(settings, spec, base)
-    head_ref = await _resolve_ref(settings, spec, head)
+    base_ref = await _resolve_ref(settings, spec, base, allow_commit=True)
+    head_ref = await _resolve_ref(settings, spec, head, allow_commit=True)
     git = require_git(settings)
     timeout = settings.repo_view_timeout_seconds
     counts = await _text(
@@ -224,8 +224,8 @@ async def file_diff(
     """
     safe = clean_path(path)
     directory = await _require_cloned(settings, spec)
-    base_ref = await _resolve_ref(settings, spec, base)
-    head_ref = await _resolve_ref(settings, spec, head)
+    base_ref = await _resolve_ref(settings, spec, base, allow_commit=True)
+    head_ref = await _resolve_ref(settings, spec, head, allow_commit=True)
     git = require_git(settings)
     return await _text(
         [git, "diff", f"{base_ref}...{head_ref}", "--", safe],
@@ -598,13 +598,17 @@ async def _require_cloned(settings: Settings, spec: RepoSpec) -> Path:
     return repo_dir(settings, spec.owner, spec.repo)
 
 
-async def _resolve_ref(settings: Settings, spec: RepoSpec, ref: str) -> str:
-    """``ref`` 必须是缓存里真有的一支分支：既挡住不存在的分支，也挡住 ``-`` 开头的参数注入。"""
+async def _resolve_ref(
+    settings: Settings, spec: RepoSpec, ref: str, *, allow_commit: bool = False,
+) -> str:
+    """Accept a cached branch or, for explicit reads, a complete commit SHA."""
     wanted = ref.strip()
     if not wanted:
         return await default_branch(settings, spec)
     if wanted.startswith("-"):
         raise RepoViewError("分支名不合法")
+    if allow_commit and len(wanted) == 40 and all(char in "0123456789abcdef" for char in wanted):
+        return wanted
     names = {branch.name for branch in await list_branches(settings, spec)}
     if wanted not in names:
         raise RepoViewError(f"缓存里没有分支 {wanted}（先同步一次再试）")
@@ -660,11 +664,12 @@ async def tree(
 
 
 async def read_file(
-    settings: Settings, spec: RepoSpec, *, ref: str = "", path: str = ""
+    settings: Settings, spec: RepoSpec, *, ref: str = "", path: str = "",
+    allow_commit: bool = False,
 ) -> FileContent:
     """读一个文件的正文；太大 / 二进制只回标记，不把内容塞进 JSON。"""
     directory = await _require_cloned(settings, spec)
-    target_ref = await _resolve_ref(settings, spec, ref)
+    target_ref = await _resolve_ref(settings, spec, ref, allow_commit=allow_commit)
     clean = clean_path(path)
     if not clean:
         raise RepoViewError("没给文件路径")

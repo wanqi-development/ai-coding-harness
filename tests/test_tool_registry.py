@@ -4,8 +4,7 @@
 coder 可以**读**评论（自己拉审查原文）、但只回报、不自己评论（PR 上的回复统一由
 主智能体按用户指示发出）。
 
-``handoffTask`` 是**所有形态**的出口，所以它不在 ``_FORM_TOOLS`` 那张表里 —— 表裁的是
-「这个形态有什么能力」，而交接恰恰是能力不够时的出路。这里也一并钉住。
+``handoffTask`` 是支持交接的轮次在能力不足时的出口，由 ``handoff`` 单独装配。
 """
 
 from __future__ import annotations
@@ -16,6 +15,7 @@ import pytest
 
 from ai_coding_harness.agent.profiles import (
     ORCHESTRATE_FORM,
+    PLAN_FORM,
     QA_FORM,
 )
 from ai_coding_harness.config import Settings
@@ -80,7 +80,7 @@ def _handoff(form: str) -> HandoffContext:
     )
 
 
-def _main_with_handoff(form: str, *, planning_only: bool = False) -> list[str]:
+def _main_with_handoff(form: str) -> list[str]:
     return _names(
         build_main_tools(
             Settings(),
@@ -90,7 +90,6 @@ def _main_with_handoff(form: str, *, planning_only: bool = False) -> list[str]:
             _fake_backend(),  # type: ignore[arg-type]
             form=form,
             handoff=_handoff(form),
-            planning_only=planning_only,
         )
     )
 
@@ -107,8 +106,8 @@ def test_main_can_read_and_post_pr_comments():
         "close_pr",
         "getPlanReference",
         "get_unexecuted_plan",
+        "confirmRevisedPlan",
         "updatePlanStatus",
-        "resetPlanStatus",
         "planExists",
         "save_repo_memory",
         "read_repo_memory",
@@ -120,11 +119,12 @@ def test_main_cannot_merge_pr():
     assert "merge_pr" not in _main()
 
 
-def test_only_main_agents_can_write_memory():
+def test_main_agents_and_planner_can_write_memory():
     assert "save_repo_memory" in _main()
     assert "save_repo_memory" in _main_with_handoff(QA_FORM)
-    assert "save_repo_memory" in _main_with_handoff(ORCHESTRATE_FORM, planning_only=True)
-    for role in ("planner", "coder", "reviewer"):
+    assert "save_repo_memory" in _main_with_handoff(PLAN_FORM)
+    assert "save_repo_memory" in _subagent("planner")
+    for role in ("coder", "reviewer"):
         assert "save_repo_memory" not in _subagent(role)
 
 
@@ -167,24 +167,17 @@ def test_planner_gets_no_pr_tools():
         "fetch_url_tool",
         "createPlanDraft",
         "getPlanDraft",
+        "revisePlan",
         "savePlanSteps",
         "publishPlan",
         "getPlan",
         "deletePlan",
         "getExecutionEnvironment",
         "updatePlanStatus",
+        "resetPlanStatus",
         "read_repo_memory",
+        "save_repo_memory",
     }
-
-
-def test_planning_main_does_not_get_plan_crud_tools():
-    names = _main_with_handoff(ORCHESTRATE_FORM, planning_only=True)
-
-    for name in (
-        "createPlanDraft", "savePlanSteps", "publishPlan",
-        "getPlan", "deletePlan",
-    ):
-        assert name not in names, name
 
 
 def test_plan_exists_is_the_cheap_lookup():
@@ -193,7 +186,7 @@ def test_plan_exists_is_the_cheap_lookup():
     plan 形态用它代替「为了判存在性把一万字正文读回来」，coding 形态用它做「派 coder 之前
     确认那份方案还能实施」—— 正文让 coder 自己用 ``get_unexecuted_plan`` 取。
     """
-    assert "planExists" in _main_with_handoff(ORCHESTRATE_FORM, planning_only=True)
+    assert "planExists" in _main_with_handoff(PLAN_FORM)
     assert "planExists" in _main_with_handoff(ORCHESTRATE_FORM)
 
 
@@ -202,7 +195,9 @@ def test_other_forms_have_no_plan_crud_tools(form):
     """别的形态不该拿到改方案的工具：qa 不碰方案，orchestrate 只管编排。"""
     names = set(_main_with_handoff(form))
 
-    assert not (names & {"getPlan", "deletePlan"}), form
+    assert not names & {
+        "createPlanDraft", "revisePlan", "savePlanSteps", "publishPlan", "getPlan", "deletePlan",
+    }, form
 
 
 def test_orchestrate_can_look_up_an_unexecuted_plan_but_not_edit_one():
@@ -211,7 +206,7 @@ def test_orchestrate_can_look_up_an_unexecuted_plan_but_not_edit_one():
     assert {"getPlanReference", "get_unexecuted_plan"} <= names
     assert not (
         names & {
-            "createPlanDraft", "savePlanSteps", "publishPlan",
+            "createPlanDraft", "revisePlan", "savePlanSteps", "publishPlan",
             "getPlan", "deletePlan",
         }
     )

@@ -96,40 +96,6 @@ def clarification_block(
     return "\n".join(lines)
 
 
-def repo_state_block(state: Any) -> str:
-    """本轮 PR 快照与状态闸门的结果说明。"""
-    if state is None:
-        return ""
-    known = bool(getattr(state, "pr_state_known", True))
-    pulls = tuple(getattr(state, "open_prs", ()) or ())
-    lines = ["## 本轮仓库状态（平台已经查过，不要重复查）"]
-    if not known:
-        lines.append("- PR 状态查询失败；只读问答仍可继续。")
-    elif not pulls:
-        lines.append("- 当前没有 open PR。")
-    else:
-        lines.append(f"- 当前有 {len(pulls)} 个 open PR：")
-        for pull in pulls[:5]:
-            number = str(pull.get("number") or "?").strip()
-            title = str(pull.get("title") or "").strip()
-            branch = ""
-            head = pull.get("head")
-            if isinstance(head, Mapping):
-                branch = str(head.get("ref") or "").strip()
-                sha = str(head.get("sha") or "").strip()[:8]
-            else:
-                sha = ""
-            review = "已有评论" if pull.get("_has_comments") else "暂无评论"
-            target = f"分支 {branch}" if branch else ""
-            if sha:
-                target = f"{target}，head {sha}" if target else f"head {sha}"
-            if pull.get("_head_changed"):
-                target = f"{target}，有新提交" if target else "有新提交"
-            suffix = f"（{target}；{review}）" if target else f"（{review}）"
-            lines.append(f"  - #{number} {title}{suffix}".rstrip())
-    return "\n".join(lines)
-
-
 def work_task_block(state: Any) -> str:
     """Current durable code task; no abstract intent label is injected."""
     task = getattr(state, "work_task_payload", None) if state is not None else None
@@ -190,11 +156,11 @@ class PromptContextMiddleware(AgentMiddleware):
         if preferences is not None:
             blocks.extend((_USER_PREFERENCE_RULES, preferences))
         if self._is_main:
-            blocks.extend((repo_state_block(state), work_task_block(state)))
+            blocks.append(work_task_block(state))
             confirmed_plan_id = getattr(state, "confirmed_plan_id", None)
             if confirmed_plan_id is not None:
                 blocks.append(
-                    f"## 本轮已确认实施方案\n用户已确认 plan_id={confirmed_plan_id}。"
+                    f"## 本轮已确认实施方案\n本轮已获授权实施 plan_id={confirmed_plan_id}。"
                     "派发实施时传这个编号。提交、推送和 PR 按用户另行授权处理。"
                 )
             # 澄清指令放在最后，优先于常规问答指令。

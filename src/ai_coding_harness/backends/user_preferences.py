@@ -16,6 +16,7 @@ _PAGE_SIZE = 100
 _HEADINGS = {"workflow": "需求协作", "git": "Git 与分支", "response": "沟通与输出"}
 _MORE = "> 还有偏好未展示，可用 `get_user_preferences` 查询。"
 PREFERENCE_CONTEXT_MAX_CHARS = 2000
+PLAN_REVISION_AUTO_CONFIRM_KEY = "workflow.auto_confirm_plan_revision"
 
 
 class InvalidPreference(ValueError):
@@ -72,6 +73,8 @@ class UserPreferenceStore:
         content = content.strip()
         if not content or len(content) > 400 or len(content.splitlines()) != 1:
             raise InvalidPreference("请把一条偏好写成单行，长度为 1 到 400 字符。")
+        if key == PLAN_REVISION_AUTO_CONFIRM_KEY and content not in ("true", "false"):
+            raise InvalidPreference("自动确认方案修订版的偏好取值为 true 或 false。")
         if detect_credential(f"{key}\n{content}", secret_terms):
             raise InvalidPreference("偏好含有疑似凭据，未保存。")
         entry = UserPreference(key, content, datetime.now(UTC).isoformat())
@@ -92,7 +95,13 @@ def render_preferences(
     """Render preferences/<user_id>/preference.md, keeping each bullet whole."""
     sections: dict[str, list[str]] = {heading: [] for heading in (*_HEADINGS.values(), "其他")}
     for entry in sorted(entries, key=lambda entry: entry.key):
-        sections[_HEADINGS.get(entry.key.split(".", 1)[0], "其他")].append(f"- {entry.content}\n")
+        content = entry.content
+        if entry.key == PLAN_REVISION_AUTO_CONFIRM_KEY:
+            content = (
+                "在已授权的实施范围内自动确认方案修订版。"
+                if entry.content == "true" else "方案修订版发布后需要确认新编号。"
+            )
+        sections[_HEADINGS.get(entry.key.split(".", 1)[0], "其他")].append(f"- {content}\n")
 
     parts = ["# 用户偏好\n"]
     size = len(parts[0])

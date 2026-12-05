@@ -9,7 +9,7 @@ from __future__ import annotations
 import asyncio
 import json
 from collections.abc import Awaitable, Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
 from ai_coding_harness.config import DEFAULT_TURN_TOOL_CALL_LIMIT, DEFAULT_TURN_TOOL_CALL_WARNING
@@ -55,6 +55,30 @@ class TurnStop(Exception):
         self.extra: dict[str, Any] = dict(extra or {})
 
 
+@dataclass(slots=True)
+class TurnAccounting:
+    """Usage accounting and live frame throttling for a single turn."""
+
+    intent_usage: dict[str, int] = field(default_factory=dict)
+    last_usage_frame: float | None = None
+    calls_by_role: dict[str, tuple[int, int]] = field(default_factory=dict)
+    counted_tool_calls: set[str] = field(default_factory=set)
+    calls_logged: bool = False
+
+    def count_model(self, role: str) -> None:
+        models, tools = self.calls_by_role.get(role, (0, 0))
+        self.calls_by_role[role] = (models + 1, tools)
+
+    def count_tool(self, role: str, call_id: str, *, task_id: str = "") -> None:
+        if call_id:
+            key = f"{role}:{task_id}:{call_id}"
+            if key in self.counted_tool_calls:
+                return
+            self.counted_tool_calls.add(key)
+        models, tools = self.calls_by_role.get(role, (0, 0))
+        self.calls_by_role[role] = (models, tools + 1)
+
+
 class TurnState:
     """一轮的运行时状态：请求、仓库快照、交接、PR、方案与中止标记。
 
@@ -76,18 +100,19 @@ class TurnState:
         tool_call_warning: int = DEFAULT_TURN_TOOL_CALL_WARNING,
         max_handoffs: int = 1,
         rejudge: Callable[[str, Sequence[str]], Awaitable[Any]] | None = None,
-        open_prs: Sequence[Mapping[str, Any]] = (),
-        pr_state_known: bool = True,
         allowed_intents: Sequence[str] = (),
         plan_id: int | None = None,
         confirmed_plan_id: int | None = None,
         pr: int | None = None,
         work_task_payload: Mapping[str, Any] | None = None,
+        accounting: TurnAccounting | None = None,
     ) -> None:
         self.message = message
+        self.accounting = accounting if accounting is not None else TurnAccounting()
         self.history: tuple[str, ...] = tuple(history)
         self.delivery: DeliveryTurn | None = None
         self.user_preferences: str | None = None
+        self.auto_confirm_plan_revision = False
         self.repeats = repeats
         self.tool_call_limit = tool_call_limit
         self.tool_call_warning = (
@@ -106,12 +131,10 @@ class TurnState:
         self.validation_version = ""
         self.last_validation: str | None = None
         self.max_handoffs = max_handoffs
-        #: 本轮仓库状态快照：中间件只读，不负责刷新或拦业务。
-        self.open_prs: tuple[dict[str, Any], ...] = tuple(dict(pull) for pull in open_prs)
-        self.pr_state_known = pr_state_known
         self.allowed_intents: tuple[str, ...] = tuple(allowed_intents)
         #: 本轮真实创建 / 复用的 PR 编号；没有就是 ``None``。
         self.pr: int | None = pr
+        self.pr_refs: dict[str, str] | None = None
         #: 本轮正在处理的方案编号；由 plan 工具写入。
         self.plan_id: int | None = plan_id
         self.confirmed_plan_id = confirmed_plan_id

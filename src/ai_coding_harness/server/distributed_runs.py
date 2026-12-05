@@ -13,7 +13,6 @@ class DistributedRunHub(RunHub):
     """Gateway coordinator: no local Agent task is started here."""
 
     def __init__(self, service, *, queue: RedisRunQueue, **kwargs: Any) -> None:
-        kwargs["wait_for_worker"] = True
         super().__init__(service, **kwargs)
         self._queue = queue
 
@@ -29,7 +28,7 @@ class DistributedRunHub(RunHub):
         open_buffer: bool = True,
         run_id: str | None = None,
         approval: tuple[str, str] | None = None,
-    ) -> str | None:
+    ) -> str:
         if await self._queue.has_job(session_id):
             raise RunInProgress(session_id)
         if await self._buffer.exists(session_id) and not await self._buffer.is_done(
@@ -49,7 +48,7 @@ class DistributedRunHub(RunHub):
                 choice=choice,
                 answers=answers,
                 **({"approval": approval} if approval else {}),
-                **({"run_id": run_id} if run_id else {}),
+                run_id=run_id,
             )
         except Exception:
             try:

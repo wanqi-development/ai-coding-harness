@@ -9,7 +9,6 @@
 
 from __future__ import annotations
 
-import logging
 import uuid
 from contextlib import asynccontextmanager
 from types import SimpleNamespace
@@ -37,7 +36,6 @@ from ai_coding_harness.agent.middleware import (
 )
 from ai_coding_harness.agent.subagents import build_subagents
 from ai_coding_harness.config import Settings
-from ai_coding_harness.observability.run_log import AgentRunLog
 from ai_coding_harness.safety.redact import (
     CRED_TERM,
     REDACTED,
@@ -47,11 +45,10 @@ from ai_coding_harness.safety.redact import (
 )
 from ai_coding_harness.server import service as service_mod
 from ai_coding_harness.server.intent import IntentDecision
-from ai_coding_harness.server.repo_state import PullSnapshot
 from ai_coding_harness.server.service import HarnessService
 from ai_coding_harness.tools.git import GiteeRepo
 from tests.agent_middleware import graph_middleware
-from tests.v3_events import FakeAgent, RunLogFeed, reasoning, tool_finish, tool_start
+from tests.v3_events import FakeAgent, reasoning, tool_finish, tool_start
 from tests.v3_events import text as text_delta
 
 # 合成凭据：不带任何真实前缀，所以只有「值匹配」能盖住它 —— 便于隔离两条腿
@@ -384,35 +381,6 @@ class TestGraphWiring:
         assert REDACTED in answer.content
 
 
-# -- 日志落盘 --------------------------------------------------------------
-
-_LOGGER = "ai_coding_harness.observability.run_log"
-
-
-class TestRunLogRedaction:
-    def test_both_args_and_results_are_masked(self, caplog):
-        """入参可能是用户粘贴的令牌，返回值可能是刚从沙箱读出来的那份 —— 两个都记。"""
-        caplog.set_level(logging.INFO, logger=_LOGGER)
-        feed = RunLogFeed(AgentRunLog(arg_limit=2000, result_limit=2000, terms=(FAKE,)))
-        feed.start(tool_start("execute", call_id="e1", input={"command": f"echo {FAKE}"}))
-        feed.end(tool_finish(call_id="e1", output=f"stdout: {FAKE}"))
-
-        text = "\n".join(record.getMessage() for record in caplog.records)
-        assert FAKE not in text
-        assert text.count(REDACTED) >= 2
-
-    def test_truncation_never_leaves_half_a_token(self, caplog):
-        """先截断会让横跨截断点的令牌留半截：既躲过脱敏、又没了上下文。"""
-        caplog.set_level(logging.INFO, logger=_LOGGER)
-        feed = RunLogFeed(AgentRunLog(arg_limit=2000, result_limit=len(FAKE) + 2, terms=(FAKE,)))
-        feed.start(tool_start("x", call_id="x1", input={}))
-        feed.end(tool_finish(call_id="x1", output=FAKE))
-
-        text = "\n".join(record.getMessage() for record in caplog.records)
-        assert FAKE[:8] not in text
-        assert REDACTED in text
-
-
 # -- service 的四条出口 ----------------------------------------------------
 
 class _FakeDb:
@@ -466,7 +434,7 @@ class TestServiceOutputs:
 
         out = [
             e
-            async for e in svc._run_agent(
+            async for e in svc._executor.execute(
                 session, SimpleNamespace(sandbox=None, backend=None),
                 "做点事", "coding", (FAKE,),
                 state=TurnState(message="做点事"),
@@ -501,10 +469,6 @@ class TestServiceOutputs:
             database=_FakeDb(),
         )
 
-        async def empty_snapshot(_session: Any) -> PullSnapshot:
-            return PullSnapshot(())
-
-        monkeypatch.setattr(svc, "_repo_snapshot", empty_snapshot)
         session = SimpleNamespace(
             public_id=uuid.uuid4(),
             db_id=1,
@@ -523,6 +487,35 @@ class TestServiceOutputs:
 
 async def _noop_record(*args: Any, **kwargs: Any) -> None:
     return None
+
+
+@pytest.mark.parametrize("intent", ["qa", "plan", "coding"])
+async def test_regular_turns_do_not_fetch_or_inject_pull_status(monkeypatch, intent):
+    from unittest.mock import AsyncMock
+
+    from ai_coding_harness.server.intent import SOURCE_KEYWORD, IntentDecision
+    from ai_coding_harness.tools.gitee_client import GiteeClient
+
+    methods = ("all_pulls", "open_pulls", "get_pull", "list_pull_comments")
+    requests = [AsyncMock() for _ in methods]
+    for name, mock in zip(methods, requests, strict=True):
+        monkeypatch.setattr(GiteeClient, name, mock)
+    monkeypatch.setattr(service_mod.dao, "add_record", _noop_record)
+    monkeypatch.setattr(service_mod.dao, "set_session_title_if_empty", _noop_record)
+    service = HarnessService(
+        settings=Settings(intent_history_turns=0),
+        manager=_FakeManager([]),
+        database=_FakeDb(),
+    )
+    classify = AsyncMock(return_value=IntentDecision(intent, SOURCE_KEYWORD, "test"))
+    monkeypatch.setattr(service._intents, "detect", classify)
+    session = _session_with_token(FAKE)
+    events = [event async for event in service.chat(session, "本轮任务")]
+    assert events[-1]["type"] == "done"
+    assert not any(event["type"] == "error" for event in events)
+    assert "repo_state" not in classify.await_args.kwargs
+    for mock in requests:
+        mock.assert_not_awaited()
 
 
 class _TrackingManager(_FakeManager):
@@ -621,10 +614,6 @@ class TestEntryRejection:
         message = "实现一个 /hello 接口"
         svc = _service(manager)
 
-        async def empty_snapshot(_session: Any) -> PullSnapshot:
-            return PullSnapshot(())
-
-        monkeypatch.setattr(svc, "_repo_snapshot", empty_snapshot)
         out = [e async for e in svc.chat(_session_with_token(FAKE), message)]
 
         assert manager.requested == 1

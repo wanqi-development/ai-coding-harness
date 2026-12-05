@@ -16,13 +16,14 @@ from ai_coding_harness.agent.turn_state import TurnState
 from ai_coding_harness.api.routes.users import router
 from ai_coding_harness.auth.middleware import AuthMiddleware
 from ai_coding_harness.backends.user_preferences import (
+    PLAN_REVISION_AUTO_CONFIRM_KEY,
     PREFERENCE_CONTEXT_MAX_CHARS,
     UserPreferenceStore,
     render_preferences,
 )
 from ai_coding_harness.config import Settings
 from ai_coding_harness.core.codeplatform import Platform, RepoSpec
-from ai_coding_harness.server.turn.runner import TurnRunnerMixin
+from ai_coding_harness.server.turn.runner import TurnExecutor
 from ai_coding_harness.session import manager as manager_module
 from ai_coding_harness.tools.user_preferences import build_user_preference_tools
 
@@ -141,39 +142,45 @@ async def test_runner_reloads_next_turn_across_repositories():
     preferences = UserPreferenceStore(store, 1)
     await preferences.save(_KEY, _RULE)
     snapshots = []
+    revision_preferences = []
 
     async def stream(*args, config, **kwargs):
         state = config["configurable"]["turn_state"]
         snapshots.append(state.user_preferences)
+        revision_preferences.append(state.auto_confirm_plan_revision)
         await preferences.save(_KEY, _NEW_RULE)
+        await preferences.save(PLAN_REVISION_AUTO_CONFIRM_KEY, "true")
         assert state.user_preferences == snapshots[-1]
+        assert state.auto_confirm_plan_revision == revision_preferences[-1]
         return aiter_empty()
 
     async def aiter_empty():
         for item in ():
             yield item
 
-    runner = TurnRunnerMixin()
-    runner._manager = SimpleNamespace(
-        store=store,
-        get_agent=lambda *_args: SimpleNamespace(astream_events=stream),
-        thread_id=lambda session: session.public_id,
+    runner = TurnExecutor(
+        manager=SimpleNamespace(
+            store=store,
+            get_agent=lambda *_args: SimpleNamespace(astream_events=stream),
+            thread_id=lambda session: session.public_id,
+        ),
+        settings=SimpleNamespace(agent_recursion_limit=10),
+        approvals=SimpleNamespace(),
+        changes=SimpleNamespace(),
+        clarifications=SimpleNamespace(),
+        usage=SimpleNamespace(snapshot=Mock(return_value={}), log_cost=Mock()),
+        records=SimpleNamespace(record=AsyncMock()),
     )
-    runner._settings = SimpleNamespace(
-        agent_recursion_limit=10, log_tool_arg_max=100, log_tool_result_max=100,
-        log_delegation_result_max=100,
-    )
-    runner._turn_usage = Mock(return_value={})
-    runner._log_turn_cost = Mock()
-    runner._record = AsyncMock()
 
     for repo in ("first", "second"):
         session = SimpleNamespace(public_id=repo, user_id=1, repo=repo)
-        async for _ in runner._run_agent(session, None, "继续", "qa", (), state=TurnState()):
+        async for _ in runner.execute(session, None, "继续", "qa", (), state=TurnState()):
             pass
 
     assert _RULE in snapshots[0] and _NEW_RULE not in snapshots[0]
     assert _NEW_RULE in snapshots[1] and _RULE not in snapshots[1]
+    assert revision_preferences == [False, True]
+    assert "在已授权的实施范围内自动确认方案修订版。" in snapshots[1]
 
 
 def test_all_roles_receive_tools_only_for_identified_sessions(monkeypatch):

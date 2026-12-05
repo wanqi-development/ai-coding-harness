@@ -1,6 +1,6 @@
 """仓库记忆加载 / 注入中间件。
 
-PR 状态拦截已经移到 ``server/turn/runner.py`` 的意图后函数闸门；这里只做两件事：
+中间件负责两件事：
 
 1. ``abefore_agent`` 读取并必要时迁移仓库记忆主索引；
 2. ``awrap_model_call`` 按形态 / 角色决定注入索引还是不注入。
@@ -8,7 +8,7 @@ PR 状态拦截已经移到 ``server/turn/runner.py`` 的意图后函数闸门�
 详情文档不默认注入：功能流程、时序图、接口和历史由智能体通过记忆工具按需读取。
 注入只作用于本次模型调用，不写进对话历史与 checkpoint。没写过记忆的仓库不凭空造残篇。
 
-PR 查询、增量同步和落盘由 ``server/repo_memory_sync.py`` 负责；本中间件只加载注入。
+指定 PR 的查询和记忆增量更新由 ``server/pull_tracking.py`` 负责。
 """
 
 from __future__ import annotations
@@ -159,7 +159,7 @@ def build_memory_middleware(
     backend: BackendProtocol,
     form: str | None = None,
     role: str | None = None,
-    planning_only: bool = False,
+    persist_migration: bool = True,
 ) -> MemoryMiddleware:
     """按形态造仓库记忆中间件：**所有智能体都挂**。
 
@@ -180,5 +180,5 @@ def build_memory_middleware(
         repo=repo.repo,
         platform=repo,
         sections=sections,
-        persist_migration=not (planning_only or role == "planner"),
+        persist_migration=persist_migration and role != "planner",
     )

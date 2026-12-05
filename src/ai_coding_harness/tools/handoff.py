@@ -285,6 +285,7 @@ def build_handoff_tools(ctx: HandoffContext) -> list[BaseTool]:
                 "redact_terms": get_redact_terms(),
                 # 同一个 TurnState：内层的重复计数与外层合账，``handoffTask`` 的额度也共用
                 "turn_state": state,
+                "log_outer_turn_calls": False,
                 "git_approval_turn": get_configurable("git_approval_turn"),
             },
             recursion_limit=ctx.settings.agent_recursion_limit,
@@ -307,18 +308,12 @@ def build_handoff_tools(ctx: HandoffContext) -> list[BaseTool]:
         # 自己的正文下发并落库。
         #
         # 但「不混进外层流」不等于「什么日志都没有」：这里自己消费内层的 v3 事件流，
-        # 用一份**带 ``handoff `` 前缀**的 AgentRunLog 记 LLM / 工具调用与耗时，并把
+        # 用一份**带 ``handoff `` 前缀**的 AgentRunLog 记摘要和流式产出，并把
         # 用量交回外层（``state.usage_sink``）；内层正文 / 思考 / 工具过程改走
         # ``runtime.stream_writer`` 的 run trace，内嵌在 handoff 卡片里。
         token = var_child_runnable_config.set({})
         started = time.monotonic()
-        run_log = AgentRunLog(
-            arg_limit=ctx.settings.log_tool_arg_max,
-            result_limit=ctx.settings.log_tool_result_max,
-            delegation_result_limit=ctx.settings.log_delegation_result_max,
-            terms=get_redact_terms(),
-            prefix="handoff ",
-        )
+        run_log = AgentRunLog(prefix="handoff ")
         logger.info(
             "[run=%s parent=%s] 能力交接开始：public_id=%s %s→%s 线程=%s",
             handoff_run,
@@ -400,8 +395,6 @@ def build_handoff_tools(ctx: HandoffContext) -> list[BaseTool]:
                         parent = model_runs.get(namespace) or delegation_id(namespace) or handoff_run
                         if kind == "tool-started":
                             called = names.remember(event)
-                            run_log.set_run_context(call_id, parent)
-                            run_log.on_tool_start(event, called)
                             emit(
                                 "tool",
                                 "start",
@@ -413,8 +406,6 @@ def build_handoff_tools(ctx: HandoffContext) -> list[BaseTool]:
                             )
                         elif kind == "tool-finished":
                             called = names.resolve(event)
-                            run_log.set_run_context(call_id, parent)
-                            run_log.on_tool_end(event, called)
                             emit(
                                 "tool",
                                 "finish",

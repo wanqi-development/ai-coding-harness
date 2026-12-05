@@ -14,6 +14,7 @@ from ai_coding_harness.agent.middleware.context_inject import PromptContextMiddl
 from ai_coding_harness.agent.middleware.delegation_gate import DelegationGateMiddleware
 from ai_coding_harness.agent.middleware.fallback import FallbackMiddleware
 from ai_coding_harness.agent.middleware.guard import LoopGuardMiddleware, ToolBudgetMiddleware
+from ai_coding_harness.agent.middleware.logging import LoggingMiddleware
 from ai_coding_harness.agent.middleware.memory import build_memory_middleware
 from ai_coding_harness.agent.middleware.plan_step_context import PlanStepContextMiddleware
 from ai_coding_harness.agent.middleware.read_guard import ReadGuardMiddleware
@@ -27,9 +28,8 @@ from ai_coding_harness.agent.middleware.summarization import build_summarization
 from ai_coding_harness.agent.middleware.tool_integrity import (
     HistoryRepairMiddleware,
     ToolCallIdMiddleware,
-    ToolErrorGuardMiddleware,
 )
-from ai_coding_harness.agent.profiles import AgentProfile
+from ai_coding_harness.agent.profiles import PLAN_FORM, AgentProfile
 from ai_coding_harness.config import Settings
 from ai_coding_harness.core.codeplatform import RepoSpec
 from ai_coding_harness.infra.circuit import CircuitStore
@@ -64,7 +64,7 @@ def get_middleware(
 
     settings = context.settings
     model_role = profile.form if is_main else role
-    planning_policy = profile.planning_only or (is_main and profile.review_only)
+    planning_policy = is_main and (profile.form == PLAN_FORM or profile.review_only)
     policy = policy_for("planning" if planning_policy else model_role, settings)
     form = profile.form if is_main else None
 
@@ -82,7 +82,7 @@ def get_middleware(
                 context.backend,
                 form=form,
                 role=None if is_main else role,
-                planning_only=planning_policy,
+                persist_migration=not planning_policy,
             )
         )
 
@@ -97,7 +97,6 @@ def get_middleware(
             PromptContextMiddleware(is_main=is_main),
             RedactionMiddleware(),
             ModelRedactionMiddleware(),
-            ToolErrorGuardMiddleware(agent=role),
             HistoryRepairMiddleware(),
         ]
     )
@@ -122,5 +121,17 @@ def get_middleware(
                     circuit=context.circuit_store,
                 )
             )
-    middleware.extend([ReasoningHistoryMiddleware(), StreamUsageMiddleware(agent=role)])
+    middleware.extend(
+        [
+            ReasoningHistoryMiddleware(),
+            StreamUsageMiddleware(agent=role),
+            # Keep this innermost: rejected requests never enter the execution logger.
+            LoggingMiddleware(
+                agent=role,
+                arg_limit=settings.log_tool_arg_max,
+                result_limit=settings.log_tool_result_max,
+                delegation_result_limit=settings.log_delegation_result_max,
+            ),
+        ]
+    )
     return middleware

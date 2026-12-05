@@ -7,36 +7,17 @@ import re
 from collections.abc import Mapping
 from typing import Any
 
-from langchain_core.messages import HumanMessage, SystemMessage
-
-from ai_coding_harness.agent.llm import build_model
-from ai_coding_harness.agent.middleware.context_inject import now_stamp
-from ai_coding_harness.agent.middleware.repo_memory_pack import ensure_memory_pack
-from ai_coding_harness.backends.composite import (
-    memory_document_path,
-    memory_document_store_key,
-    memory_path,
-    memory_store_key,
-)
-from ai_coding_harness.core.stream import (
-    V3Translator,
-)
-from ai_coding_harness.db import dao
+from ai_coding_harness.db import Database, dao
 from ai_coding_harness.db.dao import structured_plans as structured
 from ai_coding_harness.safety.redact import (
     redact,
 )
 from ai_coding_harness.server.repo_memory_sync import (
     PrMemorySummary,
-    sync_repo_memory,
 )
-from ai_coding_harness.server.repo_state import load_pull_snapshot
 from ai_coding_harness.session.manager import (
     Session,
-    SessionRuntime,
 )
-from ai_coding_harness.tools.git import PrLookupError
-from ai_coding_harness.tools.pr_client import pull_summary
 
 logger = logging.getLogger(__name__)
 
@@ -84,10 +65,13 @@ def _parse_pr_summaries(text: str) -> dict[int, PrMemorySummary]:
     return out
 
 
-class TurnRecordsMixin:
-    """records 相关方法（由 HarnessService 组合）。"""
+class TurnRecords:
+    """Business records and plan lookup for a session."""
 
-    async def _record(
+    def __init__(self, *, database: Database) -> None:
+        self._db = database
+
+    async def record(
         self,
         session: Session,
         *,
@@ -106,7 +90,7 @@ class TurnRecordsMixin:
         except Exception:
             logger.exception("写会话记录失败（不影响主流程）")
 
-    async def _record_plan_once(self, session: Session, plan: dict[str, Any]) -> None:
+    async def record_plan_once(self, session: Session, plan: dict[str, Any]) -> None:
         """把「方案已生成」写进聊天流（``type='plan'``），**同一份方案只写一条**。
 
         方案发布后会多次更新步骤进度和整体状态；每次改都追加一条记录，
@@ -126,7 +110,7 @@ class TurnRecordsMixin:
         except Exception:
             logger.exception("查方案记录失败（不影响主流程）")
             return
-        await self._record(
+        await self.record(
             session,
             type="plan",
             summary=plan.get("title") or "实施计划",
@@ -140,11 +124,11 @@ class TurnRecordsMixin:
             },
         )
 
-    async def _record_interrupted(
+    async def record_interrupted(
         self,
         session: Session,
         text: str,
-        translator: V3Translator,
+        parts: list[dict],
         intent: str,
         terms: tuple[str, ...],
         exc: BaseException | None = None,
@@ -171,7 +155,7 @@ class TurnRecordsMixin:
         这条路默认的措辞是用户终止，另外两种情形用 ``closing`` 换措辞、``extra`` 换
         ``extra`` 里的分流标记（见 ``middleware/guard.py`` 的 ``TurnStop``）。
         """
-        has_todos = translator.parts.has_todos
+        has_todos = any(part["kind"] == "todos" for part in parts)
         if exc is None:
             head = note = closing or CANCELLED_BY_USER
             marker: dict[str, Any] = dict(extra) if extra else {"cancelled": True}
@@ -198,11 +182,11 @@ class TurnRecordsMixin:
             fields["parts"] = [
                 *_redacted_parts([
                     *({"kind": "progress_text", "content": part} for part in (progress or [])),
-                    *(part for part in translator.parts.data if not progress or part["kind"] == "todos"),
+                    *(part for part in parts if not progress or part["kind"] == "todos"),
                 ], terms),
                 {"kind": "text", "content": note},
             ]
-        await self._record(
+        await self.record(
             session,
             type="assistant",
             summary=text[:200] or head,
@@ -210,7 +194,7 @@ class TurnRecordsMixin:
             extra=fields,
         )
 
-    async def _name_session(self, session: Session, message: str) -> None:
+    async def name_session(self, session: Session, message: str) -> None:
         """用首条用户消息命名会话（已有标题的会话不受影响）。"""
         try:
             async with self._db.session() as db:
@@ -220,154 +204,7 @@ class TurnRecordsMixin:
         except Exception:
             logger.exception("写会话标题失败（不影响主流程）")
 
-    async def _summarize_new_pulls(
-        self, session: Session, pulls: tuple[dict[str, Any], ...]
-    ) -> dict[int, PrMemorySummary]:
-        """用一次模型调用批量摘要本轮新出现的 PR。"""
-        user_id = getattr(session, "user_id", None)
-        user_key = int(user_id or 0)
-        model = self._memory_models.get(user_key)
-        if model is None:
-            model = build_model(self._settings, role="qa", user_id=user_id)
-            self._memory_models[user_key] = model
-        compact = []
-        for pull in pulls:
-            summary = pull_summary(pull)
-            compact.append(
-                {
-                    "number": summary["number"],
-                    "title": summary["title"],
-                    "state": summary["state"],
-                    "branch": summary["branch"],
-                    "url": summary["url"],
-                    "body": str(pull.get("body") or "").strip()[:800],
-                }
-            )
-        reply = await model.ainvoke(
-            [
-                SystemMessage(
-                    content=(
-                        "你在维护仓库记忆。根据给定的新 PR，为每个 PR 生成一条中文摘要。"
-                        "只输出 JSON 数组，不要 Markdown。格式："
-                        '[{"number": 12, "kind": "新增|修改|删除|修复", '
-                        '"summary": "不超过80字的一行摘要"}]。'
-                        "kind 根据 PR 标题和正文判断；无法判断时用“修改”。"
-                    )
-                ),
-                HumanMessage(
-                    content=json.dumps(compact, ensure_ascii=False)
-                ),
-            ]
-        )
-        content = getattr(reply, "content", "")
-        return _parse_pr_summaries(content if isinstance(content, str) else str(content))
-
-    async def _sync_memory(
-        self,
-        session: Session,
-        backend: Any,
-        path: str,
-        index_path: str,
-        pulls: tuple[dict[str, Any], ...],
-    ):
-        """共享写入口：新 PR 摘要 + 状态对账 + 真实落盘。"""
-        return await sync_repo_memory(
-            backend,
-            path,
-            index_path=index_path,
-            owner=session.repo.owner,
-            repo=session.repo.repo,
-            pulls=pulls,
-            now=now_stamp(),
-            summarize=lambda new_pulls: self._summarize_new_pulls(session, new_pulls),
-        )
-
-    async def _sync_repo_memory_before_turn(
-        self, session: Session, pulls: tuple[dict[str, Any], ...]
-    ) -> Any:
-        """每轮拦截点：在沙箱准备前直接读写持久 Store。"""
-        if self._memory_backend is None:
-            return None
-        index_path = memory_store_key(
-            session.repo.platform.value,
-            session.repo.owner,
-            session.repo.repo,
-            self._settings.memories_prefix,
-        )
-        await ensure_memory_pack(
-            self._memory_backend,
-            index_path=index_path,
-            owner=session.repo.owner,
-            repo=session.repo.repo,
-            now=now_stamp(),
-        )
-        path = memory_document_store_key(
-            session.repo.platform.value,
-            session.repo.owner,
-            session.repo.repo,
-            "history/changes.md",
-            self._settings.memories_prefix,
-        )
-        result = await self._sync_memory(
-            session, self._memory_backend, path, index_path, pulls
-        )
-        logger.info(
-            "仓库记忆轮前同步：new=%s restated=%s pending=%s changed=%s",
-            result.new_prs,
-            result.restated,
-            [pull.number for pull in result.pending],
-            result.changed,
-        )
-        return result
-
-    async def _refresh_repo_memory(
-        self, session: Session, runtime: SessionRuntime
-    ) -> None:
-        """coding 轮末再查一次 PR 并走同一套记忆同步。"""
-        index_path = memory_path(
-            session.repo.platform.value,
-            session.repo.owner,
-            session.repo.repo,
-            self._settings.memories_prefix,
-        )
-        await ensure_memory_pack(
-            runtime.backend,
-            index_path=index_path,
-            owner=session.repo.owner,
-            repo=session.repo.repo,
-            now=now_stamp(),
-        )
-        path = memory_document_path(
-            session.repo.platform.value,
-            session.repo.owner,
-            session.repo.repo,
-            "history/changes.md",
-            self._settings.memories_prefix,
-        )
-        try:
-            settings = self._manager.settings_for(session)
-            snapshot = await load_pull_snapshot(
-                settings,
-                session.repo,
-                database=self._db,
-                session_id=session.db_id,
-            )
-            result = await self._sync_memory(
-                session, runtime.backend, path, index_path, snapshot.pulls
-            )
-            logger.info(
-                "仓库记忆轮末同步：new=%s restated=%s pending=%s changed=%s",
-                result.new_prs,
-                result.restated,
-                [pull.number for pull in result.pending],
-                result.changed,
-            )
-        except PrLookupError as exc:
-            logger.warning("查询仓库 PR 失败，仓库记忆本轮未刷新：%s", exc)
-        except Exception:
-            logger.exception("刷新仓库记忆失败（不影响本轮结论）")
-
-    async def _plan_snapshot(self, session: Session) -> dict[str, Any] | None:
+    async def plan_snapshot(self, session: Session) -> dict[str, Any] | None:
         """读该会话最新方案并序列化；无方案或读库失败返回 None（不打断对话）。"""
         try:
             async with self._db.session() as db:
@@ -376,7 +213,7 @@ class TurnRecordsMixin:
         except Exception:
             logger.exception("读方案失败（不影响主流程）")
             return None
-    async def _confirm_requested_plan(self, session: Session, message: str) -> int | None:
+    async def confirm_requested_plan(self, session: Session, message: str) -> int | None:
         """Only an explicit user message can authorize a published structured plan."""
         match = _CONFIRM_PLAN.fullmatch(message.strip())
         if match is None:
@@ -404,7 +241,14 @@ class TurnRecordsMixin:
                 if plan.status == "pending":
                     return plan.id
                 raise ValueError(f"方案 #{plan.id} 当前不可实施，状态为 {plan.status}。")
-            if plan.status in ("pending", "failed"):
+            if plan.status == "failed":
+                if match["resume"]:
+                    raise ValueError(f"方案 #{plan.id} 已失败，请回复「确认实施 #{plan.id}」重置并重试。")
+                await structured.reset_failed_plan(
+                    db, session_id=session.db_id, plan_id=plan.id, confirmed=True,
+                )
+                return plan.id
+            if plan.status == "pending":
                 return plan.id
             if await structured.confirm_plan(db, session_id=session.db_id, plan_id=plan.id):
                 return plan.id

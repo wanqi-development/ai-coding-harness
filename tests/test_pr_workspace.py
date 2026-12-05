@@ -2,31 +2,25 @@
 
 from __future__ import annotations
 
+import asyncio
+import shutil
+import subprocess
+from pathlib import Path
 from types import SimpleNamespace
+
+import pytest
 
 from ai_coding_harness.server.pr_workspace import (
     pull_head,
     pull_refs,
     sync_command,
     sync_pull_workspace,
-    target_pull,
 )
+from tests.git_repo import GIT, git, make_origin, requires_git
 
 
 def _pull(number: int, *, ref: str = "feature/x", sha: str = "a" * 40) -> dict:
     return {"number": number, "head": {"ref": ref, "sha": sha}, "state": "open"}
-
-
-def test_target_prefers_an_explicit_number() -> None:
-    pulls = (_pull(18), _pull(24))
-
-    assert target_pull("修复 PR #24", pulls)["number"] == 24
-    assert target_pull("看 https://gitee.com/a/b/pulls/18", pulls)["number"] == 18
-
-
-def test_target_uses_the_only_open_pull_without_an_explicit_number() -> None:
-    assert target_pull("按评论修一下", (_pull(24),))["number"] == 24
-    assert target_pull("按评论修一下", (_pull(18), _pull(24))) is None
 
 
 def test_sync_command_quotes_user_controlled_branch_names() -> None:
@@ -59,7 +53,7 @@ def test_pull_refs_prefers_branches_and_falls_back_to_shas() -> None:
     assert pull_refs({"base": None, "head": {"ref": "x"}}) is None
 
 
-async def test_sync_reports_dirty_worktree_without_entering_agent() -> None:
+async def test_sync_reports_dirty_worktree_without_binding_task() -> None:
     class _Sandbox:
         async def run(self, command, *, timeout):
             assert "git checkout -B" in command
@@ -85,7 +79,7 @@ async def test_sync_returns_the_synced_pull() -> None:
         async def run(self, command, *, timeout):
             return SimpleNamespace(
                 exit_code=0,
-                stdout="__HARNESS_SYNCED__\n",
+                stdout=f"__HARNESS_SYNCED__ {'a' * 40}\n",
                 stderr="",
             )
 
@@ -99,6 +93,7 @@ async def test_sync_returns_the_synced_pull() -> None:
 
     assert result.ok is True
     assert result.pull is pull
+    assert result.local_head_sha == pull["head"]["sha"]
 
 
 async def test_sync_preserves_dirty_work_when_head_already_matches() -> None:
@@ -107,7 +102,7 @@ async def test_sync_preserves_dirty_work_when_head_already_matches() -> None:
             assert "git fetch origin" in command
             return SimpleNamespace(
                 exit_code=0,
-                stdout="__HARNESS_WORKTREE_PRESERVED__\n__HARNESS_SYNCED__\n",
+                stdout=f"__HARNESS_WORKTREE_PRESERVED__\n__HARNESS_SYNCED__ {'a' * 40}\n",
                 stderr="",
             )
 
@@ -121,4 +116,51 @@ async def test_sync_preserves_dirty_work_when_head_already_matches() -> None:
 
     assert result.ok is True
     assert result.preserved is True
+    assert result.local_head_sha == pull["head"]["sha"]
     assert "保留" in result.message
+
+
+@requires_git
+@pytest.mark.parametrize("relation", ["ahead", "behind", "diverged", "dirty_ahead"])
+async def test_sync_workspace_branch_relationships(tmp_path: Path, relation: str) -> None:
+    assert GIT is not None
+    git_sh = Path(GIT).resolve().parent.parent / "bin" / "sh.exe"
+    shell = shutil.which("sh") or (str(git_sh) if git_sh.is_file() else None)
+    if shell is None:
+        pytest.skip("POSIX shell is unavailable")
+
+    origin = make_origin(tmp_path)
+    workspace = tmp_path / "workspace"
+    git(tmp_path, "clone", "--quiet", "--branch", "feature/x", str(origin), str(workspace))
+    git(origin, "checkout", "--quiet", "feature/x")
+    if relation in {"ahead", "diverged", "dirty_ahead"}:
+        git(workspace, "commit", "--allow-empty", "-qm", "local only")
+    if relation in {"behind", "diverged"}:
+        git(origin, "commit", "--allow-empty", "-qm", "remote only")
+    if relation == "dirty_ahead":
+        (workspace / "local.txt").write_text("uncommitted", encoding="utf-8")
+    local_before = git(workspace, "rev-parse", "HEAD").strip()
+    remote_head = git(origin, "rev-parse", "HEAD").strip()
+
+    class _Sandbox:
+        async def run(self, command, *, timeout):
+            proc = await asyncio.to_thread(
+                subprocess.run, [shell, "-c", command], cwd=tmp_path, check=False,
+                capture_output=True, text=True, encoding="utf-8", errors="replace",
+                timeout=timeout.total_seconds(),
+            )
+            return SimpleNamespace(exit_code=proc.returncode, stdout=proc.stdout, stderr=proc.stderr)
+
+    result = await sync_pull_workspace(
+        SimpleNamespace(sandbox=_Sandbox()), repo_url=origin.as_posix(),
+        repo_dir=workspace.as_posix(), pull=_pull(39, sha=remote_head),
+    )
+    expected_head = remote_head if relation == "behind" else local_before
+    assert git(workspace, "rev-parse", "HEAD").strip() == expected_head
+    assert git(origin, "rev-parse", "HEAD").strip() == remote_head
+    if relation in {"ahead", "behind"}:
+        assert result.ok, result.message
+        assert result.local_head_sha == expected_head
+    else:
+        assert not result.ok
+        assert ("分叉" if relation == "diverged" else "未提交") in result.message

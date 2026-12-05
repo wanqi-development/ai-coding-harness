@@ -34,6 +34,7 @@ from ai_coding_harness.api.schemas import (
     SessionDetail,
     SessionListItem,
     SessionResponse,
+    SessionTitle,
     UsageActor,
     UsageSnapshot,
 )
@@ -199,6 +200,29 @@ async def get_session_detail(session_id: str, request: Request) -> SessionDetail
     )
 
 
+@router.patch("/{session_id}/title", response_model=SessionTitle)
+async def rename_session(session_id: str, body: SessionTitle, request: Request) -> SessionTitle:
+    """Rename a writable session without loading its workspace."""
+    user_id = current_user_id(request)
+    if user_id is None:
+        raise HTTPException(status_code=401, detail="请先登录")
+    try:
+        public_id = uuid.UUID(session_id)
+    except ValueError:
+        raise HTTPException(status_code=400, detail="invalid session_id") from None
+
+    async with session_mutation(request, session_id) as locked_db:
+        transaction = nullcontext(locked_db) if locked_db else request.app.state.database.session()
+        async with transaction as db:
+            row = await dao.get_session_by_public_id(db, public_id)
+            if row is None or row.user_id != user_id:
+                raise HTTPException(status_code=404, detail="session not found")
+            if row.status != "active":
+                raise HTTPException(status_code=409, detail="只有活跃会话可以改名")
+            row.title = body.title
+    return body
+
+
 @router.post(
     "/{session_id}/workspace",
     response_model=SessionResponse,
@@ -331,7 +355,7 @@ async def archive_and_continue(session_id: str, request: Request) -> SessionResp
         async with transaction as db:
             pending = await dao.resumable_approval(db, session_id=source.id)
         if pending is not None or await state.runs.is_busy_for_archive(
-            session_id, distributed=not state.settings.is_standalone
+            session_id, distributed=state.settings.run_execution_mode == "distributed"
         ):
             raise HTTPException(status_code=409, detail="请等当前轮次结束后再归档")
         if source.workspace_status != WORKSPACE_READY:

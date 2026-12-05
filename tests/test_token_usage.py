@@ -14,6 +14,7 @@
 from __future__ import annotations
 
 import logging
+import uuid
 from contextlib import asynccontextmanager
 from types import SimpleNamespace
 from typing import Any
@@ -22,8 +23,11 @@ import httpx
 import pytest
 from fastapi import FastAPI
 
+from ai_coding_harness.agent.turn_state import TurnAccounting
 from ai_coding_harness.api.routes import sessions as sessions_route
 from ai_coding_harness.config import ModelConfig, Settings
+from ai_coding_harness.db import Database
+from ai_coding_harness.db.models import AgentSession
 from ai_coding_harness.observability.logging import MAIN_AGENT_NAME
 from ai_coding_harness.observability.run_log import (
     INTENT_ACTOR,
@@ -32,7 +36,9 @@ from ai_coding_harness.observability.run_log import (
     AgentRunLog,
     usage_numbers,
 )
-from tests.v3_events import MAIN_NS, RunLogFeed, message_finish, sub_ns, tool_start
+from ai_coding_harness.server.turn.records import TurnRecords
+from ai_coding_harness.server.turn.usage import TurnUsage
+from tests.v3_events import MAIN_NS, RunLogFeed, message_finish, sub_ns
 
 #: 各「智能体行」给的窗口（2026-10-15 起窗口写在行里，不再是 ``.env`` 的逐家常量）
 WINDOW_GLM = 128_000
@@ -59,7 +65,7 @@ def _finish(
 
 
 def _log() -> AgentRunLog:
-    return AgentRunLog(arg_limit=100, result_limit=100)
+    return AgentRunLog()
 
 
 def _feed(log: AgentRunLog) -> RunLogFeed:
@@ -98,7 +104,6 @@ def test_usage_is_grouped_by_the_acting_agent(caplog: pytest.LogCaptureFixture) 
     coder_ns = sub_ns("task-1")
 
     feed.llm(_finish(inp=1000, outp=100))  # 主控
-    feed.start(tool_start("task", call_id="task-1"))  # 派 coder
     feed.llm(_finish(inp=2000, outp=200, ns=coder_ns, agent="coder"))
     feed.llm(_finish(inp=3000, outp=300, ns=coder_ns, agent="coder"))
     feed.llm(_finish(inp=500, outp=50))  # 主控再调一次
@@ -167,16 +172,10 @@ def _session() -> Any:
     return SimpleNamespace(public_id=SESSION, db_id=1, id=1)
 
 
-def _service(
-    intent_usage: dict[str, int] | None = None,
-    *,
-    contexts: dict[str, int] | None = None,
-) -> Any:
-    from ai_coding_harness.server.service import HarnessService
-
+def _usage_service() -> TurnUsage:
     # settings 用真配置（**模型配置那几行**）：上下文那一格要按本轮主控形态取模型窗口，
     # 桩件给不出窗口值；2026-10-15 起没有 .env 出厂默认，窗口只能写在行里。
-    service = HarnessService(
+    return TurnUsage(
         settings=Settings(
             _env_file=None,
             agent_models={
@@ -206,21 +205,17 @@ def _service(
                 ),
             },
         ),
-        manager=SimpleNamespace(),
-        database=SimpleNamespace(),
     )
-    service._intent_usage = intent_usage or {}
-    service._context_state = contexts or {}
-    return service
 
 
 def test_the_intent_classification_is_one_more_actor() -> None:
     """意图判定那笔单独归一类：它跑在事件流之外、用的还是另一个模型。"""
     log = _log()
     _feed(log).llm(_finish(inp=1000, outp=100))
-    service = _service({"input": 30, "output": 5, "calls": 1})
+    service = _usage_service()
+    accounting = TurnAccounting(intent_usage={"input": 30, "output": 5, "calls": 1})
 
-    usage = service._turn_usage(_session(), "coding", log)
+    usage = service.snapshot(_session(), "coding", log, accounting=accounting)
 
     assert usage["by_actor"][INTENT_ACTOR] == {"input": 30, "output": 5, "calls": 1}
     # 判定那一笔也算进总数：它问的是「这一轮一共花了多少」，界面上的合计不能小于各行之和
@@ -229,9 +224,9 @@ def test_the_intent_classification_is_one_more_actor() -> None:
 
 def test_a_prompt_hit_costs_nothing_and_adds_no_actor() -> None:
     """口令层命中时判定没调模型：账上不该凭空多出「意图分类」这一项。"""
-    service = _service({})
+    service = _usage_service()
 
-    usage = service._turn_usage(_session(), "coding", _log())
+    usage = service.snapshot(_session(), "coding", _log())
 
     assert INTENT_ACTOR not in usage["by_actor"]
 
@@ -275,10 +270,10 @@ def test_an_interrupted_round_keeps_the_usage_on_the_record() -> None:
     """中断轮次走 ``_record_interrupted``：账要跟着记录一起落库。"""
     log = _log()
     _feed(log).llm(_finish(inp=400, outp=40))
-    service = _service()
+    service = _usage_service()
 
     fields: dict[str, Any] = {"intent": "coding", "partial": True}
-    fields["usage"] = service._turn_usage(_session(), "coding", log, interrupted=True)
+    fields["usage"] = service.snapshot(_session(), "coding", log, interrupted=True)
 
     assert fields["usage"]["totals"] == {"input": 400, "output": 40, "calls": 1}
     assert fields["usage"]["interrupted"] is True
@@ -288,7 +283,7 @@ async def test_an_interrupted_round_keeps_changes_on_the_record(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """中止前已经建成的 PR 仍要留改动清单（2026-10-20 reviewer 触发守卫那轮）。"""
-    service = _service()
+    service = TurnRecords(database=SimpleNamespace())
     captured: dict[str, Any] = {}
 
     async def fake_record(
@@ -296,18 +291,17 @@ async def test_an_interrupted_round_keeps_changes_on_the_record(
     ) -> None:
         captured.update(extra)
 
-    monkeypatch.setattr(service, "_record", fake_record)
-    translator = SimpleNamespace(parts=SimpleNamespace(has_todos=False, data=[]))
+    monkeypatch.setattr(service, "record", fake_record)
     changes = {
         "base": "master",
         "head": "feature/x",
         "files": [{"path": "a.java", "added": 1, "deleted": 0, "status": "A"}],
     }
 
-    await service._record_interrupted(
+    await service.record_interrupted(
         _session(),
         "已产出",
-        translator,
+        [],
         "coding",
         (),
         closing="〔已中止：同一工具重复调用，本轮未取得进展〕",
@@ -334,7 +328,6 @@ def test_the_peak_input_only_counts_the_main_agent() -> None:
     coder_ns = sub_ns("t1")
 
     feed.llm(_finish(inp=92000, outp=100))
-    feed.start(tool_start("task", call_id="t1"))
     feed.llm(_finish(inp=900000, outp=100, ns=coder_ns, agent="coder"))
 
     assert log.peak_input == 92000, "子智能体的 90 万不算进压力"
@@ -374,7 +367,7 @@ def test_the_window_follows_the_rounds_main_model() -> None:
     """窗口按**本轮主控形态**取：coding / plan 看「编码主控」「方案」两行。"""
     from ai_coding_harness.server.service import _main_window
 
-    settings = _service()._settings
+    settings = _usage_service()._settings
 
     assert _main_window(settings, "coding") == WINDOW_GLM
     assert _main_window(settings, "plan") == WINDOW_GLM
@@ -386,11 +379,11 @@ def test_the_window_follows_the_rounds_main_model() -> None:
 
 def test_the_answer_carries_the_main_model_name() -> None:
     """末行要标「这条回答是哪个模型说的」：解析口径与窗口同一套（coding/plan → GLM）。"""
-    service = _service()
+    service = _usage_service()
 
-    assert service._turn_usage(_session(), "coding", _log())["model"] == "glm"
-    assert service._turn_usage(_session(), "plan", _log())["model"] == "glm"
-    assert service._turn_usage(_session(), "qa", _log())["model"] == "gpt"
+    assert service.snapshot(_session(), "coding", _log())["model"] == "glm"
+    assert service.snapshot(_session(), "plan", _log())["model"] == "glm"
+    assert service.snapshot(_session(), "qa", _log())["model"] == "gpt"
 
 
 def test_progress_frames_do_not_write_into_the_cross_round_state() -> None:
@@ -399,28 +392,29 @@ def test_progress_frames_do_not_write_into_the_cross_round_state() -> None:
     feed = _feed(log)
     feed.llm(_finish(inp=1000, outp=100))
     feed.llm(_finish(inp=72301, outp=3339, internal=True))
-    service = _service()
+    service = _usage_service()
     session = _session()
 
-    first = service._turn_usage(session, "coding", log, commit_context=False)
-    second = service._turn_usage(session, "coding", log, commit_context=False)
+    first = service.snapshot(session, "coding", log, commit_context=False)
+    second = service.snapshot(session, "coding", log, commit_context=False)
 
     assert first["context"]["compressed"] == second["context"]["compressed"] == 1
     assert service._context_state == {}, "中间帧不该往跨轮累计里写东西"
 
-    final = service._turn_usage(session, "coding", log)  # 收尾那次才落账
+    final = service.snapshot(session, "coding", log)  # 收尾那次才落账
     assert final["context"]["compressed"] == 1
     assert service._context_state[str(session.public_id)][1] == 1, "落账也只累加一次"
 
 
 def test_progress_frames_are_throttled() -> None:
     """同一秒里不为每一次调用重建一帧：0.5 秒内的第二次直接跳过（返回 None）。"""
-    service = _service()
+    service = _usage_service()
     log = _log()
     _feed(log).llm(_finish(inp=10, outp=2))
 
-    first = service._live_usage(_session(), "coding", log)
-    second = service._live_usage(_session(), "coding", log)
+    accounting = TurnAccounting()
+    first = service.live(_session(), "coding", log, accounting=accounting)
+    second = service.live(_session(), "coding", log, accounting=accounting)
 
     assert first is not None and first["model"] == "glm"
     assert second is None
@@ -452,16 +446,16 @@ def test_the_context_state_keeps_the_latest_call_across_rounds() -> None:
     环图说的是「现在这条历史有多长」：本轮没有主控调用（这里只有一次摘要调用）时沿用
     上一轮记下的值；一旦本轮有主控调用，就换成**那一次**的输入 —— 不是历史峰值。
     """
-    service = _service()
+    service = _usage_service()
     session = _session()
 
     first = _log()
     _feed(first).llm(_finish(inp=50000, outp=100))
-    service._turn_usage(session, "coding", first)
+    service.snapshot(session, "coding", first)
 
     second = _log()  # 新一轮：本轮的账从零开始
     _feed(second).llm(_finish(inp=30000, outp=100, internal=True))
-    usage = service._turn_usage(session, "coding", second)
+    usage = service.snapshot(session, "coding", second)
 
     ctx = usage["context"]
     assert ctx["input"] == 50000, "本轮没有主控调用：沿用上一轮的值"
@@ -472,20 +466,20 @@ def test_the_context_state_keeps_the_latest_call_across_rounds() -> None:
 
     third = _log()
     _feed(third).llm(_finish(inp=30000, outp=100))  # 本轮主控真的调了，且比上一轮小
-    assert service._turn_usage(session, "coding", third)["context"]["input"] == 30000, (
+    assert service.snapshot(session, "coding", third)["context"]["input"] == 30000, (
         "取最近一次调用，不是历史峰值"
     )
 
 
 def test_the_context_state_is_per_session() -> None:
     """一个会话的压力不能串到另一个会话上。"""
-    service = _service()
+    service = _usage_service()
     log = _log()
     _feed(log).llm(_finish(inp=50000, outp=100))
     other_session = SimpleNamespace(public_id="other-session", db_id=2, id=2)
 
-    service._turn_usage(_session(), "coding", log)
-    other = service._turn_usage(other_session, "coding", _log())
+    service.snapshot(_session(), "coding", log)
+    other = service.snapshot(other_session, "coding", _log())
 
     assert other["context"]["input"] == 0
 
@@ -499,19 +493,19 @@ def test_a_compressed_round_drops_the_pressure_back_down() -> None:
     输入按**配置里的窗口**算（86% / 14%），不写死数字 —— glm 的窗口从 128k 改成 1M
     （2026-10-13 用户确认）时，这条测试不该跟着红。
     """
-    service = _service()
+    service = _usage_service()
     session = _session()
     window = WINDOW_GLM
 
     grown = _log()
     _feed(grown).llm(_finish(inp=int(window * 0.86), outp=100))  # 窗口的 86%
-    assert service._turn_usage(session, "coding", grown)["context"]["ratio"] > 0.8
+    assert service.snapshot(session, "coding", grown)["context"]["ratio"] > 0.8
 
     compressed = _log()
     feed = _feed(compressed)
     feed.llm(_finish(inp=72301, outp=3339, internal=True))  # 摘要调用 ＝ 这一轮压过
     feed.llm(_finish(inp=int(window * 0.14), outp=100))  # 压缩之后主控的真实占用
-    ctx = service._turn_usage(session, "coding", compressed)["context"]
+    ctx = service.snapshot(session, "coding", compressed)["context"]
 
     assert ctx["input"] == int(window * 0.14), "水位跟着压缩掉下来"
     assert ctx["ratio"] < 0.6, "掉到 60% 以下，那条提示就不该再画"
@@ -562,6 +556,48 @@ async def _get(
     transport = httpx.ASGITransport(app=app)
     async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
         return await client.get(path)
+
+
+async def test_history_preserves_persisted_tool_counts(tmp_path) -> None:
+    settings = Settings(
+        _env_file=None, deployment_mode="standalone", sqlite_path=str(tmp_path / "usage.sqlite"),
+    )
+    database = Database(settings)
+    await database.prepare()
+    try:
+        async with database.session() as db:
+            row = AgentSession(public_id=uuid.UUID(SESSION))
+            db.add(row)
+            await db.flush()
+            session = SimpleNamespace(public_id=SESSION, db_id=row.id, user_id=None)
+
+        recorder = TurnRecords(database=database)
+        usage_service = _usage_service()
+        accounting = TurnAccounting(calls_by_role={"main": (2, 1), "coder": (1, 2)})
+        for content, counts in (("旧消息", None), ("零次", TurnAccounting()), ("有调用", accounting)):
+            usage = usage_service.snapshot(session, "coding", _log(), accounting=counts)
+            await recorder.record(session, type="assistant", content=content, extra={"usage": usage})
+
+        app = _app()
+        app.state.database = database
+        app.state.settings = settings
+        app.state.sessions[SESSION] = session
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://test",
+        ) as client:
+            response = await client.get(f"/sessions/{SESSION}/records")
+
+        assert response.status_code == 200
+        records = {item["content"]: item for item in response.json()["items"]}
+        assert "tool_calls" not in records["旧消息"]["usage"]
+        assert "calls_by_role" not in records["旧消息"]["usage"]
+        assert records["零次"]["usage"]["tool_calls"] == 0
+        recorded_usage = records["有调用"]["usage"]
+        assert recorded_usage["tool_calls"] == 3
+        assert recorded_usage["calls_by_role"] == {"main": [2, 1], "coder": [1, 2]}
+        assert recorded_usage["calls_by_role"] == records["有调用"]["extra"]["usage"]["calls_by_role"]
+    finally:
+        await database.dispose()
 
 
 def _record(
@@ -818,14 +854,10 @@ async def test_an_invalid_session_id_is_400(monkeypatch: pytest.MonkeyPatch) -> 
 
 
 class TestTurnCostLog:
-    """一轮结束必须有一行「输入 / 输出 / 调用 / 峰值」，超阈值再单独告警。"""
+    """一轮结束记录输入、输出和上下文，超阈值再单独告警。"""
 
     def _run(self, caplog, *, warn: int = 1000) -> None:
-        from ai_coding_harness.server.service import HarnessService
-
-        service = SimpleNamespace(
-            _settings=SimpleNamespace(turn_cost_warn_tokens=warn)
-        )
+        service = TurnUsage(settings=SimpleNamespace(turn_cost_warn_tokens=warn))
         usage = {
             "totals": {"input": 12, "output": 3, "calls": 2},
             "by_actor": {
@@ -835,13 +867,10 @@ class TestTurnCostLog:
             "context": {"input": 8},
         }
         with caplog.at_level(logging.INFO):
-            HarnessService._log_turn_cost(
-                service,
+            service.log_cost(
                 SimpleNamespace(public_id="p-1"),
                 "coding",
                 usage,
-                llm_calls=2,
-                tool_calls=1,
                 chars=5,
             )
 

@@ -464,7 +464,9 @@ def strip_legacy(text: str) -> str:
     return _join(sections)
 
 
-def reconcile(text: str, pulls: Sequence[Mapping[str, Any]], *, now: str) -> Reconciled:
+def reconcile(
+    text: str, pulls: Sequence[Mapping[str, Any]], *, now: str, partial: bool = False,
+) -> Reconciled:
     """按 ``pulls`` 重算文件头、回填 PR 行的状态，并摘掉老模板留下的两张表。
 
     ``now`` 是写进文件头的时间戳（调用方给，本模块不取时钟）；正文（含各节散文）逐字不动 ——
@@ -476,6 +478,12 @@ def reconcile(text: str, pulls: Sequence[Mapping[str, Any]], *, now: str) -> Rec
     body = _join(sections)
     pending = _open_pulls(pulls)
     latest = _latest_label(pulls)
+    if partial:
+        header = next((line for line in text.splitlines() if line.lstrip().startswith(HEADER_PREFIX)), "")
+        old = re.search(r"最近 PR[：:]\s*(\[?#(\d+).*)$", header)
+        current = re.search(r"#(\d+)", latest)
+        if old and (current is None or int(old[2]) > int(current[1])):
+            latest = old[1]
 
     # 先用**原文自己的时间戳**把正文试算一遍：只有逐字相同才算「这一轮什么都没变」。
     # 直接拿 now 去比，每轮都不相等，changed 恒为真 —— 「没变就不写盘」就废了，

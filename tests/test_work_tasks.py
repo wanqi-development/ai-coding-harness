@@ -2,16 +2,23 @@
 
 from __future__ import annotations
 
+import json
 from contextlib import asynccontextmanager
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+from uuid import uuid4
 
 import pytest
 from langchain_core.runnables.config import var_child_runnable_config
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from ai_coding_harness.agent.turn_state import TurnState
+from ai_coding_harness.config import Settings
+from ai_coding_harness.core.codeplatform import Platform, RepoSpec
 from ai_coding_harness.db import Base, dao
-from ai_coding_harness.db.models import User
+from ai_coding_harness.db.models import AgentSession, PullRequest, User
+from ai_coding_harness.server.pull_tracking import PullTracker
 from ai_coding_harness.tools.work_task import WorkTaskContext, build_work_task_tools
 
 
@@ -51,6 +58,97 @@ def _tool(db, user_id: int, name: str, state: TurnState):
         scope=dao.WorkTaskScope(user_id, "gitee", "owner", "repo"),
     )
     return next(item for item in build_work_task_tools(ctx) if item.name == name)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("relation", ["new", "unclear"])
+async def test_creating_task_does_not_query_unrelated_open_pull_requests(tmp_path, relation):
+    async with _database(tmp_path) as (db, user_id):
+        async with db.session() as sql:
+            await dao.upsert_pull_request(
+                sql, platform="gitee", owner="owner", repo="repo", number=7, state="open",
+                source=dao.PR_SOURCE_AGENT,
+            )
+        client = SimpleNamespace(get_pull=AsyncMock())
+        scope = dao.WorkTaskScope(user_id, "gitee", "owner", "repo")
+        tracker = PullTracker(
+            Settings(_env_file=None), db,
+            RepoSpec(platform=Platform.GITEE, owner="owner", repo="repo", token=""),
+            1, client,
+        )
+        open_task = next(t for t in build_work_task_tools(
+            WorkTaskContext(db, scope, pulls=tracker),
+        ) if t.name == "openWorkTask")
+        assert '"task_id"' in await open_task.ainvoke({
+            "requirement_summary": "另一个需求", "relation": relation,
+        })
+        client.get_pull.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("terminal", ["merged", "closed"])
+async def test_target_pr_rework_and_new_work_after_remote_completion(tmp_path, terminal):
+    async with _database(tmp_path) as (db, user_id):
+        async with db.session() as sql:
+            session = AgentSession(public_id=uuid4(), user_id=user_id)
+            sql.add(session)
+            await sql.flush()
+            session_id = session.id
+        raw = {
+            "number": 34, "title": "原需求", "state": "open",
+            "head": {"ref": "feature/topic", "sha": "a" * 40},
+            "base": {"ref": "main"},
+        }
+        client = SimpleNamespace(get_pull=AsyncMock(return_value=raw))
+        runtime = SimpleNamespace(sandbox=SimpleNamespace(run=AsyncMock(return_value=SimpleNamespace(
+            exit_code=1, stdout="__HARNESS_WORKTREE_DIRTY__", stderr="",
+        ))))
+        tracker = PullTracker(
+            Settings(_env_file=None), db,
+            RepoSpec(platform=Platform.GITEE, owner="owner", repo="repo", token=""),
+            session_id, client, runtime=runtime, repo_url="https://gitee.com/owner/repo.git",
+        )
+        scope = dao.WorkTaskScope(user_id, "gitee", "owner", "repo")
+        open_task = next(t for t in build_work_task_tools(
+            WorkTaskContext(db, scope, pulls=tracker),
+        ) if t.name == "openWorkTask")
+        state = TurnState()
+        token = var_child_runnable_config.set({"configurable": {"turn_state": state}})
+        try:
+            args = {"requirement_summary": "继续补测试", "relation": "same", "pr_number": 34}
+            assert "未提交" in await open_task.ainvoke(args)
+            assert state.work_task_id is None
+            local_head = "b" * 40
+            runtime.sandbox.run.return_value = SimpleNamespace(
+                exit_code=0, stdout=f"__HARNESS_SYNCED__ {local_head}\n", stderr="",
+            )
+            payload = json.loads(await open_task.ainvoke({**args, "pr_number": None}))
+            assert payload["pr_number"] == 34
+            assert payload["pr_head_sha"] == raw["head"]["sha"]
+            assert payload["local_head_sha"] == local_head
+            assert state.work_task_payload == payload
+            task_id = state.work_task_id
+            assert task_id is not None
+            assert state.pr_refs == {"base": "main", "head": "feature/topic"}
+            runtime.sandbox.run.reset_mock()
+            client.get_pull.reset_mock()
+            args_new = {"requirement_summary": "开始无关的新需求", "relation": "new"}
+            assert "当前工作区不能开始新的写代码任务" in await open_task.ainvoke(args_new)
+            client.get_pull.assert_awaited_once_with(owner="owner", repo="repo", number=34)
+            runtime.sandbox.run.assert_not_awaited()
+            client.get_pull.reset_mock()
+            client.get_pull.return_value = {**raw, "state": terminal}
+            assert '"task_id"' in await open_task.ainvoke(args_new)
+            assert state.work_task_id != task_id
+            client.get_pull.assert_awaited_once_with(owner="owner", repo="repo", number=34)
+            runtime.sandbox.run.assert_not_awaited()
+        finally:
+            var_child_runnable_config.reset(token)
+        async with db.session() as sql:
+            previous, _ = await dao.get_work_task(sql, scope=scope, task_id=task_id)
+            assert previous.status == terminal
+            pull = await sql.get(PullRequest, previous.pull_request_id)
+            assert pull.synced_head_sha == raw["head"]["sha"]
 
 
 @pytest.mark.asyncio
@@ -308,5 +406,5 @@ async def test_same_relation_without_a_task_or_pr_is_rejected(
         finally:
             var_child_runnable_config.reset(token)
 
-        assert "当前没有可续接的 active task 或 open PR" in message
+        assert "当前没有可续接的活跃任务" in message
         assert state.work_task_id is None

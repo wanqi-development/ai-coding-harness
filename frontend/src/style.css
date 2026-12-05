@@ -562,7 +562,8 @@ body.resizing {
   color: var(--text-muted);
   font-size: 12px;
 }
-.session-archive-btn {
+.session-archive-btn,
+.session-rename-btn {
   display: inline-grid;
   place-items: center;
   flex-shrink: 0;
@@ -570,9 +571,36 @@ body.resizing {
   height: 24px;
   padding: 0;
 }
-.session-archive-btn:disabled {
+.session-archive-btn:disabled,
+.session-rename-btn:disabled,
+.session-rename-controls .session-btn:disabled {
   opacity: 0.55;
   cursor: default;
+}
+.session-rename-controls {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+.session-rename-controls input {
+  flex: 1;
+  min-width: 0;
+  padding: 3px 6px;
+  border: 1px solid var(--border);
+  border-radius: var(--r-xs);
+  background: var(--surface);
+  color: var(--text);
+  font: inherit;
+}
+.session-rename-controls input:focus-visible {
+  outline: 1px solid var(--accent);
+}
+.session-rename-error {
+  display: block;
+  margin-top: 3px;
+  color: var(--danger-text);
+  font-size: 12px;
+  line-height: 1.4;
 }
 .session-del {
   flex-shrink: 0;
@@ -783,6 +811,37 @@ body.resizing {
 }
 .msg-meta-sep {
   margin: 0 4px;
+}
+.msg-copy {
+  display: inline-grid;
+  place-items: center;
+  width: 26px;
+  height: 24px;
+  margin-inline-start: 6px;
+  padding: 0;
+  border: 0;
+  border-radius: var(--r-xs);
+  background: transparent;
+  color: inherit;
+  vertical-align: middle;
+  cursor: pointer;
+}
+.msg-copy:hover,
+.msg-copy:focus-visible {
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+.msg-copy:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+.msg-copy-status {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
 }
 .bubble {
   /* min-width:auto 只卡主轴（这里是纵向）；横向封顶由上面的 .msg > * 负责 */
@@ -1603,6 +1662,58 @@ body.resizing {
   padding: 14px 14px 20px;
   overflow-y: auto;
 }
+.resource-tabs {
+  display: flex;
+  align-items: center;
+  flex: 0 0 auto;
+  gap: var(--s-1);
+  overflow-x: auto;
+  padding: 2px 2px var(--s-2);
+  border-bottom: 1px solid var(--border);
+}
+.resource-tab {
+  display: flex;
+  align-items: center;
+  flex: 0 0 auto;
+  max-width: 180px;
+  background: transparent;
+  border: 1px solid transparent;
+  border-radius: var(--r-xs);
+  color: var(--text-muted);
+  font: inherit;
+  font-size: 12px;
+}
+button.resource-tab { padding: var(--s-1) var(--s-2); cursor: pointer; }
+.resource-tab.active {
+  border-color: var(--border);
+  background: var(--surface);
+  color: var(--text);
+}
+.resource-tab-title, .resource-tab-close {
+  background: transparent;
+  border: 0;
+  border-radius: var(--r-xs);
+  padding: var(--s-1) var(--s-2);
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+}
+.resource-tab-title {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.resource-tab-close { flex-shrink: 0; }
+.resource-tab button:hover, button.resource-tab:hover { background: var(--hover); }
+.resource-tabs button:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+@media (max-width: 720px) {
+  .right-panel.resource-open:not(.collapsed) {
+    position: fixed;
+    inset: 0;
+    width: auto !important;
+    z-index: 20;
+  }
+}
 .plan-dot {
   width: 8px;
   height: 8px;
@@ -2170,16 +2281,19 @@ body.resizing {
   margin: 0;
   padding: 4px 8px;
   border-left: 2px solid var(--border);
-  display: flex;
-  flex-wrap: wrap;
-  gap: 4px 14px;
+  display: grid;
+  gap: 4px;
   font-size: 11px;
   color: var(--text-muted);
 }
+.msg-usage-detail > li {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+}
 .msg-usage-detail b {
-  font-family: 'Cascadia Mono', Consolas, monospace;
   color: var(--text);
-  margin-left: 4px;
+  flex: 0 0 auto;
 }
 
 /* ---- 这一轮改了什么（只有建成 PR 的轮次才有）-----------------------------------

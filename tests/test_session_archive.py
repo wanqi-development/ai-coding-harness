@@ -156,6 +156,7 @@ async def test_archive_rotates_chat_without_moving_workspace(archive_app):
     assert (await client.get(base)).json()["status"] == "archived"
     assert (await client.get("/sessions")).json()[1]["status"] == "archived"
     assert (await client.post(f"{base}/workspace")).status_code == 409
+    assert (await client.patch(f"{base}/title", json={"title": "archived-name"})).status_code == 409
     assert (await client.delete(base)).status_code == 409
     assert (await client.post(f"/chat/{source.public_id}", json={"message": "hi"})).status_code == 409
     assert (await client.get(f"{base}/archive", headers={"x-user": "2"})).status_code == 404
@@ -165,6 +166,7 @@ async def test_archive_rotates_chat_without_moving_workspace(archive_app):
     assert (await client.get(f"/sessions/{successor}/records")).json()["items"] == []
     latest = (await client.get(f"{base}/archive/records", params={"limit": 7})).json()
     assert [item["content"] for item in latest["items"]] == [f"消息 {i}" for i in range(96, 103)]
+    assert all(item["created_at"].endswith("Z") for item in latest["items"])
     earlier = (
         await client.get(
             f"{base}/archive/records",

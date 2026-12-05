@@ -39,6 +39,7 @@ from ai_coding_harness.agent.middleware.fallback import (
     _error_summary,
     reset_circuits,
 )
+from ai_coding_harness.agent.middleware.logging import LoggingMiddleware
 from ai_coding_harness.agent.profiles import ORCHESTRATE_FORM
 from ai_coding_harness.agent.subagents import build_subagents
 from ai_coding_harness.config import ModelConfig, Settings
@@ -86,8 +87,14 @@ def _ok(text: str) -> ModelResponse:
 
 class TestFallbackMiddleware:
     async def test_primary_failure_switches_to_the_fallback_and_logs(
-        self, caplog: pytest.LogCaptureFixture
+        self, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch,
     ):
+        from ai_coding_harness.agent.turn_state import TurnState
+
+        turn = TurnState()
+        monkeypatch.setattr(
+            "ai_coding_harness.agent.middleware.logging.get_configurable", lambda _: turn,
+        )
         primary, fallback = _model("glm-5.3-flash"), _model("deepseek-v4-pro")
         middleware = FallbackMiddleware(
             role="plan", agent=MAIN_AGENT, fallback=fallback
@@ -101,11 +108,23 @@ class TestFallbackMiddleware:
                 raise _rate_limited("主导挂了")
             return _ok("兜底答的")
 
-        with caplog.at_level(logging.WARNING):
-            out = await middleware.awrap_model_call(_request(primary), handler)
+        log = LoggingMiddleware(agent=MAIN_AGENT, arg_limit=200, result_limit=200)
+
+        async def logged(request: ModelRequest) -> ModelResponse:
+            return await log.awrap_model_call(request, handler)
+
+        with caplog.at_level(logging.INFO):
+            out = await middleware.awrap_model_call(_request(primary), logged)
 
         assert [m.content for m in out.result] == ["兜底答的"]
         assert tried == ["glm-5.3-flash", "deepseek-v4-pro"], "先主导、后兜底"
+        assert turn.accounting.calls_by_role == {MAIN_AGENT: (1, 0)}
+        failed, succeeded = [
+            r.getMessage() for r in caplog.records if r.getMessage().startswith("调用模型 ")
+        ]
+        assert "glm-5.3-flash" in failed and "路由=主模型, 状态=失败" in failed
+        assert "输入 未返回, 输出 未返回" in failed and "traceback=Traceback" in failed
+        assert "deepseek-v4-pro" in succeeded and "路由=备用模型, 状态=成功" in succeeded
 
         (record,) = _logs(caplog)
         assert record.levelname == "WARNING"
@@ -115,6 +134,23 @@ class TestFallbackMiddleware:
         assert "error=RateLimitError/429" in record.getMessage()
         # 主控那一行要落进 %(agent)s 列（与其它运行日志同口径），不是「-」
         assert record.agent == MAIN_AGENT
+
+    async def test_without_fallback_logs_returned_usage(self, caplog):
+        middleware = LoggingMiddleware(agent="planner", arg_limit=200, result_limit=200)
+
+        async def handler(request):
+            return ModelResponse(result=[AIMessage(
+                content="not for the log",
+                usage_metadata={"input_tokens": 120, "output_tokens": 8, "total_tokens": 128},
+            )])
+
+        with caplog.at_level(logging.INFO):
+            await middleware.awrap_model_call(_request(_model("primary")), handler)
+        (record,) = [r for r in caplog.records if r.getMessage().startswith("调用模型 ")]
+        assert record.agent == "planner"
+        assert "调用模型 primary, 耗时 " in record.getMessage()
+        assert "输入 120 token, 输出 8 token, 路由=主模型, 状态=成功" in record.getMessage()
+        assert "not for the log" not in record.getMessage()
 
     async def test_success_writes_nothing_and_never_touches_the_fallback(
         self, caplog: pytest.LogCaptureFixture
@@ -611,13 +647,14 @@ class TestWiring:
         )
 
         assert captured["middleware"] is stack
-        fallback, reasoning, usage = stack[-3:]
+        fallback, reasoning, usage, execution_log = stack[-4:]
         assert isinstance(fallback, FallbackMiddleware)
         assert (fallback._role, fallback._agent) == (ORCHESTRATE_FORM, MAIN_AGENT)
         assert isinstance(reasoning, ReasoningHistoryMiddleware)
         assert isinstance(usage, StreamUsageMiddleware)
+        assert isinstance(execution_log, LoggingMiddleware)
 
-    def test_build_agent_without_a_fallback_changes_nothing(self):
+    def test_build_agent_without_a_fallback_only_logs(self):
         model = _model("glm-5.3-flash")
         context = MiddlewareContext(
             settings=Settings(_env_file=None),
@@ -625,9 +662,10 @@ class TestWiring:
         )
         stack = graph_middleware(MAIN_AGENT, model, context=context)
 
-        assert isinstance(stack[-3], HistoryRepairMiddleware)
-        assert isinstance(stack[-2], ReasoningHistoryMiddleware)
-        assert isinstance(stack[-1], StreamUsageMiddleware)
+        assert isinstance(stack[-4], HistoryRepairMiddleware)
+        assert isinstance(stack[-3], ReasoningHistoryMiddleware)
+        assert isinstance(stack[-2], StreamUsageMiddleware)
+        assert isinstance(stack[-1], LoggingMiddleware)
 
     def test_subagents_take_a_fallback_each(self):
         fallback_model = _model("deepseek-v4-pro")
@@ -642,11 +680,12 @@ class TestWiring:
         )
 
         by_name = {spec["name"]: spec for spec in specs}
-        fallback, reasoning, usage = by_name["planner"]["middleware"][-3:]
+        fallback, reasoning, usage, execution_log = by_name["planner"]["middleware"][-4:]
         assert isinstance(fallback, FallbackMiddleware)
         assert (fallback._role, fallback._agent) == ("planner", "planner")
         assert isinstance(reasoning, ReasoningHistoryMiddleware)
         assert isinstance(usage, StreamUsageMiddleware)
+        assert isinstance(execution_log, LoggingMiddleware)
         assert not any(
             isinstance(m, FallbackMiddleware) for m in by_name["coder"]["middleware"]
         )

@@ -1,0 +1,124 @@
+"""The collector and persisted approval continuation do not require a running graph."""
+
+import json
+
+from langchain_core.messages import AIMessage
+
+from ai_coding_harness.agent.turn_state import PrReviewTarget, TurnState
+from ai_coding_harness.config import Settings
+from ai_coding_harness.core.delivery_policy import DeliveryRequest
+from ai_coding_harness.core.stream import RUN_EVENT_KIND
+from ai_coding_harness.server.turn.collector import StreamSignal, ToolFinished, TurnStreamCollector
+from ai_coding_harness.server.turn.continuation import TurnContinuation
+from ai_coding_harness.tools.delivery import DeliveryCandidate, DeliveryTurn, GitCandidate
+from tests.v3_events import message_finish, reasoning, text, tool_finish, tool_start
+
+
+def _collector(**kwargs) -> TurnStreamCollector:
+    return TurnStreamCollector(terms=(), allow_todos=True, show_progress=True, **kwargs)
+
+
+def test_parallel_tools_keep_their_names_and_emit_signals_after_their_frames():
+    collector = _collector()
+    events = [
+        tool_start("task", call_id="a", input={"subagent_type": "coder"}),
+        tool_start("read_file", call_id="b"),
+        tool_finish(call_id="b", output="read"),
+        tool_finish(call_id="a", output="built"),
+    ]
+    items = [item for event in events for item in collector.feed(event)]
+    assert [item["name"] for item in items if isinstance(item, dict)] == [
+        "task",
+        "read_file",
+        "read_file",
+        "task",
+    ]
+    assert items[3:5] == [StreamSignal.USAGE_CHANGED, ToolFinished("read_file")]
+    assert items[5]["agent"] == "coder"
+    assert items[6:] == [StreamSignal.USAGE_CHANGED, ToolFinished("task")]
+
+
+def test_final_output_is_separate_from_progress_and_reasoning_is_not_persisted():
+    collector = _collector()
+    list(collector.feed(text("过程")))
+    list(collector.feed(tool_start("read_file")))
+    list(collector.feed(text("最终回复")))
+    (thought,) = collector.feed(reasoning("临时思考"))
+    assert thought["type"] == "reasoning"
+    trace = {"kind": RUN_EVENT_KIND, "node_kind": "model", "data": {"part": "reasoning"}}
+    assert list(collector.feed({"method": "custom", "params": {"data": trace}})) == [
+        {"type": "run", "run": trace}
+    ]
+    collector.finish({"messages": [AIMessage("最终回复")]})
+    result = collector.snapshot()
+    assert result.progress == ["过程"]
+    assert result.text == "最终回复" and not result.run_events
+    assert result.record_parts(result.text, ()) == [
+        {"kind": "progress_text", "content": "过程"},
+        {"kind": "text", "content": "最终回复"},
+    ]
+
+
+def test_approval_snapshot_round_trip_restores_usage_and_replay_state():
+    collector = _collector()
+    list(collector.feed(message_finish(usage={"input_tokens": 10, "output_tokens": 2})))
+    list(collector.feed(tool_start("execute", call_id="resume-call")))
+    state = TurnState(message="继续", history=("旧消息",), plan_id=7)
+    state.accounting.intent_usage.update(input=20, output=2, calls=1)
+    state.accounting.count_model("main")
+    state.accounting.count_tool("coder", "resume-call", task_id="first-task")
+    state.accounting.last_usage_frame = 123.0
+    state.pr_refs = {"base": "main", "head": "feature/test"}
+    state.tool_attempts = 1
+    state.tool_attempt_ids.add("resume-call")
+    state.repeat_call_ids.add("resume-call")
+    state.review_snapshot_dirs.add("snapshot")
+    state.review_targets[2] = PrReviewTarget(2, "main", "base", "feature/test", "head", "snapshot")
+    candidate = DeliveryCandidate(
+        1,
+        2,
+        "head",
+        "feature/test",
+        "main",
+        GitCandidate("base", "digest", "code"),
+        None,
+        True,
+        "",
+    )
+    state.delivery = DeliveryTurn(
+        DeliveryRequest(create_pr=True),
+        (),
+        2,
+        "head",
+        candidate=candidate,
+        review_snapshot_dirs=state.review_snapshot_dirs,
+    )
+    paused = TurnContinuation.capture(state, collector, ())
+    payload = json.loads(json.dumps(paused.to_details()))
+    payload["state"]["pr_state_known"] = True  # legacy field
+    payload["state"]["delivery"]["review_started_id"] = 3  # legacy dispatch marker
+    resumed = TurnContinuation.from_details(payload)
+
+    async def rejudge(*args):
+        raise AssertionError("restoration must not classify")
+
+    restored = resumed.restore_state(
+        message="继续",
+        settings=Settings(_env_file=None),
+        allowed_intents=("coding",),
+        rejudge=rejudge,
+    )
+    assert restored.history == ("旧消息",) and restored.plan_id == 7
+    assert restored.accounting.intent_usage == {"input": 20, "output": 2, "calls": 1}
+    restored.accounting.count_tool("coder", "resume-call", task_id="first-task")
+    restored.accounting.count_tool("coder", "resume-call", task_id="second-task")
+    restored.accounting.count_tool("planner", "resume-call")
+    assert restored.accounting.calls_by_role == {"main": (1, 0), "coder": (0, 2), "planner": (0, 1)}
+    assert restored.accounting.last_usage_frame is None
+    assert restored.replaying_tool_attempts == restored.replaying_repeat_calls == {"resume-call"}
+    assert restored.review_targets == state.review_targets
+    assert restored.delivery.candidate == candidate
+    assert restored.delivery.review_snapshot_dirs is restored.review_snapshot_dirs
+    assert resumed.pr_refs == state.pr_refs
+    continued = _collector(saved=resumed.stream)
+    assert continued.run_log.usage_snapshot()["totals"] == {"input": 10, "output": 2, "calls": 1}

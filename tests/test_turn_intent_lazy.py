@@ -7,15 +7,15 @@ from typing import Any
 
 import pytest
 
+from ai_coding_harness.agent.turn_state import TurnAccounting
 from ai_coding_harness.server.intent import IntentDecision
 from ai_coding_harness.server.turn import intent as intent_module
-from ai_coding_harness.server.turn.intent import TurnIntentMixin
+from ai_coding_harness.server.turn.intent import TurnIntent
 
 
-class Probe(TurnIntentMixin):
+class Probe(TurnIntent):
     def __init__(self) -> None:
         self._settings = SimpleNamespace(intent_timeout_seconds=1.0)
-        self._intent_usage: dict[str, int] = {}
         self.jev_calls = 0
         self.classifier_calls = 0
 
@@ -43,7 +43,7 @@ async def test_only_the_selected_decider_is_initialized(
     monkeypatch.setattr(intent_module, "detect_intent", fake_detect)
     service = Probe()
 
-    await service._detect_intent("你好", history=[], user_id=1)
+    await service.detect("你好", history=[], user_id=1, accounting=TurnAccounting())
 
     assert service.jev_calls == expected_jev
     assert service.classifier_calls == expected_classifier
@@ -60,7 +60,7 @@ async def test_handoff_rejudge_never_initializes_jev(monkeypatch) -> None:
     monkeypatch.setattr(intent_module, "detect_intent", fake_detect)
     service = Probe()
 
-    await service._rejudge_intent("换一种做法", history=[], session=None)
+    await service.rejudge("换一种做法", history=[], session=None, accounting=TurnAccounting())
 
     assert service.jev_calls == 0
     assert service.classifier_calls == 1

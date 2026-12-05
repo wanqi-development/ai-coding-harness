@@ -13,13 +13,16 @@ import logging
 import logging.handlers
 import pathlib
 from collections.abc import Iterator
+from types import SimpleNamespace
 
 import pytest
+from langchain.agents.middleware import ModelRequest, ModelResponse, ToolCallRequest
+from langchain_core.messages import AIMessage, ToolMessage
+from langgraph.prebuilt import ToolRuntime
 
+from ai_coding_harness.agent.middleware.logging import LoggingMiddleware, brief
 from ai_coding_harness.config import Settings
 from ai_coding_harness.observability.logging import setup_logging
-from ai_coding_harness.observability.run_log import AgentRunLog, brief
-from tests.v3_events import SUB_NS, RunLogFeed, message_finish, tool_finish, tool_start
 
 # 远超默认的 log_tool_arg_max(2000)，用来验截断真的按配置走
 _HUGE = "x" * 3000
@@ -43,73 +46,72 @@ def logs(tmp_path: pathlib.Path) -> Iterator[pathlib.Path]:
         root.setLevel(saved_level)
 
 
-def _run_one(logs: pathlib.Path) -> list[str]:
-    """走一遍主智能体 → 委派 planner → planner 自己调工具 → 回收，返回 agent.log 各行。
+async def _run_one(logs: pathlib.Path) -> list[str]:
+    """Exercise the middleware and read the real agent.log sink."""
+    main = LoggingMiddleware(agent="main", arg_limit=2000, result_limit=300)
+    planner = LoggingMiddleware(agent="planner", arg_limit=2000, result_limit=300)
 
-    返回值行（``工具返回 ← …``）单独在 ``test_tool_result_lands_in_agent_log`` 里验，
-    这里滤掉，免得下面的行号断言被它整体顶位。
-
-    planner 的工具事件不带 metadata，所以先得有一条它的 ``messages`` 事件（模型调用）
-    把 namespace 登记下来 —— 少那一行，write_file 就会被算到主智能体头上。
-    """
-    feed = RunLogFeed(AgentRunLog(arg_limit=2000, result_limit=300))
-    feed.start(tool_start("read_file", call_id="r1", input={"file_path": "/p/a.py"}))
-    feed.start(
-        tool_start(
-            "task",
-            call_id="r2",
-            input={"description": "去查一下仓库结构", "subagent_type": "planner"},
+    async def tool_call(middleware, name, args, content):
+        request = ToolCallRequest(
+            tool_call={"name": name, "args": args, "id": name},
+            tool=None,
+            state={},
+            runtime=ToolRuntime(
+                state={},
+                context=None,
+                config={},
+                stream_writer=lambda _: None,
+                tool_call_id=name,
+                store=None,
+            ),
         )
+
+        async def handler(_request):
+            return ToolMessage(content=content, tool_call_id=name)
+
+        await middleware.awrap_tool_call(request, handler)
+
+    async def model_handler(_request):
+        return ModelResponse(result=[AIMessage(content="ok")])
+
+    await tool_call(main, "read_file", {"file_path": "/p/a.py"}, "read")
+    await planner.awrap_model_call(
+        ModelRequest(model=SimpleNamespace(model_name="local-test"), messages=[]),
+        model_handler,
     )
-    feed.llm(message_finish(ns=SUB_NS, agent="planner"))
-    feed.start(tool_start("write_file", ns=SUB_NS, call_id="r3", input={"content": _HUGE}))
-    feed.end(tool_finish(ns=SUB_NS, call_id="r3", output="ok"))
-    feed.end(tool_finish(call_id="r2", output="方案已定"))
+    await tool_call(planner, "write_file", {"content": _HUGE}, "ok")
+    await tool_call(main, "task", {"subagent_type": "planner"}, "方案已定")
+
     logging.getLogger("ai_coding_harness.server.service").info("普通运行日志")
     logging.getLogger("ai_coding_harness.api.routes").info("接口日志")
-    text = (logs / "agent.log").read_text(encoding="utf-8")
-    return [line for line in text.strip().splitlines() if "工具返回 ←" not in line]
+    return (logs / "agent.log").read_text(encoding="utf-8").splitlines()
 
 
 class TestAgentLog:
-    def test_actor_tags_in_order(self, logs):
-        lines = _run_one(logs)
-        assert len(lines) == 7, lines  # 6 条运行日志 + 1 条服务日志（接口日志不在此列）
-        actors = [
-            "main",  # 主智能体自己的工具调用
-            "main",  # 委派（也记在主智能体名下）
-            "planner",  # planner 的模型调用，顺带登记它的 namespace
-            "planner",  # planner 的工具调用
-            "planner",  # planner 的工具完成
-            "main",  # 子智能体完成
-            "-",  # 没标注主角的服务日志
+    async def test_actor_tags_in_order(self, logs):
+        lines = await _run_one(logs)
+        assert len(lines) == 5, lines
+        assert [line.split("] [")[3].split("]", 1)[0] for line in lines] == [
+            "main",
+            "planner",
+            "planner",
+            "main",
+            "-",
         ]
-        for line, actor in zip(lines, actors):
-            assert f"[{actor}]" in line, line
 
-    def test_delegation_lines_carry_subagent_name(self, logs):
-        lines = _run_one(logs)
-        assert "planner" in lines[1] and "委派子智能体" in lines[1]
-        assert "planner" in lines[5] and "子智能体完成" in lines[5]
-
-    def test_tool_args_truncated_at_configured_limit(self, logs):
-        lines = _run_one(logs)
-        assert lines[3].endswith("参数=" + brief({"content": _HUGE}, 2000))
-
-    def test_service_log_routed_here(self, logs):
-        lines = _run_one(logs)
-        assert "server.service" in lines[6]
-
-    def test_tool_result_lands_in_agent_log(self, logs):
-        _run_one(logs)
-        text = (logs / "agent.log").read_text(encoding="utf-8")
-        line = next(ln for ln in text.splitlines() if "工具返回 ← write_file" in ln)
-        assert "[planner]" in line and line.endswith("ok"), line
+    async def test_model_and_tool_are_written_to_agent_log(self, logs):
+        lines = await _run_one(logs)
+        assert "调用模型 local-test" in lines[1]
+        assert "工具完成 ← write_file" in lines[2]
+        assert "参数=" + brief({"content": _HUGE}, 2000) in lines[2]
+        assert lines[2].endswith("返回=ok")
+        assert "工具完成 ← task" in lines[3] and "planner" in lines[3]
+        assert "server.service" in lines[4]
 
 
 class TestApiLog:
-    def test_runtime_logs_stay_out(self, logs):
-        _run_one(logs)
+    async def test_runtime_logs_stay_out(self, logs):
+        await _run_one(logs)
         api_text = (logs / "api.log").read_text(encoding="utf-8")
         assert "接口日志" in api_text
         assert "planner" not in api_text and "read_file" not in api_text

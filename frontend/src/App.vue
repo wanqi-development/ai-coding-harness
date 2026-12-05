@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
+import { computed, nextTick, onMounted, onUnmounted, ref, shallowRef, watch } from 'vue'
 import {
   cancelChat,
   consumeStream,
@@ -17,6 +17,7 @@ import {
   getAuthMe,
   getMyProfile,
   logout,
+  renameSession,
   setUnauthorizedHandler,
   listSessions,
   postChat,
@@ -51,6 +52,7 @@ import SettingsPage from './components/settings/SettingsPage.vue'
 import ClarificationDialog from './components/ClarificationDialog.vue'
 import GitApprovalDialog from './components/GitApprovalDialog.vue'
 import HandoffRun from './components/HandoffRun.vue'
+import ResourcePanel from './components/panels/ResourcePanel.vue'
 import ReasoningBlock from './components/ReasoningBlock.vue'
 import LoginPage from './components/LoginPage.vue'
 import PasswordChangeGate from './components/PasswordChangeGate.vue'
@@ -61,6 +63,8 @@ import { applyRunTrace, createRunTree, handoffNarration, type RunTree } from './
 import { shouldShowTodos } from './lib/todos'
 import { readView, watchView, writeView, type AppView, type SettingsPanel } from './lib/viewState'
 import { draftFor, withDraft, type SessionDrafts } from './lib/sessionDrafts'
+import { parseResourceLink, resourceKey, resourceTitle, type ResourceLink } from './lib/resourceLinks'
+import { formatMessageTime } from './lib/messageTime'
 
 type ReasoningPart = { kind: 'reasoning'; id: number; agent: string; content: string }
 type ProgressPart = { kind: 'progress_text'; content: string; source: string }
@@ -118,11 +122,19 @@ interface Message {
   elapsedMs?: number
 }
 
-/** 账目里一组计数的可读写法：`输入 12.3k · 输出 0.9k · 8 次调用`。 */
-function usageSummary(u: UsageDetail): string {
+function formatUsageCounts(input: number, output: number, models: number, tools?: number): string {
   const k = (n: number) => (n >= 1000 ? `${(n / 1000).toFixed(1)}k` : String(n))
-  const calls = Object.values(u.by_actor ?? {}).reduce((sum, a) => sum + (a.calls ?? 0), 0)
-  return `输入 ${k(u.totals.input)} · 输出 ${k(u.totals.output)} · ${calls} 次调用`
+  const summary = `输入 ${k(input)} · 输出 ${k(output)} · 模型 ${models} 次`
+  return tools === undefined ? summary : `${summary} · 工具 ${tools} 次`
+}
+
+function usageSummary(u: UsageDetail): string {
+  const calls = u.calls_by_role ?? {}
+  const agentModels = Object.values(calls).reduce((sum, [models]) => sum + models, 0)
+  const otherModels = Object.entries(u.by_actor ?? {}).reduce(
+    (sum, [actor, tokens]) => sum + (calls[actor] ? 0 : (tokens.calls ?? 0)), 0,
+  )
+  return formatUsageCounts(u.totals.input, u.totals.output, agentModels + otherModels, u.tool_calls)
 }
 
 /** 角色名（账里的归类名 → 中文），与 Token 面板同一张表。 */
@@ -151,6 +163,33 @@ function toggleUsage(index: number) {
  * 再点同一个角标会关掉它（返回原来的标签）。
  */
 const changesPage = ref<ChangesInfo | null>(null)
+const resourceTabs = ref<{ key: string; link: ResourceLink; title: string }[]>([])
+const activeResource = ref<string | null>(null)
+
+function selectResource(key: string) {
+  activeResource.value = key
+  changesPage.value = null
+  panelCollapsed.value = false
+}
+
+function openResource(link: ResourceLink) {
+  const key = resourceKey(link)
+  const existing = resourceTabs.value.find((tab) => tab.key === key)
+  if (existing) existing.link = link
+  else resourceTabs.value.push({ key, link, title: resourceTitle(link) })
+  selectResource(key)
+}
+
+function closeResource(key: string) {
+  const index = resourceTabs.value.findIndex((tab) => tab.key === key)
+  if (index < 0) return
+  resourceTabs.value.splice(index, 1)
+  if (activeResource.value === key) {
+    activeResource.value = resourceTabs.value[index]?.key ?? resourceTabs.value[index - 1]?.key ?? null
+    changesPage.value = null
+  }
+}
+
 
 function openChanges(info: ChangesInfo) {
   if (changesPage.value === info && !panelCollapsed.value) {
@@ -174,15 +213,21 @@ function reasoningAgentLabel(agent: string): string {
 
 let reasoningSequence = 0
 
-/** 明细行：`主控 12.3k / coder 4.0k`（按用量从大到小，最多显示 4 项）。 */
-function usageRows(u: UsageDetail): { label: string; value: number }[] {
-  return Object.entries(u.by_actor ?? {})
-    .map(([key, item]) => ({
-      label: usageActorLabel(key),
-      value: (item.input ?? 0) + (item.output ?? 0),
-    }))
-    .sort((a, b) => b.value - a.value)
-    .slice(0, 4)
+function usageRows(u: UsageDetail): { actor: string; label: string; summary: string }[] {
+  const usage = u.by_actor ?? {}
+  const calls = u.calls_by_role ?? {}
+  const actors = [...new Set([...Object.keys(usage), ...Object.keys(calls)])]
+  actors.sort((a, b) => Number(b === 'main') - Number(a === 'main') || a.localeCompare(b))
+  return actors.map((actor) => {
+    const tokens = usage[actor]
+    const models = calls[actor]?.[0] ?? tokens?.calls ?? 0
+    const tools = u.tool_calls === undefined ? undefined : (calls[actor]?.[1] ?? 0)
+    return {
+      actor,
+      label: usageActorLabel(actor),
+      summary: formatUsageCounts(tokens?.input ?? 0, tokens?.output ?? 0, models, tools),
+    }
+  })
 }
 
 /**
@@ -273,31 +318,6 @@ const contextTitle = computed(() => {
   if (ctx.compressed) parts.push(`已压缩 ${ctx.compressed} 次`)
   return parts.join('；')
 })
-
-const pad2 = (n: number) => String(n).padStart(2, '0')
-
-/**
- * 消息时间：今天只给 `HH:mm`，今年给 `MM-dd HH:mm`，跨年才补上年份。
- *
- * 「今天」按**本地日历日**判（不是 24 小时差）；一律 24 小时制。解析不出就返回
- * 空串，调用处据此不渲染 —— 正在流式、时间还没定下来的那条正好落这里。
- */
-function formatTime(iso: string): string {
-  if (!iso) return ''
-  const at = new Date(iso)
-  if (Number.isNaN(at.getTime())) return ''
-  const hm = `${pad2(at.getHours())}:${pad2(at.getMinutes())}`
-  const now = new Date()
-  if (
-    at.getFullYear() === now.getFullYear() &&
-    at.getMonth() === now.getMonth() &&
-    at.getDate() === now.getDate()
-  ) {
-    return hm
-  }
-  const md = `${pad2(at.getMonth() + 1)}-${pad2(at.getDate())}`
-  return at.getFullYear() === now.getFullYear() ? `${md} ${hm}` : `${at.getFullYear()}-${md} ${hm}`
-}
 
 /**
  * 往末尾追加正文。
@@ -610,6 +630,8 @@ const viewingOtherUser = computed(() => Boolean(currentId.value && currentId.val
 const readOnlyChat = computed(() => viewingArchive.value || viewingOtherUser.value)
 const showAllSessions = ref(false)
 const archivingId = ref('')
+const sessionRename = ref<{ sessionId: string; title: string; error: string; saving: boolean } | null>(null)
+const sessionTitleInputs = ref<HTMLInputElement[]>([])
 const currentId = ref<string>('')
 const messages = ref<Message[]>([])
 /**
@@ -847,7 +869,6 @@ const view = ref<AppView>(initialView.view)
 const settingsPanel = ref<SettingsPanel>(initialView.panel)
 watch([view, settingsPanel], () => writeView(view.value, settingsPanel.value))
 // 从计划步骤点「涉及文件」跳过来时用：at 只用来区分同一路径的重复点击（否则 watch 不触发）
-const codeTarget = ref<{ ref: string; path: string; at: number } | null>(null)
 
 // 流式进行中的活动提示：请求跑完前一直转，用户据此判断「还在跑 / 已经跑完」
 const activity = ref('正在思考')
@@ -966,6 +987,7 @@ async function leaveWorkspace() {
     accountProfile.value = null
     accountError.value = ''
     authUser.value = null
+    sessionRename.value = null
     messages.value = []
     sessions.value = []
     currentId.value = ''
@@ -1350,6 +1372,40 @@ function sessionTitle(s: SessionItem): string {
   return s.title || (s.owner && s.repo ? `${s.owner}/${s.repo}` : '未命名会话')
 }
 
+async function startSessionRename(session: SessionItem) {
+  if (sessionRename.value?.saving) return
+  sessionRename.value = { sessionId: session.session_id, title: session.title ?? '', error: '', saving: false }
+  await nextTick()
+  sessionTitleInputs.value[0]?.focus()
+  sessionTitleInputs.value[0]?.select()
+}
+
+function cancelSessionRename() {
+  if (!sessionRename.value?.saving) sessionRename.value = null
+}
+
+async function saveSessionRename() {
+  const edit = sessionRename.value
+  if (!edit || edit.saving) return
+  if (!/^[A-Za-z_-][A-Za-z0-9_-]*$/.test(edit.title)) {
+    edit.error = '仅允许英文字母、数字、下划线和中划线，且不能以数字开头。'
+    return
+  }
+
+  edit.saving = true
+  try {
+    const title = await renameSession(edit.sessionId, edit.title)
+    if (sessionRename.value !== edit) return
+    const session = sessions.value.find((item) => item.session_id === edit.sessionId)
+    if (session) session.title = title
+    sessionRename.value = null
+  } catch (error) {
+    edit.error = error instanceof Error ? error.message : '会话改名失败'
+  } finally {
+    edit.saving = false
+  }
+}
+
 /** 仓库地址压成 `host/owner/repo` 展示（去掉协议与 .git，两个平台通用）。 */
 function repoLabel(s: SessionItem): string {
   const url = s.repo_url || ''
@@ -1456,8 +1512,9 @@ const panelTabs = computed<
  * 「本轮改动」内嵌页开着时，点任意标签先关掉那一页、再切过去。
  */
 function selectTab(tab: 'code' | 'memory' | 'pulls' | 'logs' | 'usage') {
-  if (changesPage.value) {
+  if (changesPage.value || activeResource.value) {
     changesPage.value = null
+    activeResource.value = null
     rightTab.value = tab
     panelCollapsed.value = false
     return
@@ -1467,6 +1524,13 @@ function selectTab(tab: 'code' | 'memory' | 'pulls' | 'logs' | 'usage') {
     return
   }
   rightTab.value = tab
+  panelCollapsed.value = false
+}
+
+function selectCodeTab() {
+  activeResource.value = null
+  changesPage.value = null
+  rightTab.value = 'code'
   panelCollapsed.value = false
 }
 
@@ -1513,14 +1577,14 @@ function planPathToRepoPath(path: string): string {
 
 // 方案步骤里的「涉及文件」→ 切到代码标签并打开它（同一路径连点两次也重开）
 function openCodeFile(path: string) {
-  rightTab.value = 'code'
-  panelCollapsed.value = false
-  codeTarget.value = { ref: '', path: planPathToRepoPath(path), at: Date.now() }
+  openResource({ kind: 'workspace', path: planPathToRepoPath(path), ref: '', line: null })
 }
 
 /** 切会话时把面板与各种「展开态」复位：跳转目标、方案步骤、待办折叠。 */
 function resetPanels() {
-  codeTarget.value = null
+  resourceTabs.value = []
+  activeResource.value = null
+  changesPage.value = null
   expandedSteps.value = []
   // 折叠态按「消息下标 + 文本」记，跨会话留着会让新会话的同位项莫名是展开的
   todoOpen.value = {}
@@ -1548,6 +1612,22 @@ async function copyText(text: string): Promise<boolean> {
   }
 }
 
+const replyCopyFeedback = shallowRef<{ message: Message; copied: boolean } | null>(null)
+
+function canCopyReply(message: Message): boolean {
+  return message.role === 'assistant' && Boolean(message.at) &&
+    message.parts.some((part) => part.kind === 'text' && Boolean(part.content.trim()))
+}
+
+async function copyReply(message: Message) {
+  const text = groupText(message.parts.filter((part) => part.kind === 'text'))
+  const feedback = { message, copied: await copyText(text) }
+  replyCopyFeedback.value = feedback
+  window.setTimeout(() => {
+    if (replyCopyFeedback.value === feedback) replyCopyFeedback.value = null
+  }, 1200)
+}
+
 // 复制会话的仓库地址（地址行短暂显示 ✓）
 const copiedId = ref('')
 
@@ -1566,7 +1646,10 @@ async function copyRepo(s: SessionItem) {
  */
 async function onMessagesClick(e: MouseEvent) {
   const btn = (e.target as HTMLElement | null)?.closest<HTMLButtonElement>('.code-copy')
-  if (!btn) return
+  if (!btn) {
+    onResourceLink(e)
+    return
+  }
   const code = btn.closest('.code-block')?.querySelector('code')?.textContent ?? ''
   const ok = await copyText(code)
   btn.textContent = ok ? '已复制 ✓' : '复制失败'
@@ -1581,6 +1664,18 @@ async function onMessagesClick(e: MouseEvent) {
       btn.dataset.timer = '0'
     }, 1200),
   )
+}
+
+function onResourceLink(event: MouseEvent) {
+  if (event.defaultPrevented || event.button !== 0 || event.ctrlKey || event.metaKey ||
+      event.shiftKey || event.altKey || !currentId.value) return
+  const anchor = (event.target as Element | null)?.closest<HTMLAnchorElement>('a[href]')
+  if (!anchor || anchor.hasAttribute('download') || anchor.hasAttribute('data-open-original')) return
+  const repoUrl = sessions.value.find((session) => session.session_id === currentId.value)?.repo_url
+  const link = parseResourceLink(anchor.getAttribute('href') ?? '', currentId.value, repoUrl, location.origin)
+  if (!link) return
+  event.preventDefault()
+  openResource(link)
 }
 
 /** 流式渲染节流间隔：分片先进缓冲，显示层最多这么频繁地整篇重渲染一次。 */
@@ -2055,6 +2150,7 @@ setUnauthorizedHandler(() => {
   abortCurrentStream()
   authUser.value = null
   authReady.value = true
+  sessionRename.value = null
   messages.value = []
   sessions.value = []
   currentId.value = ''
@@ -2165,7 +2261,30 @@ onUnmounted(() => {
             @click="openSession(s.session_id)"
           >
             <div class="session-main">
-              <span class="session-title">{{ sessionTitle(s) }}<template v-if="showAllSessions && s.read_only && s.user_id"> · 用户 {{ s.user_id }}</template></span>
+              <form
+                v-if="sessionRename?.sessionId === s.session_id"
+                class="session-rename"
+                @click.stop
+                @submit.prevent="saveSessionRename"
+                @keydown.esc.stop.prevent="cancelSessionRename"
+              >
+                <div class="session-rename-controls">
+                  <input
+                    ref="sessionTitleInputs"
+                    v-model="sessionRename.title"
+                    aria-label="会话名称"
+                    :aria-invalid="Boolean(sessionRename.error)"
+                    :disabled="sessionRename.saving"
+                    autocomplete="off"
+                    spellcheck="false"
+                    @input="sessionRename.error = ''"
+                  />
+                  <button class="session-btn" type="submit" title="保存" aria-label="保存会话名称" :disabled="sessionRename.saving">✓</button>
+                  <button class="session-btn" type="button" title="取消" aria-label="取消改名" :disabled="sessionRename.saving" @click="cancelSessionRename">×</button>
+                </div>
+                <span v-if="sessionRename.error" class="session-rename-error" role="alert">{{ sessionRename.error }}</span>
+              </form>
+              <span v-else class="session-title">{{ sessionTitle(s) }}<template v-if="showAllSessions && s.read_only && s.user_id"> · 用户 {{ s.user_id }}</template></span>
               <span
                 class="session-repo"
                 :title="s.repo_url ? `点击复制：${s.repo_url}` : ''"
@@ -2176,7 +2295,26 @@ onUnmounted(() => {
             </div>
             <span v-if="s.status === 'archived'" class="session-archive-label">已归档</span>
             <button
-              v-if="s.status === 'active' && !s.read_only"
+              v-if="s.status === 'active' && !s.read_only && sessionRename?.sessionId !== s.session_id"
+              class="session-btn session-rename-btn"
+              type="button"
+              title="重命名会话"
+              aria-label="重命名会话"
+              :disabled="Boolean(sessionRename?.saving)"
+              @click.stop="startSessionRename(s)"
+            >
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+                <path
+                  d="m14 6 4 4m-13 9 4.5-1 10-10a2.8 2.8 0 0 0-4-4l-10 10L5 19Z"
+                  stroke="currentColor"
+                  stroke-width="1.7"
+                  stroke-linecap="round"
+                  stroke-linejoin="round"
+                />
+              </svg>
+            </button>
+            <button
+              v-if="s.status === 'active' && !s.read_only && sessionRename?.sessionId !== s.session_id"
               class="session-btn session-archive-btn"
               type="button"
               :title="archivingId === s.session_id ? '归档中…' : '归档'"
@@ -2194,7 +2332,7 @@ onUnmounted(() => {
                 />
               </svg>
             </button>
-            <button v-if="s.status !== 'archived' && !s.read_only" class="session-btn session-del" title="删除" @click.stop="removeSession(s.session_id)">
+            <button v-if="s.status !== 'archived' && !s.read_only && sessionRename?.sessionId !== s.session_id" class="session-btn session-del" title="删除" @click.stop="removeSession(s.session_id)">
               ×
             </button>
           </div>
@@ -2491,24 +2629,53 @@ onUnmounted(() => {
               </span>
             </button>
             <ul v-if="usageOpen[hiddenCount + i]" class="msg-usage-detail">
-              <li v-for="row in usageRows(m.usage)" :key="row.label">
-                <span>{{ row.label }}</span>
-                <b>{{ row.value.toLocaleString('en-US') }}</b>
+              <li v-for="row in usageRows(m.usage)" :key="row.actor">
+                <b>{{ row.label }}</b>
+                <span>{{ row.summary }}</span>
               </li>
             </ul>
           </div>
           <!-- 末行：**回答这条的模型** + 时间（两者都没有就整块不渲染，不占位）。
                模型不受「显示用量」开关影响 —— 它是「谁答的」，不是账。 -->
-          <div v-if="m.usage?.model || formatTime(m.at)" class="msg-time">
+          <div v-if="m.usage?.model || formatMessageTime(m.at)" class="msg-time">
             <template v-if="m.usage?.model">
               <span class="msg-model" :title="`本轮主控模型：${m.usage.model}`">
                 {{ m.usage.model }}
               </span>
-              <span v-if="formatTime(m.at)" class="msg-meta-sep">·</span>
+              <span v-if="formatMessageTime(m.at)" class="msg-meta-sep">·</span>
             </template>
-            {{ formatTime(m.at) }}
+            {{ formatMessageTime(m.at) }}
+            <button
+              v-if="canCopyReply(m)"
+              type="button"
+              class="msg-copy"
+              title="复制回复"
+              aria-label="复制回复"
+              @click.stop="copyReply(m)"
+            >
+              <svg
+                width="16" height="16" viewBox="0 0 16 16" fill="none"
+                stroke="currentColor" stroke-width="1.4" stroke-linecap="round"
+                stroke-linejoin="round" aria-hidden="true"
+              >
+                <template v-if="replyCopyFeedback?.message === m">
+                  <path v-if="replyCopyFeedback.copied" d="m3.5 8 3 3 6-6" />
+                  <template v-else>
+                    <circle cx="8" cy="8" r="6" />
+                    <path d="M8 5v3.5m0 2.5h.01" />
+                  </template>
+                </template>
+                <template v-else>
+                  <rect x="5.5" y="5.5" width="8.5" height="8.5" rx="1.5" />
+                  <path d="M10.5 5.5v-2A1.5 1.5 0 0 0 9 2H3.5A1.5 1.5 0 0 0 2 3.5V9a1.5 1.5 0 0 0 1.5 1.5h2" />
+                </template>
+              </svg>
+            </button>
           </div>
         </div>
+        <span class="msg-copy-status" role="status">
+          {{ replyCopyFeedback ? (replyCopyFeedback.copied ? '已复制' : '复制失败') : '' }}
+        </span>
         <!-- 流式进行中的提示：请求没结束就一直转，结束时连同 loading 一起消失 -->
         <div v-if="loading" class="thinking">
           <span class="thinking-dots"><i></i><i></i><i></i></span>
@@ -2665,10 +2832,10 @@ onUnmounted(() => {
 
     <!-- 右侧栏：**竖排标签条** + 内容。收起＝收内容，标签留着（点一下就展开到那个标签） -->
     <aside
-      v-if="currentId && !readOnlyChat && !pendingRepo"
+      v-if="currentId && (!readOnlyChat || resourceTabs.length > 0) && !pendingRepo"
       v-show="view === 'chat'"
       class="right-panel"
-      :class="{ collapsed: panelCollapsed, fullscreen: panelFullscreen }"
+      :class="{ collapsed: panelCollapsed, fullscreen: panelFullscreen, 'resource-open': activeResource }"
       :style="panelCollapsed || panelFullscreen ? null : { width: `${rightWidth}px` }"
     >
       <nav class="panel-tabs">
@@ -2708,10 +2875,10 @@ onUnmounted(() => {
           </svg>
         </button>
         <button
-          v-for="tab in panelTabs"
+          v-for="tab in (readOnlyChat ? [] : panelTabs)"
           :key="tab.key"
           class="panel-tab"
-          :class="{ active: activeTab === tab.key }"
+          :class="{ active: !activeResource && activeTab === tab.key }"
           :title="tab.label"
           @click="selectTab(tab.key)"
         >
@@ -2720,7 +2887,23 @@ onUnmounted(() => {
         </button>
       </nav>
 
-      <div v-if="!panelCollapsed" class="panel-body">
+      <div v-if="!panelCollapsed" class="panel-body" @click="onResourceLink">
+        <nav v-if="resourceTabs.length" class="resource-tabs" aria-label="打开的资源">
+          <button v-if="!readOnlyChat" type="button" class="resource-tab"
+            :class="{ active: !activeResource && activeTab === 'code' }"
+            @click="selectCodeTab">代码</button>
+          <div v-for="tab in resourceTabs" :key="tab.key" class="resource-tab"
+            :class="{ active: activeResource === tab.key }">
+            <button type="button" class="resource-tab-title" :title="tab.title"
+              :aria-pressed="activeResource === tab.key" @click="selectResource(tab.key)">{{ tab.title }}</button>
+            <button type="button" class="resource-tab-close" :aria-label="'关闭 ' + tab.title"
+              @click="closeResource(tab.key)">×</button>
+          </div>
+        </nav>
+        <ResourcePanel v-for="tab in resourceTabs" v-show="!changesPage && activeResource === tab.key"
+          :key="tab.key" :session-id="currentId" :link="tab.link"
+          :active="!changesPage && activeResource === tab.key"
+          @title="tab.title = $event" @changes="openChanges" />
 
         <!-- 本轮改动：从聊天流的角标点进来的内嵌页（盖在当前标签上，不占竖标签） -->
         <ChangesPanel
@@ -2731,19 +2914,18 @@ onUnmounted(() => {
         />
         <!-- 代码：本机那份只读缓存（与沙箱无关）。方案不再是标签 —— 它进了聊天流 -->
         <RepoPanel
-          v-else-if="activeTab === 'code'"
+          v-else-if="!activeResource && activeTab === 'code'"
           :session-id="currentId"
-          :target="codeTarget"
         />
         <!-- 记忆：StoreBackend 上那份仓库记忆（只读；正文由 coding / review 收尾写） -->
-        <MemoryPanel v-else-if="activeTab === 'memory'" :session-id="currentId" />
+        <MemoryPanel v-else-if="!activeResource && activeTab === 'memory'" :session-id="currentId" />
         <!-- PR：本仓库的 PR 列表（查不到会显示成错误，不是空列表） -->
-        <PrPanel v-else-if="activeTab === 'pulls'" :session-id="currentId" />
+        <PrPanel v-else-if="!activeResource && activeTab === 'pulls'" :session-id="currentId" />
         <!-- 日志：这个会话自己的日志（面板只显示尾部；整份走「下载」） -->
-        <LogPanel v-else-if="activeTab === 'logs'" :session-id="currentId" />
+        <LogPanel v-else-if="!activeResource && activeTab === 'logs'" :session-id="currentId" />
         <!-- Token：本会话消耗（只读聚合；缺数据的轮次会如实说出来，不显示成 0） -->
         <UsagePanel
-          v-else
+          v-else-if="!activeResource"
           v-model:show-usage="showUsage"
           :session-id="currentId"
         />

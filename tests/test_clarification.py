@@ -218,7 +218,7 @@ async def test_consume_accepts_an_index_and_deletes_the_pending(
     monkeypatch.setattr(dao, "get_clarification", fake_get)
     monkeypatch.setattr(dao, "delete_clarification", fake_delete)
 
-    got = await _service()._consume_clarification(
+    got = await _service()._clarifications.consume(
         _session(), clarification_id="clr-1", choice=1
     )
 
@@ -263,7 +263,7 @@ async def test_consume_accepts_all_steps_and_composes_the_request(
     monkeypatch.setattr(dao, "get_clarification", fake_get)
     monkeypatch.setattr(dao, "delete_clarification", fake_delete)
 
-    got = await _service()._consume_clarification(
+    got = await _service()._clarifications.consume(
         _session(),
         clarification_id="clr-2",
         answers=[
@@ -301,7 +301,7 @@ async def test_consume_rejects_an_unknown_id_and_clears_it(
     monkeypatch.setattr(dao, "delete_clarification", fake_delete)
 
     assert (
-        await _service()._consume_clarification(
+        await _service()._clarifications.consume(
             _session(), clarification_id="wrong", choice=0
         )
         is None

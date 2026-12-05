@@ -5,10 +5,12 @@ import logging
 from collections.abc import Mapping
 from typing import Any
 
+from ai_coding_harness.config import Settings
 from ai_coding_harness.infra import repo_cache
 from ai_coding_harness.infra.repo_cache import RepoSpec, RepoViewError
 from ai_coding_harness.session.manager import (
     Session,
+    SessionManager,
 )
 
 logger = logging.getLogger(__name__)
@@ -18,10 +20,14 @@ from .common import (
 )
 
 
-class TurnChangesMixin:
-    """changes 相关方法（由 HarnessService 组合）。"""
+class TurnChanges:
+    """Read the delivery diff from the local repository cache."""
 
-    async def _changes_for_round(
+    def __init__(self, *, settings: Settings, manager: SessionManager) -> None:
+        self._settings = settings
+        self._manager = manager
+
+    async def for_round(
         self, session: Session, pr_refs: Mapping[str, str]
     ) -> dict[str, Any] | None:
         """这一轮的 PR 改了哪些文件 —— **在本地那份代码缓存里算**（2026-10-14 用户口径）。

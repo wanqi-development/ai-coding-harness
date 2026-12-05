@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import re
+
 from ai_coding_harness.agent.prompts import (
     CODER_PROMPT,
     MAIN_AGENT_PROMPT,
+    PLAN_AGENT_PROMPT,
     PLANNER_PROMPT,
-    PLANNING_PROMPT,
     QA_AGENT_PROMPT,
     REVIEWER_PROMPT,
     build_main_prompt,
@@ -42,16 +44,25 @@ class TestQa:
 
 class TestPlan:
     def test_plan_owns_discussion_design_and_plan_crud(self) -> None:
-        assert "你是 Coding 主控，本轮只处理方案" in PLANNING_PROMPT
-        assert "`createPlanDraft`" in PLANNER_PROMPT
+        assert "你是独立的方案智能体 Plan，直接与用户对话" in PLAN_AGENT_PROMPT
+        for tool in ("getPlanReference", "getPlan", "getPlanDraft", "getExecutionEnvironment"):
+            assert tool in PLAN_AGENT_PROMPT
+        assert "`deletePlan(plan_id)`，根据确认弹窗的实际结果汇报" in PLAN_AGENT_PROMPT
+        assert "确认实施 #编号" in PLAN_AGENT_PROMPT
+        for obsolete in ("storePlan", "updatePlanSteps", "handoffTask", "委派 `planner`"):
+            assert obsolete not in PLAN_AGENT_PROMPT
 
-    def test_plan_never_writes_memory_or_implementation_files(self) -> None:
-        assert "仓库记忆（只读）" in PLANNER_PROMPT
+    def test_planning_forms_write_verified_memory_and_describe_their_own_work(self) -> None:
+        for prompt in (PLAN_AGENT_PROMPT, PLANNER_PROMPT):
+            assert "`save_repo_memory(kind=...)`" in prompt
+            assert "仓库文件" in prompt and "只读" in prompt
+            assert re.search(r"\b(?:coding|coder|reviewer)\b|主控|子智能体", prompt, re.IGNORECASE) is None
         assert "最终回复直接写简短摘要" in PLANNER_PROMPT
-        assert "本轮仓库只读" in PLANNING_PROMPT
+        assert "本轮仓库只读" in PLAN_AGENT_PROMPT
+        assert "用户只要求重置失败方案" in PLAN_AGENT_PROMPT
 
     def test_planner_and_plan_share_the_method(self) -> None:
-        for prompt in (PLANNER_PROMPT,):
+        for prompt in (PLAN_AGENT_PROMPT, PLANNER_PROMPT):
             assert "先看仓库记忆" in prompt
             assert "禁止通读仓库" in prompt
             assert "每个步骤交付一个可验收的成果" in prompt
@@ -63,13 +74,34 @@ class TestPlan:
             assert "默认方案在本地审查后结束" not in prompt
             assert "用户已明确交付边界" not in prompt
 
+    def test_revision_tools_are_described_in_the_existing_plan_section(self) -> None:
+        for prompt, heading in (
+            (PLAN_AGENT_PROMPT, "管理已有方案"),
+            (PLANNER_PROMPT, "维护已有方案"),
+        ):
+            before, body = prompt.split(f"## {heading}\n", 1)
+            section, after = body.split("\n## ", 1)
+            assert "`revisePlan`" in section
+            assert "`revisePlan(plan_id)`" in section
+            assert "revisePlan" not in before + after
+
+    def test_first_plan_saves_verified_repo_memory_before_design(self) -> None:
+        for prompt in (PLAN_AGENT_PROMPT, PLANNER_PROMPT):
+            method = prompt.split("## 工作流程\n", 1)[1]
+            memory_step = method.split("\n2. ", 1)[0]
+            assert "主索引缺失或没有已验证的仓库事实" in memory_step
+            assert memory_step.index("`repo-bootstrap-analysis`") < memory_step.index(
+                "`save_repo_memory(kind=...)`"
+            )
+            assert all(f"`{kind}`" in memory_step for kind in ("profile", "directory", "architecture"))
+
 
 class TestCoding:
     def test_orchestrator_dispatches_instead_of_editing(self) -> None:
         assert "所有工作区和 Git 写操作都用 `task` 交给 `coder`" in MAIN_AGENT_PROMPT
         assert "`delivery.review_required` 为准" in MAIN_AGENT_PROMPT
         assert "`write_todos` 更新清单，再通过 `task` 派发 `reviewer`" in MAIN_AGENT_PROMPT
-        assert "等用户确认最终方案并授权实施后再派发" in CODING_PROMPT
+        assert "等用户确认首次发布的方案并授权实施后再派发" in CODING_PROMPT
         assert "## 你的职责" in CODING_PROMPT
         assert "编码形态工作流程" not in CODING_PROMPT
         assert "按 A 执行" not in CODING_PROMPT
@@ -94,7 +126,26 @@ class TestCoding:
 
     def test_memory_writeback_is_limited_to_code_changing_forms(self) -> None:
         assert "save_repo_memory" in CODING_PROMPT
-        assert "有证据、值得复用的仓库事实" in PLANNING_PROMPT
+        assert "经过代码验证、值得复用的仓库事实" in PLAN_AGENT_PROMPT
+
+    def test_confirmed_failed_plan_restarts_without_a_second_confirmation(self) -> None:
+        duties = CODING_PROMPT.split("## 你的职责\n", 1)[1].split("\n## ", 1)[0]
+        implementation = duties.split("- **处理实施阻塞**", 1)[0]
+        assert "`resetPlanStatus(plan_id)`" in implementation
+        assert "服务入口会执行同一重置逻辑" in implementation
+        assert "沿用原编号继续" in implementation
+
+    def test_coding_separates_confirming_a_revision_from_handling_blockers(self) -> None:
+        duties = CODING_PROMPT.split("## 你的职责\n", 1)[1].split("\n## ", 1)[0]
+        implementation, blockers = duties.split("- **处理实施阻塞**", 1)
+        blockers = blockers.split("- **管理代码任务**", 1)[0]
+        assert "**确认修订版**" in implementation and "**确认修订版**" not in blockers
+        assert "系统提示词中已注入的用户偏好" in implementation
+        assert "偏好缺失、要求确认或工具未确认" in implementation
+        assert "get_user_preferences" not in duties
+        assert "直接对原方案调用 `revisePlan`" in blockers
+        assert "resetPlanStatus" not in blockers
+        assert "**环境前置条件缺失**" in blockers and "等用户选择" in blockers
 
     def test_pr_merge_stays_manual(self) -> None:
         assert "PR 的合并由人工" in MAIN_AGENT_PROMPT or "合并由人工" in MAIN_AGENT_PROMPT
@@ -161,7 +212,7 @@ class TestCoder:
 
 class TestIntentDirectives:
     def test_no_dynamic_intent_label_is_added_to_the_static_prompt(self) -> None:
-        for prompt in (QA_AGENT_PROMPT, PLANNING_PROMPT, CODING_PROMPT):
+        for prompt in (QA_AGENT_PROMPT, PLAN_AGENT_PROMPT, CODING_PROMPT):
             assert "本轮意图：" not in prompt
 
     def test_orchestrator_has_no_duplicate_direct_handling_section(self) -> None:
@@ -188,7 +239,7 @@ class TestCapabilityExit:
 
 class TestReadDiscipline:
     def test_it_lives_in_one_section(self) -> None:
-        for prompt in (QA_AGENT_PROMPT, PLANNING_PROMPT, MAIN_AGENT_PROMPT):
+        for prompt in (QA_AGENT_PROMPT, PLAN_AGENT_PROMPT, MAIN_AGENT_PROMPT):
             assert "## 文件读取规则" not in prompt
             assert prompt.count("## 读码纪律（省 token）") == 1
 
