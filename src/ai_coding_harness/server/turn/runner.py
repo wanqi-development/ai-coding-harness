@@ -14,12 +14,13 @@ from ai_coding_harness.agent.clarification import (
     parse_clarification,
 )
 from ai_coding_harness.agent.profiles import (
+    PLAN_FORM,
     QA_FORM,
-    AgentProfile,
     profile_for,
 )
 from ai_coding_harness.agent.turn_state import TurnState, TurnStop
 from ai_coding_harness.backends.user_preferences import (
+    PLAN_REVISION_AUTO_CONFIRM_KEY,
     PREFERENCE_CONTEXT_MAX_CHARS,
     UserPreferenceStore,
     render_preferences,
@@ -87,7 +88,6 @@ class TurnExecutor:
         started_at: float | None = None,
         resume: Command | None = None,
         continuation: TurnContinuation | None = None,
-        profile: AgentProfile | None = None,
     ) -> AsyncIterator[dict[str, Any]]:
         # 装配形态按本轮意图定：qa / plan 单智能体，coding 挂三个子智能体
         # （表见 agent/profiles.py）。同一会话换形态不影响历史 —— thread 是共享的。
@@ -101,12 +101,16 @@ class TurnExecutor:
                     if entries
                     else ""
                 )
+                state.auto_confirm_plan_revision = any(
+                    entry.key == PLAN_REVISION_AUTO_CONFIRM_KEY and entry.content == "true"
+                    for entry in entries
+                )
             except Exception:  # noqa: BLE001 - a store failure must not interrupt the turn
                 logger.warning("加载用户偏好失败（本轮继续）")
                 state.user_preferences = (
                     "本轮未能加载用户偏好，需要时用 get_user_preferences 重试。"
                 )
-        profile = profile or profile_for(intent)
+        profile = profile_for(intent)
         agent = self._manager.get_agent(runtime, session, profile)
         if started_at is None:
             started_at = time.perf_counter()
@@ -120,12 +124,11 @@ class TurnExecutor:
                 # 同上是逐轮的东西：循环守卫数重复、handoffTask 重判与交接都用它
                 "turn_state": state,
                 # RunHub grants one turn at a time. A planning turn has no active coder.
-                "allow_stopped_plan_close": profile.planning_only,
+                "allow_stopped_plan_close": profile.form == PLAN_FORM,
                 "git_approval_turn": {
                     "message": message,
                     "intent": intent,
                     "clarification": clarification,
-                    "agent_form": profile.form,
                 },
             },
             recursion_limit=self._settings.agent_recursion_limit,

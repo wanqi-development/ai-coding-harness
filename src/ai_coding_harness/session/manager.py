@@ -552,7 +552,6 @@ echo "__HARNESS_RECOVERY_SAVED__ $recovery_dir/$stamp"
             session.repo,
             runtime.backend,
             form=profile.form,
-            planning_only=profile.planning_only,
             review_only=profile.review_only,
             database=self._db,
             plan_ctx=plan_ctx,
@@ -590,6 +589,7 @@ echo "__HARNESS_RECOVERY_SAVED__ $recovery_dir/$stamp"
             model_for=lambda role: self._model_for(role, user_id),
             middleware_for=middleware_for,
             review_only=profile.review_only,
+            planner_skills_dir=settings.sandbox_skills_dir,
         )
         agent = build_agent(
             model=main_model,
@@ -599,7 +599,6 @@ echo "__HARNESS_RECOVERY_SAVED__ $recovery_dir/$stamp"
             checkpointer=self._checkpointer,
             system_prompt=build_main_prompt(
                 session.repo_url, form=profile.form, settings=settings,
-                planning_only=profile.planning_only,
                 review_only=profile.review_only,
             ),
             middleware=middleware_for(MAIN_AGENT, main_model),

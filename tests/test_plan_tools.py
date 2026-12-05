@@ -356,6 +356,7 @@ def test_exports_plan_tools():
         "planExists",
         "deletePlan",
         "get_unexecuted_plan",
+        "confirmRevisedPlan",
         "updatePlanStatus",
         "createPlanDraft",
         "getPlanDraft",

@@ -159,7 +159,7 @@ def build_memory_middleware(
     backend: BackendProtocol,
     form: str | None = None,
     role: str | None = None,
-    planning_only: bool = False,
+    persist_migration: bool = True,
 ) -> MemoryMiddleware:
     """按形态造仓库记忆中间件：**所有智能体都挂**。
 
@@ -180,5 +180,5 @@ def build_memory_middleware(
         repo=repo.repo,
         platform=repo,
         sections=sections,
-        persist_migration=not (planning_only or role == "planner"),
+        persist_migration=persist_migration and role != "planner",
     )

@@ -91,6 +91,18 @@ def _tool(backend: _FakeBackend, name: str, form: str = ORCHESTRATE_FORM):
     return next(tool for tool in _tools(backend, form) if tool.name == name)
 
 
+def _planning_tools(backend: _FakeBackend, role: str):
+    available = (
+        _tools(backend, PLAN_FORM)
+        if role == PLAN_FORM
+        else build_subagent_tools(
+            role, Settings(_env_file=None), SimpleNamespace(name="search"),
+            SimpleNamespace(name="fetch"), REPO, backend=backend,
+        )
+    )
+    return {tool.name: tool for tool in available}
+
+
 async def _save(backend: _FakeBackend, form: str = ORCHESTRATE_FORM, **payload) -> str:
     return await _tool(backend, "save_repo_memory", form).ainvoke(payload)
 
@@ -300,15 +312,7 @@ async def test_planning_read_does_not_migrate_and_explicit_write_is_limited(cloc
 ## 四、长期约束
 """
     backend.files[INDEX] = legacy
-    available = (
-        _tools(backend, PLAN_FORM)
-        if role == PLAN_FORM
-        else build_subagent_tools(
-            role, Settings(), SimpleNamespace(name="search"), SimpleNamespace(name="fetch"),
-            REPO, backend=backend,
-        )
-    )
-    tools = {tool.name: tool for tool in available}
+    tools = _planning_tools(backend, role)
     text = await tools["read_repo_memory"].ainvoke({"path": "index"})
 
     assert "## 二、目录与模块" in text
@@ -324,6 +328,26 @@ async def test_planning_read_does_not_migrate_and_explicit_write_is_limited(cloc
         "source_paths": ["src/payment/refund.py"],
     })
     assert "`working/gaps.md`" in saved
+
+
+@pytest.mark.parametrize("role", [PLAN_FORM, "planner"])
+async def test_first_plan_can_create_repo_memory(role):
+    backend = _FakeBackend()
+    tools = _planning_tools(backend, role)
+    save = tools["save_repo_memory"]
+
+    await save.ainvoke({"kind": "profile", "content": "- **技术栈**：Python"})
+    await save.ainvoke({"kind": "directory", "content": "`src/` 存放业务代码。"})
+    await save.ainvoke({
+        "kind": "architecture", "slug": "overview", "content": "服务层编排业务流程。",
+    })
+
+    index = await tools["read_repo_memory"].ainvoke({"path": "index"})
+    assert "**技术栈**：Python" in index
+    assert "`src/` 存放业务代码。" in index
+    assert "服务层编排业务流程。" in index
+    assert "`src/` 存放业务代码。" in backend.files[DIRECTORY]
+    assert "服务层编排业务流程。" in backend.files[OVERVIEW]
 
 
 async def test_gaps_and_risks_use_separate_documents_and_enter_the_catalog():

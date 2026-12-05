@@ -160,7 +160,7 @@ class PromptContextMiddleware(AgentMiddleware):
             confirmed_plan_id = getattr(state, "confirmed_plan_id", None)
             if confirmed_plan_id is not None:
                 blocks.append(
-                    f"## 本轮已确认实施方案\n用户已确认 plan_id={confirmed_plan_id}。"
+                    f"## 本轮已确认实施方案\n本轮已获授权实施 plan_id={confirmed_plan_id}。"
                     "派发实施时传这个编号。提交、推送和 PR 按用户另行授权处理。"
                 )
             # 澄清指令放在最后，优先于常规问答指令。

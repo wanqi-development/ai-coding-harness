@@ -10,7 +10,7 @@ from uuid import uuid4
 from langchain_core.messages import AIMessage
 from langgraph.types import Command
 
-from ai_coding_harness.agent.profiles import profile_for_resume
+from ai_coding_harness.agent.profiles import profile_for
 from ai_coding_harness.agent.turn_state import TurnState
 from ai_coding_harness.config import Settings
 from ai_coding_harness.db import Database, dao
@@ -165,7 +165,7 @@ class ApprovalFlow:
             return
         runtime = await self._manager.ensure_runtime(session)
         intent = turn["intent"]
-        profile = profile_for_resume(intent, turn.get("agent_form"))
+        profile = profile_for(intent)
         agent = self._manager.get_agent(runtime, session, profile)
         snapshot = await agent.aget_state({"configurable": {"thread_id": thread_id}})
         if not any(
@@ -218,7 +218,6 @@ class ApprovalFlow:
                 clarification=turn.get("clarification"),
                 initial_pr_refs=continuation.pr_refs,
                 continuation=continuation,
-                profile=profile,
                 resume=Command(
                     resume={interrupt_id: {"approval_id": approval_id, "choice": decision}}
                 ),

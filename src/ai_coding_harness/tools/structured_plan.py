@@ -22,7 +22,7 @@ if TYPE_CHECKING:
 DRAFT_TOOLS = ("createPlanDraft", "getPlanDraft", "revisePlan", "savePlanSteps", "publishPlan")
 PLANNER_TOOLS = (
     *DRAFT_TOOLS, "getPlan", "deletePlan",
-    "updatePlanStatus",
+    "updatePlanStatus", "resetPlanStatus",
 )
 _REPLACEABLE_PLAN_STATUSES = (
     "pending", "failed", "executing", structured.AWAITING_CONFIRMATION,

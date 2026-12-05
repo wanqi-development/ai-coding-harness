@@ -16,15 +16,15 @@ description: >
 
 - 工作区根目录：`/ai_coding`
 - 项目目录：`/ai_coding/project`（目标仓库 clone 在此）
-- 结论去向：**回复本身**（分析结论直接写进回复，不落文件）
+- 结论去向：单独分析时写进回复；制定方案时将相关事实用于方案，并按下面的规则写回仓库记忆。
 - 中间目录：`/ai_coding/tmp`（分析过程产生的临时文件放这里）
-- 命令一律通过 deepagents 的 `execute` 工具执行，无交互。
+- Shell 命令通过 `execute` 无交互执行。当前角色没有 `execute` 时，用 `ls`、`glob`、`grep` 和 `read_file` 等只读工具完成同样的取证。
 
 ## 命令限制（红线）
 
 **只读分析**：除中间目录外，一切操作只读，不修改代码、不改仓库状态、不装依赖。
 
-- 可写目录：只有 `/ai_coding/tmp`（中间过程文件）。最终结论不落文件 —— 写进回复。
+- 若本轮有临时目录写权限，中间文件放 `/ai_coding/tmp`。最终结论不写入沙箱文件。
 - 其余路径（尤其 `/ai_coding/project`）**只允许只读命令**。
 
 ### 只读命令白名单
@@ -116,15 +116,16 @@ ls pyproject.toml requirements.txt setup.py package.json tsconfig.json \
 
 ### 6. 输出结论
 
-分析结论**直接写进回复**，按下方「输出格式」的结构组织 —— 不要写入 `/ai_coding/output/`，也不要只回一句「已写入文件」：那个目录用户读不到，落成文件等于把答案藏起来。中间过程的临时文件放 `/ai_coding/tmp/`，不必回报。
-若本次由 coding 收尾，主控再将稳定事实写回仓库记忆：主索引保存基本信息、目录与模块、
-压缩架构；复杂功能用文档级 `save_repo_memory` 写 `features/<slug>.md`，不要把全部
-功能流程图塞进主索引。已确认缺失的能力写 `working/gaps.md`；只有存在代码证据的潜在
+单独分析时，按下方「输出格式」把结论写进回复。制定方案时，将与需求有关的事实用于方案，最终回执遵循 Plan 或 planner 的方案交付规则。
+独立 Plan 或 planner 首次制定方案且仓库记忆为空时，分析完成后、设计方案前用 `save_repo_memory`
+写回已查实的仓库事实；由 coding 收尾时，主控在收尾阶段写回。主索引通过 `profile`、`directory`
+和 `architecture`（`slug="overview"`）保存基本信息、目录与模块和压缩架构。复杂功能用 `kind="feature"` 写入 `features/<slug>.md`，并提供主要领域 `domain`。
+已确认缺失的能力写 `working/gaps.md`；只有存在代码证据的潜在
 安全、数据、并发或兼容性后果才写 `working/risks.md`。
 
 ## 输出格式
 
-回复按下面的结构组织（标题用仓库名）：
+单独输出引导分析报告时，按下面的结构组织（标题用仓库名）：
 
 ```markdown
 # <repo> 项目引导分析
@@ -167,6 +168,6 @@ ls pyproject.toml requirements.txt setup.py package.json tsconfig.json \
 ## 红线规则
 
 - **只读**：不改 `/ai_coding/project` 下任何内容，不执行 git 写命令、不装依赖。
-- 只写 `/ai_coding/tmp`（中间过程）；结论进回复，不落文件，不越界。
+- 中间文件只写本轮授权的 `/ai_coding/tmp`；仓库记忆通过 `save_repo_memory` 写入。
 - 命令失败/不确定时，如实报告，不要臆造启动命令。
 - 分析结果要基于实际读到的文件，不要凭空推断。

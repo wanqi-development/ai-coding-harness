@@ -53,6 +53,7 @@ _FORM_TOOLS: dict[str, tuple[str, ...]] = {
         "close_pr",
         "getPlanReference",
         "get_unexecuted_plan",
+        "confirmRevisedPlan",
         "updatePlanStatus",
         # 首先核对方案引用，用户确认后由主 Agent 读取执行清单并传给 coder。
         "planExists",
@@ -65,16 +66,13 @@ _FORM_TOOLS: dict[str, tuple[str, ...]] = {
     ),
 }
 
-_PLANNING_TOOLS = (
+_PLAN_MAIN_TOOLS = (
     "get_pr_info",
     "list_pr_comments",
     "getPlanReference",
     "planExists",
     "read_repo_memory",
     "save_repo_memory",
-)
-_PLAN_MAIN_TOOLS = (
-    *_PLANNING_TOOLS,
     *DRAFT_TOOLS,
     "getPlan",
     "deletePlan",
@@ -106,7 +104,6 @@ def build_main_tools(
     plan_ctx: PlanContext | None = None,
     user_id: int | None = None,
     handoff: HandoffContext | None = None,
-    planning_only: bool = False,
     review_only: bool = False,
     store: BaseStore | None = None,
 ) -> list[BaseTool]:
@@ -116,13 +113,12 @@ def build_main_tools(
 
     交接工具由 ``handoff`` 提供。规划阶段保留本轮只读边界，关闭交接出口。
     """
-    planning_only = planning_only or form == PLAN_FORM
     if review_only:
         wanted = _REVIEWING_TOOLS
     elif form == PLAN_FORM:
         wanted = _PLAN_MAIN_TOOLS
     else:
-        wanted = _PLANNING_TOOLS if planning_only else _FORM_TOOLS[form]
+        wanted = _FORM_TOOLS[form]
     online = [web_search_tool, fetch_url_tool]
     review_ctx = (
         ReviewContext(
@@ -158,7 +154,7 @@ def build_main_tools(
             DeliveryContext(
                 database, scope, backend, f"{settings.sandbox_project_dir.rstrip('/')}/{repo.repo}",
                 f"{repo.web_url}.git",
-            ) if form == ORCHESTRATE_FORM and not (planning_only or review_only) else None,
+            ) if form == ORCHESTRATE_FORM and not review_only else None,
             pulls=pulls,
         )
         if database is not None and scope is not None
@@ -179,7 +175,7 @@ def build_main_tools(
     }
     memory_kinds = (
         QA_KINDS
-        if form == QA_FORM or planning_only
+        if form in (QA_FORM, PLAN_FORM)
         else SAVE_KINDS
         if form == ORCHESTRATE_FORM
         else frozenset()
@@ -192,7 +188,7 @@ def build_main_tools(
             backend=backend,
             prefix=settings.memories_prefix,
             allowed_kinds=memory_kinds,
-            persist_migration=not (planning_only or review_only),
+            persist_migration=form != PLAN_FORM and not review_only,
         )
     )
     pool.update({tool.name: tool for tool in memory_tools})
@@ -224,7 +220,7 @@ def build_main_tools(
         )
     handoff_tools = (
         build_handoff_tools(handoff)
-        if handoff is not None and not (planning_only or review_only)
+        if handoff is not None and form != PLAN_FORM and not review_only
         else []
     )
     return online + [pool[name] for name in wanted if name in pool] + handoff_tools

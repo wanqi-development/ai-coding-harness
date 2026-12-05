@@ -17,6 +17,7 @@ from ai_coding_harness.agent.prompts import (
     REVIEWER_PROMPT,
     build_main_prompt,
 )
+from ai_coding_harness.agent.subagents import build_subagents
 from ai_coding_harness.config import Settings
 from ai_coding_harness.server.intent import TASK_TYPES
 from ai_coding_harness.tools.git import GiteeRepo
@@ -31,9 +32,7 @@ def _fake(name: str) -> SimpleNamespace:
     return SimpleNamespace(name=name)
 
 
-def _main_tools(
-    form: str, *, planning_only: bool = False, review_only: bool = False
-) -> list[str]:
+def _main_tools(form: str, *, review_only: bool = False) -> list[str]:
     handoff = HandoffContext(
         manager=SimpleNamespace(),  # type: ignore[arg-type]
         runtime=SimpleNamespace(sandbox=None, backend=None, agents={}),  # type: ignore[arg-type]
@@ -52,7 +51,6 @@ def _main_tools(
         plan_ctx=PlanContext(session_db_id=1, owner="owner", repo="repo"),
         user_id=1,
         handoff=handoff,
-        planning_only=planning_only,
         review_only=review_only,
     )
     return [tool.name for tool in tools]
@@ -62,7 +60,6 @@ class TestIntentToProfile:
     def test_mapping_table(self) -> None:
         assert profiles_module.profile_for("qa").form == QA_FORM
         assert profiles_module.profile_for("plan").form == PLAN_FORM
-        assert profiles_module.profile_for("plan").planning_only
         assert profiles_module.profile_for("coding").form == ORCHESTRATE_FORM
 
     def test_qa_and_plan_run_without_subagents(self) -> None:
@@ -159,6 +156,20 @@ class TestMiddlewareAssembly:
             )
 
 
+def test_planner_can_discover_bootstrap_skill_in_the_configured_directory():
+    skills_dir = "/sandbox/custom-skills"
+    specs = build_subagents(
+        tools_by_role={"planner": [], "coder": [], "reviewer": []},
+        model_for=lambda _role: SimpleNamespace(),
+        middleware_for=lambda _role, _model: [],
+        planner_skills_dir=skills_dir,
+    )
+
+    assert {spec["name"]: spec["skills"] for spec in specs if "skills" in spec} == {
+        "planner": [skills_dir],
+    }
+
+
 class TestMainTools:
     def test_qa_can_write_analysis_memory_but_no_pr_or_plan_writes(self) -> None:
         names = _main_tools(QA_FORM)
@@ -184,15 +195,6 @@ class TestMainTools:
             "getPlanReference", "planExists", "read_repo_memory", "save_repo_memory",
             "createPlanDraft", "getPlanDraft", "revisePlan", "savePlanSteps", "publishPlan", "getPlan",
             "deletePlan", "resetPlanStatus", "getExecutionEnvironment",
-        }
-
-    def test_legacy_plan_coordinator_keeps_its_resume_tools(self) -> None:
-        names = set(_main_tools(ORCHESTRATE_FORM, planning_only=True))
-        assert {"save_repo_memory", "getPlanReference", "planExists"} <= names
-        assert not names & {
-            "createPlanDraft", "revisePlan", "publishPlan", "getPlan", "get_unexecuted_plan",
-            "resetPlanStatus", "updatePlanStatus",
-            "comment_pr", "create_pr", "openWorkTask", "updateWorkTask", "handoffTask",
         }
 
     def test_orchestrate_has_the_full_crew_tools(self) -> None:
@@ -246,7 +248,7 @@ class TestPrompts:
         assert "`/ai_coding/output/`：**本轮不用" in prompt
 
     def test_plan_form_builds_the_standalone_prompt(self) -> None:
-        prompt = build_main_prompt("https://gitee.com/o/r.git", form=PLAN_FORM, planning_only=True)
+        prompt = build_main_prompt("https://gitee.com/o/r.git", form=PLAN_FORM)
 
         assert "你是独立的方案智能体 Plan" in prompt
         assert "再委派 `planner`" not in prompt

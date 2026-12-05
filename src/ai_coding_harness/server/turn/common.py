@@ -35,6 +35,7 @@ _PLAN_TOOLS = frozenset(
     {
         "deletePlan",
         "resetPlanStatus",
+        "confirmRevisedPlan",
         "updatePlanStatus",
         "publishPlan",
         "recordPlanStep",
