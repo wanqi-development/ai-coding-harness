@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from typing import Any, Literal
 
 from langchain_core.tools import BaseTool, tool
+from pydantic import Field
 from sqlalchemy import text
 
 from ai_coding_harness.agent.turn_state import TurnState
@@ -253,11 +254,21 @@ def build_work_task_tools(ctx: WorkTaskContext) -> list[BaseTool]:
 
     @tool
     async def openWorkTask(
-        requirement_summary: str,
-        relation: TASK_RELATION,
-        title: str = "",
-        base_ref: str = "",
-        pr_number: int | None = None,
+        requirement_summary: str = Field(description="本轮需求摘要，说明要做的工作、范围和授权边界。"),
+        relation: TASK_RELATION = Field(  # noqa: B008 - LangChain reads this as tool schema metadata.
+            description="same 续接当前任务或指定 PR，new 开始新任务。有活跃任务且关系不明时用 unclear。",
+        ),
+        title: str = Field(default="", description="新建任务的简短标题，可省略。续接已有任务时沿用原标题。"),
+        base_ref: str = Field(
+            default="",
+            description="任务的基准分支，也是 PR 的合并目标分支，如 main 或 master。"
+            "新建任务时填写已确认的分支，省略则留空。续接已有 PR 时采用平台返回的 base.ref。",
+        ),
+        pr_number: int | None = Field(
+            default=None,
+            description="要续接的本仓库 PR 编号，为正整数，仅与 relation=same 一起使用。"
+            "有活跃任务且该任务已绑定 PR 时可以省略。",
+        ),
     ) -> str:
         """Bind this turn to a code task before dispatching coder.
 
@@ -306,15 +317,19 @@ def build_work_task_tools(ctx: WorkTaskContext) -> list[BaseTool]:
 
     @tool
     async def recordTaskSubmission(
-        task_id: int,
-        commit_sha: str,
-        head_sha: str,
-        branch: str,
-        base_ref: str,
-        summary: str,
-        merged_summary: str,
-        changed_files: list[str] | None = None,
-        verification: list[str] | None = None,
+        task_id: int = Field(description="openWorkTask 返回的任务 ID。"),
+        commit_sha: str = Field(description="本次提交的完整 Git SHA。"),
+        head_sha: str = Field(description="推送后核验到的远端任务分支 HEAD SHA，须与 commit_sha 相同。"),
+        branch: str = Field(description="已推送的任务分支名，即 PR 的源分支。"),
+        base_ref: str = Field(description="PR 的合并目标分支，须与任务基准一致且与 branch 不同。"),
+        summary: str = Field(description="本次提交的改动摘要。"),
+        merged_summary: str = Field(description="合并此前提交与本次改动后的整个任务摘要。"),
+        changed_files: list[str] | None = Field(  # noqa: B008
+            default=None, description="本次提交涉及的仓库相对文件路径。",
+        ),
+        verification: list[str] | None = Field(  # noqa: B008
+            default=None, description="已完成的测试、构建或其他核验及其结果。",
+        ),
     ) -> str:
         """Persist coder's commit/push result and update the cumulative task summary."""
         values = {
@@ -390,10 +405,12 @@ def build_work_task_tools(ctx: WorkTaskContext) -> list[BaseTool]:
 
     @tool
     async def updateWorkTask(
-        task_id: int,
-        current_summary: str | None = None,
-        title: str | None = None,
-        status: str | None = None,
+        task_id: int = Field(description="要更新的代码任务 ID。"),
+        current_summary: str | None = Field(default=None, description="更新后的任务累计摘要。"),
+        title: str | None = Field(default=None, description="更新后的任务标题。"),
+        status: str | None = Field(
+            default=None, description="更新后的任务状态，可填 active、pr_open、merged、closed 或 cancelled。",
+        ),
     ) -> str:
         """Update the main-owned task summary, title, or lifecycle status."""
         allowed = {"active", "pr_open", "merged", "closed", "cancelled"}
