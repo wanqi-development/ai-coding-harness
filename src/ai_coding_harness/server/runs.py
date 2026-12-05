@@ -37,7 +37,6 @@ RUN_ERROR_MESSAGE = "本轮运行异常，请重试。"
 class RunInProgress(RuntimeError):
     """同一会话已有一轮在跑 —— 两轮并发会互相踩（同一个 thread_id、同一个工作区）。"""
 
-
 @dataclass
 class _Local:
     """本进程这一轮的句柄；帧由 RunBuffer 按 run_id 保存。"""
