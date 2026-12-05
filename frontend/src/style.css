@@ -893,13 +893,49 @@ body.resizing {
 .ai-part.reasoning-inline + .ai-part:not(.reasoning-inline) {
   margin-top: 0;
 }
+.reasoning-inline-preview {
+  display: flex;
+  align-items: baseline;
+  gap: var(--s-2);
+  width: 100%;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--text);
+  font: inherit;
+  font-size: 13px;
+  line-height: 1.5;
+  text-align: start;
+  cursor: pointer;
+}
+.reasoning-inline-preview:focus-visible,
+.reasoning-inline-text:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+.reasoning-inline-preview:disabled {
+  cursor: default;
+}
 .reasoning-inline-agent {
-  margin-bottom: var(--s-1);
+  flex: none;
   color: var(--text-muted);
   font-size: 12px;
-  overflow-wrap: anywhere;
+}
+.reasoning-inline-summary {
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+.reasoning-inline-preview[aria-expanded='true'] .reasoning-inline-summary {
+  /* Keep the header width stable while the pointer moves into the body. */
+  visibility: hidden;
 }
 .reasoning-inline-text {
+  max-height: min(240px, 40vh);
+  margin-top: var(--s-1);
+  overflow-y: auto;
+  overscroll-behavior-y: contain;
   white-space: pre-wrap;
   overflow-wrap: anywhere;
   font-size: 14px;
