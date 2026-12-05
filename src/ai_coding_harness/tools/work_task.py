@@ -95,10 +95,14 @@ async def _bind(
         if state is not None:
             state.work_task_id = None
             state.pr_refs = None
-        problem = await ctx.pulls.sync_workspace(target[0], target[1].id)
-        if problem:
-            return problem
-        payload.update(pr_number=target[1].number, pr_head_sha=pull_head(target[0])[1])
+        result = await ctx.pulls.sync_workspace(target[0], target[1].id)
+        if not result.ok:
+            return result.message
+        payload.update(
+            pr_number=target[1].number,
+            pr_head_sha=pull_head(target[0])[1],
+            local_head_sha=result.local_head_sha,
+        )
         if state is not None:
             state.pr_refs = pull_refs(target[0])
     if state is not None:
@@ -260,7 +264,8 @@ def build_work_task_tools(ctx: WorkTaskContext) -> list[BaseTool]:
         For an existing active task use ``same``. For a new request use ``new``;
         a linked PR is refreshed before deciding whether that task has ended.
         To continue a particular PR without an active task, pass its number and
-        ``same``. The workspace must be synced before dispatching code changes.
+        ``same``. For a bound PR, ``pr_head_sha`` is the verified remote head and
+        ``local_head_sha`` is the checked-out commit, which may be ahead.
         """
         requirement = requirement_summary.strip()
         if not requirement:

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from contextlib import asynccontextmanager
 from pathlib import Path
 from types import SimpleNamespace
@@ -16,7 +17,7 @@ from ai_coding_harness.agent.turn_state import TurnState
 from ai_coding_harness.config import Settings
 from ai_coding_harness.core.codeplatform import Platform, RepoSpec
 from ai_coding_harness.db import Base, dao
-from ai_coding_harness.db.models import AgentSession, User
+from ai_coding_harness.db.models import AgentSession, PullRequest, User
 from ai_coding_harness.server.pull_tracking import PullTracker
 from ai_coding_harness.tools.work_task import WorkTaskContext, build_work_task_tools
 
@@ -117,10 +118,15 @@ async def test_target_pr_rework_and_new_work_after_remote_completion(tmp_path, t
             args = {"requirement_summary": "继续补测试", "relation": "same", "pr_number": 34}
             assert "未提交" in await open_task.ainvoke(args)
             assert state.work_task_id is None
+            local_head = "b" * 40
             runtime.sandbox.run.return_value = SimpleNamespace(
-                exit_code=0, stdout="__HARNESS_SYNCED__", stderr="",
+                exit_code=0, stdout=f"__HARNESS_SYNCED__ {local_head}\n", stderr="",
             )
-            assert '"pr_number": 34' in await open_task.ainvoke(args)
+            payload = json.loads(await open_task.ainvoke({**args, "pr_number": None}))
+            assert payload["pr_number"] == 34
+            assert payload["pr_head_sha"] == raw["head"]["sha"]
+            assert payload["local_head_sha"] == local_head
+            assert state.work_task_payload == payload
             task_id = state.work_task_id
             assert task_id is not None
             assert state.pr_refs == {"base": "main", "head": "feature/topic"}
@@ -141,6 +147,8 @@ async def test_target_pr_rework_and_new_work_after_remote_completion(tmp_path, t
         async with db.session() as sql:
             previous, _ = await dao.get_work_task(sql, scope=scope, task_id=task_id)
             assert previous.status == terminal
+            pull = await sql.get(PullRequest, previous.pull_request_id)
+            assert pull.synced_head_sha == raw["head"]["sha"]
 
 
 @pytest.mark.asyncio

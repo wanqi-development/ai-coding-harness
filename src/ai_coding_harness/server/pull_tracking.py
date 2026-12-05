@@ -23,7 +23,7 @@ from ai_coding_harness.config import Settings
 from ai_coding_harness.core.codeplatform import RepoSpec
 from ai_coding_harness.db import Database, dao
 from ai_coding_harness.db.models import PullRequest
-from ai_coding_harness.server.pr_workspace import pull_head, sync_pull_workspace
+from ai_coding_harness.server.pr_workspace import PullSyncResult, pull_head, sync_pull_workspace
 from ai_coding_harness.tools.pr_client import PrClient, PrLookupError, pull_state, pull_summary
 
 logger = logging.getLogger(__name__)
@@ -113,21 +113,21 @@ class PullTracker:
         except Exception:
             logger.exception("更新 PR 镜像失败：#%s", _number(raw))
 
-    async def sync_workspace(self, raw: dict, pull_id: int) -> str | None:
+    async def sync_workspace(self, raw: dict, pull_id: int) -> PullSyncResult:
         if self.runtime is None:
-            return "当前工作区不可用，无法继续此 PR。"
+            return PullSyncResult(False, "当前工作区不可用，无法继续此 PR。", pull=raw)
         result = await sync_pull_workspace(
             self.runtime, repo_url=self.repo_url,
             repo_dir=f"{self.settings.sandbox_project_dir.rstrip('/')}/{self.repo.repo}", pull=raw,
         )
         if not result.ok:
-            return result.message
+            return result
         try:
             async with self.database.session() as db:
                 await dao.mark_pull_synced(db, pull_id=pull_id, head_sha=pull_head(raw)[1])
         except Exception:
             logger.exception("PR 工作区已同步但同步水位保存失败：#%s", _number(raw))
-        return None
+        return result
 
     async def _sync_memory(self, raw: dict) -> None:
         from ai_coding_harness.agent.middleware.context_inject import now_stamp
