@@ -17,6 +17,7 @@ import {
   getAuthMe,
   getMyProfile,
   logout,
+  renameSession,
   setUnauthorizedHandler,
   listSessions,
   postChat,
@@ -629,6 +630,8 @@ const viewingOtherUser = computed(() => Boolean(currentId.value && currentId.val
 const readOnlyChat = computed(() => viewingArchive.value || viewingOtherUser.value)
 const showAllSessions = ref(false)
 const archivingId = ref('')
+const sessionRename = ref<{ sessionId: string; title: string; error: string; saving: boolean } | null>(null)
+const sessionTitleInputs = ref<HTMLInputElement[]>([])
 const currentId = ref<string>('')
 const messages = ref<Message[]>([])
 /**
@@ -984,6 +987,7 @@ async function leaveWorkspace() {
     accountProfile.value = null
     accountError.value = ''
     authUser.value = null
+    sessionRename.value = null
     messages.value = []
     sessions.value = []
     currentId.value = ''
@@ -1366,6 +1370,40 @@ async function removeSession(id: string) {
 
 function sessionTitle(s: SessionItem): string {
   return s.title || (s.owner && s.repo ? `${s.owner}/${s.repo}` : '未命名会话')
+}
+
+async function startSessionRename(session: SessionItem) {
+  if (sessionRename.value?.saving) return
+  sessionRename.value = { sessionId: session.session_id, title: session.title ?? '', error: '', saving: false }
+  await nextTick()
+  sessionTitleInputs.value[0]?.focus()
+  sessionTitleInputs.value[0]?.select()
+}
+
+function cancelSessionRename() {
+  if (!sessionRename.value?.saving) sessionRename.value = null
+}
+
+async function saveSessionRename() {
+  const edit = sessionRename.value
+  if (!edit || edit.saving) return
+  if (!/^[A-Za-z_-][A-Za-z0-9_-]*$/.test(edit.title)) {
+    edit.error = '仅允许英文字母、数字、下划线和中划线，且不能以数字开头。'
+    return
+  }
+
+  edit.saving = true
+  try {
+    const title = await renameSession(edit.sessionId, edit.title)
+    if (sessionRename.value !== edit) return
+    const session = sessions.value.find((item) => item.session_id === edit.sessionId)
+    if (session) session.title = title
+    sessionRename.value = null
+  } catch (error) {
+    edit.error = error instanceof Error ? error.message : '会话改名失败'
+  } finally {
+    edit.saving = false
+  }
 }
 
 /** 仓库地址压成 `host/owner/repo` 展示（去掉协议与 .git，两个平台通用）。 */
@@ -2112,6 +2150,7 @@ setUnauthorizedHandler(() => {
   abortCurrentStream()
   authUser.value = null
   authReady.value = true
+  sessionRename.value = null
   messages.value = []
   sessions.value = []
   currentId.value = ''
@@ -2222,7 +2261,30 @@ onUnmounted(() => {
             @click="openSession(s.session_id)"
           >
             <div class="session-main">
-              <span class="session-title">{{ sessionTitle(s) }}<template v-if="showAllSessions && s.read_only && s.user_id"> · 用户 {{ s.user_id }}</template></span>
+              <form
+                v-if="sessionRename?.sessionId === s.session_id"
+                class="session-rename"
+                @click.stop
+                @submit.prevent="saveSessionRename"
+                @keydown.esc.stop.prevent="cancelSessionRename"
+              >
+                <div class="session-rename-controls">
+                  <input
+                    ref="sessionTitleInputs"
+                    v-model="sessionRename.title"
+                    aria-label="会话名称"
+                    :aria-invalid="Boolean(sessionRename.error)"
+                    :disabled="sessionRename.saving"
+                    autocomplete="off"
+                    spellcheck="false"
+                    @input="sessionRename.error = ''"
+                  />
+                  <button class="session-btn" type="submit" title="保存" aria-label="保存会话名称" :disabled="sessionRename.saving">✓</button>
+                  <button class="session-btn" type="button" title="取消" aria-label="取消改名" :disabled="sessionRename.saving" @click="cancelSessionRename">×</button>
+                </div>
+                <span v-if="sessionRename.error" class="session-rename-error" role="alert">{{ sessionRename.error }}</span>
+              </form>
+              <span v-else class="session-title">{{ sessionTitle(s) }}<template v-if="showAllSessions && s.read_only && s.user_id"> · 用户 {{ s.user_id }}</template></span>
               <span
                 class="session-repo"
                 :title="s.repo_url ? `点击复制：${s.repo_url}` : ''"
@@ -2233,7 +2295,26 @@ onUnmounted(() => {
             </div>
             <span v-if="s.status === 'archived'" class="session-archive-label">已归档</span>
             <button
-              v-if="s.status === 'active' && !s.read_only"
+              v-if="s.status === 'active' && !s.read_only && sessionRename?.sessionId !== s.session_id"
+              class="session-btn session-rename-btn"
+              type="button"
+              title="重命名会话"
+              aria-label="重命名会话"
+              :disabled="Boolean(sessionRename?.saving)"
+              @click.stop="startSessionRename(s)"
+            >
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+                <path
+                  d="m14 6 4 4m-13 9 4.5-1 10-10a2.8 2.8 0 0 0-4-4l-10 10L5 19Z"
+                  stroke="currentColor"
+                  stroke-width="1.7"
+                  stroke-linecap="round"
+                  stroke-linejoin="round"
+                />
+              </svg>
+            </button>
+            <button
+              v-if="s.status === 'active' && !s.read_only && sessionRename?.sessionId !== s.session_id"
               class="session-btn session-archive-btn"
               type="button"
               :title="archivingId === s.session_id ? '归档中…' : '归档'"
@@ -2251,7 +2332,7 @@ onUnmounted(() => {
                 />
               </svg>
             </button>
-            <button v-if="s.status !== 'archived' && !s.read_only" class="session-btn session-del" title="删除" @click.stop="removeSession(s.session_id)">
+            <button v-if="s.status !== 'archived' && !s.read_only && sessionRename?.sessionId !== s.session_id" class="session-btn session-del" title="删除" @click.stop="removeSession(s.session_id)">
               ×
             </button>
           </div>

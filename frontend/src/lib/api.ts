@@ -644,6 +644,16 @@ export async function destroySession(id: string): Promise<void> {
   await fetch(`/sessions/${id}`, { method: 'DELETE' })
 }
 
+export async function renameSession(id: string, title: string): Promise<string> {
+  const r = await fetch(`/sessions/${encodeURIComponent(id)}/title`, {
+    method: 'PATCH',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ title }),
+  })
+  if (!r.ok) throw new Error(await errorDetail(r, '会话改名失败'))
+  return (await r.json()).title
+}
+
 export async function archiveAndContinue(id: string): Promise<string> {
   const r = await fetch(`/sessions/${encodeURIComponent(id)}/archive-and-continue`, {
     method: 'POST',

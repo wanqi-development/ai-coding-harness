@@ -77,5 +77,18 @@ async def test_session_owner_and_read_only_admin_access(tmp_path):
             assert (await client.delete(base, headers=admin)).status_code == 404
             blocked = await client.post(f"/chat/{public_id}", headers=admin, json={"message": "hi"})
             assert blocked.status_code == 404
+
+            rename_url = f"{base}/title"
+            for invalid in ("", "2ops", "有空格", "has space", "ops\n"):
+                response = await client.patch(rename_url, headers=owner, json={"title": invalid})
+                assert response.status_code == 422
+            for read_only in (other, admin):
+                response = await client.patch(rename_url, headers=read_only, json={"title": "ops-2"})
+                assert response.status_code == 404
+            response = await client.patch(rename_url, headers=owner, json={"title": "_Ops-2"})
+            assert response.status_code == 200
+            assert response.json() == {"title": "_Ops-2"}
+            assert (await client.get(base, headers=owner)).json()["title"] == "_Ops-2"
+            assert (await client.get("/sessions", headers=owner)).json()[0]["title"] == "_Ops-2"
     finally:
         await db.dispose()

@@ -158,6 +158,10 @@ class SessionListItem(BaseModel):
     created_at: datetime
 
 
+class SessionTitle(BaseModel):
+    title: str = Field(pattern=r"^[A-Za-z_-][A-Za-z0-9_-]*$")
+
+
 class MemoryDocumentRef(BaseModel):
     """One on-demand repository-memory document shown in the right panel."""
 

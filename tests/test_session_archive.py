@@ -156,6 +156,7 @@ async def test_archive_rotates_chat_without_moving_workspace(archive_app):
     assert (await client.get(base)).json()["status"] == "archived"
     assert (await client.get("/sessions")).json()[1]["status"] == "archived"
     assert (await client.post(f"{base}/workspace")).status_code == 409
+    assert (await client.patch(f"{base}/title", json={"title": "archived-name"})).status_code == 409
     assert (await client.delete(base)).status_code == 409
     assert (await client.post(f"/chat/{source.public_id}", json={"message": "hi"})).status_code == 409
     assert (await client.get(f"{base}/archive", headers={"x-user": "2"})).status_code == 404
