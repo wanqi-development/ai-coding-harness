@@ -3,7 +3,7 @@ import { onMounted, onUnmounted, ref, useId, watch } from 'vue'
 
 const props = defineProps<{ label: string; text: string }>()
 
-const HOVER_DELAY_MS = 2000
+const HOVER_DELAY_MS = 1000
 const bodyId = useId()
 const canExpand = ref(false)
 const expanded = ref(false)
