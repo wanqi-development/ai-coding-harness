@@ -2,10 +2,10 @@
 
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import UTC, datetime
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 
 class LoginRequest(BaseModel):
@@ -590,6 +590,12 @@ class RecordItem(BaseModel):
     #: 从 ``extra["usage"]`` 提出来单列：聊天里那条消息的角标读它，前端不必知道内层形状。
     usage: UsageDetail | None = None
     created_at: datetime
+
+    @field_validator("created_at")
+    @classmethod
+    def _created_at_utc(cls, value: datetime) -> datetime:
+        # SQLite and older archives may omit the offset from a UTC timestamp.
+        return value.replace(tzinfo=UTC) if value.tzinfo is None else value.astimezone(UTC)
 
 
 class RecordPage(BaseModel):

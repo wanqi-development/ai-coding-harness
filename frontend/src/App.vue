@@ -63,6 +63,7 @@ import { shouldShowTodos } from './lib/todos'
 import { readView, watchView, writeView, type AppView, type SettingsPanel } from './lib/viewState'
 import { draftFor, withDraft, type SessionDrafts } from './lib/sessionDrafts'
 import { parseResourceLink, resourceKey, resourceTitle, type ResourceLink } from './lib/resourceLinks'
+import { formatMessageTime } from './lib/messageTime'
 
 type ReasoningPart = { kind: 'reasoning'; id: number; agent: string; content: string }
 type ProgressPart = { kind: 'progress_text'; content: string; source: string }
@@ -316,31 +317,6 @@ const contextTitle = computed(() => {
   if (ctx.compressed) parts.push(`已压缩 ${ctx.compressed} 次`)
   return parts.join('；')
 })
-
-const pad2 = (n: number) => String(n).padStart(2, '0')
-
-/**
- * 消息时间：今天只给 `HH:mm`，今年给 `MM-dd HH:mm`，跨年才补上年份。
- *
- * 「今天」按**本地日历日**判（不是 24 小时差）；一律 24 小时制。解析不出就返回
- * 空串，调用处据此不渲染 —— 正在流式、时间还没定下来的那条正好落这里。
- */
-function formatTime(iso: string): string {
-  if (!iso) return ''
-  const at = new Date(iso)
-  if (Number.isNaN(at.getTime())) return ''
-  const hm = `${pad2(at.getHours())}:${pad2(at.getMinutes())}`
-  const now = new Date()
-  if (
-    at.getFullYear() === now.getFullYear() &&
-    at.getMonth() === now.getMonth() &&
-    at.getDate() === now.getDate()
-  ) {
-    return hm
-  }
-  const md = `${pad2(at.getMonth() + 1)}-${pad2(at.getDate())}`
-  return at.getFullYear() === now.getFullYear() ? `${md} ${hm}` : `${at.getFullYear()}-${md} ${hm}`
-}
 
 /**
  * 往末尾追加正文。
@@ -2564,14 +2540,14 @@ onUnmounted(() => {
           </div>
           <!-- 末行：**回答这条的模型** + 时间（两者都没有就整块不渲染，不占位）。
                模型不受「显示用量」开关影响 —— 它是「谁答的」，不是账。 -->
-          <div v-if="m.usage?.model || formatTime(m.at)" class="msg-time">
+          <div v-if="m.usage?.model || formatMessageTime(m.at)" class="msg-time">
             <template v-if="m.usage?.model">
               <span class="msg-model" :title="`本轮主控模型：${m.usage.model}`">
                 {{ m.usage.model }}
               </span>
-              <span v-if="formatTime(m.at)" class="msg-meta-sep">·</span>
+              <span v-if="formatMessageTime(m.at)" class="msg-meta-sep">·</span>
             </template>
-            {{ formatTime(m.at) }}
+            {{ formatMessageTime(m.at) }}
           </div>
         </div>
         <!-- 流式进行中的提示：请求没结束就一直转，结束时连同 loading 一起消失 -->

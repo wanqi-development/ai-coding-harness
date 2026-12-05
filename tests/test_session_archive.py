@@ -165,6 +165,7 @@ async def test_archive_rotates_chat_without_moving_workspace(archive_app):
     assert (await client.get(f"/sessions/{successor}/records")).json()["items"] == []
     latest = (await client.get(f"{base}/archive/records", params={"limit": 7})).json()
     assert [item["content"] for item in latest["items"]] == [f"消息 {i}" for i in range(96, 103)]
+    assert all(item["created_at"].endswith("Z") for item in latest["items"])
     earlier = (
         await client.get(
             f"{base}/archive/records",
