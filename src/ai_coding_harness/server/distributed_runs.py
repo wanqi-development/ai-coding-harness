@@ -48,6 +48,8 @@ class DistributedRunHub(RunHub):
                 choice=choice,
                 answers=answers,
                 **({"approval": approval} if approval else {}),
+                **({"actor_id": session.request_actor_id}
+                   if getattr(session, "request_actor_id", None) is not None else {}),
                 run_id=run_id,
             )
         except Exception:

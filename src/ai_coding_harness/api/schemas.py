@@ -661,7 +661,7 @@ class GitApprovalInfo(BaseModel):
 
     run_id: str | None = None
     approval_id: str
-    kind: Literal["git_approval", "plan_delete"] = "git_approval"
+    kind: Literal["git_approval", "plan_delete", "skill_publish"] = "git_approval"
     request_hash: str
     tool_call_id: str = ""
     command: str

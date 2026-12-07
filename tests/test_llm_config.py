@@ -66,6 +66,7 @@ def test_the_row_map_is_the_only_route() -> None:
     assert _AGENT_KEY == {
         "orchestrate": "coding",
         "qa": "qa",
+        "skill-creator": "qa",
         "plan": "plan",
         "planner": "plan",
         "coder": "coder",

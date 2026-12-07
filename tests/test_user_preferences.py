@@ -194,7 +194,7 @@ def test_all_roles_receive_tools_only_for_identified_sessions(monkeypatch):
         checkpointer=None,
         database=None,
     )
-    runtime = SimpleNamespace(backend=None)
+    runtime = SimpleNamespace(backend=None, sandbox=None)
     session = SimpleNamespace(
         db_id=1, public_id="session-1", user_id=1,
         repo=RepoSpec(owner="o", repo="r", platform=Platform.GITHUB),

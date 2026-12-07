@@ -19,6 +19,7 @@ from uuid import UUID, uuid4
 from minio.error import S3Error
 
 from ai_coding_harness.config import Settings
+from ai_coding_harness.constants.paths import SKILL_CREATOR_DIR
 from ai_coding_harness.server.archive_storage import (
     LocalArchiveStore,
     MinioArchiveStore,
@@ -92,12 +93,22 @@ def relative_path(path: str) -> str:
     return path
 
 
-def workspace_path(settings: Settings, repo: str, kind: str, name: str) -> tuple[str, str]:
+def workspace_path(
+    settings: Settings, repo: str, kind: str, name: str, *, session_id: str = "",
+) -> tuple[str, str]:
     if kind == "workspace":
         return f"{settings.sandbox_project_dir.rstrip('/')}/{repo}", relative_path(name)
     area, separator, path = name.partition("/")
+    if separator and area == "skill-creator":
+        path = relative_path(path)
+        parts = path.split("/")
+        if parts[0] in {"drafts", "imports", "dependencies"} and (
+            not session_id or len(parts) < 3 or parts[1] != session_id
+        ):
+            raise ResourceError("本会话中没有该 Skill 文件。", 404)
+        return SKILL_CREATOR_DIR, path
     if not separator or area not in {"output", "tmp", "system-tmp"}:
-        raise ResourceError("沙箱资源须位于输出目录或临时目录。")
+        raise ResourceError("沙箱资源须位于可预览目录。")
     roots = {"output": settings.sandbox_output_dir, "tmp": settings.sandbox_tmp_dir,
              "system-tmp": "/tmp"}
     return roots[area], relative_path(path)

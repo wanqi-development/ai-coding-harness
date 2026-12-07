@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import codecs
+import hashlib
 import logging
 import re
 from dataclasses import asdict
@@ -13,12 +14,13 @@ from urllib.parse import quote
 
 import httpx
 from fastapi import APIRouter, HTTPException, Query, Request
-from fastapi.responses import FileResponse, StreamingResponse
+from fastapi.responses import FileResponse, Response, StreamingResponse
 from pydantic import BaseModel
 
 from ai_coding_harness.api.routes.sessions import _archive_source, get_memory, get_memory_document
-from ai_coding_harness.api.session_lookup import resolve_session
+from ai_coding_harness.api.session_lookup import current_user_id, resolve_session
 from ai_coding_harness.db import dao
+from ai_coding_harness.db.dao import skill_drafts as drafts
 from ai_coding_harness.infra.repo_cache import (
     RepoSpec,
     RepoViewError,
@@ -183,7 +185,47 @@ async def _artifact_resource(request, session_id, name, offset, download, inline
 async def _sandbox_resource(
     request, session, settings, kind, name, *, offset, line, version, inline,
 ):
-    root, path = workspace_path(settings, session.repo.repo, kind, name)
+    root, path = workspace_path(
+        settings, session.repo.repo, kind, name, session_id=str(session.public_id),
+    )
+    if kind == "sandbox" and name.startswith("skill-creator/drafts/"):
+        parts = path.split("/", 3)
+        actor = current_user_id(request)
+        if len(parts) != 4 or actor is None or getattr(session, "user_id", actor) != actor:
+            raise ResourceError("本会话中没有该 Skill 草稿文件。", 404)
+        _, _, draft_name, file_path = parts
+        db = request.app.state.database
+        stored = await drafts.draft_file(db, session.db_id, actor, draft_name, file_path)
+        if stored is not None:
+            data = stored.content
+            digest = hashlib.sha256(data).hexdigest()
+            title = stored.path.rsplit("/", 1)[-1]
+            if version and digest != version:
+                raise ResourceError("文件已更新，请重新加载预览。", 409)
+            mime = mime_for(title)
+            if mime in IMAGE_TYPES:
+                if inline:
+                    return Response(data, media_type=mime, headers=_CACHE_HEADERS)
+                url = f"/sessions/{session.public_id}/resources/sandbox/{quote(name, safe='/')}"
+                return ResourcePreview(
+                    title=title, format="image", size=len(data),
+                    source_url=f"{url}?inline=true&version={digest}",
+                )
+            if inline:
+                raise ResourceError("该文件不支持内嵌显示。")
+            first_line = max(1, line - 12) if not offset else 1
+            if first_line > 1:
+                offset = sum(len(row) for row in data.splitlines(keepends=True)[:first_line - 1])
+            preview = _text_preview(
+                title, data[offset:offset + PREVIEW_BYTES], len(data), offset,
+                version=digest, first_line=first_line,
+            )
+            preview.content = redact(preview.content, secret_terms(
+                session.repo.token, *settings.code_platform_secret_values(), *settings.model_secret_values(),
+            ))
+            return preview
+        if await drafts.has_draft(db, session.db_id, actor, draft_name):
+            raise ResourceError("本会话中没有该 Skill 草稿文件。", 404)
     runtime = await request.app.state.manager.ensure_runtime(session)
     media = mime_for(path)
     chunk = await read_sandbox_chunk(

@@ -10,6 +10,7 @@ unimplemented — the agent runs under asyncio and only exercises the async path
 from __future__ import annotations
 
 import posixpath
+import shlex
 from datetime import timedelta
 from typing import Any
 
@@ -73,7 +74,8 @@ class OpenSandboxBackend(BaseSandbox):
             if posixpath.dirname(path) not in ("", "/")
         }
         if parents:
-            await self._sandbox.run(f"mkdir -p {' '.join(sorted(parents))}")
+            directories = " ".join(shlex.quote(parent) for parent in sorted(parents))
+            await self._sandbox.run(f"mkdir -p -- {directories}")
 
         responses: list[FileUploadResponse] = []
         for path, content in files:

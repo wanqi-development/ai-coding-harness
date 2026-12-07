@@ -37,6 +37,8 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
+from ai_coding_harness.constants import paths
+
 if TYPE_CHECKING:
     from ai_coding_harness.config import Settings
 
@@ -49,25 +51,28 @@ _DIR_ATTRS: dict[str, str] = {
 }
 # 取不到配置时的落点（与 ``config.py`` 的默认值一致）
 _DEFAULT_ROOTS: dict[str, str] = {
-    "project": "/ai_coding/project",
-    "tmp": "/ai_coding/tmp",
-    "output": "/ai_coding/output",
-    "review": "/ai_coding/review",
+    "project": paths.SANDBOX_PROJECT_DIR,
+    "tmp": paths.SANDBOX_TMP_DIR,
+    "output": paths.SANDBOX_OUTPUT_DIR,
+    "review": paths.SANDBOX_REVIEW_DIR,
 }
 
 # 任何智能体都不许写：凭据、注入的资产（skills / policies 是平台按仓库内容铺进去的，
 # 让它改等于让模型改自己的规则）、askpass 所在的目录。
 PROTECTED_WRITE = (
-    "/ai_coding/.secrets",
-    "/ai_coding/skills",
-    "/ai_coding/policies",
+    paths.SANDBOX_SECRETS_DIR,
+    paths.SANDBOX_SKILLS_DIR,
+    paths.SANDBOX_POLICIES_DIR,
     "/usr/local/sbin",
+    paths.SKILL_CREATOR_GUIDES_DIR,
+    paths.SKILL_CREATOR_REFERENCES_DIR,
+    paths.SKILL_CREATOR_INDEX_PATH,
 )
 # 读方向的底线。只列这几个**确定的凭据落点**，不做通用读范围 —— 收窄读取会误伤
 # `cat /etc/os-release`、`git --version`、`pip list` 这类正当命令，收益却近乎为零。
 # 走 ``execute`` 的那条路由 ``permissions.py`` 的凭据规则兜。
 PROTECTED_READ = (
-    "/ai_coding/.secrets",
+    paths.SANDBOX_SECRETS_DIR,
     "/usr/local/sbin/git-askpass",
 )
 # 写目标里的豁免：临时区与设备文件。``/tmp`` 随沙箱销毁、没有读方，逐角色计较没意义。
@@ -77,7 +82,7 @@ WRITE_EXEMPT = (
     "/dev/stderr",
     "/dev/tty",
     "/dev/fd",
-    "/tmp",
+    paths.SYSTEM_TMP_DIR,
 )
 
 # fs 工具的路径入参（与 ``deepagents`` 的 schema 同名；见各工具的 args_schema）
@@ -196,6 +201,7 @@ class AgentPolicy:
     project_root: str = ""
     #: 缺依赖时允不允许装（装的位置由 ``check_command`` 限制在 /tmp）
     allow_install: bool = False
+    read_roots: tuple[str, ...] = ()
 
     def check_tool(self, tool_name: str, args: Mapping[str, Any]) -> str | None:
         """返回拒绝原因；``None`` 表示放行。"""
@@ -205,6 +211,21 @@ class AgentPolicy:
             value = args.get(key)
             if isinstance(value, str) and _under_any(_norm(value), PROTECTED_READ):
                 return f"{self.name} 不允许访问 {value}"
+            if (
+                self.name == "skill-creator"
+                and (
+                    not isinstance(value, str)
+                    or not _under_any(_norm(value), (
+                        self.project_root,
+                        paths.SKILL_CREATOR_INDEX_PATH,
+                        paths.SKILL_CREATOR_GUIDES_DIR,
+                        paths.SKILL_CREATOR_REFERENCES_DIR,
+                        *self.write_roots,
+                        *self.read_roots,
+                    ))
+                )
+            ):
+                return "请指定业务仓库、Skill 创作资料或当前会话草稿中的路径"
         if tool_name == "execute":
             command = args.get("command")
             return self.check_command(command) if isinstance(command, str) else None
@@ -230,10 +251,10 @@ class AgentPolicy:
                 continue
             if not self.allow_install:
                 return f"{self.name} 不装依赖：{brief_command(segment)}"
-            if cwd is None or not _under_any(cwd, ("/tmp",)):
+            if cwd is None or not _under_any(cwd, (paths.SYSTEM_TMP_DIR,)):
                 return (
                     f"{self.name} 装依赖要落在 /tmp 的仓库副本里（先 `cd /tmp/…`）；"
-                    f"不要写进 {self.project_root or '/ai_coding/project'}"
+                    f"不要写进 {self.project_root or paths.SANDBOX_PROJECT_DIR}"
                 )
         return self._check_targets(command_write_targets(command))
 
@@ -242,7 +263,7 @@ class AgentPolicy:
         for target in targets:
             if _under_any(target, PROTECTED_WRITE):
                 return f"{self.name} 不允许写入 {target}"
-            if _under_any(target, WRITE_EXEMPT):
+            if self.name != "skill-creator" and _under_any(target, WRITE_EXEMPT):
                 continue
             if not self.write_roots:
                 return f"{self.name} 不写文件（试图写 {target}）"
@@ -254,7 +275,10 @@ class AgentPolicy:
         return None
 
 
-def policy_for(name: str, settings: Settings | None = None) -> AgentPolicy:
+def policy_for(
+    name: str, settings: Settings | None = None, *, skill_draft_root: str | None = None,
+    skill_import_root: str | None = None,
+) -> AgentPolicy:
     """取某个智能体的策略。
 
     ``name`` 是**装配名**：主控用形态名（``orchestrate`` / ``plan`` / …，见
@@ -265,6 +289,13 @@ def policy_for(name: str, settings: Settings | None = None) -> AgentPolicy:
     """
     entry = _ROOTS.get(name)
     project_root = _root("project", settings)
+    if name == "skill-creator":
+        return AgentPolicy(
+            name=name, project_root=project_root,
+            write_roots=(skill_draft_root,) if skill_draft_root else (),
+            read_roots=(skill_import_root,) if skill_import_root else (),
+            hidden_tools=frozenset({"execute", "task"}),
+        )
     if entry is None:
         return AgentPolicy(name=name, project_root=project_root)
     roots = tuple(_root(key, settings) for key in entry[0])

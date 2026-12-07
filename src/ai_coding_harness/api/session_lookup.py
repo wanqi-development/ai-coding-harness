@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import uuid
+from copy import copy
 
 from fastapi import HTTPException, Request
 from sqlalchemy import select
@@ -85,7 +86,9 @@ async def resolve_session(
                 state.database,
                 owner_id,
             )
-        return cached
+        session = copy(cached)
+        session.request_actor_id = user_id
+        return session
 
     db = request.app.state.database
     try:
@@ -145,4 +148,6 @@ async def resolve_session(
         )
     elif isinstance(legacy, dict):
         legacy[session_id] = session
-    return session
+    result = copy(session)
+    result.request_actor_id = user_id
+    return result

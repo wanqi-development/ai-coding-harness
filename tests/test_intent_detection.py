@@ -93,7 +93,7 @@ class _FakeJev:
 
 class TestTaskSet:
     def test_only_current_intents_remain(self) -> None:
-        assert TASK_TYPES == ("coding", "plan", "review", "qa")
+        assert TASK_TYPES == ("skill-manager", "coding", "plan", "review", "qa")
         for old in ("rework", "analysis", "sync"):
             assert old not in TASK_TYPES
 

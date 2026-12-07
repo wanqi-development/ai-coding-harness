@@ -32,6 +32,7 @@ logger = logging.getLogger(__name__)
 
 # review 只交付审查结论；修复和交付属于 coding。
 TASK_TYPES: tuple[str, ...] = (
+    "skill-manager",  # 平台技能的讨论、分析、依赖准备与管理
     "coding",  # 执行仓库变更与交付
     "plan",  # 计划 / 方案 / 设计
     "review",  # 审查代码改动
@@ -53,6 +54,16 @@ class IntentRule:
 
 # 规则顺序敏感：越具体越靠前，先成立的胜出。
 _RULES: tuple[IntentRule, ...] = (
+    IntentRule(
+        "skill-manager",
+        strong=(
+            "创建平台 skill", "更新平台 skill", "删除平台 skill", "创建平台技能",
+            "更新平台技能", "删除平台技能", "创建一个 skill", "创建一个技能",
+            "做成 skill", "做成技能", "创建skill", "生成skill",
+        ),
+        weak=("skill", "技能", "草稿"),
+        excludes=("如何", "怎么", "是什么", "功能", "接口", "实现", "可以吗", "能不能"),
+    ),
     IntentRule(
         "plan",
         strong=(
@@ -115,6 +126,24 @@ class IntentSpec:
 
 # LLM 可判定的意图全集；每轮还会再按 PR 状态裁候选。
 _INTENT_SPECS: tuple[IntentSpec, ...] = (
+    IntentSpec(
+        "skill-manager",
+        "讨论、解释和分析 Skill 本身，包括设计、用法、触发、加载、排障，"
+        "以及检查、规划、安装或验证该 Skill 所需的 CLI、包和其他依赖。"
+        "创建、更新（含包内脚本或资源）、删除、分配、预览、试跑和发布也归此意图。"
+        "仅查询已发布技能的目录、版本、已保存内容或角色绑定归 qa。"
+        "明确要求修改平台的加载器、分类器或业务仓库源码归 coding。",
+        (
+            "把刚才的发布流程创建成 Skill",
+            "把 release-notes 分配给 coder",
+            "删除平台技能 release-notes",
+            "这个 Skill 为什么没有触发？",
+            "先分析这个 Skill 的 Agent Reach CLI 怎么安装",
+            "把这个 Skill 需要的 CLI 装在当前沙箱里验证一下",
+            "修改这个 Skill 包里的 scripts/render.py",
+            "上一轮预览技能草稿后，本轮回复：确认，给 planner 试跑",
+        ),
+    ),
     # plan 意图由独立 Plan 管理方案。
     IntentSpec(
         "plan",
@@ -301,6 +330,21 @@ def _hit(text: str, word: str) -> bool:
     return False
 
 
+_SKILL_OBJECT = re.compile(
+    r"(?<![a-z0-9_-])skills?(?![a-z0-9_-])|技能|skill\.md",
+    re.IGNORECASE,
+)
+_SKILL_OPERATION = re.compile(
+    r"讨论|分析|排查|解释|怎么|如何|为什么|是什么|安装|依赖|触发|用法|"
+    r"修改|更新|修正|设计|脚本|资源|草稿|试跑|发布|分配|删除|创建"
+)
+_SKILL_PLATFORM_CODE = re.compile(
+    r"(?:修改|修复|改动|实现|重构|更新|改一下|帮我改|改).{0,35}"
+    r"(?:src/ai_coding_harness/|skills/runtime\.py|平台.{0,12}(?:加载器|分类器)|"
+    r"(?:意图分类器|加载器|分类器).{0,8}(?:实现|源码|代码))"
+)
+
+
 def match_strong(
         message: str, *, allowed_intents: Sequence[str] | None = None
 ) -> str | None:
@@ -313,11 +357,38 @@ def match_strong(
     text = message.strip().lower()
     if approval := _AFTER_APPROVAL.search(text):
         text = text[:approval.start()].rstrip(" \t，,")
+    platform_edit = _SKILL_PLATFORM_CODE.search(text)
+    if platform_edit and "coding" in allowed:
+        prefix = text[max(0, platform_edit.start() - _NEGATION_WINDOW):platform_edit.start()]
+        if not any(word in prefix for word in (*_NEGATORS, "怎么", "如何")):
+            return "coding"
+    if "qa" in allowed and (
+        re.fullmatch(
+            r"(?:请|帮我)?(?:查看|列出|查询|看看)(?:一下)?(?:所有|已发布的?|平台)?"
+            r"\s*(?:(?:skills?|技能)(?:\s+[a-z0-9-]+)?|[a-z0-9-]+\s+(?:skills?|技能))[。！!？?]?",
+            text,
+        )
+        or (
+            _SKILL_OBJECT.search(text)
+            and re.fullmatch(r"[^，,；;。！？?]*(?:绑定了哪些角色|绑定了哪些智能体|"
+                            r"当前是哪一版|有哪些已发布版本)[。！!？?]?", text)
+            and not re.search(r"修改|更新|调整|删除|取消|重新", text)
+        )
+    ):
+        return "qa"
     if not message.rstrip().endswith(("?", "？")):
+        if "skill-manager" in allowed and re.fullmatch(
+            r"(?:请|帮我)?把\s*(?:skill\s+)?[a-z0-9-]+\s*分配给\s*"
+            r"(?:qa|planner|coder|reviewer|orchestrate)[。！!]?",
+            text,
+        ):
+            return "skill-manager"
         if _DIRECT_PLAN_RESET.fullmatch(text):
             return "plan" if "plan" in allowed else None
         if "coding" in allowed and _DIRECT_PLAN_COMMAND.fullmatch(text):
             return "coding"
+    if "skill-manager" in allowed and _SKILL_OBJECT.search(text) and _SKILL_OPERATION.search(text):
+        return "skill-manager"
     for rule in _RULES:
         if rule.intent not in allowed:
             continue
@@ -396,8 +467,9 @@ _BOUNDARY: tuple[str, ...] = (
         "文档要写什么、怎么组织、先列提纲，仍分别归 qa / plan。"
     ),
     (
-        "- qa 已合并原来的 analysis：解释功能、解释用户疑问、排查为什么、查已有数据，"
-        "全部归 qa。"
+        "- 一般功能解释、排查和已有数据查询归 qa。Skill 的讨论、分析和依赖准备归 skill-manager。"
+        "仅查询已发布 Skill 的目录、版本、内容或绑定结果归 qa。"
+        "改 Skill 包内文件归 skill-manager，修改平台加载实现或业务仓库源码归 coding。"
         "查询方案正文、步骤和任务完成度归 plan。分析某次执行为什么失败或停住归 qa。"
     ),
     (
@@ -914,6 +986,16 @@ async def detect_intent(
             strong = match_strong(message, allowed_intents=TASK_TYPES)
         if strong is not None:
             return IntentDecision(strong, SOURCE_KEYWORD, "命中口令关键字")
+        if (
+            previous_intent == "skill-manager" and "skill-manager" in candidates_allowed
+            and re.fullmatch(
+                r"(?:(?:确认|同意)(?:[，, ]*(?:继续试跑|给\s*(?:qa|planner|coder|reviewer|orchestrate)"
+                r"(?:\s*试跑)?))?|(?:那|好[，, ]*)?(?:先|就|再|现在)?"
+                r"(?:安装(?:一下|吧|试试)?|装上(?:试试|吧)?|试装一下))[。！!]?",
+                message.strip().lower(),
+            )
+        ):
+            return IntentDecision("skill-manager", SOURCE_KEYWORD, "续接技能管理请求")
 
     hints = weak_hints(message)
 

@@ -8,6 +8,7 @@ from dataclasses import dataclass
 QA_FORM = "qa"
 PLAN_FORM = "plan"
 ORCHESTRATE_FORM = "orchestrate"
+SKILL_CREATOR_FORM = "skill-creator"
 
 # 子智能体的固定顺序（deepagents 会把清单写进 `task` 工具描述，顺序稳定便于对照）
 _SUBAGENT_ORDER: tuple[str, ...] = ("planner", "coder", "reviewer")
@@ -27,6 +28,7 @@ class AgentProfile:
 
 # 键是**意图名**（与 ``server/intent.py`` 的 ``TASK_TYPES`` 同名），值才是形态
 _PROFILES: dict[str, AgentProfile] = {
+    "skill-manager": AgentProfile(SKILL_CREATOR_FORM),
     # 问答：只读、自己答，产出只进回复
     "qa": AgentProfile(QA_FORM),
     "plan": AgentProfile(PLAN_FORM),

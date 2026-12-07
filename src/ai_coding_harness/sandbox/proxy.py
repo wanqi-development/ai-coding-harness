@@ -117,11 +117,20 @@ class OpenSandboxProxy:
             lambda c: c.run(command, cwd=cwd, timeout=timeout, envs=envs)
         )
 
-    async def write_file(self, path: str, content: str) -> None:
-        await self._call(lambda c: c.write_file(path, content))
+    async def write_file(self, path: str, content: str | bytes, *, mode: int | None = None) -> None:
+        if mode is None:
+            await self._call(lambda c: c.write_file(path, content))
+        else:
+            await self._call(lambda c: c.write_file(path, content, mode=mode))
+
+    async def read_bytes(self, path: str) -> bytes:
+        return await self._call(lambda c: c.read_bytes(path))
 
     async def read_file(self, path: str) -> str:
         return await self._call(lambda c: c.read_file(path))
+
+    async def read_optional_file(self, path: str) -> str | None:
+        return await self._call(lambda c: c.read_optional_file(path))
 
     async def list_dir(self, path: str, *, depth: int | None = None) -> list[EntryInfo]:
         return await self._call(lambda c: c.list_dir(path, depth=depth))

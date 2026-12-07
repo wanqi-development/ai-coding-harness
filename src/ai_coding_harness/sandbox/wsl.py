@@ -14,10 +14,22 @@ from pathlib import Path
 from typing import Any
 
 from ai_coding_harness.config import Settings
+from ai_coding_harness.constants import paths
 from ai_coding_harness.sandbox.client import CommandResult
 
-_REPO_ROOT = Path(__file__).resolve().parents[3]
 logger = logging.getLogger(__name__)
+
+
+def _native_io_path(path: Path) -> Path:
+    """Allow deep virtual paths on Windows without changing WSL mount paths."""
+    if os.name != "nt":
+        return path
+    absolute = str(path)
+    if absolute.startswith("\\\\?\\"):
+        return path
+    if absolute.startswith("\\\\"):
+        return Path("\\\\?\\UNC\\" + absolute[2:])
+    return Path("\\\\?\\" + absolute)
 
 
 @dataclass(frozen=True)
@@ -148,16 +160,27 @@ class WslSandboxClient:
     async def renew_if_due(self) -> None:
         """WSL workspace has no TTL; keep the proxy-compatible interface."""
 
-    async def write_file(self, path: str, content: str | bytes) -> None:
-        target = self._physical(path)
+    async def write_file(self, path: str, content: str | bytes, *, mode: int | None = None) -> None:
+        target = _native_io_path(self._physical(path))
         target.parent.mkdir(parents=True, exist_ok=True)
         if isinstance(content, bytes):
             target.write_bytes(content)
         else:
             target.write_text(content, encoding="utf-8")
+        if mode is not None:
+            target.chmod(mode)
+
+    async def read_bytes(self, path: str) -> bytes:
+        return _native_io_path(self._physical(path)).read_bytes()
 
     async def read_file(self, path: str) -> str:
-        return self._physical(path).read_text(encoding="utf-8")
+        return _native_io_path(self._physical(path)).read_text(encoding="utf-8")
+
+    async def read_optional_file(self, path: str) -> str | None:
+        try:
+            return await self.read_file(path)
+        except FileNotFoundError:
+            return None
 
     async def list_dir(
         self, path: str, *, depth: int | None = None
@@ -196,7 +219,7 @@ class WslSandboxClient:
 
     async def destroy(self) -> None:
         if self._root.is_dir():
-            shutil.rmtree(self._root)
+            shutil.rmtree(_native_io_path(self._root))
 
     def _physical(self, virtual_path: str) -> Path:
         normalized = posixpath.normpath(virtual_path)
@@ -209,7 +232,7 @@ class WslSandboxClient:
                 raise ValueError(f"path escapes WSL sandbox: {virtual_path}")
             return candidate
         mappings = (
-            ("/ai_coding", self._root / "ai_coding"),
+            (paths.SANDBOX_ROOT, self._root / paths.SANDBOX_ROOT.lstrip("/")),
             (self._home, self._root / "home"),
             ("/usr/local/sbin", self._root / "sbin"),
         )
@@ -281,7 +304,10 @@ class WslSandboxClient:
         args.extend(["--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp"])
         args.extend(["--dir", "/home", "--dir", self._home])
         args.extend(["--bind", str(self._root / "home"), self._home])
-        args.extend(["--dir", "/ai_coding"])
+        args.extend(["--dir", paths.SANDBOX_ROOT])
+        sandbox_dir = self._root / paths.SANDBOX_ROOT.lstrip("/")
+        authoring_name = paths.SKILL_CREATOR_DIR.rsplit("/", 1)[-1]
+        (sandbox_dir / authoring_name).mkdir(parents=True, exist_ok=True)
         for name in (
             "policies",
             "skills",
@@ -291,9 +317,10 @@ class WslSandboxClient:
             "tmp",
             ".secrets",
             ".m2",
+            authoring_name,
         ):
-            source = self._root / "ai_coding" / name
-            target = f"/ai_coding/{name}"
+            target = f"{paths.SANDBOX_ROOT}/{name}"
+            source = sandbox_dir / name
             args.extend(["--dir", target])
             flag = "--ro-bind" if name in ("policies", "skills", "maven") else "--bind"
             args.extend([flag, str(source), target])
@@ -302,7 +329,7 @@ class WslSandboxClient:
         args.extend(["--bind", str(self._project_root), project_target])
         args.extend(["--dir", "/usr/local/sbin"])
         args.extend(["--bind", str(self._root / "sbin"), "/usr/local/sbin"])
-        args.extend(["--chdir", cwd or "/ai_coding/project"])
+        args.extend(["--chdir", cwd or paths.SANDBOX_PROJECT_DIR])
         args.extend(["/bin/bash", "-lc", command])
         return args
 
@@ -310,7 +337,7 @@ class WslSandboxClient:
 class WslSandboxProvider:
     """Provision persistent per-session workspaces inside WSL2."""
 
-    def __init__(self, settings: Settings) -> None:
+    def __init__(self, settings: Settings, *, persistent_projects: bool = True) -> None:
         self._settings = settings
         self._root = Path(settings.wsl_root).expanduser().resolve()
         self._projects_root = (
@@ -318,6 +345,7 @@ class WslSandboxProvider:
             if settings.wsl_projects_root
             else self._root.parent / "projects"
         )
+        self._persistent_projects = persistent_projects
 
     async def create(
         self,
@@ -325,12 +353,15 @@ class WslSandboxProvider:
         env: dict[str, str] | None = None,
         *,
         session_id: str | None = None,
+        initialize: bool = True,
     ) -> WslSandboxClient:
         del volumes
         sid = session_id or self._session_id_from_env(env)
         client = self._client(sid)
-        self._create_layout(client)
-        await self.initialize(client, env=env or {})
+        if initialize:
+            await self.initialize(client, env=env or {})
+        else:
+            client.root.mkdir(parents=True, exist_ok=True)
         return client
 
     async def reconnect(
@@ -339,13 +370,14 @@ class WslSandboxProvider:
         *,
         session_id: str | None = None,
         env: dict[str, str] | None = None,
+        initialize: bool = True,
     ) -> WslSandboxClient | None:
         sid = session_id or sandbox_id.removeprefix("wsl:")
         client = self._client(sid)
         if not client.root.is_dir():
             return None
-        self._create_layout(client)
-        await self.initialize(client, env=env or {})
+        if initialize:
+            await self.initialize(client, env=env or {})
         return client
 
     def workspace_exists(self, workspace_id: str) -> bool:
@@ -382,16 +414,21 @@ class WslSandboxProvider:
         sid = sandbox_id.removeprefix("wsl:")
         root = (self._root / sid).resolve()
         if root != self._root and self._root in root.parents and root.is_dir():
-            shutil.rmtree(root)
+            shutil.rmtree(_native_io_path(root))
 
     def _client(self, session_id: str) -> WslSandboxClient:
         if not session_id or "/" in session_id or session_id in (".", ".."):
             raise ValueError("invalid WSL sandbox session id")
+        root = self._root / session_id
+        project_root = (
+            self._projects_root / session_id
+            if self._persistent_projects else root / "ai_coding" / "project"
+        )
         return WslSandboxClient(
             settings=self._settings,
             session_id=session_id,
-            root=self._root / session_id,
-            project_root=self._projects_root / session_id,
+            root=root,
+            project_root=project_root,
         )
 
     def _create_layout(self, client: WslSandboxClient) -> None:
@@ -451,6 +488,14 @@ class WslSandboxProvider:
                 shutil.rmtree(target)
             shutil.copytree(source, target)
 
+        source = _repo_path(paths.SKILL_CREATOR_ASSETS)
+        authoring = client._physical(paths.SKILL_CREATOR_DIR)
+        (authoring / "references").mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(
+            source / paths.SKILL_CREATOR_INDEX_FILE, authoring / paths.SKILL_CREATOR_INDEX_FILE
+        )
+        shutil.copytree(source / "guides", authoring / "guides", dirs_exist_ok=True)
+
     def _install_scripts(self, client: WslSandboxClient) -> None:
         assets = _repo_path(self._settings.sandbox_assets_dir)
         targets = [self._settings.git_askpass_path]
@@ -477,4 +522,4 @@ class WslSandboxProvider:
 
 def _repo_path(value: str) -> Path:
     path = Path(value)
-    return path if path.is_absolute() else _REPO_ROOT / path
+    return path if path.is_absolute() else paths.ROOT_DIR / path

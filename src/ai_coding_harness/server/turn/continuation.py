@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import asdict, dataclass
 from typing import Any
@@ -20,6 +21,7 @@ _RUNTIME_FIELDS = (
     "review_payload",
     "awaiting_plan_confirmation_id",
     "validation_version",
+    "skill_snapshot",
 )
 
 
@@ -65,7 +67,7 @@ class TurnContinuation:
                 "tool_attempt_ids": sorted(state.tool_attempt_ids),
                 "repeat_call_ids": sorted(state.repeat_call_ids),
                 "tool_budget_notified": sorted(state.tool_budget_notified),
-                "counts": state._counts,
+                "counts": dict(state._counts),
                 "handoffs": state._handoffs,
                 "handoff_approval": state.handoff_approval,
                 "review_snapshot_dirs": sorted(state.review_snapshot_dirs),
@@ -141,7 +143,11 @@ class TurnContinuation:
         state.replaying_tool_attempts = attempt_ids.copy()
         state.replaying_repeat_calls = repeat_ids.copy()
         state.tool_budget_notified = budget_notified
-        state._counts = counts
+        # Older continuations on SQLite can still contain NUL-delimited keys.
+        state._counts = {
+            json.dumps(key.split("\x00", 3)) if "\x00" in key else key: count
+            for key, count in counts.items()
+        }
         state._handoffs = handoffs
         state.handoff_approval = handoff_approval
         state.review_snapshot_dirs.update(snapshot_dirs)

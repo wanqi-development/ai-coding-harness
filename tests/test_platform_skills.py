@@ -1,0 +1,739 @@
+from __future__ import annotations
+
+import asyncio
+import json
+import shlex
+import subprocess
+import sys
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+from uuid import uuid4
+
+import httpx
+import pytest
+from langchain_core.language_models.chat_models import BaseChatModel
+from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, SystemMessage, ToolMessage
+from langchain_core.outputs import ChatGeneration, ChatResult
+from langchain_core.tools import tool
+from langgraph.checkpoint.memory import InMemorySaver
+from langgraph.graph import END, START, MessagesState, StateGraph
+from langgraph.prebuilt import ToolNode
+from langgraph.store.memory import InMemoryStore
+from langgraph.types import Command
+from pydantic import ValidationError
+
+from ai_coding_harness.agent.middleware import role_skills
+from ai_coding_harness.agent.middleware.assembly import MiddlewareContext, get_middleware
+from ai_coding_harness.agent.middleware.role_skills import TurnSkills
+from ai_coding_harness.agent.middleware.skill_validation import SkillToolValidationMiddleware
+from ai_coding_harness.agent.profiles import SKILL_CREATOR_FORM, profile_for
+from ai_coding_harness.backends.opensandbox_backend import OpenSandboxBackend
+from ai_coding_harness.config import Settings
+from ai_coding_harness.constants.paths import draft_root, import_root
+from ai_coding_harness.core.codeplatform import parse_repo_url
+from ai_coding_harness.db import Database
+from ai_coding_harness.db.dao import git_approvals
+from ai_coding_harness.db.models import AgentSession, User
+from ai_coding_harness.sandbox import skill_scripts as scripts
+from ai_coding_harness.sandbox.client import CommandResult
+from ai_coding_harness.server.intent import detect_intent
+from ai_coding_harness.session.manager import Session, SessionManager
+from ai_coding_harness.session.skill_drafts import restore_session_drafts
+from ai_coding_harness.tools import github_import
+from ai_coding_harness.tools import skills as skill_tools
+from ai_coding_harness.tools.skill_args import (
+    AssignSkillRolesArgs,
+    DownloadGithubPathArgs,
+    RunSkillScriptArgs,
+    RunSkillTrialArgs,
+    SaveSkillDraftArgs,
+)
+from ai_coding_harness.tools.skills import (
+    build_authoring_guide_tool,
+    build_skill_dependency_tool,
+    build_skill_management,
+    build_skill_queries,
+)
+
+CASES = [
+    {"prompt": "Standardize release notes", "should_trigger": True, "expected": "Changelog"},
+    {"prompt": "Explain the build", "should_trigger": False, "expected": "Build explanation"},
+]
+DOCUMENT = (
+    "---\nname: release-notes\ndescription: Write release notes from commits.\n---\n"
+    "Use a changelog."
+)
+
+
+@pytest.mark.parametrize(
+    ("schema", "arguments", "field"),
+    [
+        (SaveSkillDraftArgs, {"name": "Invalid Name"}, "name"),
+        (SaveSkillDraftArgs, {"name": "release-notes", "kind": "asset"}, "path"),
+        (
+            SaveSkillDraftArgs,
+            {"name": "release-notes", "kind": "asset", "path": "references/source.md"},
+            "path",
+        ),
+        (AssignSkillRolesArgs, {"name": "release-notes", "expected_version": True, "roles": []}, "expected_version"),
+        (RunSkillTrialArgs, {"name": "release-notes", "cases": [CASES[0], CASES[0]]}, "cases"),
+        (RunSkillScriptArgs, {"path": "scripts/run.py", "inputs": {"../unsafe": "data"}}, "inputs"),
+        (DownloadGithubPathArgs, {"repository": "acme/demo", "path": "docs/../unsafe"}, "path"),
+    ],
+)
+def test_skill_tool_args_validate_fields_before_execution(schema, arguments, field):
+    with pytest.raises(ValidationError) as exc:
+        schema.model_validate(arguments)
+    assert any(error["loc"][0] == field for error in exc.value.errors())
+
+
+class _TrialModel(BaseChatModel):
+    role: str
+    calls: list[str]
+
+    @property
+    def _llm_type(self):
+        return "test-skill-role"
+
+    def bind_tools(self, tools, **kwargs):
+        return self
+
+    def _generate(
+        self, messages: list[BaseMessage], stop=None, run_manager=None, **_kwargs
+    ) -> ChatResult:
+        self.calls.append(self.role)
+        if isinstance(messages[0], SystemMessage) and "独立的技能试用评估员" in messages[0].content:
+            reply = AIMessage(
+                content=json.dumps(
+                    {
+                        "with_skill_passed": True,
+                        "baseline_passed": False,
+                        "feedback": "Pass",
+                    }
+                )
+            )
+        elif self.role == SKILL_CREATOR_FORM and messages[-1].content == "创建一个技能":
+            reply = AIMessage(
+                content="",
+                tool_calls=[{
+                    "id": "invalid-query",
+                    "name": "get_skill",
+                    "args": {"version": 1, "private-field": "private-value"},
+                }],
+            )
+        elif isinstance(messages[-1], ToolMessage) and messages[-1].tool_call_id == "invalid-query":
+            assert messages[-1].status == "error"
+            assert "private" not in messages[-1].content
+            assert any(
+                item["field"] == "version" for item in json.loads(messages[-1].content)["fields"]
+            )
+            reply = AIMessage(
+                content="",
+                tool_calls=[{"id": "fixed-query", "name": "get_skill", "args": {}}],
+            )
+        elif (
+            isinstance(messages[-1], HumanMessage)
+            and messages[-1].content == "Standardize release notes"
+            and "read_skill" in messages[0].content
+        ):
+            reply = AIMessage(
+                content="",
+                tool_calls=[
+                    {"id": "load-skill", "name": "read_skill", "args": {}},
+                ],
+            )
+        elif (
+            isinstance(messages[-1], ToolMessage)
+            and messages[-1].name == "read_skill"
+            and "scripts/render.py" in messages[-1].content
+        ):
+            reply = AIMessage(
+                content="",
+                tool_calls=[
+                    {
+                        "id": "render-invalid",
+                        "name": "run_skill_script",
+                        "args": {"path": "../trial-private-file", "outputs": ["report.txt"]},
+                    }
+                ],
+            )
+        elif (
+            isinstance(messages[-1], ToolMessage)
+            and messages[-1].tool_call_id == "render-invalid"
+        ):
+            assert messages[-1].status == "error"
+            assert json.loads(messages[-1].content)["fields"][0]["field"] == "path"
+            assert "trial-private-file" not in messages[-1].content
+            reply = AIMessage(
+                content="",
+                tool_calls=[
+                    {
+                        "id": "render",
+                        "name": "run_skill_script",
+                        "args": {"path": "scripts/render.py", "outputs": ["report.txt"]},
+                    }
+                ],
+            )
+        else:
+            reply = AIMessage(content="Verified response")
+        return ChatResult(generations=[ChatGeneration(message=reply)])
+
+
+class SandboxFiles:
+    id = "test-skill-sandbox"
+
+    def __init__(self, root):
+        self.root = root
+        self.modes = {}
+
+    def local(self, path):
+        return self.root / path.lstrip("/")
+
+    async def run(self, command, **kwargs):
+        tokens = shlex.split(command)
+        if tokens[0] == "mkdir":
+            if "&&" in tokens:
+                target = self.local(tokens[-1])
+                if target.exists():
+                    return CommandResult(1, "", "", "")
+                target.mkdir(parents=True)
+            return CommandResult(0, "", "", "")
+        assert tokens[:3] == ["python3", "-I", "-c"]
+        if len(tokens) == 8:
+            root = tokens[4]
+            tokens[4] = str(self.local(root).resolve())
+        else:
+            root, argv, outputs = json.loads(tokens[4])
+            argv[0] = sys.executable
+            tokens[4] = json.dumps([str(self.local(root).resolve()), argv, outputs])
+        proc = await asyncio.to_thread(
+            subprocess.run,
+            [sys.executable, *tokens[1:]],
+            check=False,
+            capture_output=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=10,
+        )
+        output = proc.stdout
+        if len(tokens) == 8 and not proc.returncode:
+            inventory = json.loads(output)
+            for row in inventory:
+                row[2] = bool(self.modes.get(f"{root}/{row[0]}", 0o644) & 0o111)
+            output = json.dumps(inventory)
+        return CommandResult(proc.returncode, output, proc.stderr, output)
+
+    async def write_file(self, path, content, *, mode=None):
+        file = self.local(path)
+        file.parent.mkdir(parents=True, exist_ok=True)
+        file.write_bytes(content if isinstance(content, bytes) else content.encode("utf-8"))
+        if mode is not None:
+            self.modes[path] = mode
+
+    async def read_bytes(self, path):
+        return self.local(path).read_bytes()
+
+    async def read_file(self, path):
+        return self.local(path).read_text(encoding="utf-8")
+
+    async def read_optional_file(self, path):
+        return await self.read_file(path) if self.local(path).is_file() else None
+
+
+@pytest.fixture
+async def skill_env(tmp_path: Path):
+    database = Database(
+        Settings(
+            _env_file=None,
+            deployment_mode="standalone",
+            sqlite_path=str(tmp_path / "skills.sqlite3"),
+        )
+    )
+    await database.prepare()
+    async with database.session() as db:
+        db.add_all(
+            [
+                User(id=1, username="admin"),
+                User(id=2, username="member", role="member"),
+            ]
+        )
+        await db.flush()
+        db.add_all([AgentSession(id=index, public_id=uuid4(), user_id=1) for index in range(1, 4)])
+    sandbox = SandboxFiles(tmp_path / "sandbox")
+    store = InMemoryStore()
+
+    def tools(session_id="work", user_id=1, script_runner=None):
+        return {
+            entry.name: entry
+            for entry in build_skill_management(
+                database,
+                store,
+                sandbox,
+                lambda role, actor_id: _TrialModel(role=role, calls=[]),
+                session_id,
+                user_id,
+                script_runner=script_runner,
+                session_db_id={"work": 1, "other": 2, "next": 3}[session_id],
+                request_actor_id=user_id,
+            )
+        }
+
+    try:
+        yield database, sandbox, tools
+    finally:
+        await database.dispose()
+
+
+async def publish_tested(database, tools, revision, *, call_id="publish", roles="planner"):
+    publish = tools["bind_and_publish_skill"]
+    fields = publish.tool_call_schema.model_json_schema()["properties"]
+    assert "tool_call_id" not in fields
+    assert fields["revision"]["description"]
+    builder = StateGraph(MessagesState)
+    builder.add_node(
+        "approve", ToolNode([publish], awrap_tool_call=SkillToolValidationMiddleware().awrap_tool_call)
+    )
+    builder.add_edge(START, "approve")
+    builder.add_edge("approve", END)
+    agent = builder.compile(checkpointer=InMemorySaver())
+    config = {"configurable": {"thread_id": "test-approval"}}
+    result = await agent.ainvoke(
+        {
+            "messages": [
+                AIMessage(
+                    content="",
+                    tool_calls=[
+                        {
+                            "id": call_id,
+                            "name": publish.name,
+                            "args": {"name": "release-notes", "revision": revision},
+                        }
+                    ],
+                )
+            ]
+        },
+        config,
+    )
+    if not result.get("__interrupt__"):
+        return json.loads(result["messages"][-1].content)
+    item = result["__interrupt__"][0]
+    assert item.value["kind"] == "skill_publish"
+    approval_id = item.value["approval_id"]
+    choice = "allow:" + roles
+    async with database.session() as db:
+        await git_approvals.resolve_approval(
+            db, session_id=1, approval_id=approval_id, choice=choice
+        )
+    result = await agent.ainvoke(
+        Command(resume={item.id: {"approval_id": approval_id, "choice": choice}}), config
+    )
+    return json.loads(result["messages"][-1].content)
+
+
+async def test_intent_routes_authoring_and_browsing():
+    management = await detect_intent("把刚才的发布流程做成 Skill")
+    assert management.intent == "skill-manager"
+    assert profile_for(management.intent).form == SKILL_CREATOR_FORM
+    viewing = await detect_intent("查看已发布的技能")
+    assert viewing.intent == "qa"
+    followup = await detect_intent("确认，给 planner 试跑", previous_intent="skill-manager")
+    assert followup.intent == "skill-manager"
+
+
+@pytest.mark.parametrize(
+    ("message", "previous", "expected"),
+    [
+        ("讨论一下这个 Skill 怎么写？", None, "skill-manager"),
+        ("讨论skill的用法", None, "skill-manager"),
+        ("分析一下这个 Skill 为什么没触发", None, "skill-manager"),
+        ("这个 Skill 需要的 CLI 怎么安装？", None, "skill-manager"),
+        ("检查并安装这个 Skill 需要的 CLI", None, "skill-manager"),
+        ("修改这个 Skill 包里的 scripts/render.py", None, "skill-manager"),
+        ("那先装上试试", "skill-manager", "skill-manager"),
+        ("这个 Skill 绑定了哪些角色？", None, "qa"),
+        ("修改 skills/runtime.py，让平台按新的规则加载所有 Skill", None, "coding"),
+    ],
+)
+async def test_skill_discussion_and_dependency_routing(message, previous, expected):
+    assert (await detect_intent(message, previous_intent=previous)).intent == expected
+
+
+async def test_skill_dependency_checks_and_installs_into_session():
+    root = "/ai_coding/skill-creator/dependencies/work"
+    calls = []
+    installed = False
+
+    async def run(command, **kwargs):
+        nonlocal installed
+        calls.append((command, kwargs))
+        if "command -v" in command:
+            return (
+                CommandResult(0, root + "/bin/agent-reach", "", "")
+                if installed
+                else (CommandResult(1, "", "", ""))
+            )
+        if "uv tool install" in command:
+            installed = True
+        return CommandResult(0, "1.2.3", "", "")
+
+    dependency = build_skill_dependency_tool(SimpleNamespace(run=run), "work")
+    assert await dependency.ainvoke({"command": "agent-reach"}) == {"available": False}
+    result = await dependency.ainvoke(
+        {
+            "command": "agent-reach",
+            "action": "install",
+            "package": "agent-reach",
+            "release_url": "https://github.com/Panniantong/Agent-Reach/releases/latest/download/agent-reach.zip",
+        }
+    )
+    assert result["verified"] and result["installed"]
+    install, options = next((cmd, opts) for cmd, opts in calls if "uv tool install" in cmd)
+    assert "cd -- " + root in install
+    assert options["envs"]["UV_TOOL_BIN_DIR"] == root + "/bin"
+    reused = await dependency.ainvoke(
+        {
+            "command": "agent-reach",
+            "action": "install",
+            "package": "agent-reach",
+        }
+    )
+    assert reused["installed"] is False
+    calls_before_validation = list(calls)
+    with pytest.raises(ValidationError, match="release_url"):
+        await dependency.ainvoke(
+            {
+                "command": "agent-reach",
+                "action": "install",
+                "package": "agent-reach",
+                "release_url": "https://example.org/agent-reach.zip",
+            }
+        )
+    assert calls == calls_before_validation
+    assert sum("uv tool install" in cmd for cmd, _ in calls) == 1
+
+
+async def test_complete_skill_package_runs_script_and_preserves_resources(
+    skill_env, tmp_path, monkeypatch
+):
+    database, sandbox, tools = skill_env
+    executions = []
+
+    class DisposableProvider:
+        async def create(self, *, session_id, initialize, network_policy):
+            assert not initialize and network_policy.default_action == "deny"
+            execution = SandboxFiles(tmp_path / session_id)
+            executions.append(execution)
+            return execution
+
+        async def destroy(self, execution):
+            execution.destroyed = True
+
+    def provider(settings, *, persistent_projects):
+        assert not persistent_projects
+        return DisposableProvider()
+
+    monkeypatch.setattr(scripts, "build_sandbox_provider", provider)
+    runner = scripts.build_script_runner(Settings(_env_file=None, deployment_mode="multi"))
+    manager = tools(script_runner=runner)
+    source = f"{import_root('work')}/download/release-notes"
+    preview = DOCUMENT.replace("\n---\nUse", "\nallowed-tools: Bash\n---\nUse")
+    binary = b"\x89PNG\x00\xff\r\n"
+    await sandbox.write_file(f"{source}/SKILL.md", preview)
+    await sandbox.write_file(f"{source}/LICENSE", "Example license")
+    await sandbox.write_file(f"{source}/assets/template.json", b'{"heading":"Changelog"}')
+    await sandbox.write_file(f"{source}/assets/logo.png", binary)
+    await sandbox.write_file(
+        f"{source}/scripts/render.py",
+        "import json\nfrom pathlib import Path\n"
+        "heading = json.loads(Path('assets/template.json').read_text())['heading']\n"
+        "Path('report.txt').write_text(heading)\n",
+        mode=0o755,
+    )
+    imported = await manager["import_skill_draft"].ainvoke({"source": source})
+    assert "assets/logo.png" in imported["files"]
+    cases = [{**CASES[0], "scripts": ["scripts/render.py"]}, CASES[1]]
+    saved = await manager["save_skill_draft"].ainvoke({"name": "release-notes"})
+    assert saved["revision"] == 1, saved
+    trial = {"name": "release-notes", "cases": cases}
+    report = await manager["run_skill_trial"].ainvoke(trial)
+    assert report["passed"], report
+    run = report["cases"][0]["script_results"]["scripts/render.py"]
+    assert run["exit_code"] == 0 and run["outputs"]["report.txt"]["text"] == "Changelog"
+    assert all(execution.destroyed for execution in executions)
+
+    draft = f"{draft_root('work')}/release-notes"
+    await sandbox.write_file(f"{draft}/assets/logo.png", binary + b"next")
+    await manager["save_skill_draft"].ainvoke(
+        {
+            "name": "release-notes",
+            "kind": "asset",
+            "path": "assets/logo.png",
+            "expected_revision": 1,
+        }
+    )
+    assert "error" in await publish_tested(database, manager, 2)
+    await sandbox.write_file(f"{draft}/assets/logo.png", binary)
+    await manager["save_skill_draft"].ainvoke({"name": "release-notes", "expected_revision": 2})
+    assert (await manager["run_skill_trial"].ainvoke(trial))["passed"]
+    assert (await publish_tested(database, manager, 3))["version"] == 1
+    next_turn = TurnSkills(database, sandbox, "/skills", {"planner", "coder"})
+    identifiers = await next_turn.for_role("planner")
+    version = next(item for item in identifiers if item["name"] == "release-notes")
+    loaded = version["path"].removesuffix("/SKILL.md")
+    assert await sandbox.read_bytes(f"{loaded}/assets/logo.png") == binary
+    assert sandbox.modes[f"{loaded}/scripts/render.py"] == 0o755
+    assert await sandbox.read_file(f"{loaded}/LICENSE") == "Example license"
+    assert await next_turn.package_for_role("coder", "release-notes") is None
+    checkout = await tools("next")["checkout_skill_draft"].ainvoke({"name": "release-notes"})
+    assert await sandbox.read_bytes(f"{checkout['path']}/assets/logo.png") == binary
+
+
+async def test_skill_creator_graph_uses_the_chat_checkpoint_and_loads_guides(
+    skill_env, monkeypatch
+):
+    database, sandbox, _ = skill_env
+    checkpointer = InMemorySaver()
+    settings = Settings(_env_file=None, context_summary_enabled=False)
+    await sandbox.write_file("/ai_coding/skill-creator/guides/core.md", "Preinstalled core")
+    await sandbox.write_file("/ai_coding/skill-creator/guides/test-cases.md", "Preinstalled cases")
+
+    @tool
+    def web_search_tool(query: str) -> str:
+        """Return a stub search result."""
+        return query
+
+    @tool
+    def fetch_url(url: str) -> str:
+        """Return a stub page."""
+        return url
+
+    manager = SimpleNamespace(
+        settings_for=lambda session: settings,
+        _model_for=lambda role, actor_id: _TrialModel(role=role, calls=[]),
+        _fallback_for=lambda role, actor_id: None,
+        _store=InMemoryStore(),
+        _db=database,
+        _circuit_store=None,
+        _checkpointer=checkpointer,
+        _web_search=web_search_tool,
+        _fetch_url=fetch_url,
+    )
+    runtime = SimpleNamespace(sandbox=sandbox, backend=OpenSandboxBackend(sandbox))
+    repo_url = "https://github.com/acme/demo"
+    session = Session(
+        public_id="work", db_id=1, repo=parse_repo_url(repo_url), repo_url=repo_url, user_id=1
+    )
+    model_tools = set()
+
+    def capture_tools(model, tools, **kwargs):
+        model_tools.update(item["name"] if isinstance(item, dict) else item.name for item in tools)
+        return model
+
+    monkeypatch.setattr(_TrialModel, "bind_tools", capture_tools)
+    catalog_query = AsyncMock(wraps=skill_tools.library.catalog)
+    monkeypatch.setattr(skill_tools.library, "catalog", catalog_query)
+    config = {"configurable": {"thread_id": "work"}}
+    agent = SessionManager.get_agent(manager, runtime, session, profile_for("skill-manager"))
+    first_result = await agent.ainvoke({"messages": [HumanMessage(content="创建一个技能")]}, config)
+    catalog_query.assert_awaited_once_with(database, None)
+    assert [
+        (message.tool_call_id, message.status)
+        for message in first_result["messages"] if isinstance(message, ToolMessage)
+    ] == [("invalid-query", "error"), ("fixed-query", "success")]
+    next_agent = SessionManager.get_agent(manager, runtime, session, profile_for("skill-manager"))
+    result = await next_agent.ainvoke({"messages": [HumanMessage(content="确认")]}, config)
+    assert [
+        message.content for message in result["messages"] if isinstance(message, HumanMessage)
+    ] == [
+        "创建一个技能",
+        "确认",
+    ]
+    assert result["messages"][-1].content == "Verified response"
+    assert {
+        "web_search_tool", "fetch_url", "download_github_path", "load_skill_creator_guide",
+        "save_skill_draft", "run_skill_trial", "bind_and_publish_skill", "get_skill",
+    } <= model_tools
+    assert not {"execute", "task", "create_pr", "run_assigned_skill_script"} & model_tools
+    guide = build_authoring_guide_tool(sandbox)
+    assert await guide.ainvoke({"section": "test-cases"}) == "Preinstalled cases"
+    assert await sandbox.read_optional_file("/ai_coding/skill-creator/INDEX.md") is None
+
+
+@pytest.mark.parametrize(
+    "path,files",
+    [
+        ("guides/readme.md", ["guides/readme.md"]),
+        ("guides", ["guides/pic.bin", "guides/readme.md"]),
+    ],
+)
+async def test_github_import_pins_commit_and_downloads_requested_paths(
+    path,
+    files,
+    tmp_path,
+    monkeypatch,
+):
+    root, folder, commit = "1" * 40, "2" * 40, "3" * 40
+    requested = []
+
+    def api(request):
+        assert request.url.host == "api.github.com"
+        endpoint = request.url.path.removeprefix("/repos/acme/demo")
+        if endpoint == "/commits/docs/v2":
+            return httpx.Response(200, json={"sha": commit, "commit": {"tree": {"sha": root}}})
+        if endpoint == f"/git/trees/{root}":
+            return httpx.Response(
+                200,
+                json={
+                    "tree": [{"path": "guides", "type": "tree", "sha": folder}],
+                    "truncated": False,
+                },
+            )
+        if endpoint == f"/git/trees/{folder}":
+            return httpx.Response(
+                200,
+                json={
+                    "tree": [
+                        {"path": "readme.md", "type": "blob", "mode": "100644", "size": 4},
+                        {"path": "pic.bin", "type": "blob", "mode": "100644", "size": 2},
+                    ],
+                    "truncated": False,
+                },
+            )
+        assert request.url.params["ref"] == commit
+        assert request.headers["Accept"] == "application/vnd.github.raw+json"
+        requested.append(endpoint.removeprefix("/contents/"))
+        return httpx.Response(200, content=b"docs" if endpoint.endswith(".md") else b"\x00\xff")
+
+    client_class = httpx.AsyncClient
+    monkeypatch.setattr(
+        github_import.httpx,
+        "AsyncClient",
+        lambda **kwargs: client_class(transport=httpx.MockTransport(api), **kwargs),
+    )
+    sandbox = SandboxFiles(tmp_path)
+    download = github_import.build_github_download_tool(sandbox, "here")
+    result = await download.ainvoke({"repository": "acme/demo", "path": path, "ref": "docs/v2"})
+    assert result["commit"] == commit
+    assert result["files"] == sorted(requested) == files
+    assert result["path"].startswith("/ai_coding/skill-creator/imports/here/")
+    assert sandbox.local(result["path"]).exists()
+    if path == "guides":
+        assert (sandbox.local(result["path"]) / "pic.bin").read_bytes() == b"\x00\xff"
+
+
+async def test_trial_and_publish_are_bound_to_the_session_draft(skill_env):
+    database, sandbox, tools = skill_env
+    root = f"{draft_root('work')}/release-notes"
+    await sandbox.write_file(f"{root}/SKILL.md", DOCUMENT)
+    await sandbox.write_file(f"{root}/references/check.md", "Check the version.")
+    trial = {"name": "release-notes", "cases": CASES}
+    target = {"name": "release-notes"}
+
+    assert "error" in await tools(user_id=2)["run_skill_trial"].ainvoke(trial)
+    assert "error" in await tools("other")["run_skill_trial"].ainvoke(trial)
+    assert "error" in await publish_tested(database, tools(), 1)
+    assert (await tools()["save_skill_draft"].ainvoke(target))["revision"] == 1
+
+    report = await tools()["run_skill_trial"].ainvoke(trial)
+    assert report["passed"], report
+    assert {entry["triggered"] for entry in report["cases"]} == {True, False}
+    await sandbox.write_file(f"{root}/references/check.md", "Check the upgrade path.")
+    assert (await tools()["save_skill_draft"].ainvoke({**target, "expected_revision": 1}))[
+        "revision"
+    ] == 2
+    assert "error" in await publish_tested(database, tools(), 2)
+
+    assert (await tools()["run_skill_trial"].ainvoke(trial))["passed"]
+    published = await publish_tested(database, tools(), 2)
+    assert published == {"name": "release-notes", "version": 1, "roles": ["planner"]}
+    assert await publish_tested(database, tools(), 2) == published
+    query = build_skill_queries(database)[0]
+    assert (await query.ainvoke(target))["references"] == {
+        "references/check.md": "Check the upgrade path.",
+    }
+
+
+async def test_recreated_sandbox_only_loads_drafts_for_the_request_owner(skill_env, tmp_path):
+    database, original, tools = skill_env
+    root = f"{draft_root('work')}/release-notes"
+    await original.write_file(f"{root}/SKILL.md", DOCUMENT)
+    await original.write_file(f"{root}/assets/image.bin", b"\x00\xff")
+    assert (await tools()["save_skill_draft"].ainvoke({"name": "release-notes"}))["revision"] == 1
+    recreated = SandboxFiles(tmp_path / "recreated")
+    session = SimpleNamespace(public_id="work", db_id=1, user_id=1)
+    await restore_session_drafts(database, recreated, session, None)
+    await restore_session_drafts(database, recreated, session, 2)
+    assert await recreated.read_optional_file(f"{root}/SKILL.md") is None
+    await restore_session_drafts(database, recreated, session, 1)
+    assert await recreated.read_file(f"{root}/SKILL.md") == DOCUMENT
+    assert await recreated.read_bytes(f"{root}/assets/image.bin") == b"\x00\xff"
+
+
+async def test_role_loading_refreshes_from_database_after_assignment_and_delete(
+    skill_env, monkeypatch
+):
+    database, sandbox, tools = skill_env
+    root = f"{draft_root('work')}/release-notes"
+    await sandbox.write_file(f"{root}/SKILL.md", DOCUMENT)
+    assert (await tools()["save_skill_draft"].ainvoke({"name": "release-notes"}))["revision"] == 1
+    assert (
+        await tools()["run_skill_trial"].ainvoke(
+            {
+                "name": "release-notes",
+                "cases": CASES,
+            }
+        )
+    )["passed"]
+    assert (await publish_tested(database, tools(), 1))["version"] == 1
+
+    def new_turn():
+        return TurnSkills(database, sandbox, "/skills", {"planner", "coder"})
+
+    catalog_query = AsyncMock(wraps=role_skills.catalog)
+    load_package = AsyncMock(wraps=role_skills.load_package)
+    monkeypatch.setattr(role_skills, "catalog", catalog_query)
+    monkeypatch.setattr(role_skills, "load_package", load_package)
+    profile = profile_for("coding")
+    model = _TrialModel(role=profile.form, calls=[])
+    context = MiddlewareContext(
+        settings=Settings(_env_file=None, context_summary_enabled=False),
+        backend=OpenSandboxBackend(sandbox),
+        turn_skills=new_turn(),
+        main_skill_role=profile.form,
+    )
+    main, planner, coder = [
+        next(
+            middleware for middleware in get_middleware(
+                profile, model=model, context=context, **kwargs
+            )
+            if isinstance(middleware, role_skills.RoleSkillsMiddleware)
+        )
+        for kwargs in ({}, {"role": "planner"}, {"role": "coder"})
+    ]
+    await main.abefore_agent({}, None, {})
+    planner_state = await planner.abefore_agent({}, None, {})
+    await coder.abefore_agent({}, None, {})
+    catalog_query.assert_awaited_once()
+    assert {"release-notes", "repo-bootstrap-analysis"} <= {
+        item["name"] for item in planner_state["skills_metadata"]
+    }
+    assert load_package.await_count > 0
+    load_package.reset_mock()
+    change = await tools()["assign_skill_roles"].ainvoke(
+        {
+            "name": "release-notes",
+            "roles": ["coder"],
+            "expected_version": 1,
+        }
+    )
+    assert change["roles"] == ["coder"]
+    refreshed = new_turn()
+    assert "release-notes" not in {item["name"] for item in await refreshed.for_role("planner")}
+    assert "release-notes" in {item["name"] for item in await refreshed.for_role("coder")}
+    assert catalog_query.await_count == 2
+    load_package.assert_not_awaited()
+
+    result = await tools()["delete_skill"].ainvoke({"name": "release-notes", "expected_version": 1})
+    assert result["deleted"]
+    assert "release-notes" not in {item["name"] for item in await new_turn().for_role("coder")}

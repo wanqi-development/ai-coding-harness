@@ -7,6 +7,7 @@ from datetime import datetime, timedelta
 
 from opensandbox import Sandbox
 from opensandbox.config import ConnectionConfig
+from opensandbox.exceptions import SandboxApiException
 from opensandbox.models.execd import RunCommandOpts
 from opensandbox.models.filesystem import DirectoryListEntry, EntryInfo, SearchEntry
 
@@ -79,13 +80,27 @@ class SandboxClient:
         response = await self._sandbox.renew(timeout)
         return response.expires_at
 
-    async def write_file(self, path: str, content: str) -> None:
-        """Write text content to a file in the sandbox."""
-        await self._sandbox.files.write_file(path, content)
+    async def write_file(self, path: str, content: str | bytes, *, mode: int | None = None) -> None:
+        """Write content to a file in the sandbox."""
+        if mode is None:
+            await self._sandbox.files.write_file(path, content)
+        else:
+            await self._sandbox.files.write_file(path, content, mode=mode)
+
+    async def read_bytes(self, path: str) -> bytes:
+        return await self._sandbox.files.read_bytes(path)
 
     async def read_file(self, path: str) -> str:
         """Read a text file from the sandbox."""
         return await self._sandbox.files.read_file(path)
+
+    async def read_optional_file(self, path: str) -> str | None:
+        try:
+            return await self.read_file(path)
+        except SandboxApiException as exc:
+            if exc.status_code != 404:
+                raise
+            return None
 
     async def list_dir(self, path: str, *, depth: int | None = None) -> list[EntryInfo]:
         """List directory contents, optionally limited to a child depth."""
@@ -102,3 +117,7 @@ class SandboxClient:
     async def destroy(self) -> None:
         """Terminate the sandbox and close local resources."""
         await self._sandbox.destroy()
+
+    async def close(self) -> None:
+        """Close the connection while preserving the sandbox."""
+        await self._sandbox.close()

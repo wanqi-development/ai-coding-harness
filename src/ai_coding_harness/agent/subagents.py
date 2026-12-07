@@ -49,14 +49,15 @@ def build_subagents(
         if role not in tools_by_role:
             continue
         model = model_for(role)
+        prompt = spec["prompt"]
+        if review_only and role == "reviewer":
+            prompt = f"""{prompt}
+
+{REVIEW_TARGET_PROMPT}"""
         subagent: SubAgent = {
             "name": role,
             "description": spec["description"],
-            "system_prompt": (
-                spec["prompt"] + "\n\n" + REVIEW_TARGET_PROMPT
-                if review_only and role == "reviewer"
-                else spec["prompt"]
-            ),
+            "system_prompt": prompt,
             "tools": list(tools_by_role[role]),
             "model": model,
             "middleware": middleware_for(role, model),

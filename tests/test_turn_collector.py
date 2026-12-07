@@ -2,6 +2,7 @@
 
 import json
 
+import pytest
 from langchain_core.messages import AIMessage
 
 from ai_coding_harness.agent.turn_state import PrReviewTarget, TurnState
@@ -122,3 +123,30 @@ def test_approval_snapshot_round_trip_restores_usage_and_replay_state():
     assert resumed.pr_refs == state.pr_refs
     continued = _collector(saved=resumed.stream)
     assert continued.run_log.usage_snapshot()["totals"] == {"input": 10, "output": 2, "calls": 1}
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+def test_publish_interrupt_persists_and_restores_repeat_counts(legacy):
+    state = TurnState(message="发布 Skill")
+    args = {"name": "frontend-design"}
+    assert state.note_call("run_skill_trial", args, "main", input_version="rev-1") == 1
+    assert state.note_call("run_skill_trial", args, "main", input_version="rev-1") == 2
+    collector = _collector()
+    list(collector.feed(tool_start("run_skill_trial", call_id="trial", input=args)))
+    list(collector.feed(tool_finish(call_id="trial", output="passed")))
+
+    payload = TurnContinuation.capture(state, collector, ()).to_details()
+    if legacy:
+        payload["state"]["counts"] = {
+            "\x00".join(("main", "run_skill_trial", "rev-1", json.dumps(args))): 2,
+        }
+    else:
+        # A raw NUL becomes a prohibited Unicode escape in PostgreSQL JSONB.
+        assert r"\u0000" not in json.dumps(payload)
+    restored = TurnContinuation.from_details(json.loads(json.dumps(payload))).restore_state(
+        message="发布 Skill",
+        settings=Settings(_env_file=None),
+        allowed_intents=("skill-manager",),
+    )
+    assert restored.note_call("run_skill_trial", args, "main", input_version="rev-1") == 3
+    assert restored.note_call("run_skill_trial", args, "main", input_version="rev-2") == 1

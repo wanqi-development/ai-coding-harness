@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 
+from ai_coding_harness.agent.profiles import SKILL_CREATOR_FORM
 from ai_coding_harness.agent.prompts import (
     CODER_PROMPT,
     MAIN_AGENT_PROMPT,
@@ -13,15 +14,31 @@ from ai_coding_harness.agent.prompts import (
     REVIEWER_PROMPT,
     build_main_prompt,
 )
+from ai_coding_harness.constants import paths
 
 CODING_PROMPT = build_main_prompt("https://gitee.com/o/r.git")
+
+
+def test_skill_creator_reuses_the_sandbox_rules_from_coder() -> None:
+    prompt = build_main_prompt(
+        "https://gitee.com/o/r.git", form=SKILL_CREATOR_FORM, session_id="test-session"
+    )
+    creator_rules = prompt.split("## 沙箱规则\n", 1)[1].split("\n## ", 1)[0].strip()
+    coder_rules = CODER_PROMPT.split("## 沙箱规则\n", 1)[1].split("\n## ", 1)[0].strip()
+
+    assert creator_rules == coder_rules
+    assert "## 仓库记忆文件规则" not in prompt
+    assert "平台指南和参考资料只读" in prompt
+    assert paths.SKILL_CREATOR_INDEX_PATH in prompt
+    assert paths.SKILL_CREATOR_DRAFTS_DIR in prompt
+    assert paths.SKILL_CREATOR_IMPORTS_DIR in prompt
 
 
 class TestQa:
     def test_it_merges_lookup_explanation_and_diagnosis(self) -> None:
         assert "问答、解释与排查" in QA_AGENT_PROMPT
         assert "分析、解释与排查" in QA_AGENT_PROMPT
-        assert "code-tracing-analysis" in QA_AGENT_PROMPT
+        assert "本轮提供的技能目录和适用场景" in QA_AGENT_PROMPT
 
     def test_it_can_run_verification_but_cannot_change_code(self) -> None:
         assert "可以执行验证" in QA_AGENT_PROMPT
@@ -39,7 +56,7 @@ class TestQa:
 
     def test_requirement_discussion_belongs_to_this_form(self) -> None:
         assert "需求澄清" in QA_AGENT_PROMPT
-        assert "requirement-clarifier" in QA_AGENT_PROMPT
+        assert "按以下步骤澄清" in QA_AGENT_PROMPT
 
 
 class TestPlan:
@@ -173,7 +190,7 @@ class TestQA:
 
 class TestCoder:
     def test_coder_gets_the_implementation_method(self) -> None:
-        assert "ai-coding-implementation" in CODER_PROMPT
+        assert "编写与测试时使用适用技能" in CODER_PROMPT
         assert "测试" in CODER_PROMPT
         assert "PR 创建、评论和关闭由主控负责" in CODER_PROMPT
         assert "`create_pr` 不在你的工具里" in CODER_PROMPT

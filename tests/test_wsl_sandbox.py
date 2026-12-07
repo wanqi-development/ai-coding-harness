@@ -37,6 +37,25 @@ def test_factory_selects_wsl_provider(tmp_path: Path) -> None:
     assert isinstance(provider, WslSandboxProvider)
 
 
+async def test_wsl_installs_authoring_assets_on_create_and_reconnect(tmp_path, monkeypatch):
+    monkeypatch.setattr(
+        WslSandboxClient, "run", AsyncMock(return_value=SimpleNamespace(ok=True)),
+    )
+    provider = WslSandboxProvider(_settings(tmp_path))
+    sandbox = await provider.create(session_id="owner")
+    root = "/ai_coding/skill-creator"
+    assert "试跑用例" in await sandbox.read_file(f"{root}/INDEX.md")
+    core = await sandbox.read_file(f"{root}/guides/core.md")
+    await sandbox.write_file(f"{root}/guides/core.md", "old")
+    await sandbox.write_file(f"{root}/drafts/owner/example/SKILL.md", "keep")
+
+    reconnected = await provider.reconnect(sandbox.id, session_id="owner")
+
+    assert reconnected is not None
+    assert await reconnected.read_file(f"{root}/guides/core.md") == core
+    assert await reconnected.read_file(f"{root}/drafts/owner/example/SKILL.md") == "keep"
+
+
 async def test_wsl_run_configures_git_askpass_without_inheriting_token(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

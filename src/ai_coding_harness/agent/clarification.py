@@ -19,6 +19,7 @@ CLARIFY_INTENTS: tuple[str, ...] = (
     "qa",
     "plan",
     "coding",
+    "skill-manager",
 )
 
 CLARIFY_OPEN = "<CLARIFY>"

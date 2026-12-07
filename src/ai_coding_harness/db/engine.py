@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from pathlib import Path
 
 from sqlalchemy import event
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
@@ -46,6 +47,10 @@ class Database:
         """standalone 启动前建表并修复旧库；multi 仍由 Alembic 管理。"""
         if not self._settings.is_standalone:
             return
+        from ai_coding_harness.db.skill_schema import upgrade_skill_schema
+
+        async with self._engine.begin() as connection:
+            await connection.run_sync(upgrade_skill_schema)
         report = repair_standalone_schema(
             self._settings.standalone_database_path,
             backup_dir=self._settings.standalone_backup_path,
@@ -74,6 +79,12 @@ class Database:
             raise RuntimeError(
                 f"standalone SQLite schema 修复失败：{detail or '未知结构错误'}"
             )
+        if "platform_skills" in report.created_tables:
+            from ai_coding_harness.db.skill_bootstrap import seed_builtin_skills
+
+            source = Path(__file__).resolve().parents[3] / self._settings.sandbox_local_skills_dir
+            async with self._engine.begin() as connection:
+                await connection.run_sync(seed_builtin_skills, source)
 
     @asynccontextmanager
     async def session(self) -> AsyncIterator[AsyncSession]:

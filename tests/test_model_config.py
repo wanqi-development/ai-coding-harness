@@ -44,7 +44,7 @@ def _settings(**over: Any) -> Settings:
 
 class TestResolution:
     def test_the_role_to_row_map_covers_every_role(self):
-        """六个角色都要登记：三个主控形态 + 三个子智能体。
+        """主控形态和子智能体都要登记。
 
         「编码」一主三从的归属（2026-10-14 用户口径）：主控与 coder 各占一行，
         **planner / reviewer 复用已有的「方案」/「评审」两行** —— 四个角色都有出处，
@@ -53,6 +53,7 @@ class TestResolution:
         assert {role: llm_mod.agent_key(role) for role in llm_mod._AGENT_KEY} == {
             "orchestrate": "coding",
             "qa": "qa",
+            "skill-creator": "qa",
             "plan": "plan",
             "planner": "plan",
             "coder": "coder",

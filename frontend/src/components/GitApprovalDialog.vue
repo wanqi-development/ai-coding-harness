@@ -13,6 +13,7 @@ const emit = defineEmits<{
 }>()
 
 const selected = ref('deny')
+const roles = ref<string[]>([])
 const showDetails = ref(false)
 
 watch(
@@ -22,23 +23,31 @@ watch(
       ?? props.info.options[0]?.id
       ?? 'deny'
     showDetails.value = false
+    roles.value = []
   },
   { immediate: true },
 )
 
 const details = computed(() => props.info.details || {})
 const planDelete = computed(() => props.info.kind === 'plan_delete')
+const skillPublish = computed(() => props.info.kind === 'skill_publish')
 const statusLines = computed(() => details.value.status ?? [])
 const cleanLines = computed(() => details.value.clean_preview ?? [])
 
 function submit() {
-  if (!props.busy) emit('resolve', selected.value)
+  if (props.busy) return
+  if (skillPublish.value && selected.value === 'allow') {
+    if (roles.value.length) emit('resolve', `allow:${roles.value.join(',')}`)
+    return
+  }
+  emit('resolve', selected.value)
 }
 </script>
 
 <template>
   <div class="approval-mask" @click.self="emit('close')">
-    <section class="approval-card" role="dialog" aria-modal="true" :aria-label="planDelete ? '关闭方案确认' : 'Git 命令审批'">
+    <section class="approval-card" role="dialog" aria-modal="true"
+      :aria-label="planDelete ? '关闭方案确认' : skillPublish ? 'Skill 发布确认' : 'Git 命令审批'">
       <button class="approval-close" type="button" title="关闭弹窗，保留待确认状态" @click="emit('close')">
         ×
       </button>
@@ -46,6 +55,18 @@ function submit() {
         <p class="approval-kicker">关闭方案确认</p>
         <h3>#{{ details.plan_id }} {{ details.plan_title }}</h3>
         <p class="approval-reason">{{ details.reason }}</p>
+      </template>
+      <template v-else-if="skillPublish">
+        <p class="approval-kicker">Skill 发布确认</p>
+        <h3>{{ details.skill_name }} · 草稿 {{ details.revision }}</h3>
+        <p class="approval-reason">{{ details.description }}</p>
+        <fieldset>
+          <legend>选择绑定角色</legend>
+          <label v-for="role in details.roles" :key="role">
+            <input v-model="roles" type="checkbox" :value="role" :disabled="busy" />
+            {{ role }}
+          </label>
+        </fieldset>
       </template>
       <template v-else>
         <p class="approval-kicker">需要确认 Git 操作</p>
@@ -95,11 +116,12 @@ function submit() {
         <button type="button" class="approval-cancel" :disabled="busy" @click="emit('close')">
           稍后决定
         </button>
-        <button type="button" class="approval-submit" :disabled="busy" @click="submit">
+        <button type="button" class="approval-submit"
+          :disabled="busy || (skillPublish && selected === 'allow' && !roles.length)" @click="submit">
           {{ busy ? '提交中…' : '继续' }}
         </button>
       </div>
-      <p v-if="!planDelete" class="approval-foot">命令、HEAD 或工具调用变化后需要重新确认。</p>
+      <p v-if="!planDelete && !skillPublish" class="approval-foot">命令、HEAD 或工具调用变化后需要重新确认。</p>
     </section>
   </div>
 </template>
