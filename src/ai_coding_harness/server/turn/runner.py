@@ -251,6 +251,7 @@ class TurnExecutor:
                     if not isinstance(payload, dict) or payload.get("kind") not in {
                         "git_approval",
                         "plan_delete",
+                        "skill_publish",
                     }:
                         raise RuntimeError("Unsupported graph interrupt")
                     approval = await self._approvals.bind_interrupt(

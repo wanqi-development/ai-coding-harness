@@ -22,11 +22,33 @@ def _utc(value: datetime) -> datetime:
     return value.replace(tzinfo=UTC) if value.tzinfo is None else value.astimezone(UTC)
 
 
+SKILL_PUBLISH_ACTION = "skill_publish"
+_SKILL_ROLES = {"qa", "planner", "coder", "reviewer", "orchestrate"}
+
+
+def skill_publish_roles(choice: str | None) -> list[str] | None:
+    if not isinstance(choice, str) or not choice.startswith("allow:"):
+        return None
+    roles = choice.removeprefix("allow:").split(",")
+    if not 1 <= len(roles) <= len(_SKILL_ROLES) or not set(roles) <= _SKILL_ROLES:
+        return None
+    return sorted(set(roles))
+
+
+def approval_choice_valid(action: str, choice: str, options) -> bool:
+    if action == SKILL_PUBLISH_ACTION:
+        return choice == "deny" or skill_publish_roles(choice) is not None
+    return choice in {str(option.get("id")) for option in options if isinstance(option, dict)}
+
+
 def approval_payload(row: GitApproval) -> dict[str, Any]:
     details = row.details if isinstance(row.details, dict) else {}
     return {
         "approval_id": row.id,
-        "kind": "plan_delete" if row.action == PLAN_DELETE_ACTION else "git_approval",
+        "kind": (
+            "skill_publish" if row.action == SKILL_PUBLISH_ACTION
+            else "plan_delete" if row.action == PLAN_DELETE_ACTION else "git_approval"
+        ),
         "request_hash": row.request_hash,
         "tool_call_id": row.tool_call_id,
         "command": row.command,
@@ -145,7 +167,7 @@ async def resumable_approval(db: AsyncSession, *, session_id: int) -> GitApprova
 def paused_git_plan_id(row: GitApproval) -> int | None:
     details = row.details
     if (
-        row.action == PLAN_DELETE_ACTION or row.status != PENDING
+        row.action in {PLAN_DELETE_ACTION, SKILL_PUBLISH_ACTION} or row.status != PENDING
         or not details.get("_interrupt_id") or details.get("_resume_finished")
     ):
         return None
@@ -194,12 +216,7 @@ async def resolve_approval(
         return None
     if row.status != PENDING:
         return row
-    valid = {
-        str(item.get("id"))
-        for item in row.options
-        if isinstance(item, dict)
-    }
-    if choice not in valid:
+    if not approval_choice_valid(row.action, choice, row.options):
         raise ValueError(f"无效审批选项：{choice}")
     if _utc(row.expires_at) <= datetime.now(UTC):
         row.status = "expired"
@@ -209,7 +226,7 @@ async def resolve_approval(
             "allow": "approved",
             "deny": "denied",
             "terminate": "terminated",
-        }[choice]
+        }["allow" if row.action == SKILL_PUBLISH_ACTION and choice.startswith("allow:") else choice]
     row.resolved_at = datetime.now(UTC)
     await db.flush()
     return row

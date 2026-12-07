@@ -541,7 +541,7 @@ export interface GitApprovalOption {
 export interface GitApprovalInfo {
   run_id?: string | null
   approval_id: string
-  kind?: 'git_approval' | 'plan_delete'
+  kind?: 'git_approval' | 'plan_delete' | 'skill_publish'
   request_hash: string
   tool_call_id: string
   command: string
@@ -551,6 +551,10 @@ export interface GitApprovalInfo {
   choice?: string | null
   options: GitApprovalOption[]
   details: {
+    skill_name?: string
+    revision?: number
+    roles?: string[]
+    description?: string
     plan_id?: number
     plan_title?: string
     branch?: string

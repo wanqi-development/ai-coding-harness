@@ -88,6 +88,11 @@ class AgentWorker:
                 )
                 return
             try:
+                if getattr(job, "actor_id", None) is not None:
+                    from copy import copy
+
+                    session = copy(session)
+                    session.request_actor_id = job.actor_id
                 await self._runs.start(
                     job.session_id,
                     session,

@@ -117,7 +117,7 @@ class TestMiddlewareAssembly:
             expected.append("DelegationGateMiddleware")
         expected.extend([
             "LoopGuardMiddleware", "ToolCallIdMiddleware", "PromptContextMiddleware",
-            "RedactionMiddleware", "ModelRedactionMiddleware",
+            "RedactionMiddleware", "SkillToolValidationMiddleware", "ModelRedactionMiddleware",
             "HistoryRepairMiddleware",
         ])
         if role == "coder":
@@ -232,12 +232,14 @@ class TestPrompts:
             "plan",
             "review",
             "coding",
+            "skill-manager",
         }
         assert set(profiles_module._PROFILES) == {
             "qa",
             "plan",
             "review",
             "coding",
+            "skill-manager",
         }
 
     def test_qa_merges_lookup_and_analysis(self) -> None:

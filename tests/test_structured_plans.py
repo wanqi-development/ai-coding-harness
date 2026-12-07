@@ -29,6 +29,7 @@ from ai_coding_harness.db.dao.git_approvals import REQUEST_PLAN_CLOSE
 from ai_coding_harness.db.dao.structured_plans import validate_dependencies
 from ai_coding_harness.db.models import AgentSession, PlanStep
 from ai_coding_harness.db.standalone_schema import repair_standalone_schema
+from ai_coding_harness.sandbox.wsl import WslSandboxProvider
 from ai_coding_harness.server.service import HarnessService
 from ai_coding_harness.server.turn.common import load_plan_payload
 from ai_coding_harness.server.turn.records import TurnRecords
@@ -693,6 +694,7 @@ async def test_independent_plan_publishes_before_coding_executes(plans, tmp_path
     ])
     settings = FAKE_SETTINGS.model_copy(update={
         "deployment_mode": "standalone", "context_summary_enabled": False,
+        "wsl_root": str(tmp_path / "sandboxes"),
     })
     selected_roles = []
 
@@ -705,7 +707,10 @@ async def test_independent_plan_publishes_before_coding_executes(plans, tmp_path
         fallback_for=lambda role: None, web_search_tool=build_web_search_tool(settings),
         store=None, checkpointer=InMemorySaver(), database=database,
     )
-    runtime = SessionRuntime(None, FilesystemBackend(root_dir=tmp_path, virtual_mode=True))
+    sandbox = await WslSandboxProvider(settings).create(
+        session_id=session.public_id, initialize=False,
+    )
+    runtime = SessionRuntime(sandbox, FilesystemBackend(root_dir=tmp_path, virtual_mode=True))
     service = HarnessService(settings=settings, manager=manager, database=database)
     frames = [event async for event in service._executor.execute(
         session, runtime, "出一份支付确认方案", "plan", (), state=TurnState(),

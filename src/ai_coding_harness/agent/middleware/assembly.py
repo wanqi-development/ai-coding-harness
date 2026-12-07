@@ -23,13 +23,16 @@ from ai_coding_harness.agent.middleware.redaction import (
     ModelRedactionMiddleware,
     RedactionMiddleware,
 )
+from ai_coding_harness.agent.middleware.role_skills import RoleSkillsMiddleware, TurnSkills
+from ai_coding_harness.agent.middleware.skill_authoring import SkillCreatorMiddleware
+from ai_coding_harness.agent.middleware.skill_validation import SkillToolValidationMiddleware
 from ai_coding_harness.agent.middleware.stream_usage import StreamUsageMiddleware
 from ai_coding_harness.agent.middleware.summarization import build_summarization
 from ai_coding_harness.agent.middleware.tool_integrity import (
     HistoryRepairMiddleware,
     ToolCallIdMiddleware,
 )
-from ai_coding_harness.agent.profiles import PLAN_FORM, AgentProfile
+from ai_coding_harness.agent.profiles import PLAN_FORM, SKILL_CREATOR_FORM, AgentProfile
 from ai_coding_harness.config import Settings
 from ai_coding_harness.core.codeplatform import RepoSpec
 from ai_coding_harness.infra.circuit import CircuitStore
@@ -37,6 +40,7 @@ from ai_coding_harness.observability.logging import MAIN_AGENT
 from ai_coding_harness.safety.git_approval import GitApprovalContext
 from ai_coding_harness.safety.permissions import CommandSafety
 from ai_coding_harness.safety.policy import policy_for
+from ai_coding_harness.sandbox.proxy import OpenSandboxProxy
 
 
 @dataclass(frozen=True, slots=True)
@@ -48,6 +52,11 @@ class MiddlewareContext:
     git_approval: GitApprovalContext | None = None
     fallback_model_for: Callable[[str], BaseChatModel | None] | None = None
     circuit_store: CircuitStore | None = None
+    skill_draft_root: str | None = None
+    skill_import_root: str | None = None
+    turn_skills: TurnSkills | None = None
+    main_skill_role: str | None = None
+    skill_authoring_sandbox: OpenSandboxProxy | None = None
 
 
 def get_middleware(
@@ -65,7 +74,12 @@ def get_middleware(
     settings = context.settings
     model_role = profile.form if is_main else role
     planning_policy = is_main and (profile.form == PLAN_FORM or profile.review_only)
-    policy = policy_for("planning" if planning_policy else model_role, settings)
+    policy = policy_for(
+        "planning" if planning_policy else model_role,
+        settings,
+        skill_draft_root=context.skill_draft_root,
+        skill_import_root=context.skill_import_root,
+    )
     form = profile.form if is_main else None
 
     # The shared budget counts requests before the boundary can reject them.
@@ -96,6 +110,7 @@ def get_middleware(
             ToolCallIdMiddleware(),
             PromptContextMiddleware(is_main=is_main),
             RedactionMiddleware(),
+            SkillToolValidationMiddleware(),
             ModelRedactionMiddleware(),
             HistoryRepairMiddleware(),
         ]
@@ -134,4 +149,14 @@ def get_middleware(
             ),
         ]
     )
+    if context.turn_skills is not None and context.backend is not None:
+        middleware.append(
+            RoleSkillsMiddleware(
+                context.backend, context.turn_skills,
+                context.main_skill_role if is_main else role,
+                prepare=is_main,
+            )
+        )
+    if is_main and profile.form == SKILL_CREATOR_FORM and context.skill_authoring_sandbox:
+        middleware.append(SkillCreatorMiddleware(context.skill_authoring_sandbox))
     return middleware

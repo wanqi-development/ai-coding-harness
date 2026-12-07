@@ -17,6 +17,8 @@ from ai_coding_harness.core.codeplatform import Platform, RepoSpec
 from ai_coding_harness.db import Database
 from ai_coding_harness.db.models import AgentSession, Plan, User
 from ai_coding_harness.server.resources import PREVIEW_BYTES, ResourceError, relative_path
+from ai_coding_harness.db.dao import skill_drafts as drafts
+from ai_coding_harness.core.skill_spec import SkillDraft, SkillFile
 from ai_coding_harness.tools.artifacts import build_artifact_tool
 
 
@@ -69,6 +71,8 @@ async def resources(tmp_path, monkeypatch):
     app.include_router(route.router)
     app.state.settings = settings
     app.state.database = database
+    sandbox.database = database
+    sandbox.session_db_id = sessions[0].id
     repo = RepoSpec(platform=Platform.GITHUB, owner="acme", repo="demo", token="")
     lookups = {
         str(row.public_id): SimpleNamespace(public_id=str(row.public_id), db_id=row.id, repo=repo)
@@ -120,6 +124,36 @@ async def test_workspace_preview_is_bounded_and_tracks_changes(resources):
     sandbox.revision += 1
     stale = await client.get(url, params={"offset": first["next_offset"], "version": first["version"]})
     assert stale.status_code == 409
+
+
+@pytest.mark.parametrize("area", ["drafts", "imports"])
+async def test_skill_creator_preview_is_scoped_to_the_session(resources, area):
+    client, sessions, sandbox, _ = resources
+    name = f"{area}/{sessions[0]}/agent-search/SKILL.md"
+    sandbox.files[name] = b"# AgentSearch"
+    endpoint = f"/resources/sandbox/skill-creator/{name}"
+    preview = await client.get(f"/sessions/{sessions[0]}{endpoint}")
+    assert preview.status_code == 200
+    assert preview.json()["format"] == "markdown"
+    assert preview.json()["content"] == "# AgentSearch"
+    assert (await client.get(f"/sessions/{sessions[1]}{endpoint}")).status_code == 404
+    assert sandbox.calls == [("/ai_coding/skill-creator", name, PREVIEW_BYTES)]
+
+
+async def test_saved_skill_draft_preview_does_not_need_a_sandbox(resources):
+    client, sessions, sandbox, _ = resources
+    package = SkillDraft(
+        document="---\nname: example\ndescription: A sample\n---\n# Saved",
+        files={"assets/note.txt": SkillFile(content=b"from database")},
+    )
+    await drafts.persist(sandbox.database, sandbox.session_db_id, 1, "example", package,
+                         expected_revision=None, base_version=None)
+    sandbox.available = False
+    url = f"/sessions/{sessions[0]}/resources/sandbox/skill-creator/drafts/{sessions[0]}/example"
+    preview = await client.get(f"{url}/assets/note.txt")
+    assert preview.status_code == 200
+    assert preview.json()["content"] == "from database"
+    assert not sandbox.calls
 
 
 async def test_published_artifact_is_private_and_downloads_after_sandbox_disappears(resources):

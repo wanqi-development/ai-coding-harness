@@ -14,15 +14,15 @@ from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 from sqlalchemy.engine import make_url
 
+from ai_coding_harness.constants import paths
 from ai_coding_harness.core.codeplatform import Platform
 from ai_coding_harness.safety.redact import secret_terms
-from ai_coding_harness.utils.path_util import ROOT_DIR
 
 logger = logging.getLogger(__name__)
 
-DEFAULT_AGENT_TOOL_CALL_LIMIT = 200
-DEFAULT_TURN_TOOL_CALL_LIMIT = 800
-DEFAULT_TURN_TOOL_CALL_WARNING = 780
+DEFAULT_AGENT_TOOL_CALL_LIMIT = 300
+DEFAULT_TURN_TOOL_CALL_LIMIT = 1200
+DEFAULT_TURN_TOOL_CALL_WARNING = 1000
 DEFAULT_INTENT_HISTORY_TURNS = 6
 
 DEPLOYMENT_MODES: tuple[str, ...] = ("multi", "standalone")
@@ -99,7 +99,7 @@ MODEL_AGENT_SECTION: dict[str, str] = {
 
 #: 每一行**服务哪些角色**（口径与 ``agent/llm._AGENT_KEY`` 同一份事实，反着写一遍给界面用）
 MODEL_AGENT_ROLES: dict[str, tuple[str, ...]] = {
-    "qa": ("qa",),
+    "qa": ("qa", "skill-creator"),
     "plan": ("plan", "planner"),
     "review": ("reviewer",),
     "coding": ("orchestrate",),
@@ -112,6 +112,7 @@ MODEL_AGENT_ROLES: dict[str, tuple[str, ...]] = {
 
 #: 角色 → 界面上怎么叫它（只用于展示）
 ROLE_LABELS: dict[str, str] = {
+    "skill-creator": "技能管理",
     "orchestrate": "主控",
     "planner": "规划",
     "coder": "编码",
@@ -427,7 +428,7 @@ class Settings(BaseSettings):
     """
 
     model_config = SettingsConfigDict(
-        env_file=ROOT_DIR / ".env",
+        env_file=paths.ROOT_DIR / paths.ENV_FILE,
         env_file_encoding="utf-8",
         extra="ignore",
     )
@@ -758,7 +759,7 @@ class Settings(BaseSettings):
     opensandbox_domain: str = "127.0.0.1:8080"
     opensandbox_api_key: str = os.getenv("OPENSANDBOX_API_KEY", "")
     sandbox_image: str = "opensandbox/code-interpreter:v1.1.0"
-    sandbox_root: str = "/ai_coding"
+    sandbox_root: str = paths.SANDBOX_ROOT
     sandbox_timeout_minutes: int = 60
     opensandbox_request_timeout_seconds: int = 600
     # 沙箱探活缓存：距上次探活成功不足该秒数就跳过真探（0 = 每次调用都真探，更准但更慢）
@@ -785,7 +786,7 @@ class Settings(BaseSettings):
     # 或 RWX 的 PVC）；false = 按会话各挂一个（独占无并发写，代价是新会话冷启动）。
     sandbox_maven_cache_shared: bool = True
     sandbox_maven_cache_prefix: str = "ai-coding-m2"
-    sandbox_maven_cache_mount_path: str = "/ai_coding/.m2"
+    sandbox_maven_cache_mount_path: str = paths.SANDBOX_MAVEN_CACHE_DIR
     # 静态 git 身份（只有 commit 需要，与认证无关）
     sandbox_git_user_name: str = "ai-coding-agent"
     sandbox_git_user_email: str = "agent@example.com"
@@ -794,7 +795,7 @@ class Settings(BaseSettings):
     # **不进沙箱** —— 由 ``prompts.build_main_prompt`` 直接读盘拼进 system prompt）。
     # 只挂主智能体：它管的是「怎么对用户说话」，子智能体不直接与用户对话。
     # 读在构建期，所以改完这个文件**新建会话即生效**，不用重启后端。
-    agent_output_style_file: str = "adhd/AGENT.md"
+    agent_output_style_file: str = paths.OUTPUT_STYLE_FILE
 
     # 工作区持久化（Volume：容器可换、坏能重挂）
     sandbox_volume_enabled: bool = True
@@ -859,15 +860,15 @@ class Settings(BaseSettings):
     repo_view_file_max_bytes: int = int(os.getenv("REPO_VIEW_FILE_MAX_BYTES", "1048576"))
 
     # Sandbox working-directory layout (paths under sandbox_root)
-    sandbox_project_dir: str = "/ai_coding/project"
-    sandbox_policies_dir: str = "/ai_coding/policies"
-    sandbox_skills_dir: str = "/ai_coding/skills"
-    sandbox_output_dir: str = "/ai_coding/output"
-    sandbox_review_dir: str = "/ai_coding/review"
-    sandbox_tmp_dir: str = "/ai_coding/tmp"
+    sandbox_project_dir: str = paths.SANDBOX_PROJECT_DIR
+    sandbox_policies_dir: str = paths.SANDBOX_POLICIES_DIR
+    sandbox_skills_dir: str = paths.SANDBOX_SKILLS_DIR
+    sandbox_output_dir: str = paths.SANDBOX_OUTPUT_DIR
+    sandbox_review_dir: str = paths.SANDBOX_REVIEW_DIR
+    sandbox_tmp_dir: str = paths.SANDBOX_TMP_DIR
 
     # Memory routing prefix (files under this path go to StoreBackend)
-    memories_prefix: str = "/memories/"
+    memories_prefix: str = paths.MEMORIES_PREFIX
 
     @property
     def git_askpass_path(self) -> str:

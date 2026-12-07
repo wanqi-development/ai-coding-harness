@@ -32,13 +32,15 @@ from langgraph.store.base import BaseStore
 
 from ai_coding_harness.agent.graph import build_agent
 from ai_coding_harness.agent.middleware.assembly import MiddlewareContext, get_middleware
-from ai_coding_harness.agent.profiles import QA_FORM, AgentProfile
+from ai_coding_harness.agent.middleware.role_skills import TurnSkills
+from ai_coding_harness.agent.profiles import PLAN_FORM, QA_FORM, SKILL_CREATOR_FORM, AgentProfile
 from ai_coding_harness.agent.prompts import build_main_prompt
 from ai_coding_harness.agent.subagents import build_subagents
 from ai_coding_harness.backends.composite import build_composite_backend
 from ai_coding_harness.backends.opensandbox_backend import OpenSandboxBackend
 from ai_coding_harness.backends.user_preferences import UserPreferenceStore
 from ai_coding_harness.config import Settings
+from ai_coding_harness.constants.paths import draft_root, import_root
 from ai_coding_harness.core.codeplatform import Platform, RepoSpec, parse_repo_url
 from ai_coding_harness.db import Database, dao
 from ai_coding_harness.infra.circuit import CircuitStore
@@ -47,11 +49,13 @@ from ai_coding_harness.safety.git_approval import GitApprovalContext
 from ai_coding_harness.safety.permissions import CommandSafety
 from ai_coding_harness.sandbox.factory import build_sandbox_provider
 from ai_coding_harness.sandbox.proxy import OpenSandboxProxy
+from ai_coding_harness.sandbox.skill_scripts import build_script_runner
 from ai_coding_harness.sandbox.volumes import (
     build_maven_cache_volume,
     build_workspace_volume,
     workspace_volume_name,
 )
+from ai_coding_harness.session.skill_drafts import restore_session_drafts
 from ai_coding_harness.session.user_runtime import (
     UserRuntimeSettings,
     load_user_runtime_settings,
@@ -63,6 +67,7 @@ from ai_coding_harness.tools.handoff import HandoffContext
 from ai_coding_harness.tools.plan import PlanContext, build_plan_tools
 from ai_coding_harness.tools.register import build_main_tools, build_subagent_tools
 from ai_coding_harness.tools.repo_access import verify_repo_access
+from ai_coding_harness.tools.skills import SkillToolContext, build_assigned_script_tool
 from ai_coding_harness.tools.user_preferences import build_user_preference_tools
 
 logger = logging.getLogger(__name__)
@@ -120,6 +125,7 @@ class Session:
     status: str = "active"
     credential_version: int = 0
     session_version: int = 0
+    request_actor_id: int | None = None
 
 
 @dataclass(frozen=True)
@@ -408,6 +414,9 @@ class SessionManager:
                     self._runtimes.pop(public_id, None)
                     runtime = None
             if runtime is not None:
+                await restore_session_drafts(
+                    self._db, runtime.sandbox, session, getattr(session, "request_actor_id", None),
+                )
                 return runtime
 
         loop = asyncio.get_running_loop()
@@ -430,6 +439,9 @@ class SessionManager:
                 error = exc
             else:
                 self._runtimes[public_id] = runtime
+                await restore_session_drafts(
+                    self._db, runtime.sandbox, session, getattr(session, "request_actor_id", None),
+                )
                 return runtime
             self._abandon(pending)
         raise error or WorkspaceError("代码工作区创建失败")
@@ -512,38 +524,72 @@ echo "__HARNESS_RECOVERY_SAVED__ $recovery_dir/$stamp"
         """
         settings = self.settings_for(session)
         user_id = getattr(session, "user_id", None)
+        is_skill_creator = profile.form == SKILL_CREATOR_FORM
+        script_runner = build_script_runner(settings)
         preference_tools = (
             build_user_preference_tools(UserPreferenceStore(self._store, user_id))
-            if user_id is not None
+            if user_id is not None and not is_skill_creator
             else []
         )
-        repo_dir = (
-            f"{settings.sandbox_project_dir.rstrip('/')}/{session.repo.repo}"
+        git_approval = (
+            GitApprovalContext(
+                database=self._db,
+                session_id=session.db_id,
+                repo_dir=f"{settings.sandbox_project_dir.rstrip('/')}/{session.repo.repo}",
+                backend=runtime.backend,
+            )
+            if not is_skill_creator else None
         )
-        git_approval = GitApprovalContext(
-            database=self._db,
-            session_id=session.db_id,
-            repo_dir=repo_dir,
-            backend=runtime.backend,
+        main_skill_role = (
+            None if is_skill_creator else "planner" if profile.form == PLAN_FORM else profile.form
         )
+        skill_roles = set(profile.subagents)
+        if main_skill_role is not None:
+            skill_roles.add(main_skill_role)
+        turn_skills = TurnSkills(self._db, runtime.sandbox, settings.sandbox_skills_dir, skill_roles)
         middleware_context = MiddlewareContext(
             settings=settings,
-            repo=session.repo,
+            repo=None if is_skill_creator else session.repo,
             backend=runtime.backend,
-            safety=self._safety,
+            safety=None if is_skill_creator else self._safety,
             git_approval=git_approval,
             fallback_model_for=lambda role: self._fallback_for(role, user_id),
             circuit_store=self._circuit_store,
+            skill_draft_root=draft_root(session.public_id) if is_skill_creator else None,
+            skill_import_root=import_root(session.public_id) if is_skill_creator else None,
+            turn_skills=turn_skills,
+            main_skill_role=main_skill_role,
+            skill_authoring_sandbox=runtime.sandbox if is_skill_creator else None,
         )
 
         def middleware_for(role: str, model: BaseChatModel) -> list[AgentMiddleware]:
             return get_middleware(profile, model=model, context=middleware_context, role=role)
 
-        plan_ctx = PlanContext(
-            session_db_id=session.db_id,
-            owner=session.repo.owner,
-            repo=session.repo.repo,
-            max_step_retries=settings.plan_step_max_retries,
+        def assigned_script_tool(role: str) -> BaseTool:
+            async def lookup(name: str):
+                return await turn_skills.package_for_role(role, name)
+
+            return build_assigned_script_tool(lookup, script_runner)
+
+        plan_ctx = (
+            PlanContext(
+                session_db_id=session.db_id,
+                owner=session.repo.owner,
+                repo=session.repo.repo,
+                max_step_retries=settings.plan_step_max_retries,
+            )
+            if not is_skill_creator else None
+        )
+        skill_context = (
+            SkillToolContext(
+                sandbox=runtime.sandbox,
+                model_for=self._model_for,
+                session_id=session.public_id,
+                session_db_id=session.db_id,
+                request_actor_id=session.request_actor_id,
+                script_runner=script_runner,
+            )
+            if is_skill_creator else None
         )
         main_tools = build_main_tools(
             settings,
@@ -564,12 +610,16 @@ echo "__HARNESS_RECOVERY_SAVED__ $recovery_dir/$stamp"
                 session=session,
                 settings=settings,
                 form=profile.form,
+            ) if not is_skill_creator else None,
+            skill_context=skill_context,
+            assigned_skill_script=(
+                assigned_script_tool(main_skill_role) if main_skill_role is not None else None
             ),
         )
         sandbox = getattr(runtime, "sandbox", None)
         artifact_tools = (
             [build_artifact_tool(self._settings, sandbox, session.public_id)]
-            if sandbox is not None and user_id is not None else []
+            if sandbox is not None and user_id is not None and not is_skill_creator else []
         )
         if profile.can_deliver or profile.form == QA_FORM:
             main_tools.extend(artifact_tools)
@@ -583,13 +633,14 @@ echo "__HARNESS_RECOVERY_SAVED__ $recovery_dir/$stamp"
                     session.repo, self._db, plan_ctx, runtime.backend,
                     review_only=profile.review_only,
                     store=self._store,
-                ) + preference_tools + (artifact_tools if role in {"coder", "reviewer"} else [])
+                    assigned_skill_script=assigned_script_tool(role),
+                ) + preference_tools
+                + (artifact_tools if role in {"coder", "reviewer"} else [])
                 for role in profile.subagents
             },
             model_for=lambda role: self._model_for(role, user_id),
             middleware_for=middleware_for,
             review_only=profile.review_only,
-            planner_skills_dir=settings.sandbox_skills_dir,
         )
         agent = build_agent(
             model=main_model,
@@ -600,10 +651,10 @@ echo "__HARNESS_RECOVERY_SAVED__ $recovery_dir/$stamp"
             system_prompt=build_main_prompt(
                 session.repo_url, form=profile.form, settings=settings,
                 review_only=profile.review_only,
+                session_id=session.public_id,
             ),
             middleware=middleware_for(MAIN_AGENT, main_model),
             subagents=subagents,
-            skills=[settings.sandbox_skills_dir],
         )
         logger.info(
             "主智能体构建完成：public_id=%s form=%s",

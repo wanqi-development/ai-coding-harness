@@ -39,6 +39,7 @@ dependencies = [
     "beautifulsoup4",
     "zai-sdk",
     "python-dotenv",
+    "pyyaml",
     "langchain-anthropic>=1.0,<2",
     "typesafe-sdk>=0.7.5",
     "minio>=7.2,<8",

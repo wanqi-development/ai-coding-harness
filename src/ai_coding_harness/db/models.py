@@ -18,6 +18,7 @@ from sqlalchemy import (
     ForeignKey,
     Index,
     Integer,
+    LargeBinary,
     String,
     Text,
     UniqueConstraint,
@@ -37,6 +38,87 @@ from ai_coding_harness.db.base import Base
 
 _AUTO_BIGINT = BigInteger().with_variant(Integer, "sqlite")
 _JSON = JSON().with_variant(JSONB(), "postgresql")
+
+
+class PlatformSkill(Base):
+    __tablename__ = "platform_skills"
+    id: Mapped[int] = mapped_column(_AUTO_BIGINT, primary_key=True, autoincrement=True)
+    name: Mapped[str] = mapped_column(String(64), nullable=False, unique=True)
+    current_version_id: Mapped[int | None] = mapped_column(
+        BigInteger, ForeignKey("platform_skill_versions.id", name="fk_platform_skill_current",
+                               use_alter=True, ondelete="SET NULL"),
+    )
+    created_by: Mapped[int | None] = mapped_column(
+        BigInteger, ForeignKey("users.id", ondelete="SET NULL"),
+    )
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
+class PlatformSkillVersion(Base):
+    __tablename__ = "platform_skill_versions"
+    __table_args__ = (UniqueConstraint("skill_id", "version", name="uq_skill_version_number"),)
+    id: Mapped[int] = mapped_column(_AUTO_BIGINT, primary_key=True, autoincrement=True)
+    skill_id: Mapped[int] = mapped_column(
+        BigInteger, ForeignKey("platform_skills.id", ondelete="CASCADE"),
+    )
+    version: Mapped[int] = mapped_column(Integer)
+    description: Mapped[str] = mapped_column(Text)
+    digest: Mapped[str] = mapped_column(String(64))
+    trial_passed: Mapped[bool | None] = mapped_column(Boolean)
+    creation_run_id: Mapped[str] = mapped_column(String(36), unique=True)
+    published_by_user_id: Mapped[int | None] = mapped_column(
+        BigInteger, ForeignKey("users.id", ondelete="SET NULL"),
+    )
+    published_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
+class PlatformSkillRole(Base):
+    __tablename__ = "platform_skill_roles"
+    __table_args__ = (UniqueConstraint("skill_id", "role", name="uq_platform_skill_role"),)
+    id: Mapped[int] = mapped_column(_AUTO_BIGINT, primary_key=True, autoincrement=True)
+    skill_id: Mapped[int] = mapped_column(
+        BigInteger, ForeignKey("platform_skills.id", ondelete="CASCADE"),
+    )
+    role: Mapped[str] = mapped_column(String(24))
+
+
+class PlatformSkillVersionFile(Base):
+    __tablename__ = "platform_skill_version_files"
+    __table_args__ = (UniqueConstraint("version_id", "path", name="uq_skill_version_file_path"),)
+    id: Mapped[int] = mapped_column(_AUTO_BIGINT, primary_key=True, autoincrement=True)
+    version_id: Mapped[int] = mapped_column(
+        BigInteger, ForeignKey("platform_skill_versions.id", ondelete="CASCADE"),
+    )
+    path: Mapped[str] = mapped_column(String(512))
+    kind: Mapped[str] = mapped_column(String(16))
+    content: Mapped[bytes] = mapped_column(LargeBinary)
+    executable: Mapped[bool] = mapped_column(Boolean)
+
+
+class PlatformSkillDraft(Base):
+    __tablename__ = "platform_skill_drafts"
+    __table_args__ = (UniqueConstraint("session_id", "owner_user_id", "name",
+                                       name="uq_platform_skill_draft_owner"),)
+    id: Mapped[int] = mapped_column(_AUTO_BIGINT, primary_key=True, autoincrement=True)
+    session_id: Mapped[int] = mapped_column(BigInteger, ForeignKey("sessions.id", ondelete="CASCADE"))
+    owner_user_id: Mapped[int] = mapped_column(BigInteger, ForeignKey("users.id", ondelete="CASCADE"))
+    name: Mapped[str] = mapped_column(String(64))
+    revision: Mapped[int] = mapped_column(Integer, default=1)
+    base_version: Mapped[int | None] = mapped_column(Integer)
+    published_revision: Mapped[int | None] = mapped_column(Integer)
+
+
+class PlatformSkillDraftFile(Base):
+    __tablename__ = "platform_skill_draft_files"
+    __table_args__ = (UniqueConstraint("draft_id", "path", name="uq_skill_draft_file_path"),)
+    id: Mapped[int] = mapped_column(_AUTO_BIGINT, primary_key=True, autoincrement=True)
+    draft_id: Mapped[int] = mapped_column(
+        BigInteger, ForeignKey("platform_skill_drafts.id", ondelete="CASCADE"),
+    )
+    path: Mapped[str] = mapped_column(String(512))
+    kind: Mapped[str] = mapped_column(String(16))
+    content: Mapped[bytes] = mapped_column(LargeBinary)
+    executable: Mapped[bool] = mapped_column(Boolean)
 
 
 class AgentSession(Base):
@@ -1232,7 +1314,7 @@ class GitApproval(Base):
         comment="pending / approved / denied / terminated / consumed / expired",
     )
     choice: Mapped[str | None] = mapped_column(
-        String(32), nullable=True, comment="用户选择：allow / deny / terminate"
+        String(96), nullable=True, comment="用户选择及 Skill 发布角色"
     )
     options: Mapped[list] = mapped_column(
         _JSON, nullable=False, comment="选择器选项"

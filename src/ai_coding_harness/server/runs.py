@@ -361,7 +361,9 @@ class RunHub:
         data = await self._pending_approval(session)
         if data is None or data["approval_id"] != approval_id:
             return None
-        if choice not in {item["id"] for item in data["options"]}:
+        from ai_coding_harness.db.dao.git_approvals import approval_choice_valid
+
+        if not approval_choice_valid(data.get("action", ""), choice, data["options"]):
             raise ValueError("无效审批选项")
         run_id = await self.start(
             session.public_id, session, "", approval=(approval_id, choice)

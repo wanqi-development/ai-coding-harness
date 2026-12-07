@@ -38,14 +38,19 @@ def _load(name: str, path: Path):
 
 
 def _bootstrap():
-    """桩掉 config 与包链，只把三个纯模块装进来。"""
+    """桩掉 config 与包链，只加载提示词检查需要的模块。"""
     for name in ("ai_coding_harness", "ai_coding_harness.agent"):
         package = types.ModuleType(name)
         package.__path__ = []  # type: ignore[attr-defined]
         sys.modules[name] = package
 
+    constants = types.ModuleType("ai_coding_harness.constants")
+    constants.__path__ = [str(PKG / "constants")]  # type: ignore[attr-defined]
+    sys.modules[constants.__name__] = constants
+    paths = _load("ai_coding_harness.constants.paths", PKG / "constants" / "paths.py")
+
     class _Settings:
-        agent_output_style_file = "adhd/AGENT.md"
+        agent_output_style_file = paths.OUTPUT_STYLE_FILE
 
     config = types.ModuleType("ai_coding_harness.config")
     config.Settings = _Settings  # type: ignore[attr-defined]

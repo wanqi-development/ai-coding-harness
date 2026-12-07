@@ -372,7 +372,7 @@ async def archive_and_continue(session_id: str, request: Request) -> SessionResp
             store = archive_store(state.settings)
             key, sha256, size, count = await store_archive(state.database, store, source, repo)
         except Exception as exc:
-            logger.warning("归档存储失败：session=%s error=%s", session_id, type(exc).__name__)
+            logger.error("归档存储失败：session=%s error=%s", session_id, type(exc).__name__)
             raise HTTPException(status_code=503, detail="聊天归档保存失败，请检查归档存储") from exc
 
         try:

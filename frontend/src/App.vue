@@ -1798,7 +1798,8 @@ function attachStream(msg: Message, isCurrent: () => boolean) {
     } else if (ev.type === 'approval' && ev.approval) {
       gitApproval.value = ev.approval
       gitApprovalOpen.value = true
-      activity.value = ev.approval.kind === 'plan_delete' ? '等待关闭方案确认' : '等待 Git 操作确认'
+      activity.value = ev.approval.kind === 'plan_delete' ? '等待关闭方案确认'
+        : ev.approval.kind === 'skill_publish' ? '等待绑定并发布 Skill' : '等待 Git 操作确认'
       flush()
     } else if (ev.type === 'error') {
       append(`\n[错误] ${ev.error}`)
@@ -2753,7 +2754,8 @@ onUnmounted(() => {
           type="button"
           @click="gitApprovalOpen = true"
         >
-          {{ gitApproval.kind === 'plan_delete' ? '方案待关闭 · 打开确认' : '有待确认的 Git 操作 · 打开审批' }}
+          {{ gitApproval.kind === 'plan_delete' ? '方案待关闭 · 打开确认'
+            : gitApproval.kind === 'skill_publish' ? 'Skill 待发布 · 选择角色' : '有待确认的 Git 操作 · 打开审批' }}
         </button>
         <textarea
           v-model="input"

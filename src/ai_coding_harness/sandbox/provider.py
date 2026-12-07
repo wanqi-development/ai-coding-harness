@@ -13,15 +13,14 @@ from opensandbox.exceptions import (
     SandboxInternalException,
     SandboxUnhealthyException,
 )
-from opensandbox.models.sandboxes import Volume
+from opensandbox.models.sandboxes import NetworkPolicy, Volume
 
 from ai_coding_harness.config import Settings
+from ai_coding_harness.constants import paths
 from ai_coding_harness.sandbox.client import SandboxClient, build_connection_config
 
 logger = logging.getLogger(__name__)
 
-# 仓库根：配置里的资产源路径都相对它解析
-_REPO_ROOT = Path(__file__).resolve().parents[3]
 
 # 销毁路径专用：沙箱已经不存在，等于销毁成功。
 # 不能复用 proxy 的可恢复状态码表 —— 那里含 502/503，而 502/503 在这里表示网关挂了、
@@ -31,7 +30,7 @@ GONE_API_STATUS = frozenset({404, 410})
 
 def _repo_path(value: str) -> Path:
     """把配置里的源路径解析为绝对路径（绝对路径原样返回）。"""
-    return _REPO_ROOT / value
+    return paths.ROOT_DIR / value
 
 
 def _read_asset(path: Path) -> str:
@@ -54,6 +53,8 @@ class SandboxProvider:
         env: dict[str, str] | None = None,
         *,
         session_id: str | None = None,
+        initialize: bool = True,
+        network_policy: NetworkPolicy | None = None,
     ) -> SandboxClient:
         """Create a sandbox and initialize it.
 
@@ -68,10 +69,12 @@ class SandboxProvider:
             timeout=timedelta(minutes=self._settings.sandbox_timeout_minutes),
             volumes=volumes,
             env=env,
+            **({"network_policy": network_policy} if network_policy is not None else {}),
         )
         client = SandboxClient(sandbox)
         try:
-            await self.initialize(client)
+            if initialize:
+                await self.initialize(client)
         except Exception:
             await self.destroy(client)
             raise
@@ -83,6 +86,7 @@ class SandboxProvider:
         *,
         session_id: str | None = None,
         env: dict[str, str] | None = None,
+        initialize: bool = True,
     ) -> SandboxClient | None:
         """按 id 重连到仍在运行的沙箱；沙箱已不存在或不可用时返回 ``None``。
 
@@ -90,16 +94,20 @@ class SandboxProvider:
         ``.secrets`` 等非卷内容会丢失，故重连成功后仍重跑一次初始化（幂等）。
         """
         del session_id, env
+        client = None
         try:
             sandbox = await Sandbox.connect(
                 sandbox_id,
                 connection_config=self._connection_config,
-                skip_health_check=True,
+                skip_health_check=initialize,
             )
             client = SandboxClient(sandbox)
-            await self.initialize(client)
+            if initialize:
+                await self.initialize(client)
         # 重连是「尽力而为」：任何失败（含认证、初始化）都退回 None，由调用方重建一个新容器
         except Exception:  # noqa: BLE001
+            if client is not None:
+                await client.close()
             return None
         return client
 
@@ -122,6 +130,18 @@ class SandboxProvider:
         """
         settings = self._settings
         await self._install_scripts(client)
+
+        authoring_source = _repo_path(paths.SKILL_CREATOR_ASSETS)
+        prepared = await client.run(
+            f"mkdir -p -- {paths.SKILL_CREATOR_GUIDES_DIR} {paths.SKILL_CREATOR_REFERENCES_DIR}"
+        )
+        if not prepared.ok:
+            raise RuntimeError("无法创建 Skill 创作资料目录")
+        await client.write_file(
+            paths.SKILL_CREATOR_INDEX_PATH,
+            _read_asset(authoring_source / paths.SKILL_CREATOR_INDEX_FILE),
+        )
+        await self._upload_tree(client, authoring_source / "guides", paths.SKILL_CREATOR_GUIDES_DIR)
 
         await self._upload_tree(
             client,
@@ -197,11 +217,17 @@ class SandboxProvider:
                 f"sandbox asset listing failed: {listing.stderr or listing.text}"
             )
         prefix = f"{dest}/"
+        managed_skills = (
+            f"{prefix}_platform/"
+            if dest == self._settings.sandbox_skills_dir.rstrip("/")
+            else None
+        )
         stale = [
             line
             for raw in listing.stdout.splitlines()
             if (line := raw.strip()).startswith(prefix)
             and line[len(prefix) :] not in expected
+            and (managed_skills is None or not line.startswith(managed_skills))
         ]
         if not stale:
             return

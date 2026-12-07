@@ -87,6 +87,12 @@ export function parseResourceLink(
     }
     const sandbox = file.match(/^\/ai_coding\/(output|tmp)\/(.+)$/)
     if (sandbox) return fileLink('sandbox', `${sandbox[1]}/${sandbox[2]}`)
+    const skill = file.match(/^\/ai_coding\/skill-creator\/(.+)$/)
+    if (skill?.[1]) {
+      const [area, owner] = skill[1].split('/')
+      if (['drafts', 'imports', 'dependencies'].includes(area) && owner !== sessionId) return null
+      return fileLink('sandbox', 'skill-creator/' + skill[1])
+    }
     if (file.startsWith('/tmp/')) return fileLink('sandbox', 'system-tmp/' + file.slice(5))
     if (repoPath) {
       const memory = file.match(/^\/memories\/(?:github|gitee)(\/[^/]+\/[^/]+)\/(.+)$/)

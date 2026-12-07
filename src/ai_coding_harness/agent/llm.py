@@ -38,6 +38,7 @@ logger = logging.getLogger(__name__)
 _AGENT_KEY: dict[str, str] = {
     "orchestrate": "coding",
     "qa": "qa",
+    "skill-creator": "qa",
     "plan": "plan",
     "planner": "plan",
     "coder": "coder",

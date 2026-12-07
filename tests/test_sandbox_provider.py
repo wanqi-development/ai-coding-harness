@@ -102,6 +102,16 @@ async def test_upload_tree_does_not_rm_when_nothing_is_stale(tmp_path: Path) -> 
     assert not [call for call in client.run_calls if call.startswith("rm ")]
 
 
+async def test_upload_tree_preserves_published_skill_cache(tmp_path: Path) -> None:
+    source = write_source(tmp_path / "skills", {"code-review/SKILL.md": "builtin"})
+    managed = f"{SKILLS_DIR}/_platform/digest/release-notes/SKILL.md"
+    client = FakeClient({managed: "published", f"{SKILLS_DIR}/stale/SKILL.md": "stale"})
+
+    await make_provider()._upload_tree(client, source, SKILLS_DIR)
+
+    assert client.files == {f"{SKILLS_DIR}/code-review/SKILL.md": "builtin", managed: "published"}
+
+
 # --------------------------------------------------------------------------- Maven
 
 
@@ -114,6 +124,25 @@ async def test_install_assets_pushes_the_maven_settings() -> None:
 
     assert "/ai_coding/maven/settings.xml" in client.files
     assert "aliyunmaven" in client.files["/ai_coding/maven/settings.xml"]
+
+
+async def test_initialization_installs_authoring_assets_and_preserves_session_files() -> None:
+    root = "/ai_coding/skill-creator"
+    session_files = {
+        f"{root}/drafts/session/example/SKILL.md": "draft",
+        f"{root}/imports/session/download.txt": "import",
+        f"{root}/dependencies/session/bin/tool": "dependency",
+    }
+    client = FakeClient({**session_files, f"{root}/guides/core.md": "old core"})
+
+    await make_provider()._install_assets(client)
+
+    source = REPO / "sandbox" / "skill-creator"
+    for path in source.rglob("*.md"):
+        assert client.files[f"{root}/{path.relative_to(source).as_posix()}"] == path.read_text(
+            encoding="utf-8"
+        )
+    assert {path: client.files[path] for path in session_files} == session_files
 
 
 def test_the_maven_settings_carry_the_mirror_and_the_local_repository() -> None:

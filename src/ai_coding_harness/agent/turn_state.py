@@ -129,6 +129,7 @@ class TurnState:
         self.validation_repo_dir = ""
         self.validation_backend: BackendProtocol | None = None
         self.validation_version = ""
+        self.skill_snapshot = None
         self.last_validation: str | None = None
         self.max_handoffs = max_handoffs
         self.allowed_intents: tuple[str, ...] = tuple(allowed_intents)
@@ -175,7 +176,8 @@ class TurnState:
         self, name: str, args: Any, agent: str = "", *, input_version: str = "",
     ) -> int:
         """记一次调用，返回它是本轮的第几次（1 起算）。"""
-        key = f"{agent}\x00{name}\x00{input_version}\x00{_call_key(args)}"
+        # The key is stored in PostgreSQL JSONB when the turn pauses.
+        key = json.dumps([agent, name, input_version, _call_key(args)])
         count = self._counts.get(key, 0) + 1
         self._counts[key] = count
         return count

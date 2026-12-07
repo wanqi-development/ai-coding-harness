@@ -25,6 +25,7 @@ from ai_coding_harness.backends.composite import (
     memory_store_key,
 )
 from ai_coding_harness.config import Settings, get_settings
+from ai_coding_harness.constants.paths import ENV_FILE, ROOT_DIR
 from ai_coding_harness.db import Database, dao
 from ai_coding_harness.db.models import AgentSession, Repository
 from ai_coding_harness.db.standalone_schema import (
@@ -32,7 +33,6 @@ from ai_coding_harness.db.standalone_schema import (
     repair_standalone_schema,
 )
 from ai_coding_harness.session.state import build_store, close_persistence
-from ai_coding_harness.utils.path_util import ROOT_DIR
 
 
 def _read_password(*, confirm: bool) -> str:
@@ -81,13 +81,13 @@ def _database_error_message(settings: Settings, exc: OperationalError) -> str:
     if settings.is_standalone:
         return (
             f"无法打开 SQLite：{settings.standalone_database_path}\n"
-            f"配置文件：{ROOT_DIR / '.env'}\n"
+            f"配置文件：{ROOT_DIR / ENV_FILE}\n"
             f"底层错误：{reason}"
         )
     return (
         "无法连接或访问 PostgreSQL："
         f"{settings.postgres_host}:{settings.postgres_port}/{settings.postgres_db}\n"
-        f"配置文件：{ROOT_DIR / '.env'}\n"
+        f"配置文件：{ROOT_DIR / ENV_FILE}\n"
         f"连接超时：{max(1, settings.postgres_connect_timeout_seconds)} 秒；"
         f"底层错误：{reason}\n"
         "请确认数据库已启动、端口可访问，并检查 POSTGRES_HOST / POSTGRES_PORT / "

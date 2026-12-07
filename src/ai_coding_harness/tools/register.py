@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+from typing import Any, Callable
+
 from deepagents.backends.protocol import BackendProtocol
+from langchain_core.runnables import Runnable
 from langchain_core.tools import BaseTool
 from langgraph.store.base import BaseStore
 
@@ -10,6 +13,7 @@ from ai_coding_harness.agent.profiles import (
     ORCHESTRATE_FORM,
     PLAN_FORM,
     QA_FORM,
+    SKILL_CREATOR_FORM,
 )
 from ai_coding_harness.config import Settings
 from ai_coding_harness.db import Database, dao
@@ -27,6 +31,11 @@ from ai_coding_harness.tools.memory import (
 from ai_coding_harness.tools.plan import PlanContext, build_plan_tools
 from ai_coding_harness.tools.repo_sync import RepoSyncContext, build_repo_sync_tools
 from ai_coding_harness.tools.review import ReviewContext, build_review_tools
+from ai_coding_harness.tools.skills import (
+    SkillToolContext,
+    build_skill_creator_tools,
+    build_skill_queries,
+)
 from ai_coding_harness.tools.structured_plan import DRAFT_TOOLS, PLANNER_TOOLS
 from ai_coding_harness.tools.work_task import WorkTaskContext, build_work_task_tools
 
@@ -43,6 +52,8 @@ _FORM_TOOLS: dict[str, tuple[str, ...]] = {
         "read_repo_memory",
         "save_repo_memory",
         "sync_repo_code",
+        "get_skill",
+        "list_skill_versions",
     ),
     # 主控核对方案并传入执行清单，coder 按步骤编号读取具体正文。
     ORCHESTRATE_FORM: (
@@ -106,20 +117,28 @@ def build_main_tools(
     handoff: HandoffContext | None = None,
     review_only: bool = False,
     store: BaseStore | None = None,
-) -> list[BaseTool]:
+    skill_context: SkillToolContext | None = None,
+    assigned_skill_script: BaseTool | None = None,
+) -> list[BaseTool | Callable[[Callable[..., Any] | Runnable[Any, Any]], BaseTool]]:
     """主智能体工具：联网 + 该形态该有的那几个（表见 ``_FORM_TOOLS``）。
 
     仓库记忆由主控写入。独立 Plan 直接使用现有规划工具。
 
     交接工具由 ``handoff`` 提供。规划阶段保留本轮只读边界，关闭交接出口。
     """
+    online = [web_search_tool, fetch_url_tool]
+    if form == SKILL_CREATOR_FORM:
+        if database is None or store is None or skill_context is None:
+            raise ValueError("The skill-creator profile requires a database, store and skill context")
+        return online + build_skill_creator_tools(
+            database, store, skill_context, user_id, settings.github_access_token
+        )
     if review_only:
         wanted = _REVIEWING_TOOLS
     elif form == PLAN_FORM:
         wanted = _PLAN_MAIN_TOOLS
     else:
         wanted = _FORM_TOOLS[form]
-    online = [web_search_tool, fetch_url_tool]
     review_ctx = (
         ReviewContext(
             database=database,
@@ -206,6 +225,8 @@ def build_main_tools(
     elif review_ctx is not None:
         pool.pop("create_pr", None)
     if form == QA_FORM:
+        if database is not None:
+            pool.update({tool.name: tool for tool in build_skill_queries(database)})
         pool.update(
             {
                 tool.name: tool
@@ -223,7 +244,8 @@ def build_main_tools(
         if handoff is not None and form != PLAN_FORM and not review_only
         else []
     )
-    return online + [pool[name] for name in wanted if name in pool] + handoff_tools
+    skills = [assigned_skill_script] if assigned_skill_script is not None else []
+    return online + [pool[name] for name in wanted if name in pool] + handoff_tools + skills
 
 
 def build_subagent_tools(
@@ -238,6 +260,7 @@ def build_subagent_tools(
     *,
     review_only: bool = False,
     store: BaseStore | None = None,
+    assigned_skill_script: BaseTool | None = None,
 ) -> list[BaseTool]:
     """子智能体工具：
 
@@ -300,6 +323,7 @@ def build_subagent_tools(
         else []
     )
 
+    skills = [assigned_skill_script] if assigned_skill_script is not None else []
     if role == "planner":
         return (
             [web_search_tool, fetch_url_tool]
@@ -307,6 +331,7 @@ def build_subagent_tools(
             + memory_reads
             + _by_name(memory_tools, "save_repo_memory")
             + environment_tools
+            + skills
         )
     if role == "coder":
         return (
@@ -315,6 +340,7 @@ def build_subagent_tools(
             + _by_name(plan_tools, "recordPlanStep")
             + _by_name(pr_tools, "list_pr_comments")
             + memory_reads
+            + skills
         )
     if role == "reviewer":
         return (
@@ -322,5 +348,6 @@ def build_subagent_tools(
             + _by_name(pr_tools, "get_pr_info")
             + review_tools
             + memory_reads
+            + skills
         )
     return []
