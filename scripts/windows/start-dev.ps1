@@ -219,7 +219,8 @@ try {
     $env:HARNESS_SKIP_PREFLIGHT = "1"
     $backendServiceLog = Join-Path $serviceLogDir "backend.log"
     $frontendServiceLog = Join-Path $serviceLogDir "frontend.log"
-    $shutdownRequest = Join-Path $serviceLogDir "shutdown.request"
+    # A request from an earlier run must never stop the new backend.
+    $shutdownRequest = Join-Path $serviceLogDir "shutdown-$([guid]::NewGuid().ToString('N')).request"
 
     Write-LauncherLog "Starting backend on ${backendHost}:$backendPort"
     $env:HARNESS_SHUTDOWN_FILE = $shutdownRequest

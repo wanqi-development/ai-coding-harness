@@ -98,6 +98,21 @@ if (-not $failed) {
                 )
             )
             if ($isStableHarnessLogDir) {
+                if ($state.shutdown_file) {
+                    $requestPath = [IO.Path]::GetFullPath([string]$state.shutdown_file)
+                    $requestName = [IO.Path]::GetFileName($requestPath)
+                    if (
+                        [string]::Equals(
+                            [IO.Path]::GetDirectoryName($requestPath),
+                            $resolvedServiceLogDir,
+                            [StringComparison]::OrdinalIgnoreCase
+                        ) -and
+                        $requestName -match '^shutdown(?:-[0-9a-f]{32})?\.request$' -and
+                        (Test-Path -LiteralPath $requestPath -PathType Leaf)
+                    ) {
+                        Remove-Item -LiteralPath $requestPath -Force
+                    }
+                }
                 Write-Host "Preserving service logs: $resolvedServiceLogDir"
             }
             elseif ($isHarnessTempDir) {

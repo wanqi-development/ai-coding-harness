@@ -26,8 +26,6 @@ def _is_admin_only(path: str, method: str) -> bool:
         return False
     if path == "/users" or path.startswith("/users/"):
         return True
-    if path == "/app-settings" or path.startswith("/app-settings/"):
-        return True
     if path == "/model-config/providers/reload":
         return True
     return path.startswith("/model-config/providers/") and method in {"PUT", "DELETE"}
