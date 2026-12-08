@@ -329,39 +329,6 @@ class ProviderModelUpsert(BaseModel):
     status: int | None = None
 
 
-class RuntimeSettingItem(BaseModel):
-    """一格运行期配置（代码缓存 / 上下文窗口那两类里的一项）。
-
-    ``source`` 说的是**现在生效的这个值是哪来的**：``db``（在界面里改过）还是 ``default``
-    （``.env`` / 代码默认值）。界面据此标一格「已改过」，与模型配置那套口径一致。
-
-    ``kind="secret"`` 的格子额外带 ``has_value``：``value`` 只在**打开设置页时**回掩码，
-    保存之后的响应里是空串（用户口径 2026-10-20：配过就有提示，保存完不再回显）。
-    """
-
-    key: str
-    label: str
-    group: str = ""
-    #: 值的类型：``str`` / ``int`` / ``float``（界面据此选输入框与校验）
-    kind: str = "str"
-    value: Any = None
-    #: 这一格是否已配置值（仅 ``secret`` 有意义；空串 + 它才是「配过但没回显」）
-    has_value: bool = False
-    source: str = "default"
-
-
-class RuntimeSettingsSnapshot(BaseModel):
-    """运行期配置的全貌（GET / PUT 都回这一份，界面一次刷新到位）。"""
-
-    items: list[RuntimeSettingItem] = Field(default_factory=list)
-
-
-class RuntimeSettingsUpdate(BaseModel):
-    """保存请求：**只有给了的键才会被写**（不传＝不改）。"""
-
-    items: dict[str, Any] = Field(default_factory=dict)
-
-
 class ProviderOption(BaseModel):
     """厂商目录里的一项。
 

@@ -1060,48 +1060,6 @@ export async function probeProvider(
 }
 
 /**
- * 一格**运行期配置**（设置页「基本设置」里的代码缓存配置 / 上下文窗口配置）。
- *
- * `source=db` ＝ 这一格在界面里改过；`default` ＝ 还在用 `.env` / 代码默认值。
- * 这些值**改完立刻生效**（不用重启）：后端把值赋回 `Settings`，而主智能体每轮现建。
- */
-export interface RuntimeSettingItem {
-  key: string
-  label: string
-  group: string
-  /** 值的类型：界面据此选输入框与校验 */
-  kind: 'str' | 'int' | 'float' | 'secret' | string
-  value: string | number | null
-  /** 这一格是否已配置值（仅 secret 有意义：保存之后 value 为空、靠它说「配过了」） */
-  has_value?: boolean
-  source: string
-}
-
-export interface RuntimeSettingsSnapshot {
-  items: RuntimeSettingItem[]
-}
-
-export async function getAppSettings(): Promise<RuntimeSettingsSnapshot> {
-  const r = await fetch('/app-settings')
-  if (!r.ok) throw new Error(await errorDetail(r, `读取运行期配置失败：${r.status}`))
-  return r.json()
-}
-
-/** 保存：**只提交改过的键**（不传＝不改）。值非法后端回 400，界面上原样显示那句话。 */
-export async function putAppSettings(
-  items: Record<string, string | number>,
-): Promise<RuntimeSettingsSnapshot> {
-  const r = await fetch('/app-settings', {
-    method: 'PUT',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ items }),
-  })
-  if (!r.ok) throw new Error(await errorDetail(r, `保存运行期配置失败：${r.status}`))
-  return r.json()
-}
-
-/** 取错误响应里的 `detail`；不是 JSON 或没有该字段就退回兜底文案。 */
-/**
  * 供应商的**模型详情**（表 `provider_models` 的一行）：名字 / 类型 / 上下文长度 / 来源。
  *
  * 上下文长度挂**模型**而不是供应商：同一家 `glm-5.3` 是 1M、`glm-4.6` 是 128k。

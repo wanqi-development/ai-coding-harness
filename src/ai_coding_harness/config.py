@@ -148,83 +148,6 @@ MODEL_AGENT_EFFECTIVE_ROLE: dict[str, str] = {
 FALLBACK_CONTEXT_WINDOW = 128_000
 
 
-#: **可以改完立刻生效**的配置项（表 ``app_settings`` 里存的那几格）。
-#:
-#: 为什么需要这张表：这些值原本只在 ``.env`` 里，改一个就要重启后端。用户口径（2026-10-14）：
-#: 「热生效」—— 界面上改完立刻用新的。做法是**把值写回这份 ``Settings`` 实例**（这些字段本来就
-#: 是实例属性，读它们的地方一行都不用改）＋ **主智能体每轮现建、不缓存**（见 ``SessionManager.get_agent``），
-#: 于是「改完这一轮就是新的模型/窗口」。
-#:
-#: 每条：稳定键（也是 ``app_settings.key``）／界面中文名／分组／类型／落在 ``Settings`` 的哪个字段。
-@dataclass(frozen=True)
-class RuntimeSetting:
-    key: str
-    label: str
-    group: str
-    #: 值的类型。``secret`` 与 ``str`` 同型，只是**接口层**要按凭据对待：
-    #: 读的时候只回掩码、保存之后不再回显（见 ``api/routes/app_settings.py``）。
-    kind: str  # "str" | "int" | "float" | "secret"
-    field: str
-
-
-RUNTIME_SETTINGS: tuple[RuntimeSetting, ...] = (
-    # -- 上下文窗口配置：**只留两条阈值**（2026-10-14 用户口径）--
-    # 窗口本身是**模型**的属性，界面上不再逐家/逐个配：按模型查（表 provider_models）→
-    # 行内手填覆盖 → 兜底值。阈值是**提醒**的口径（环图变色），留在这儿。
-    RuntimeSetting(
-        "context_warn_ratio", "告警线（环图变色）", "上下文窗口配置", "float", "context_warn_ratio"
-    ),
-    RuntimeSetting(
-        "context_alert_ratio", "危险线（给一句说明）", "上下文窗口配置", "float", "context_alert_ratio"
-    ),
-    RuntimeSetting(
-        "context_pretrim_notice_ratio",
-        "裁剪前提醒线（压缩线×比例，0=关闭）",
-        "上下文压缩配置",
-        "float",
-        "context_pretrim_notice_ratio",
-    ),
-    # -- 意图识别：低置信度时转 qa 追问（0 = 关闭）--
-    RuntimeSetting(
-        "intent_clarify_confidence",
-        "低置信度澄清阈值（0=关闭）",
-        "意图识别",
-        "float",
-        "intent_clarify_confidence",
-    ),
-)
-
-#: 键 → 定义（写接口与启动加载都按它校验/落到字段上）
-RUNTIME_SETTING_BY_KEY: dict[str, RuntimeSetting] = {item.key: item for item in RUNTIME_SETTINGS}
-
-
-def coerce_runtime_setting(item: RuntimeSetting, value: Any) -> Any:
-    """把界面/库里来的值转成该字段的类型；转不动就抛 ``ValueError``（调用方回 400）。
-
-    空串对字符串是合法值（比如把默认分支清空＝回到「用远程探测的默认分支」）。
-    """
-    if item.kind in ("str", "secret"):
-        return str(value).strip()
-    if item.kind == "int":
-        return int(value)
-    return float(value)
-
-
-def apply_runtime_settings(settings: Settings, values: dict[str, Any]) -> None:
-    """把 ``{键: 值}`` 落到 ``Settings`` 实例上（认不出的键、转不动的值一律跳过）。
-
-    跳过而不是报错：一次加载/保存里坏一格，不该让其它格都不生效 —— 校验在写接口那侧做。
-    """
-    for key, raw in values.items():
-        item = RUNTIME_SETTING_BY_KEY.get(key)
-        if item is None:
-            logger.warning("认不出的运行期配置项，已忽略：%s", key)
-            continue
-        try:
-            setattr(settings, item.field, coerce_runtime_setting(item, raw))
-        except (TypeError, ValueError):
-            logger.warning("运行期配置项 %s 的值不合法，已忽略：%r", key, raw)
-
 #: 内置**厂商目录**（2026-10-13 用户口径①：界面上先选提供商，再填它那一套）。
 #: 只做「帮你少打字」：选中一个就把它的 base_url 带出来（仍可改），并作为「测试连接」的默认
 #: 地址。base_url **取自 `.env` 的同名配置** —— 你正在用的那个网关就是它（比如 gpt 那一格你
@@ -475,75 +398,21 @@ class Settings(BaseSettings):
     qwen_base_url: str = ""
     qwen_model_name: str = ""
 
-    # 上下文窗口（tokens）**不在这里配**（2026-10-15 删掉了逐家的 `*_CONTEXT_WINDOW`）：
-    # 窗口是**模型**的属性，口径是「那一行手填 → 按模型查（表 provider_models）→ 保守兜底值
-    # （``fallback_context_window``，默认 128k）」。压缩**不再只按窗口比例**触发 —— 窗口按
-    # 模型查之后动辄 1M，比例那条线落在 843k，等于不压；改成「比例 OR 绝对上限」两条，
-    # 取值见下面的 ``CONTEXT_SUMMARY_*`` 与 `agent/summarization.py`。
-    # 上下文压力提醒的两条线（占窗口比例）。**只是提示，不改行为**：压缩按上面那两条触发。
-    # 分两档是因为单档要么太晚（压完了才知道，来不及做任何决定），要么太早（刚开口就报警，
-    # 成了噪声）：60% 起画一条细进度条让人**有预期地看着它涨**，80% 才给警示语。
-    # 设 0 关掉对应那一档。
-    context_warn_ratio: float = float(os.getenv("CONTEXT_WARN_RATIO", "0.6"))
-    context_alert_ratio: float = float(os.getenv("CONTEXT_ALERT_RATIO", "0.8"))
+    # 环形进度和告警只提示上下文压力。
+    context_warn_ratio: float = 0.6
+    context_alert_ratio: float = 0.8
     # 窗口读不到时的保守兜底（tokens）。原来写死在 ``FALLBACK_CONTEXT_WINDOW`` 常量里，
     # 2026-10-14 起可以在设置页改（常量仍留着当默认值与它的出处）。
     fallback_context_window: int = FALLBACK_CONTEXT_WINDOW
 
-    # 工具裁剪（2026-10-22）：只在**压缩线**生成持久化投影事件。事件只存 tool_call_id，
-    # 原始消息仍在 checkpoint；每次模型调用动态应用。没有新增可裁项时直接摘要。
-    context_trim_enabled: bool = os.getenv("CONTEXT_TRIM_TOOL_RESULTS", "true").strip().lower() in (
-        "1",
-        "true",
-        "yes",
-    )
-    # 历史工具入参的选择性压缩：只压超大字符串字段、保留路径与调用参数结构。
-    # 2026-10-22 起默认关：旧实现把整个 args 清成 {}，真机上出现了 `read_file 参数={}`。
-    context_trim_clear_inputs: bool = (
-        os.getenv("CONTEXT_TRIM_CLEAR_INPUTS", "false").strip().lower() in ("1", "true", "yes")
-    )
-    # 工具结果低于这个字符数不裁：普通命令输出／短状态值留着，避免占位符比原文还长。
-    context_pretrim_min_result_chars: int = int(
-        os.getenv("CONTEXT_PRETRIM_MIN_RESULT_CHARS", "2000")
-    )
-    # 历史工具入参中的单个字符串低于这个字符数不压；只对大文件正文 / patch / 长命令生效。
-    context_pretrim_min_arg_chars: int = int(
-        os.getenv("CONTEXT_PRETRIM_MIN_ARG_CHARS", "2000")
-    )
-
-    # 压缩（摘要）：什么时候压 / 压完留多少 / 摘要那次调用最多吃多少。三件都在这组里，
-    # **不上界面**（与上面的剪裁同属「调参」，口径见 docs/config-page-design.md 第九节）。
-    # 计数用**中英混合**口径（≈真实 token，见 middleware/context_trim.py），所以下面这几个数
-    # 就是「真 token」的量级，不是上一版那种被高估 2.5 倍的估算值。
     context_summary_enabled: bool = os.getenv("CONTEXT_SUMMARY_ENABLED", "true").strip().lower() in (
         "1",
         "true",
         "yes",
     )
-    # 稳态（qa / analysis）：按窗口比例触发；这两类通常不会一次读大量文件。
-    context_steady_trigger_fraction: float = float(
-        os.getenv("CONTEXT_STEADY_TRIGGER_FRACTION", "0.70")
-    )
-    # 爆发（plan / coder / reviewer）：读文件是常态，上下文涨得快，提前压。
-    # 2026-10-19 用户口径：先按 40% 窗口验证压缩/裁剪比例，后续可调。
-    context_burst_trigger_fraction: float = float(
-        os.getenv("CONTEXT_BURST_TRIGGER_FRACTION", "0.40")
-    )
-    # 触发线 = 比例线 **或** 下面这条绝对上限（先到先触发）。2026-10-20 真机：coder
-    # 一轮 131 次调用、上下文从 15k 涨到 194k，40%×1M=400k 的线永远到不了，于是整轮
-    # 没有压缩 —— 成本是「每次调用 × 当前上下文」，必须在 40 万之前刹住。
-    context_burst_trigger_tokens: int = int(
-        os.getenv("CONTEXT_BURST_TRIGGER_TOKENS", "120000")
-    )
-    context_steady_trigger_tokens: int = int(
-        os.getenv("CONTEXT_STEADY_TRIGGER_TOKENS", "200000")
-    )
-    # 窗口解析不出来时的兜底线（比例线没法算，只能用绝对值）。设 0 会被上游校验拒掉。
-    context_summary_trigger_tokens: int = int(
-        os.getenv("CONTEXT_SUMMARY_TRIGGER_TOKENS", "120000")
-    )
-    # 压完保留最近这么多 token。上游那个 ``("fraction", 0.10)`` 在 1M 窗口下等于留 100k，
-    # 与 40%/70% 的触发线相比，窗口 10% 在大窗口下仍然太大 —— 所以这里用绝对值。
+    # JSON policy overrides keyed by "default", agent role, or main-agent form.
+    context_compaction_policies: str = os.getenv("CONTEXT_COMPACTION_POLICIES", "{}")
+    # 压缩后保留最近的消息。切分点会避开尚未完成的工具批次。
     context_summary_keep_tokens: int = int(os.getenv("CONTEXT_SUMMARY_KEEP_TOKENS", "20000"))
     # 摘要那次调用最多吃多少 token（上游 ``trim_tokens_to_summarize``）。上游**工厂**的默认是
     # ``None`` ＝完全不裁，等于把被逐出的全部历史再发一遍给主控那个贵模型，还可能自己溢出
@@ -556,12 +425,6 @@ class Settings(BaseSettings):
     # 单轮输入合计超过这条线记一条 WARNING（只告警，不改变执行）。
     turn_cost_warn_tokens: int = int(
         os.getenv("TURN_COST_WARN_TOKENS", "3000000")
-    )
-    #: 临近压缩线时先提醒模型写工作笔记的线 = 压缩线 × 这个比例（0=关闭）。
-    #: 90% 给模型留出一次正常回复的机会，把「已读到什么、还需要什么」写成 KEEP 清单；
-    #: 到线后的应急裁剪按这份清单保留，不再只保当前步骤。
-    context_pretrim_notice_ratio: float = float(
-        os.getenv("CONTEXT_PRETRIM_NOTICE_RATIO", "0.9")
     )
 
     # 兜底（2026-10-15 起**只有**「兜底模型」那一行这一个来源，``FALLBACK_PROVIDER`` 作废）：

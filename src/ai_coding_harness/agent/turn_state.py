@@ -165,8 +165,6 @@ class TurnState:
         self.usage_sink: Callable[[Mapping[str, Any]], None] | None = None
         #: 被守卫记下的中止。
         self.aborted: TurnStop | None = None
-        #: 已经提醒过写工作笔记的智能体。
-        self.pretrim_noticed: set[str] = set()
 
     @property
     def enabled(self) -> bool:

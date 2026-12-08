@@ -4,14 +4,13 @@ from __future__ import annotations
 
 import uuid
 from collections.abc import Sequence
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING
 
 from sqlalchemy import delete, func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ai_coding_harness.db.models import (
     AgentSession,
-    AppSetting,
     ModelEndpoint,
     ModelProvider,
     ProviderModel,
@@ -127,25 +126,6 @@ async def upsert_user_settings(
     row.updated_at = _now()
     await db.flush()
     return row
-
-
-# ------------------------------------------------------------------- 运行期配置（2026-10-14）
-
-
-async def list_app_settings(db: AsyncSession) -> dict[str, Any]:
-    """运行期配置的**全部覆盖值** ``{键: 值}``（库里没写过的键不出现＝用 ``.env`` 那个默认值）。"""
-    rows = await db.scalars(select(AppSetting).order_by(AppSetting.key))
-    return {row.key: row.value for row in rows}
-
-
-async def upsert_app_setting(db: AsyncSession, *, key: str, value: Any) -> None:
-    """写一格运行期配置（没有就插入）。**整格覆盖** —— 不存在「只改一半」的语义。"""
-    row = await db.scalar(select(AppSetting).where(AppSetting.key == key))
-    if row is None:
-        row = AppSetting(key=key)
-        db.add(row)
-    row.value = value
-    row.updated_at = _now()
 
 
 async def list_model_providers(db: AsyncSession) -> list[ModelProvider]:
