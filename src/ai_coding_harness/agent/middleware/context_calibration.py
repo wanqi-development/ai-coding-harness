@@ -26,7 +26,7 @@ from typing import Any
 
 from langchain_core.language_models.chat_models import BaseChatModel
 
-from ai_coding_harness.agent.middleware.context_tokens import context_token_counter
+from ai_coding_harness.agent.middleware.context_trim import context_token_counter
 
 logger = logging.getLogger(__name__)
 

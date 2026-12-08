@@ -15,11 +15,13 @@
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import {
   changePassword,
+  getAppSettings,
   getMySettings,
   getProviderModels,
   deleteModelConfig,
   getModelConfig,
   probeProvider,
+  putAppSettings,
   putMySettings,
   putModelConfig,
   refreshProviderModels,
@@ -28,6 +30,8 @@ import {
   type ModelConfigSnapshot,
   type ProviderModelItem,
   type ProviderOption,
+  type RuntimeSettingItem,
+  type RuntimeSettingsSnapshot,
   type UserRuntimeSettings,
 } from '../../lib/api'
 import ModelConfigDialog from './ModelConfigDialog.vue'
@@ -81,8 +85,9 @@ function resetLayout() {
   notice.value = '布局已恢复默认。'
 }
 
-// -- 基本设置：当前账号配置------------------------
+// -- 基本设置：运行期配置（改完**立刻生效**，不用重启）------------------------
 
+const appSettings = ref<RuntimeSettingsSnapshot | null>(null)
 const mySettings = ref<UserRuntimeSettings | null>(null)
 const myDraft = ref({
   repo_view_dir: '',
@@ -94,6 +99,35 @@ const myDraft = ref({
   github_username: '',
 })
 const clearMyTokens = ref({ gitee: false, github: false })
+/** 编辑中的草稿（键 → 字符串；与后端值分开，编辑中不该被刷新覆盖）。 */
+const runtimeDrafts = ref<Record<string, string>>({})
+
+/** 按分组摆好（后端已排好顺序，这里只做分组，不动顺序）。 */
+const runtimeGroups = computed(() => {
+  const out: { name: string; items: RuntimeSettingItem[] }[] = []
+  for (const item of appSettings.value?.items ?? []) {
+    let bucket = out.find((group) => group.name === item.group)
+    if (!bucket) {
+      bucket = { name: item.group, items: [] }
+      out.push(bucket)
+    }
+    bucket.items.push(item)
+  }
+  return out
+})
+
+function runtimeValue(item: RuntimeSettingItem): string {
+  return runtimeDrafts.value[item.key] ?? ''
+}
+
+async function loadRuntime() {
+  try {
+    applySnapshot(await getAppSettings())
+  } catch (e: any) {
+    error.value = e?.message ?? '读取失败'
+  }
+}
+
 async function loadMySettings(): Promise<void> {
   try {
     const fresh = await getMySettings()
@@ -131,13 +165,55 @@ async function saveMySettings(): Promise<void> {
   applyMySettings(fresh)
 }
 
+/**
+ * 把一份快照铺到界面：草稿在这里一次填好（不在渲染里写状态：那是渲染期的副作用）。
+ *
+ * **保存后的响应也要走这里，而不是再 GET 一次** —— 令牌那几格的口径是「只有打开设置页时
+ * 回掩码，保存之后不再回显」（用户口径 2026-10-20）：PUT 的响应里 `value` 就是空串，
+ * 再 GET 一遍会把掩码又摆回来。
+ */
+function applySnapshot(fresh: RuntimeSettingsSnapshot) {
+  appSettings.value = fresh
+  runtimeDrafts.value = Object.fromEntries(
+    fresh.items.map((item) => [item.key, item.value === null ? '' : String(item.value)]),
+  )
+}
+
+/** 只提交**改过**的键（与模型配置那栏同一口径：不传＝不改）。 */
+async function saveRuntime() {
+  const changed: Record<string, string | number> = {}
+  for (const item of appSettings.value?.items ?? []) {
+    const draft = runtimeDrafts.value[item.key]
+    if (draft === undefined) continue
+    const before = item.value === null ? '' : String(item.value)
+    if (draft === before) continue
+    changed[item.key] = item.kind === 'str' ? draft : Number(draft)
+  }
+  if (!Object.keys(changed).length) {
+    notice.value = '没有改动。'
+    return
+  }
+  busy.value = true
+  error.value = ''
+  notice.value = ''
+  try {
+    applySnapshot(await putAppSettings(changed))
+    notice.value = '已保存，立刻生效。'
+  } catch (e: any) {
+    error.value = e?.message ?? '保存失败'
+  } finally {
+    busy.value = false
+  }
+}
+
 async function saveBasic(): Promise<void> {
   busy.value = true
   error.value = ''
   notice.value = ''
   try {
     await saveMySettings()
-    notice.value = '已保存，立刻生效。'
+    if (props.role === 'admin') await saveRuntime()
+    if (!error.value) notice.value = '已保存，立刻生效。'
   } catch (e: any) {
     error.value = e?.message ?? '保存失败'
   } finally {
@@ -666,6 +742,7 @@ watch(
     if (key === 'models' && data.value === null) void load()
     if (key === 'basic') {
       if (mySettings.value === null) void loadMySettings()
+      if (props.role === 'admin' && appSettings.value === null) void loadRuntime()
     }
   },
   { immediate: true },
@@ -901,6 +978,33 @@ onUnmounted(() => window.removeEventListener('keydown', onKeydown))
               </div>
             </section>
 
+            <!-- 运行期配置：存后端库、**改完立刻生效**（主智能体每轮现建，不缓存） -->
+            <template v-if="role === 'admin'">
+              <section v-for="group in runtimeGroups" :key="group.name" class="section">
+                <h3>{{ group.name }}</h3>
+                <div v-for="item in group.items" :key="item.key" class="set-row">
+                  <span class="set-label">
+                    {{ item.label }}
+                    <span v-if="item.source === 'db'" class="set-tag">已改过</span>
+                  </span>
+                  <input
+                    class="input set-control"
+                    :class="item.kind === 'int' || item.kind === 'float' ? 'input-num' : 'input-wide'"
+                    :type="item.kind === 'secret' ? 'password' : 'text'"
+                    :placeholder="
+                      item.kind === 'secret'
+                        ? item.has_value
+                          ? '已配置（不动就留空；把掩码删空再保存＝清除）'
+                          : '未配置'
+                        : ''
+                    "
+                    autocomplete="off"
+                    :value="runtimeValue(item)"
+                    @input="runtimeDrafts[item.key] = ($event.target as HTMLInputElement).value"
+                  />
+                </div>
+              </section>
+            </template>
           </template>
 
           <!-- 外观：主题 / 代码字号 / 对话列宽，都是立刻生效 -->

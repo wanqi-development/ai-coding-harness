@@ -65,16 +65,15 @@
 活跃会话的快照并递增 `credential_version`；当前在跑的轮次保持旧凭据，下一轮刷新沙箱
 中的 token / username 文件，原地刷新失败才重建沙箱。
 
-### 启动配置
+### 上下文窗口配置（后端库，保存即生效）
 
-服务启动时读取 `CONTEXT_WARN_RATIO`（默认 0.6）、`CONTEXT_ALERT_RATIO`（默认 0.8）
-和 `INTENT_CLARIFY_CONFIDENCE`（默认 0.55）。前两项控制上下文环图提示，
-第三项控制意图识别的低置信度澄清。修改环境变量或 `.env` 后重启服务生效。
+**只有两条阈值**：告警线（默认 0.6，环图开始变色）与危险线（默认 0.8，给一句「可能触发压缩」）。
+窗口长度本身**不在这里配** —— 它是**模型**的属性，按模型查（见第五节）。
 
-上下文压缩的阈值由服务端配置。默认使用率达到 70% 时提醒 Agent 评估历史消息。
-普通压缩由 Agent 请求，Controller 校验候选范围、冗余率、预计净节省量和冷却条件。
-90% 启动紧急保护。可用 `CONTEXT_COMPACTION_POLICIES` 按角色或主 Agent 形态覆盖策略。
-旧 checkpoint 中的工具剪裁事件会被忽略。
+平时**不做常规 40k 剪裁**。到达压缩线时，压缩中间件会先生成**持久化工具裁剪事件**
+（只保存工具调用 ID，原始 checkpoint 不变；当前这一步与 KEEP 项不进入事件），投影后
+落到安全区就不摘要，没有新增可裁项或仍超线才继续压。它跟随
+`CONTEXT_TRIM_TOOL_RESULTS` 总开关，不是单独一项配置。
 
 ## 三、模型配置
 
@@ -281,6 +280,7 @@ provider 指向目录中的运行时协议；旧行没有显式 provider 时按 
 | POST | `/model-config/providers/{p}/models/refresh` | **刷新模型清单**并落表（可带 `?base_url=` ＝ 这一行手填的地址） |
 | PUT | `/model-config/providers/{p}/models` | 手填 / 手改一个模型（窗口 / 类型 / 启停） |
 | POST | `/model-config/providers/reload` | 按种子文件**对齐**目录（同名行覆盖，多出来的不动） |
+| GET / PUT | `/app-settings` | 管理员运行期配置（上下文 / 意图阈值） |
 
 **新增后端路由前缀要同步加进 `frontend/vite.config.ts` 的 `server.proxy`** —— 漏了的现象是
 「点开界面就报错，而 curl 后端 200」。

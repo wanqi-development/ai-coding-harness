@@ -11,6 +11,7 @@ from fastapi import FastAPI
 from ai_coding_harness.agent.llm import build_fallback, build_model
 from ai_coding_harness.api.middleware import ApiLogMiddleware
 from ai_coding_harness.api.routes import (
+    app_settings,
     auth,
     chat,
     health,
@@ -29,6 +30,7 @@ from ai_coding_harness.config import (
     PROVIDER_SEED_PATH,
     ModelConfig,
     Settings,
+    apply_runtime_settings,
     load_provider_seed,
     model_metas_of,
     provider_key_for,
@@ -204,6 +206,24 @@ async def reload_model_providers(settings: Settings, database: Database) -> int:
     return len(seed)
 
 
+async def apply_app_settings(settings: Settings, database: Database) -> None:
+    """把库里那几格「运行期配置」落到 Settings 上（**启动时读一次**）。
+
+    运行时改值走 ``PUT /app-settings``（它自己会落，不用重启）。这里只管启动那一下 ——
+    读库失败只告警：配置表坏了不该让平台起不来，用 ``.env`` 那套照常跑。
+    """
+    from ai_coding_harness.db import dao  # 局部 import：装配期用一次，不必进模块头
+
+    try:
+        async with database.session() as db:
+            stored = await dao.list_app_settings(db)
+    except Exception:
+        logger.exception("读运行期配置失败，本次启动只用 .env 里的值")
+        return
+    apply_runtime_settings(settings, stored)
+    logger.info("运行期配置已从库里加载：%s", "、".join(sorted(stored)) or "（空，全用 .env）")
+
+
 async def apply_provider_models(settings: Settings, database: Database) -> None:
     """把「供应商的模型详情」读进 Settings（启动时一次；界面刷新之后也会当场刷）。
 
@@ -246,6 +266,7 @@ def create_app(settings: Settings) -> FastAPI:
         await apply_model_endpoints(settings, database)
         await apply_model_providers(settings, database)
         await apply_provider_models(settings, database)
+        await apply_app_settings(settings, database)
         # Only distributed shares queues, output, locks and side state across processes.
         # Inline ignores Redis configuration; a distributed startup may not fall back.
         distributed = settings.run_execution_mode == "distributed"
@@ -399,4 +420,5 @@ def create_app(settings: Settings) -> FastAPI:
     app.include_router(repo.router)
     app.include_router(resources.router)
     app.include_router(model_config.router)
+    app.include_router(app_settings.router)
     return app

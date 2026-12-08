@@ -1149,12 +1149,21 @@ class ModelProvider(Base):
 
 
 class AppSetting(Base):
-    """Legacy settings table retained for existing deployments."""
+    """**可以改完立刻生效**的运行期配置（2026-10-14 加）。
+
+    键与类型是固定的那一小撮，定义只在 ``config.RUNTIME_SETTINGS`` 一处（界面上的分组、
+    中文名、落到 ``Settings`` 哪个字段都在那儿）—— 这张表只存值，不认识的东西不进库。
+
+    值的语义：**整行覆盖**。库里没有这一行 ＝ 用 ``.env`` / 代码默认值；有这一行就用它
+    （取回来时会赋到 ``Settings`` 实例上，读那些字段的地方一行都不用改）。
+    """
 
     __tablename__ = "app_settings"
-    __table_args__ = ({"comment": "历史运行期配置"},)
+    __table_args__ = ({"comment": "运行期配置：键值对，改完立刻生效（不用重启）"},)
 
-    key: Mapped[str] = mapped_column(String(64), primary_key=True, comment="配置键")
+    key: Mapped[str] = mapped_column(
+        String(64), primary_key=True, comment="稳定键（见 config.RUNTIME_SETTINGS）"
+    )
     value: Mapped[Any | None] = mapped_column(
         _JSON, nullable=True, comment="值（字符串 / 整数 / 小数；类型由键的定义决定）"
     )

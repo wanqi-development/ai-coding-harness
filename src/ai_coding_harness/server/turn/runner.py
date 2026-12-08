@@ -118,8 +118,6 @@ class TurnExecutor:
         config = RunnableConfig(
             configurable={
                 "thread_id": self._manager.thread_id(session),
-                "session_id": session.public_id,
-                "project_id": getattr(getattr(session, "repo", None), "full_name", None),
                 # 低置信度澄清：qa 的中间件读它，决定要不要先追问
                 "clarification": clarification,
                 # 智能体是长期存活对象，词表只能逐轮经 config 注入（脱敏中间件读它）

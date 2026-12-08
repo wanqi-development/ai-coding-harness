@@ -21,6 +21,7 @@ export default defineConfig({
       '/chat': BACKEND,
       '/health': BACKEND,
       '/model-config': BACKEND,
+      '/app-settings': BACKEND,
     },
   },
 })
