@@ -359,6 +359,12 @@ export interface UsageContext {
   ratio: number
   compressed: number
   compressed_now: boolean
+  delegate?: {
+    role: string
+    input: number
+    window: number
+    ratio: number
+  }
 }
 
 export interface PlanStep {

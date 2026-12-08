@@ -300,24 +300,18 @@ const contextPercent = computed(() => {
   return Math.min(100, Math.round(ctx.ratio * 100))
 })
 
-/**
- * 环图的悬浮说明（也是无障碍读屏那句话）。
- *
- * 原来这些字是**常驻**在输入框上方一条横条里的；2026-10-14 换成发送框右边的小环图
- * （用户口径），文字挪进 `title` —— 信息没丢，只是不再天天占一行。
- */
-const contextTitle = computed(() => {
-  const ctx = latestContext.value
-  if (!ctx) return ''
-  const num = (n: number) => n.toLocaleString('en-US')
-  const used = ctx.input ?? ctx.max_input ?? 0
-  const parts = [`上下文已用 ${contextPercent.value}%（${num(used)} / ${num(ctx.window)}）`]
-  if (ctx.ratio >= (ctx.alert_ratio ?? 0.8)) {
-    parts.push('接近压缩线：下一条消息可能触发压缩，回复会变短')
+const latestDelegateContext = computed(() => {
+  for (let i = messages.value.length - 1; i >= 0; i--) {
+    const message = messages.value[i]
+    if (message.role === 'user') break
+    if (message.usage?.context) return message.usage.context.delegate
   }
-  if (ctx.compressed) parts.push(`已压缩 ${ctx.compressed} 次`)
-  return parts.join('；')
+  return undefined
 })
+
+function formatContextTokens(tokens: number, window: number): string {
+  return `${tokens.toLocaleString('en-US')} / ${window.toLocaleString('en-US')} Token`
+}
 
 /**
  * 往末尾追加正文。
@@ -2786,16 +2780,13 @@ onUnmounted(() => {
         >
           发送
         </button>
-        <!-- 上下文压力环图：放在发送框右边（原来是输入框上方一条横条）。
-             <60% 中性色、≥60% 警告色、≥80% 危险色 —— 阈值口径与服务端一致（它算 ratio）。
-             详细数字与「会不会触发压缩」挪进 title，不再常驻一行文字。 -->
         <div
           v-if="currentId && latestContext"
           class="ctx-ring"
           :class="contextLevel"
-          role="img"
-          :title="contextTitle"
-          :aria-label="contextTitle"
+          tabindex="0"
+          :aria-label="`主 Agent 上下文已用 ${contextPercent}%`"
+          aria-describedby="composer-context-tooltip"
         >
           <svg viewBox="0 0 36 36" width="30" height="30" aria-hidden="true">
             <circle class="ctx-ring-track" cx="18" cy="18" r="15.5" />
@@ -2808,7 +2799,23 @@ onUnmounted(() => {
               :stroke-dasharray="`${contextPercent} ${100 - contextPercent}`"
             />
           </svg>
-          <span class="ctx-ring-num">{{ contextPercent }}</span>
+          <span class="ctx-ring-num" aria-hidden="true">{{ contextPercent }}</span>
+          <div id="composer-context-tooltip" class="ctx-tooltip" role="tooltip">
+            <div class="ctx-tooltip-row">
+              <span>主 Agent</span>
+              <span>{{ formatContextTokens(latestContext.input ?? latestContext.max_input ?? 0, latestContext.window) }}</span>
+              <strong>{{ contextPercent }}%</strong>
+            </div>
+            <div v-if="latestDelegateContext" class="ctx-tooltip-row">
+              <span class="ctx-tooltip-role">{{ latestDelegateContext.role }}</span>
+              <span>{{ formatContextTokens(latestDelegateContext.input, latestDelegateContext.window) }}</span>
+              <strong>{{ Math.min(100, Math.round(latestDelegateContext.ratio * 100)) }}%</strong>
+            </div>
+            <p v-if="contextLevel === 'alert' || latestContext.compressed" class="ctx-tooltip-note">
+              <span v-if="contextLevel === 'alert'">主 Agent 上下文使用率较高。</span>
+              <span v-if="latestContext.compressed">主 Agent 已压缩 {{ latestContext.compressed }} 次。</span>
+            </p>
+          </div>
         </div>
       </div>
     </main>

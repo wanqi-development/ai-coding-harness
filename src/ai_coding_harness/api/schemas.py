@@ -462,6 +462,15 @@ class UsageTokens(BaseModel):
     calls: int = 0
 
 
+class DelegateUsageContext(BaseModel):
+    """Context pressure from the latest measured subagent call in a turn."""
+
+    role: str
+    input: int
+    window: int
+    ratio: float
+
+
 class UsageContext(BaseModel):
     """上下文压力：**最近一次主控调用**的输入离模型的窗口还有多远。
 
@@ -471,7 +480,7 @@ class UsageContext(BaseModel):
     「现在多长」，不看历史峰值）。压缩之后它自然就是压完的长度。
     ``max_input`` 是旧记录里的字段名（当时取的是峰值），保留只为读老数据。
 
-    ``warn_ratio`` / ``alert_ratio`` 是**服务端认的**两条线（设置页可改）—— 环图的变色口径
+    ``warn_ratio`` / ``alert_ratio`` 来自服务启动配置 —— 环图的变色口径
     由它们给，界面不写死 0.6 / 0.8。旧记录里没有这两格时用同样的默认值。
     """
 
@@ -484,6 +493,7 @@ class UsageContext(BaseModel):
     compressed_now: bool = False
     warn_ratio: float = 0.6
     alert_ratio: float = 0.8
+    delegate: DelegateUsageContext | None = Field(default=None, exclude_if=lambda value: value is None)
 
 
 class UsageDetail(BaseModel):

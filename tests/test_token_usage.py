@@ -25,6 +25,7 @@ from fastapi import FastAPI
 
 from ai_coding_harness.agent.turn_state import TurnAccounting
 from ai_coding_harness.api.routes import sessions as sessions_route
+from ai_coding_harness.api.schemas import UsageContext
 from ai_coding_harness.config import ModelConfig, Settings
 from ai_coding_harness.db import Database
 from ai_coding_harness.db.models import AgentSession
@@ -206,6 +207,30 @@ def _usage_service() -> TurnUsage:
             },
         ),
     )
+
+
+def test_context_reports_latest_delegate_with_its_own_window() -> None:
+    log = _log()
+    feed = _feed(log)
+    coder = sub_ns("task-1")
+    feed.llm(_finish(inp=32_000))
+    feed.llm(_finish(inp=400_000, ns=coder, agent="coder"))
+    feed.llm(_finish(inp=262_144, ns=coder, agent="coder"))
+    feed.llm(_finish(inp=500_000, ns=coder, agent="coder", internal=True))
+    feed.llm(_finish(inp=64_000))
+
+    usage = _usage_service()
+    session = _session()
+    ctx = usage.snapshot(session, "coding", log, commit_context=False)["context"]
+    assert ctx["ratio"] == 0.5
+    assert ctx["delegate"] == {
+        "role": "coder", "input": 262_144, "window": 1_048_576, "ratio": 0.25,
+    }
+    assert UsageContext.model_validate(ctx).model_dump()["delegate"] == ctx["delegate"]
+    resumed = _log()
+    resumed.merge_usage(log.usage_snapshot(), restore_delegate=True)
+    assert usage.snapshot(session, "coding", resumed)["context"]["delegate"] == ctx["delegate"]
+    assert "delegate" not in usage.snapshot(session, "coding", _log())["context"]
 
 
 def test_the_intent_classification_is_one_more_actor() -> None:

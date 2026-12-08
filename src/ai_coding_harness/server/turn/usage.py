@@ -6,6 +6,8 @@ import time
 from collections.abc import Mapping
 from typing import Any
 
+from ai_coding_harness.agent.llm import resolve_window
+from ai_coding_harness.agent.subagents import ROLE_NAMES
 from ai_coding_harness.agent.turn_state import TurnAccounting
 from ai_coding_harness.config import Settings
 from ai_coding_harness.observability.logging import MAIN_AGENT
@@ -66,6 +68,17 @@ class TurnUsage:
             self._context_state[key] = [latest, compressions]
         user_id = getattr(session, "user_id", None)
         window = _main_window(self._settings, intent, user_id, model_role=model_role)
+        delegate = None
+        if run_log.latest_delegate is not None:
+            role, tokens = run_log.latest_delegate
+            if role in ROLE_NAMES:
+                delegate_window = resolve_window(self._settings, role, user_id)
+                delegate = {
+                    "role": role,
+                    "input": tokens,
+                    "window": delegate_window,
+                    "ratio": _ratio(tokens, delegate_window),
+                }
         return {
             # ``input`` 是**最近一次主控调用**的输入；老记录里这一格叫 ``max_input``，
             # 前端读 ``input ?? max_input`` 兼容它们。
@@ -74,8 +87,8 @@ class TurnUsage:
             "ratio": _ratio(latest, window),
             "compressed": compressions,
             "compressed_now": run_log.compressions > 0,
-            # 告警线 / 危险线**随这一格发下去**：环图的变色口径只有一处出处（设置页那两格），
-            # 界面不写死 0.6 / 0.8（2026-10-14）。旧记录没有这两格时前端用同样的默认值。
+            **({"delegate": delegate} if delegate is not None else {}),
+            # 环图的变色阈值来自服务启动配置。旧记录由前端补默认值。
             "warn_ratio": float(getattr(self._settings, "context_warn_ratio", 0.6) or 0),
             "alert_ratio": float(getattr(self._settings, "context_alert_ratio", 0.8) or 0),
         }
