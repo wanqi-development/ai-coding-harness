@@ -17,7 +17,7 @@
   工作区同步水位持久化在 `pull_requests` 表。
 - 版本化审查：reviewer 的结论独立落库并绑定目标分支 + 工作区 diff 指纹；审查只向用户
   提供 P0-P3 与修改建议，不阻断创建 PR。
-- 上下文工程：中英混合 token 估算、在线校准、持久化工具裁剪事件、到线摘要与完整历史 offload。
+- 上下文工程：中英混合 token 估算、在线校准、Agent 请求压缩、紧急摘要与完整历史 offload。
 - 流式可观测：正文、reasoning、待办、工具、方案、token、文件 diff、handoff 内层 run 树。
 - Markdown 图表：完整回复里的 Mermaid 流程图与状态图渲染为可缩放 SVG，支持源码、复制、
   下载和全屏查看。
@@ -44,7 +44,7 @@
 - **代码平台**：Gitee（码云）与 GitHub。**平台由仓库地址判定**（`gitee.com` / `github.com`），PR 创建 / 评论 / 关闭走同一套 `create_pr` / `comment_pr` / `close_pr` 工具，内部按平台分流。令牌与 git 用户名按用户在设置页「代码平台」配置；建会话前先用当前用户凭据验证仓库访问权，失败不落会话。用户换令牌时会重写自己的活跃会话，并在下一轮把新凭据同步进沙箱。平台登录使用本地账号密码。
 - **认证与安全**：所有业务 API 先经过数据库-backed 登录认证，写请求校验 CSRF；业务会话按用户隔离。沙箱侧另有危险命令 denylist（`rm -rf /`、`mkfs`、`dd` 写盘、`shutdown` 等）+ 按角色的边界中间件（越界工具直接不给）+ 凭据脱敏覆盖四条出口（工具返回值、模型输出、SSE、落库与日志）。
 - **Git 中断审批**：`execute` 中的 Git 命令先规范化再分为 allow / approval / deny。普通开发命令直接执行；`reset --hard`、指定文件 restore/checkout、clean、history rewrite、force-with-lease 等暂停当前 run，前端弹出单项选择器；用户选择后同一 thread、同一 run 原地继续，不创建新的用户轮次。`filter-repo`、reflog expire、`gc --prune=now`、mirror push、受保护分支强推/删除等直接拒绝。审批前的 staged/unstaged patch、status、HEAD 和 clean dry-run 保存到 `.git/harness-recovery/`。
-- **可观测**：日志记录会话 / 沙箱 / 智能体生命周期；trace 预留（LangSmith / OTel）。每次模型调用一行 `LLM 调用完成：输入 X / 输出 Y`（供应商真值，按执行主角归账）；上下文那两层各省了多少各有 grep 关键字 —— `CONTEXT_PRETRIM`（到压缩线后的应急裁剪：剪了几条、剪前剪后、免压还是继续压）与 `CONTEXT_SUMMARY`（压前压后 tokens、消息条数、摘要字数、逐出原文落盘路径）；两行同口径（含系统提示与工具 schema），可以直接对着看。压缩那次的摘要调用记成 `internal`（`摘要调用完成：…`）。
+- **可观测**：日志记录会话、沙箱和智能体生命周期。模型调用记录供应商输入与输出 Token。用 `CONTEXT_COMPACTION` 查阅上下文压缩的请求、决策、执行结果和实际节省量。
 - **思考展示**：模型思考以 `reasoning` 帧单独下发，主控与子智能体按角色分段显示；它用于当轮前端与 RunHub 帧缓冲，**不进入后续模型请求，也不落业务表**。流式期间正文按纯文本显示，任务结束后一次性 Markdown 化。
 - **文件后端**：CompositeBackend 将普通文件、`/memories/`、`/conversation_history/`、`/large_tool_results/` 路由到沙箱或持久 StoreBackend。
 - **持久化**：standalone 用同一个 SQLite 文件保存业务表、LangGraph checkpoint 与 Store；multi 用 PostgreSQL 保存业务数据，并使用 PostgreSQL checkpoint/store。Session 使用 5 分钟版本化快照缓存。
@@ -117,7 +117,7 @@
 | `HistoryRepairMiddleware` | 修复历史消息中的空 id、孤儿工具调用与畸形内容块 |
 | `IntentMiddleware` | 注入当前代码任务、PR 快照与澄清块；不注入抽象意图标签 |
 | `RedactionMiddleware` | 工具返回与模型输出脱敏 |
-| `HarnessSummarizationMiddleware` | 上下文裁剪事件、摘要、角色化触发线和历史 offload |
+| `HarnessSummarizationMiddleware` | 上下文压缩、按角色配置策略和历史 offload |
 | `FallbackMiddleware` | 主模型失败时切兜底模型，并配合熔断 |
 | `StreamUsageMiddleware` | 兼容不同网关的流式 token usage |
 
@@ -127,29 +127,13 @@
 
 - token 估算按中英文实际比例混合：中文约 1.6 字符/token，代码/英文约 3.8。
 - 每次真实模型调用后用供应商 usage 做在线 EMA 校准。
-- 稳态角色：`qa` 与 coding 主控；窗口 70% 或绝对 200k，先到先触发。
-- 爆发角色：`plan` 与 `planner / coder / reviewer`；窗口 40% 或绝对 120k，先到先触发。
-
-### 裁剪事件
-
-裁剪不是常规中间件，也不会直接覆盖 checkpoint：
-
-1. 到压缩线后先生成 `_context_trim_event`；
-2. 事件只存稳定的 `tool_call_id`；
-3. 本次请求动态拼接“摘要投影 + 裁剪投影”；
-4. 原始 `messages` 保持不变；
-5. 没有新的可裁项或仍高于安全区时直接摘要。
-
-默认阈值：
-
-- 工具结果小于 2000 字符不裁；
-- 入参小于 2000 字符不压缩；
-- 历史入参压缩默认关闭；开启后只压超大字符串字段，保留路径、offset、limit、timeout；
-- 当前步骤、`KEEP` 点名项和 `KEEP_TOOLS` 永不进入裁剪事件。
+- Agent 可请求压缩。默认使用率达到 70% 时提醒评估，请求需满足冗余率、预计净节省量和冷却条件。
+- 默认使用率达到 90% 时启动紧急保护。压缩在完整的工具调用批次之后执行。
+- 旧 checkpoint 里的工具剪裁事件会被忽略，已有摘要继续用于恢复模型上下文。
 
 ### 摘要与恢复
 
-- 摘要与 offload 始终读取裁剪前的原始消息。
+- 模型上下文由已有摘要和保留的原始消息构成。
 - 被逐出的历史写到 `/conversation_history/{thread_id}.md`。
 - 摘要消息里保留历史文件路径，模型需要时可以回读。
 - 思考只用于当轮展示，不写业务表；LangGraph checkpoint 可保留原始消息供审计，但每次
@@ -263,8 +247,6 @@ GET    /sessions/{id}/logs?limit=300&level=&q=&with_http=false
 GET    /sessions/{id}/logs/download
 GET    /sessions/{id}/usage
 
-GET    /app-settings
-PUT    /app-settings
 
 GET    /model-config
 PUT    /model-config
@@ -288,7 +270,7 @@ GET    /health
 
 意图由服务端自动判定，客户端不传 `task_type`。
 
-权限边界：`/users`、`/app-settings` 和提供商目录写接口仅管理员；`/model-config`
+权限边界：`/users` 和提供商目录写接口仅管理员；`/model-config`
 按当前用户读写自己的模型行；`/me/settings` 维护当前用户自己的缓存路径和默认分支。
 
 ## 主要目录
@@ -587,7 +569,7 @@ npm --prefix frontend run build
 - `docs/config-page-design.md`：设置页与模型配置设计。
 - `docs/auth-design.md`：多用户、RBAC、多 worker 会话与外部 IdP 扩展边界。
 - `docs/standalone-wsl.md`：WSL2 + SQLite standalone 的安装、目录、配置与安全边界。
-- `docs/context-trim-event.md`：持久化裁剪事件。
+- `docs/context-trim-event.md` 记录旧会话裁剪事件的格式。
 - `docs/workspace-directories.md`：工作区目录与权限。
 - `docs/code-platform-pr-api.md`：Gitee/GitHub PR API 差异。
 - `docs/repo-memory-template.md`：仓库记忆模板。

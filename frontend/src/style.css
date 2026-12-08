@@ -2711,6 +2711,52 @@ body.resizing .changes-tree-grip::before {
 .ctx-ring.alert .ctx-ring-num {
   color: var(--danger);
 }
+.ctx-ring:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+  border-radius: 50%;
+}
+.ctx-tooltip {
+  position: absolute;
+  inset-inline-end: 0;
+  bottom: 100%;
+  z-index: 4;
+  width: max-content;
+  max-width: calc(100vw - 32px);
+  padding: 8px 10px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--surface);
+  color: var(--text);
+  box-shadow: var(--shadow);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  visibility: hidden;
+}
+.ctx-ring:hover .ctx-tooltip,
+.ctx-ring:focus .ctx-tooltip {
+  visibility: visible;
+}
+.ctx-tooltip-row {
+  display: grid;
+  grid-template-columns: 65px minmax(0, 1fr) 38px;
+  align-items: baseline;
+  gap: 8px;
+  padding-block: 4px;
+}
+.ctx-tooltip-row + .ctx-tooltip-row {
+  border-top: 1px solid var(--border);
+}
+.ctx-tooltip-role {
+  text-transform: capitalize;
+}
+.ctx-tooltip-row strong {
+  text-align: end;
+}
+.ctx-tooltip-note {
+  margin: 4px 0 0;
+  color: var(--text-muted);
+}
 .usage-switch {
   display: flex;
   align-items: center;

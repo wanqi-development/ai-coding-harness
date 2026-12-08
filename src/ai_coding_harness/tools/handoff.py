@@ -282,6 +282,8 @@ def build_handoff_tools(ctx: HandoffContext) -> list[BaseTool]:
         config = RunnableConfig(
             configurable={
                 "thread_id": thread,
+                "session_id": get_configurable("session_id"),
+                "project_id": get_configurable("project_id"),
                 "redact_terms": get_redact_terms(),
                 # 同一个 TurnState：内层的重复计数与外层合账，``handoffTask`` 的额度也共用
                 "turn_state": state,

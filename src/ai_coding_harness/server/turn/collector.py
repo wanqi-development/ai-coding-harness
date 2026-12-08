@@ -103,7 +103,7 @@ class TurnStreamCollector:
         self._text = saved.get("text", "")
         self._run_events = list(saved.get("run_events", []))
         self.run_log = AgentRunLog()
-        self.run_log.merge_usage(saved.get("usage", {}))
+        self.run_log.merge_usage(saved.get("usage", {}), restore_delegate=True)
         self._translator = V3Translator(allow_todos=allow_todos)
         for part in saved.get("parts", []):
             if part["kind"] == "text":

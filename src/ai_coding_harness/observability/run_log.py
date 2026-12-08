@@ -152,14 +152,13 @@ class AgentRunLog:
         self._usage: dict[str, list[int]] = {}
         # 平台没回用量的调用次数 —— 账上的缺口要能看见，不能悄悄当成 0
         self._usage_missing = 0
-        # **主控**单次调用的最大输入 tokens：上下文压力的度量。
-        # 为什么不包括子智能体：压缩只作用于主控那份历史（子智能体各有自己的窗口，
-        # coder 是 1M），拿它们的输入去比主控的窗口会得出「永远安全」的错结论。
+        # 主控单次调用的最大输入 tokens，用于排查用量峰值。
         self._main_peak_input = 0
         # **主控**这一轮最后一次调用的输入 tokens。压缩过的轮次用它而不是峰值：
         # 摘要是在主控那次超标的调用里发起的，所以那一轮的**末值**才是压缩后的真实占用，
         # 用峰值会让压力条永久停在「接近压缩线」（历史其实已经掉到 10%）。
         self._main_last_input = 0
+        self._latest_delegate: tuple[str, int] | None = None
         # 本轮出现过中间件内部调用（目前只有上下文摘要）＝ 这一轮发生了压缩。
         # 它是**现成的**信号：摘要只在压缩时发起，不必去上游埋钩子。
         self._compressions = 0
@@ -209,14 +208,14 @@ class AgentRunLog:
         lines[0] += numbers[0]
         lines[1] += numbers[1]
         lines[2] += 1
-        # 上下文压力只看主控那一路（见 ``__init__`` 的说明）。两个数都留着：
-        # **环图读 ``last_input``**（2026-10-20 用户口径：现在有多长，不看历史峰值）；
-        # ``peak_input`` 留给日志 / 排查，不再参与压力百分比。
+        # The ring uses the main agent's latest input. The tooltip also shows the latest delegate.
         if key == MAIN_ACTOR:
             self._main_peak_input = max(self._main_peak_input, numbers[0])
             self._main_last_input = numbers[0]
+        elif key not in {INTERNAL_ACTOR, INTENT_ACTOR} and numbers[0] > 0:
+            self._latest_delegate = (key, numbers[0])
 
-    def merge_usage(self, snapshot: Mapping[str, Any]) -> None:
+    def merge_usage(self, snapshot: Mapping[str, Any], *, restore_delegate: bool = False) -> None:
         """把**另一份账**并进本轮（能力交接的内层那一轮用）。
 
         内层跑在派生线程、事件流被摘掉，它自己的 ``AgentRunLog`` 记的账不会经过外层；
@@ -234,6 +233,11 @@ class AgentRunLog:
                 lines[2] += int(row.get("calls", 0) or 0)
         if isinstance(snapshot, Mapping):
             self._usage_missing += int(snapshot.get("missing", 0) or 0)
+            latest = snapshot.get("latest_delegate")
+            if restore_delegate and isinstance(latest, (list, tuple)) and len(latest) == 2:
+                role, tokens = latest
+                if isinstance(role, str) and isinstance(tokens, int) and tokens > 0:
+                    self._latest_delegate = (role, tokens)
 
     # -- 产出明细（「这次调用为什么慢」） ----------------------------------
     def _note_delta(self, event: dict) -> None:
@@ -335,7 +339,14 @@ class AgentRunLog:
         }
         if context is not None:
             snapshot["context"] = context
+        elif self._latest_delegate is not None:
+            snapshot["latest_delegate"] = self._latest_delegate
         return snapshot
+
+    @property
+    def latest_delegate(self) -> tuple[str, int] | None:
+        """Return the role and input tokens of the latest measured delegated model call."""
+        return self._latest_delegate
 
     @property
     def peak_input(self) -> int:

@@ -146,10 +146,6 @@ async def test_admin_rbac_and_forced_password_change(user_admin_env) -> None:
     async def admin_provider_edit() -> dict[str, bool]:
         return {"ok": True}
 
-    @app.get("/app-settings/dummy")
-    async def admin_app_settings() -> dict[str, bool]:
-        return {"ok": True}
-
     async with AsyncClient(
         transport=ASGITransport(app=app), base_url="http://test"
     ) as client:
@@ -207,7 +203,6 @@ async def test_admin_rbac_and_forced_password_change(user_admin_env) -> None:
         assert denied.status_code == 403
         assert denied.json()["code"] == "admin_required"
         assert (await client.get("/model-config/dummy")).status_code == 200
-        assert (await client.get("/app-settings/dummy")).status_code == 403
         provider = await client.put("/model-config/providers/demo")
         assert provider.status_code == 403
         assert provider.json()["code"] == "admin_required"

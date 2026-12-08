@@ -22,7 +22,7 @@ from ai_coding_harness.agent.middleware.context_calibration import (
     model_key,
     reset_calibration,
 )
-from ai_coding_harness.agent.middleware.context_trim import context_token_counter
+from ai_coding_harness.agent.middleware.context_tokens import context_token_counter
 from ai_coding_harness.agent.middleware.summarization import build_summarization
 from ai_coding_harness.config import Settings
 
@@ -161,7 +161,6 @@ class TestThroughTheMiddleware:
         model.profile = {"max_input_tokens": 1_000_000}
         settings = Settings(
             _env_file=None,
-            context_summary_trigger_tokens=120_000,
             context_summary_keep_tokens=1_000,
         )
         middleware = build_summarization(model, SimpleNamespace(), settings, agent="coder")
