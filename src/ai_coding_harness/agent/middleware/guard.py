@@ -27,7 +27,9 @@ from ai_coding_harness.agent.middleware.validation_input import (
     validation_input_version,
 )
 from ai_coding_harness.agent.turn_state import TurnState
+from ai_coding_harness.observability.execution_audit import current_recorder
 from ai_coding_harness.observability.logging import MAIN_AGENT
+from ai_coding_harness.observability.tool_audit_policy import tool_failure_evidence
 from ai_coding_harness.safety.redact import redact
 from ai_coding_harness.tools.context import get_configurable, get_redact_terms
 
@@ -102,6 +104,14 @@ class ToolBudgetMiddleware(AgentMiddleware):
                 "工具总量守卫中止本轮：第 %d 次请求 `%s` 未执行（上限 %d）",
                 state.tool_attempts, name, state.tool_call_limit, extra={"agent": self._agent},
             )
+            if audit := current_recorder():
+                audit.record(
+                    actor=self._agent, kind="decision", name=name, status="blocked",
+                    call_id=call_id, detail={
+                        "guard": "tool_budget", "count": state.tool_attempts,
+                        "threshold": state.tool_call_limit,
+                    },
+                )
             raise state.abort_tool_budget(name)
         return await handler(request)
 
@@ -190,6 +200,15 @@ class LoopGuardMiddleware(AgentMiddleware):
             if isinstance(command, str)
             else ""
         )
+        if audit := current_recorder():
+            detail, _ = tool_failure_evidence(name, args, audit.terms)
+            audit.record(
+                actor=self._agent, kind="decision", name=name, status="blocked",
+                call_id=call_id, detail={
+                    **detail, "guard": "repeat_call", "count": count,
+                    "threshold": state.repeats, "interrupted": count > state.repeats,
+                },
+            )
         if count == state.repeats:
             logger.warning(
                 "循环守卫拦下 `%s`：第 %d 次相同输入请求，前 %d 次已放行，本次未执行%s",

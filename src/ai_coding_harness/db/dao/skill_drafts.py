@@ -86,10 +86,13 @@ async def persist(database, session_id, owner, name, bundle, *, expected_revisio
         raise SkillConflict("草稿已存在，请读取并传入当前修订号") from exc
 
 
-async def list_draft_revisions(database, session_id, owner):
+async def list_unpublished_draft_revisions(database, session_id, owner):
     async with database.session() as db:
         return (
             await db.execute(
-                select(Draft.name, Draft.revision).where(*_scope(session_id, owner))
+                select(Draft.name, Draft.revision).where(
+                    *_scope(session_id, owner),
+                    Draft.revision.is_distinct_from(Draft.published_revision),
+                )
             )
         ).all()

@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from typing import Any, Callable
+from collections.abc import Callable
+from typing import Any
 
 from deepagents.backends.protocol import BackendProtocol
 from langchain_core.runnables import Runnable
@@ -20,6 +21,7 @@ from ai_coding_harness.db import Database, dao
 from ai_coding_harness.server.pull_tracking import PullTracker
 from ai_coding_harness.tools.delivery import DeliveryContext
 from ai_coding_harness.tools.environment import build_environment_tools
+from ai_coding_harness.tools.execution_audit import build_execution_audit_tools
 from ai_coding_harness.tools.git import RepoSpec, build_git_client, build_pr_tools
 from ai_coding_harness.tools.handoff import HandoffContext, build_handoff_tools
 from ai_coding_harness.tools.memory import (
@@ -54,6 +56,9 @@ _FORM_TOOLS: dict[str, tuple[str, ...]] = {
         "sync_repo_code",
         "get_skill",
         "list_skill_versions",
+        "list_execution_runs",
+        "get_execution_summary",
+        "list_execution_events",
     ),
     # 主控核对方案并传入执行清单，coder 按步骤编号读取具体正文。
     ORCHESTRATE_FORM: (
@@ -119,6 +124,7 @@ def build_main_tools(
     store: BaseStore | None = None,
     skill_context: SkillToolContext | None = None,
     assigned_skill_script: BaseTool | None = None,
+    audit_thread_id: str | None = None,
 ) -> list[BaseTool | Callable[[Callable[..., Any] | Runnable[Any, Any]], BaseTool]]:
     """主智能体工具：联网 + 该形态该有的那几个（表见 ``_FORM_TOOLS``）。
 
@@ -227,6 +233,12 @@ def build_main_tools(
     if form == QA_FORM:
         if database is not None:
             pool.update({tool.name: tool for tool in build_skill_queries(database)})
+            if plan_ctx is not None and audit_thread_id is not None:
+                pool.update({
+                    tool.name: tool for tool in build_execution_audit_tools(
+                        database, session_id=plan_ctx.session_db_id, thread_id=audit_thread_id,
+                    )
+                })
         pool.update(
             {
                 tool.name: tool

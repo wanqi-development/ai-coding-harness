@@ -47,6 +47,10 @@ def model_log_route(route: str, *, count_call: bool = True) -> Iterator[None]:
         _model_route.reset(token)
 
 
+def current_model_route() -> str:
+    return _model_route.get()[0]
+
+
 def model_name(model: BaseChatModel) -> str:
     return str(
         getattr(model, "model_name", None) or getattr(model, "model", None) or type(model).__name__

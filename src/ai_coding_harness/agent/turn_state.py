@@ -15,6 +15,7 @@ from typing import TYPE_CHECKING, Any
 from ai_coding_harness.config import DEFAULT_TURN_TOOL_CALL_LIMIT, DEFAULT_TURN_TOOL_CALL_WARNING
 
 if TYPE_CHECKING:
+    from ai_coding_harness.observability.execution_audit import ExecutionRecorder
     from deepagents.backends.protocol import BackendProtocol
 
     from ai_coding_harness.tools.delivery import DeliveryTurn
@@ -165,6 +166,7 @@ class TurnState:
         self.usage_sink: Callable[[Mapping[str, Any]], None] | None = None
         #: 被守卫记下的中止。
         self.aborted: TurnStop | None = None
+        self.execution_audit: ExecutionRecorder | None = None
 
     @property
     def enabled(self) -> bool:

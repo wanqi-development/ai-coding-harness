@@ -212,3 +212,50 @@ def test_repair_migrates_work_task_ownership_and_keeps_submissions(tmp_path: Pat
         assert connection.execute("PRAGMA foreign_key_check").fetchall() == []
     assert "session_id" not in _columns(path, "work_tasks")
     assert repair_standalone_schema(path).backup_path is None
+
+
+def test_repair_migrates_legacy_audit_links(tmp_path: Path) -> None:
+    path = tmp_path / "audit.sqlite3"
+    repair_standalone_schema(path)
+
+    with sqlite3.connect(path) as connection:
+        connection.execute("ALTER TABLE execution_events DROP COLUMN parent_call_id")
+        connection.execute("ALTER TABLE execution_events ADD COLUMN delegation_id VARCHAR(255)")
+        connection.execute(
+            "ALTER TABLE execution_events ADD COLUMN parent_delegation_id VARCHAR(255)"
+        )
+        connection.executemany(
+            """
+            INSERT INTO execution_events (
+                id, run_id, occurred_at, actor, kind, name, status, detail,
+                call_id, delegation_id, parent_delegation_id
+            ) VALUES (?, 'run', '2026-12-09', 'coder', ?, ?, 'success', '{}', ?, ?, ?)
+            """,
+            [
+                (1, "tool", "task", "task-1", "task-1", None),
+                (2, "tool", "readPlanStep", "read-1", "task-1", None),
+                (3, "model", "gpt", None, "task-1", None),
+                (4, "tool", "task", "task-2", "task-2", "task-1"),
+                (5, "tool", "execute", "exec-1", "task-2", None),
+                (6, "tool", "task", None, "legacy-generated", None),
+                (7, "tool", "execute", "exec-2", "legacy-generated", None),
+            ],
+        )
+
+    assert repair_standalone_schema(path).plan.healthy
+    assert repair_standalone_schema(path).plan.healthy
+    columns = _columns(path, "execution_events")
+    assert {"call_id", "parent_call_id"} <= columns
+    assert not {"delegation_id", "parent_delegation_id"} & columns
+    with sqlite3.connect(path) as connection:
+        assert connection.execute(
+            "SELECT call_id, parent_call_id FROM execution_events ORDER BY id"
+        ).fetchall() == [
+            ("task-1", None),
+            ("read-1", "task-1"),
+            (None, "task-1"),
+            ("task-2", "task-1"),
+            ("exec-1", "task-2"),
+            ("legacy-generated", None),
+            ("exec-2", "legacy-generated"),
+        ]

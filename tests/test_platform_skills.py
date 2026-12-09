@@ -670,6 +670,30 @@ async def test_recreated_sandbox_only_loads_drafts_for_the_request_owner(skill_e
     assert await recreated.read_bytes(f"{root}/assets/image.bin") == b"\x00\xff"
 
 
+async def test_recreated_sandbox_skips_published_draft_until_edited(skill_env, tmp_path):
+    database, original, tools = skill_env
+    manager = tools()
+    root = f"{draft_root('work')}/release-notes"
+    await original.write_file(f"{root}/SKILL.md", DOCUMENT)
+    assert (await manager["save_skill_draft"].ainvoke({"name": "release-notes"}))["revision"] == 1
+    assert (await manager["run_skill_trial"].ainvoke({"name": "release-notes", "cases": CASES}))["passed"]
+    assert (await publish_tested(database, manager, 1))["version"] == 1
+
+    recreated = SandboxFiles(tmp_path / "recreated")
+    session = SimpleNamespace(public_id="work", db_id=1, user_id=1)
+    await restore_session_drafts(database, recreated, session, 1)
+    assert await recreated.read_optional_file(f"{root}/SKILL.md") is None
+
+    updated = DOCUMENT + "\nUnpublished draft change.\n"
+    await original.write_file(f"{root}/SKILL.md", updated)
+    saved = await manager["save_skill_draft"].ainvoke(
+        {"name": "release-notes", "expected_revision": 1}
+    )
+    assert saved["revision"] == 2
+    await restore_session_drafts(database, recreated, session, 1)
+    assert await recreated.read_file(f"{root}/SKILL.md") == updated
+
+
 async def test_role_loading_refreshes_from_database_after_assignment_and_delete(
     skill_env, monkeypatch
 ):

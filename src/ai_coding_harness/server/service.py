@@ -71,6 +71,7 @@ class HarnessService:
             clarifications=self._clarifications,
             records=records,
             usage=TurnUsage(settings=settings),
+            database=database,
         )
         self._chat_turn = ChatTurn(
             settings=settings,

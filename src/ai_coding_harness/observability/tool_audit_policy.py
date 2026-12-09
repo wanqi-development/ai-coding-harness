@@ -1,0 +1,231 @@
+"""Retention rules for tool evidence."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import re
+from dataclasses import dataclass
+from typing import Any, Protocol
+
+from langchain_core.messages import ToolMessage
+from langgraph.types import Command
+
+from ai_coding_harness.observability.execution_audit import sanitize
+
+_PREVIEW_CHARS = 800
+_EXIT_CODE = re.compile(r"\[Command (?:succeeded|failed) with exit code (-?\d+)\]")
+
+
+def _text(value: Any) -> str:
+    return value if isinstance(value, str) else json.dumps(value, ensure_ascii=False, default=str)
+
+
+def _preview(value: Any) -> dict[str, Any]:
+    s = _text(value)
+    return {"preview": s[:_PREVIEW_CHARS], "chars": len(s), "truncated": len(s) > _PREVIEW_CHARS}
+
+
+def _fields(value: Any, *keys: str) -> dict[str, Any]:
+    if not isinstance(value, dict):
+        return {}
+    return {
+        key: item if not isinstance(item, str) else item[:_PREVIEW_CHARS]
+        for key in keys
+        if (item := value.get(key)) is not None
+    }
+
+
+def _read_metadata(value: Any) -> dict[str, Any]:
+    s = _text(value)
+    return {"chars": len(s), "lines": len(s.splitlines())}
+
+
+def _command_result(value: Any) -> dict[str, Any]:
+    s = _text(value)
+    match = _EXIT_CODE.search(s)
+    result = _read_metadata(s)
+    if match is not None:
+        result["exit_code"] = int(match[1])
+        if result["exit_code"]:
+            result["error"] = s[:_PREVIEW_CHARS]
+    return result
+
+
+def _plan_step(value: Any) -> dict[str, Any]:
+    if isinstance(value, str):
+        try:
+            value = json.loads(value)
+        except ValueError:
+            return _preview(value)
+    return _fields(value, "plan_id", "step_id", "status")
+
+
+@dataclass(frozen=True)
+class ToolResult:
+    content: Any
+    update: dict[str, Any]
+
+
+class ToolAuditPolicy(Protocol):
+    keep_full: bool
+
+    def capture_input(self, args: Any) -> dict[str, Any]: ...
+    def capture_output(self, result: ToolResult) -> Any: ...
+    def capture_metadata(self, output: Any) -> dict[str, Any]: ...
+    def classify(self, output: Any, metadata: dict[str, Any]) -> str: ...
+
+
+class DefaultAuditPolicy:
+    keep_full = False
+    input_keys: tuple[str, ...] = ()
+
+    def capture_input(self, args: Any) -> dict[str, Any]:
+        return _fields(args, *self.input_keys)
+
+    def capture_output(self, result: ToolResult) -> Any:
+        return result.content
+
+    def capture_metadata(self, output: Any) -> dict[str, Any]:
+        return {}
+
+    def classify(self, output: Any, metadata: dict[str, Any]) -> str:
+        return "success"
+
+
+class TaskAuditPolicy(DefaultAuditPolicy):
+    keep_full = True
+    input_keys = ("subagent_type", "description")
+
+    def capture_metadata(self, output: Any) -> dict[str, Any]:
+        return _preview(output)
+
+
+class PlanStepAuditPolicy(DefaultAuditPolicy):
+    keep_full = True
+    input_keys = ("plan_id", "step_id")
+
+    def capture_metadata(self, output: Any) -> dict[str, Any]:
+        return {**_read_metadata(output), **_plan_step(output)}
+
+    def classify(self, output: Any, metadata: dict[str, Any]) -> str:
+        if isinstance(output, str) and output.startswith("前置步骤尚未验收"):
+            return "blocked"
+        if isinstance(output, str) and output.startswith("未找到"):
+            return "rejected"
+        return "success"
+
+
+class TodoAuditPolicy(DefaultAuditPolicy):
+    keep_full = True
+
+    def capture_output(self, result: ToolResult) -> Any:
+        return result.update.get("todos", result.content)
+
+    def capture_metadata(self, output: Any) -> dict[str, Any]:
+        return _read_metadata(output)
+
+
+class FileReadAuditPolicy(DefaultAuditPolicy):
+    input_keys = ("file_path", "path", "offset", "limit")
+
+    def capture_metadata(self, output: Any) -> dict[str, Any]:
+        text = _text(output)
+        return {
+            **_read_metadata(text),
+            "sha256": hashlib.sha256(text.encode("utf-8")).hexdigest(),
+        }
+
+
+class SearchAuditPolicy(FileReadAuditPolicy):
+    input_keys = ("path", "pattern", "glob", "query", "output_mode")
+
+
+class ExecuteAuditPolicy(DefaultAuditPolicy):
+    input_keys = ("command", "cwd", "timeout")
+
+    def capture_metadata(self, output: Any) -> dict[str, Any]:
+        return _command_result(output)
+
+    def classify(self, output: Any, metadata: dict[str, Any]) -> str:
+        return "error" if metadata.get("exit_code", 0) != 0 else "success"
+
+
+class FileWriteAuditPolicy(DefaultAuditPolicy):
+    input_keys = ("file_path", "replace_all")
+
+    def capture_metadata(self, output: Any) -> dict[str, Any]:
+        return _read_metadata(output)
+
+
+_DEFAULT = DefaultAuditPolicy()
+_READ = FileReadAuditPolicy()
+_SEARCH = SearchAuditPolicy()
+_WRITE = FileWriteAuditPolicy()
+_POLICIES: dict[str, ToolAuditPolicy] = {
+    "task": TaskAuditPolicy(),
+    "readPlanStep": PlanStepAuditPolicy(),
+    "write_todos": TodoAuditPolicy(),
+    "read_file": _READ,
+    "ls": _READ,
+    "grep": _SEARCH,
+    "glob": _SEARCH,
+    "execute": ExecuteAuditPolicy(),
+    "write_file": _WRITE,
+    "edit_file": _WRITE,
+}
+
+
+def policy_for_tool(name: str) -> ToolAuditPolicy:
+    return _POLICIES.get(name, _DEFAULT)
+
+
+def tool_failure_evidence(
+    name: str, args: Any, terms: tuple[str, ...]
+) -> tuple[dict[str, Any], dict[str, Any] | None]:
+    policy = policy_for_tool(name)
+    safe = sanitize(args, terms)
+    return {"input": policy.capture_input(safe)}, {"input": safe} if policy.keep_full else None
+
+
+def tool_evidence(
+    name: str,
+    args: Any,
+    result: ToolMessage | Command[Any],
+    terms: tuple[str, ...],
+    *,
+    call_id: str | None,
+) -> tuple[str, dict[str, Any], dict[str, Any] | None]:
+    policy = policy_for_tool(name)
+    message = result if isinstance(result, ToolMessage) else None
+    update = (
+        result.update if isinstance(result, Command) and isinstance(result.update, dict) else {}
+    )
+    if message is None:
+        message = next(
+            (
+                item
+                for item in update.get("messages", ())
+                if isinstance(item, ToolMessage) and item.tool_call_id == call_id
+            ),
+            None,
+        )
+    output = sanitize(
+        policy.capture_output(
+            ToolResult(
+                content=message.content if message is not None else None,
+                update=update,
+            )
+        ),
+        terms,
+    )
+    metadata = policy.capture_metadata(output)
+    safe_args = sanitize(args, terms)
+    detail = {"input": policy.capture_input(safe_args), "output": metadata}
+    status = policy.classify(output, metadata)
+    if message is not None and message.status == "error":
+        status = "error"
+    if status != "success":
+        detail["evidence"] = _preview(output)
+    full = {"input": safe_args, "output": output} if policy.keep_full else None
+    return status, detail, full
