@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 
 from deepagents.backends.protocol import BackendProtocol
@@ -61,6 +61,7 @@ class MiddlewareContext:
     turn_skills: TurnSkills | None = None
     main_skill_role: str | None = None
     skill_authoring_sandbox: OpenSandboxProxy | None = None
+    prepare_skill_workspace: Callable[[], Awaitable[None]] | None = None
 
 
 def get_middleware(
@@ -164,5 +165,7 @@ def get_middleware(
             )
         )
     if is_main and profile.form == SKILL_CREATOR_FORM and context.skill_authoring_sandbox:
-        middleware.append(SkillCreatorMiddleware(context.skill_authoring_sandbox))
+        middleware.append(SkillCreatorMiddleware(
+            context.skill_authoring_sandbox, context.prepare_skill_workspace,
+        ))
     return middleware

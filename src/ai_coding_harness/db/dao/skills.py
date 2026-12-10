@@ -2,16 +2,13 @@
 
 from dataclasses import dataclass, field
 
-from sqlalchemy import delete, select, update
+from sqlalchemy import delete, func, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import load_only
 
 from ai_coding_harness.core.skill_spec import SkillDraft, SkillFile, file_kind
 from ai_coding_harness.db.models import (
     PlatformSkill as Skill,
-)
-from ai_coding_harness.db.models import (
-    PlatformSkillDraft as Draft,
 )
 from ai_coding_harness.db.models import (
     PlatformSkillRole as Role,
@@ -26,6 +23,10 @@ from ai_coding_harness.db.models import (
 
 class SkillConflict(ValueError):
     """Stale or duplicate Skill operation."""
+
+
+DRAFT = "draft"
+PUBLISHED = "published"
 
 
 @dataclass
@@ -56,11 +57,21 @@ def restore_package(rows) -> SkillDraft:
     return SkillDraft(document=main.content.decode("utf-8"), files=files)
 
 
+async def get_or_create_skill(db, name: str) -> Skill:
+    skill = await db.scalar(select(Skill).where(Skill.name == name))
+    if skill is None:
+        skill = Skill(name=name)
+        db.add(skill)
+        await db.flush()
+    return skill
+
+
 async def catalog(database, name=None, *, roles=None) -> list[PublishedSkill]:
     stmt = (
         select(Skill.name, Version, Role.role)
         .join(Version, Version.id == Skill.current_version_id)
         .outerjoin(Role, Role.skill_id == Skill.id)
+        .where(Version.status == PUBLISHED)
         .order_by(Skill.name, Role.role)
     )
     if name is not None:
@@ -85,13 +96,39 @@ async def load_package(database, version_id: int) -> SkillDraft:
     return restore_package(rows)
 
 
+async def sync_manifests(database, *, draft_owner: tuple[int, int] | None = None):
+    """Read version metadata and paths without loading file contents."""
+    query = (
+        select(Version, File.path)
+        .outerjoin(File, File.version_id == Version.id)
+        .order_by(Version.name, File.path)
+    )
+    if draft_owner is None:
+        query = query.join(Skill, Skill.current_version_id == Version.id).where(
+            Version.status == PUBLISHED,
+        )
+    else:
+        session_id, user_id = draft_owner
+        query = query.where(
+            Version.status == DRAFT, Version.session_id == session_id, Version.user_id == user_id,
+        )
+    async with database.session() as db:
+        rows = (await db.execute(query)).all()
+    entries: dict[int, tuple[Version, list[str]]] = {}
+    for version, path in rows:
+        _, paths = entries.setdefault(version.id, (version, ["SKILL.md"]))
+        if path is not None and path != "SKILL.md":
+            paths.append(path)
+    return list(entries.values())
+
+
 async def versions(database, name: str) -> list[Version]:
     async with database.session() as db:
         return list(
             await db.scalars(
                 select(Version)
                 .join(Skill, Skill.id == Version.skill_id)
-                .where(Skill.name == name)
+                .where(Skill.name == name, Version.status == PUBLISHED)
                 .order_by(Version.version.desc())
             )
         )
@@ -102,29 +139,35 @@ async def get_version(database, name: str, version: int) -> Version | None:
         return await db.scalar(
             select(Version)
             .join(Skill, Skill.id == Version.skill_id)
-            .where(Skill.name == name, Version.version == version)
+            .where(Skill.name == name, Version.version == version, Version.status == PUBLISHED)
         )
 
 
 async def published_by_run(database, run_id: str) -> Version | None:
     async with database.session() as db:
-        return await db.scalar(select(Version).where(Version.creation_run_id == run_id))
+        return await db.scalar(
+            select(Version).where(Version.creation_run_id == run_id, Version.status == PUBLISHED)
+        )
 
 
-def _current(name, version):
-    return (
-        select(Skill.id)
-        .join(Version, Version.id == Skill.current_version_id)
-        .where(Skill.name == name, Version.version == version)
+def _current_matches(name, version):
+    expected = select(Version.id).where(
+        Version.name == name, Version.version == version, Version.status == PUBLISHED,
     )
+    return Skill.name == name, Skill.current_version_id.in_(expected)
 
 
 async def remove(database, name, expected_version):
     async with database.session() as db:
-        removed = await db.scalar(
-            delete(Skill).where(Skill.id.in_(_current(name, expected_version))).returning(Skill.id)
+        skill_id = await db.scalar(
+            update(Skill).where(*_current_matches(name, expected_version))
+            .values(current_version_id=None).returning(Skill.id)
         )
-    return removed is not None
+        if skill_id is None:
+            return False
+        await db.execute(delete(Role).where(Role.skill_id == skill_id))
+        await db.execute(delete(Version).where(Version.skill_id == skill_id, Version.status == PUBLISHED))
+    return True
 
 
 async def _replace_roles(db, skill_id, roles):
@@ -136,7 +179,7 @@ async def change_roles(database, name, roles, expected_version, action):
     async with database.session() as db:
         skill_id = await db.scalar(
             update(Skill)
-            .where(Skill.id.in_(_current(name, expected_version)))
+            .where(*_current_matches(name, expected_version))
             .values(current_version_id=Skill.current_version_id)
             .returning(Skill.id)
         )
@@ -163,6 +206,7 @@ async def publish(
     trial_passed,
     draft_id=None,
     draft_revision=None,
+    session_id=None,
 ):
     name, description = draft.metadata()
     existing = await published_by_run(database, run_id)
@@ -170,64 +214,65 @@ async def publish(
         return existing
     try:
         async with database.session() as db:
+            entry = None
             if draft_id is not None:
-                locked = await db.scalar(
-                    update(Draft)
+                entry = await db.scalar(
+                    update(Version)
                     .where(
-                        Draft.id == draft_id,
-                        Draft.owner_user_id == actor_id,
-                        Draft.revision == draft_revision,
-                        Draft.published_revision.is_distinct_from(draft_revision),
+                        Version.id == draft_id, Version.status == DRAFT,
+                        Version.name == name, Version.session_id == session_id,
+                        Version.user_id == actor_id, Version.revision == draft_revision,
+                        Version.digest == draft.digest,
                     )
-                    .values(revision=Draft.revision)
-                    .returning(Draft.id)
+                    .values(revision=Version.revision)
+                    .returning(Version)
                 )
-                if locked is None:
+                if entry is None:
                     prior = await db.scalar(
-                        select(Version).where(Version.creation_run_id == run_id)
+                        select(Version).where(Version.creation_run_id == run_id, Version.status == PUBLISHED)
                     )
                     if prior is not None:
                         return prior
                     raise SkillConflict("草稿已变化或该修订已经发布")
-            if expected_version is None:
-                skill = Skill(name=name, created_by=actor_id)
-                db.add(skill)
-                await db.flush()
-                skill_id = skill.id
-            else:
-                skill_id = await db.scalar(
-                    update(Skill)
-                    .where(Skill.id.in_(_current(name, expected_version)))
-                    .values(current_version_id=Skill.current_version_id)
-                    .returning(Skill.id)
-                )
-                if skill_id is None:
-                    raise SkillConflict("Skill 已更新，请基于当前版本重新创建草稿")
-            entry = Version(
-                skill_id=skill_id,
-                version=(expected_version or 0) + 1,
-                description=description,
-                digest=draft.digest,
-                trial_passed=trial_passed,
-                creation_run_id=run_id,
-                published_by_user_id=actor_id,
+
+            skill = await get_or_create_skill(db, name)
+            expected = (
+                (Skill.current_version_id.is_(None),)
+                if expected_version is None
+                else _current_matches(name, expected_version)
             )
-            db.add(entry)
+            skill_id = await db.scalar(
+                update(Skill)
+                .where(Skill.id == skill.id, *expected)
+                .values(current_version_id=Skill.current_version_id)
+                .returning(Skill.id)
+            )
+            if skill_id is None:
+                raise SkillConflict("Skill 已更新，请基于当前版本重新创建草稿")
+
+            create_files = entry is None
+            if create_files:
+                entry = Version(
+                    skill_id=skill_id, name=name, description=description, digest=draft.digest,
+                    session_id=session_id, user_id=actor_id,
+                )
+                db.add(entry)
+            entry.version = (expected_version or 0) + 1
+            entry.status = PUBLISHED
+            entry.trial_passed = trial_passed
+            entry.creation_run_id = run_id
+            entry.published_by_user_id = actor_id
+            entry.published_at = func.now()
             await db.flush()
-            db.add_all(File(version_id=entry.id, **row) for row in package_rows(draft))
+            await db.refresh(entry, ["published_at"])
+            if create_files:
+                db.add_all(File(version_id=entry.id, **row) for row in package_rows(draft))
             await db.execute(
-                update(Skill).where(Skill.id == skill_id).values(current_version_id=entry.id)
+                update(Skill).where(Skill.id == skill_id).values(
+                    current_version_id=entry.id, created_by=func.coalesce(Skill.created_by, actor_id),
+                )
             )
             await _replace_roles(db, skill_id, roles)
-            if draft_id is not None:
-                await db.execute(
-                    update(Draft)
-                    .where(Draft.id == draft_id)
-                    .values(
-                        base_version=entry.version,
-                        published_revision=draft_revision,
-                    )
-                )
         return entry
     except IntegrityError as exc:
         existing = await published_by_run(database, run_id)

@@ -14,6 +14,7 @@ from sqlalchemy import (
     JSON,
     BigInteger,
     Boolean,
+    CheckConstraint,
     DateTime,
     ForeignKey,
     Index,
@@ -24,6 +25,7 @@ from sqlalchemy import (
     UniqueConstraint,
     Uuid,
     func,
+    text,
 )
 from sqlalchemy import (
     false as sa_false,
@@ -56,20 +58,45 @@ class PlatformSkill(Base):
 
 class PlatformSkillVersion(Base):
     __tablename__ = "platform_skill_versions"
-    __table_args__ = (UniqueConstraint("skill_id", "version", name="uq_skill_version_number"),)
+    __table_args__ = (
+        UniqueConstraint("skill_id", "version", name="uq_skill_version_number"),
+        CheckConstraint(
+            "(status = 'draft' AND version IS NULL) OR "
+            "(status = 'published' AND version IS NOT NULL)",
+            name="ck_skill_version_status",
+        ),
+        Index(
+            "uq_platform_skill_draft_name", "name", unique=True,
+            sqlite_where=text("status = 'draft' AND session_id IS NOT NULL AND user_id IS NOT NULL"),
+            postgresql_where=text("status = 'draft' AND session_id IS NOT NULL AND user_id IS NOT NULL"),
+        ),
+        Index("ix_skill_version_owner_status", "session_id", "user_id", "status"),
+        Index("ix_skill_version_run_id", "run_id"),
+    )
     id: Mapped[int] = mapped_column(_AUTO_BIGINT, primary_key=True, autoincrement=True)
     skill_id: Mapped[int] = mapped_column(
         BigInteger, ForeignKey("platform_skills.id", ondelete="CASCADE"),
     )
-    version: Mapped[int] = mapped_column(Integer)
+    name: Mapped[str] = mapped_column(String(64))
+    version: Mapped[int | None] = mapped_column(Integer)
+    session_id: Mapped[int | None] = mapped_column(
+        BigInteger, ForeignKey("sessions.id", ondelete="SET NULL"),
+    )
+    user_id: Mapped[int | None] = mapped_column(
+        BigInteger, ForeignKey("users.id", ondelete="SET NULL"),
+    )
+    status: Mapped[str] = mapped_column(String(16), server_default="published")
+    run_id: Mapped[str | None] = mapped_column(String(36))
+    revision: Mapped[int | None] = mapped_column(Integer)
+    base_version: Mapped[int | None] = mapped_column(Integer)
     description: Mapped[str] = mapped_column(Text)
     digest: Mapped[str] = mapped_column(String(64))
     trial_passed: Mapped[bool | None] = mapped_column(Boolean)
-    creation_run_id: Mapped[str] = mapped_column(String(36), unique=True)
+    creation_run_id: Mapped[str | None] = mapped_column(String(36), unique=True)
     published_by_user_id: Mapped[int | None] = mapped_column(
         BigInteger, ForeignKey("users.id", ondelete="SET NULL"),
     )
-    published_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    published_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
 
 class PlatformSkillRole(Base):
@@ -88,32 +115,6 @@ class PlatformSkillVersionFile(Base):
     id: Mapped[int] = mapped_column(_AUTO_BIGINT, primary_key=True, autoincrement=True)
     version_id: Mapped[int] = mapped_column(
         BigInteger, ForeignKey("platform_skill_versions.id", ondelete="CASCADE"),
-    )
-    path: Mapped[str] = mapped_column(String(512))
-    kind: Mapped[str] = mapped_column(String(16))
-    content: Mapped[bytes] = mapped_column(LargeBinary)
-    executable: Mapped[bool] = mapped_column(Boolean)
-
-
-class PlatformSkillDraft(Base):
-    __tablename__ = "platform_skill_drafts"
-    __table_args__ = (UniqueConstraint("session_id", "owner_user_id", "name",
-                                       name="uq_platform_skill_draft_owner"),)
-    id: Mapped[int] = mapped_column(_AUTO_BIGINT, primary_key=True, autoincrement=True)
-    session_id: Mapped[int] = mapped_column(BigInteger, ForeignKey("sessions.id", ondelete="CASCADE"))
-    owner_user_id: Mapped[int] = mapped_column(BigInteger, ForeignKey("users.id", ondelete="CASCADE"))
-    name: Mapped[str] = mapped_column(String(64))
-    revision: Mapped[int] = mapped_column(Integer, default=1)
-    base_version: Mapped[int | None] = mapped_column(Integer)
-    published_revision: Mapped[int | None] = mapped_column(Integer)
-
-
-class PlatformSkillDraftFile(Base):
-    __tablename__ = "platform_skill_draft_files"
-    __table_args__ = (UniqueConstraint("draft_id", "path", name="uq_skill_draft_file_path"),)
-    id: Mapped[int] = mapped_column(_AUTO_BIGINT, primary_key=True, autoincrement=True)
-    draft_id: Mapped[int] = mapped_column(
-        BigInteger, ForeignKey("platform_skill_drafts.id", ondelete="CASCADE"),
     )
     path: Mapped[str] = mapped_column(String(512))
     kind: Mapped[str] = mapped_column(String(16))

@@ -24,6 +24,7 @@ from langgraph.prebuilt import ToolNode
 from langgraph.store.memory import InMemoryStore
 from langgraph.types import Command
 from pydantic import ValidationError
+from sqlalchemy import create_engine, inspect, select
 
 from ai_coding_harness.agent.middleware import role_skills
 from ai_coding_harness.agent.middleware.assembly import MiddlewareContext, get_middleware
@@ -33,17 +34,28 @@ from ai_coding_harness.agent.profiles import SKILL_CREATOR_FORM, profile_for
 from ai_coding_harness.agent.turn_state import TurnState
 from ai_coding_harness.backends.opensandbox_backend import OpenSandboxBackend
 from ai_coding_harness.config import Settings
-from ai_coding_harness.constants.paths import draft_root, import_root
+from ai_coding_harness.constants.paths import SANDBOX_SKILLS_DIR, draft_root, import_root
 from ai_coding_harness.core.codeplatform import Platform, RepoSpec, parse_repo_url
 from ai_coding_harness.db import Database
-from ai_coding_harness.db.dao import git_approvals
-from ai_coding_harness.db.models import AgentSession, User
+from ai_coding_harness.db.dao import git_approvals, skills
+from ai_coding_harness.db.models import (
+    AgentSession,
+    PlatformSkillVersion,
+    PlatformSkillVersionFile,
+    User,
+)
+from ai_coding_harness.db.skill_schema import _normalized_tables
+from ai_coding_harness.db.skill_version_schema import upgrade_unified_skill_schema
 from ai_coding_harness.sandbox import skill_scripts as scripts
 from ai_coding_harness.sandbox.client import CommandResult
 from ai_coding_harness.server.intent import detect_intent
 from ai_coding_harness.server.service import HarnessService
 from ai_coding_harness.session.manager import Session, SessionManager
-from ai_coding_harness.session.skill_drafts import restore_session_drafts
+from ai_coding_harness.session.skill_drafts import (
+    published_location,
+    restore_session_drafts,
+    sync_skill_workspace,
+)
 from ai_coding_harness.tools import github_import
 from ai_coding_harness.tools import skills as skill_tools
 from ai_coding_harness.tools.skill_args import (
@@ -215,7 +227,20 @@ class SandboxFiles:
                 target.mkdir(parents=True)
             return CommandResult(0, "", "", "")
         assert tokens[:3] == ["python3", "-I", "-c"]
-        if len(tokens) == 8:
+        inventory_command = len(tokens) == 8 and not tokens[3].startswith("# skill-")
+        if tokens[3].startswith("# skill-sync-manifest"):
+            manifest = self.local(tokens[4])
+            entries, cleanup = json.loads(manifest.read_text(encoding="utf-8"))
+            for row in entries:
+                row[1] = str(self.local(row[1]).resolve())
+                row[2] = str(self.local(row[2]).resolve())
+            for row in cleanup:
+                row[1] = str(self.local(row[1]).resolve())
+            manifest.write_text(json.dumps([entries, cleanup]), encoding="utf-8")
+            tokens[4] = str(manifest)
+        elif tokens[3].startswith("# skill-clean-published-draft"):
+            tokens[4:6] = [str(self.local(path).resolve()) for path in tokens[4:6]]
+        elif inventory_command:
             root = tokens[4]
             tokens[4] = str(self.local(root).resolve())
         else:
@@ -232,7 +257,7 @@ class SandboxFiles:
             timeout=10,
         )
         output = proc.stdout
-        if len(tokens) == 8 and not proc.returncode:
+        if inventory_command and not proc.returncode:
             inventory = json.loads(output)
             for row in inventory:
                 row[2] = bool(self.modes.get(f"{root}/{row[0]}", 0o644) & 0o111)
@@ -781,11 +806,153 @@ async def test_recreated_sandbox_skips_published_draft_until_edited(skill_env, t
     updated = DOCUMENT + "\nUnpublished draft change.\n"
     await original.write_file(f"{root}/SKILL.md", updated)
     saved = await manager["save_skill_draft"].ainvoke(
-        {"name": "release-notes", "expected_revision": 1}
+        {"name": "release-notes", "base_version": 1}
     )
-    assert saved["revision"] == 2
+    assert saved["revision"] == 1
     await restore_session_drafts(database, recreated, session, 1)
     assert await recreated.read_file(f"{root}/SKILL.md") == updated
+
+
+async def test_global_draft_name_and_in_place_publish_repair_with_one_batch(skill_env, monkeypatch):
+    database, sandbox, tools = skill_env
+    name = "release-notes"
+    work = f"{draft_root('work')}/{name}"
+    other = f"{draft_root('other')}/{name}"
+    await sandbox.write_file(f"{work}/SKILL.md", DOCUMENT)
+    await sandbox.write_file(f"{work}/assets/file.bin", b"bytes")
+    await sandbox.write_file(f"{other}/SKILL.md", DOCUMENT)
+    state = TurnState()
+    state.execution_audit = SimpleNamespace(run_id=str(uuid4()))
+    saved = await tools()["save_skill_draft"].ainvoke(
+        {"name": name}, config={"configurable": {"turn_state": state}},
+    )
+    assert saved["revision"] == 1
+    conflict = await tools("other")["save_skill_draft"].ainvoke({"name": name})
+    assert "同名活跃草稿" in conflict["error"]
+    assert "error" in await tools("other")["get_skill_draft"].ainvoke({"name": name})
+
+    async with database.session() as db:
+        draft = await db.scalar(select(PlatformSkillVersion).where(PlatformSkillVersion.name == name))
+        assert (draft.status, draft.session_id, draft.user_id, draft.run_id) == (
+            "draft", 1, 1, state.execution_audit.run_id,
+        )
+        files = select(PlatformSkillVersionFile.id).where(PlatformSkillVersionFile.version_id == draft.id)
+        before = list(await db.scalars(files.order_by(PlatformSkillVersionFile.id)))
+
+    assert (await tools()["run_skill_trial"].ainvoke({"name": name, "cases": CASES}))["passed"]
+    assert (await publish_tested(database, tools(), 1)) == {"name": name, "version": 1, "roles": ["planner"]}
+    async with database.session() as db:
+        official = await db.get(PlatformSkillVersion, draft.id)
+        assert (official.status, official.version) == ("published", 1)
+        assert list(await db.scalars(files.order_by(PlatformSkillVersionFile.id))) == before
+    assert await sandbox.read_optional_file(f"{work}/SKILL.md") is None
+    assert await sandbox.read_file(f"{other}/SKILL.md") == DOCUMENT
+
+    pending = f"{draft_root('work')}/next-notes"
+    await sandbox.write_file(f"{pending}/SKILL.md", DOCUMENT.replace(name, "next-notes"))
+    await sandbox.write_file(f"{pending}/assets/pending.bin", b"pending")
+    assert (await tools()["save_skill_draft"].ainvoke({"name": "next-notes"}))["revision"] == 1
+    # A matching marker alone cannot hide missing files.
+    published, marker = published_location(SANDBOX_SKILLS_DIR, name, official.digest)
+    assert await sandbox.read_file(marker) == official.digest
+    sandbox.local(f"{published}/assets/file.bin").unlink()
+    sandbox.local(f"{pending}/assets/pending.bin").unlink()
+    run = AsyncMock(wraps=sandbox.run)
+    monkeypatch.setattr(sandbox, "run", run)
+    load_package = AsyncMock(wraps=skills.load_package)
+    monkeypatch.setattr(skills, "load_package", load_package)
+    session = SimpleNamespace(public_id="work", db_id=1, user_id=1)
+    # Fill built-ins before checking selective repair.
+    await sync_skill_workspace(database, sandbox, session, 1, published_root=SANDBOX_SKILLS_DIR)
+    assert run.await_count == 1
+    assert await sandbox.read_bytes(f"{published}/assets/file.bin") == b"bytes"
+    assert await sandbox.read_bytes(f"{pending}/assets/pending.bin") == b"pending"
+    load_package.reset_mock()
+    run.reset_mock()
+    await sync_skill_workspace(database, sandbox, session, 1, published_root=SANDBOX_SKILLS_DIR)
+    assert run.await_count == 1
+    assert load_package.await_count == 0
+    assert (await tools("other")["save_skill_draft"].ainvoke({"name": name, "base_version": 1}))["revision"] == 1
+
+
+async def test_skill_publish_defers_draft_cleanup_until_sandbox_refresh_succeeds(skill_env, monkeypatch):
+    database, sandbox, tools = skill_env
+    name = "release-notes"
+    work = f"{draft_root('work')}/{name}"
+    await sandbox.write_file(f"{work}/SKILL.md", DOCUMENT)
+    assert (await tools()["save_skill_draft"].ainvoke({"name": name}))["revision"] == 1
+    assert (await tools()["run_skill_trial"].ainvoke({"name": name, "cases": CASES}))["passed"]
+    write_file = sandbox.write_file
+
+    async def fail_publish_write(path, content, **kwargs):
+        if path.startswith(f"{SANDBOX_SKILLS_DIR}/_platform/"):
+            raise OSError("temporary failure")
+        await write_file(path, content, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(sandbox, "write_file", fail_publish_write)
+        result = await publish_tested(database, tools(), 1)
+    assert result["version"] == 1 and result["sync_pending"]
+    assert await sandbox.read_file(f"{work}/SKILL.md") == DOCUMENT
+    session = SimpleNamespace(public_id="work", db_id=1, user_id=1)
+    await sync_skill_workspace(database, sandbox, session, 1, published_root=SANDBOX_SKILLS_DIR)
+    [official] = await skills.catalog(database, name)
+    directory, marker = published_location(SANDBOX_SKILLS_DIR, name, official.version.digest)
+    assert await sandbox.read_file(f"{directory}/SKILL.md") == DOCUMENT
+    assert await sandbox.read_file(marker) == official.version.digest
+    assert await sandbox.read_optional_file(f"{work}/SKILL.md") is None
+
+
+@pytest.mark.parametrize("duplicate", [False, True])
+def test_unified_skill_schema_migrates_sqlite_history_and_checks_duplicates(duplicate):
+    engine = create_engine("sqlite://")
+    skills_table, versions, roles, files, drafts, draft_files = _normalized_tables()
+    metadata = skills_table.metadata
+    with engine.begin() as connection:
+        for table in (metadata.tables["users"], metadata.tables["sessions"],
+                      skills_table, versions, roles, files, drafts, draft_files):
+            table.create(connection)
+        connection.execute(metadata.tables["users"].insert().values(id=1))
+        connection.execute(metadata.tables["sessions"].insert(), [{"id": 1}, {"id": 2}])
+        connection.execute(skills_table.insert().values(id=1, name="release-notes"))
+        connection.execute(versions.insert().values(
+            id=12, skill_id=1, version=4, description="Official", digest="a" * 64,
+            creation_run_id=str(uuid4()), published_by_user_id=1,
+        ))
+        connection.execute(skills_table.update().values(current_version_id=12))
+        connection.execute(files.insert().values(
+            version_id=12, path="SKILL.md", kind="skill", content=b"official", executable=False,
+        ))
+        connection.execute(drafts.insert().values(
+            id=5, session_id=1, owner_user_id=1, name="release-notes", revision=3, base_version=4,
+        ))
+        connection.execute(draft_files.insert().values(
+            draft_id=5, path="SKILL.md", kind="skill", content=DOCUMENT.encode(), executable=False,
+        ))
+        if duplicate:
+            connection.execute(drafts.insert().values(
+                id=6, session_id=2, owner_user_id=1, name="release-notes", revision=1,
+            ))
+            with pytest.raises(RuntimeError, match=r"release-notes \(2\)"):
+                upgrade_unified_skill_schema(connection)
+            assert inspect(connection).has_table(drafts.name)
+            assert "status" not in {col["name"] for col in inspect(connection).get_columns(versions.name)}
+            return
+
+        upgrade_unified_skill_schema(connection)
+        upgrade_unified_skill_schema(connection)
+        version_table = PlatformSkillVersion.__table__
+        official, draft = connection.execute(select(version_table).order_by(version_table.c.id)).all()
+        assert (official.id, official.version, official.status, official.user_id) == (12, 4, "published", 1)
+        assert (draft.status, draft.session_id, draft.user_id, draft.revision, draft.base_version) == (
+            "draft", 1, 1, 3, 4,
+        )
+        assert connection.scalar(select(skills_table.c.current_version_id)) == 12
+        assert dict(connection.execute(select(files.c.version_id, files.c.content)).all()) == {
+            12: b"official", draft.id: DOCUMENT.encode(),
+        }
+        assert not inspect(connection).has_table(drafts.name)
+        assert not inspect(connection).has_table(draft_files.name)
 
 
 async def test_role_loading_refreshes_from_database_after_assignment_and_delete(
