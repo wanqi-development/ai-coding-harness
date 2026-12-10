@@ -16,6 +16,7 @@ from langchain.agents import create_agent
 from langchain_core.language_models.fake_chat_models import GenericFakeChatModel
 from langchain_core.messages import AIMessage, ToolMessage
 from langchain_core.tools import tool
+from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.types import Command
 from sqlalchemy import select
 
@@ -23,12 +24,14 @@ from ai_coding_harness.agent.middleware.execution_audit import (
     ExecutionAuditMiddleware,
     ExecutionModelAuditMiddleware,
 )
+from ai_coding_harness.agent.middleware.fallback import FallbackMiddleware
 from ai_coding_harness.agent.middleware.guard import LoopGuardMiddleware
+from ai_coding_harness.agent.prompts import QA_AGENT_PROMPT
 from ai_coding_harness.agent.turn_state import TurnState, TurnStop
 from ai_coding_harness.config import Settings
 from ai_coding_harness.db import AgentSession, Database
-from ai_coding_harness.db.models import ExecutionEvent
-from ai_coding_harness.observability.execution_audit import ExecutionRecorder
+from ai_coding_harness.db.models import ExecutionEvent, ExecutionRun
+from ai_coding_harness.observability.execution_audit import AUDIT_RUN_METADATA_KEY, ExecutionRecorder
 from ai_coding_harness.observability.tool_audit_policy import tool_evidence
 from ai_coding_harness.tools.execution_audit import build_execution_audit_tools
 
@@ -36,6 +39,11 @@ from ai_coding_harness.tools.execution_audit import build_execution_audit_tools
 class _FakeModel(GenericFakeChatModel):
     def bind_tools(self, tools, **kwargs):
         return self
+
+
+class _DisconnectedModel(_FakeModel):
+    async def _agenerate(self, *args, **kwargs):
+        raise ConnectionError("primary unavailable")
 
 
 async def test_repeat_guard_records_blocked_arguments_before_tool_body():
@@ -143,6 +151,7 @@ async def test_native_task_collects_delegated_events_and_scopes_qa_reads(tmp_pat
             task_id=None,
         )
         await record.start()
+        checkpointer = InMemorySaver()
 
         running_event_ids = {}
 
@@ -202,6 +211,7 @@ async def test_native_task_collects_delegated_events_and_scopes_qa_reads(tmp_pat
                     ]
                 )
             ),
+            checkpointer=checkpointer,
             middleware=[
                 ExecutionAuditMiddleware("main"),
                 ExecutionModelAuditMiddleware("main"),
@@ -220,7 +230,13 @@ async def test_native_task_collects_delegated_events_and_scopes_qa_reads(tmp_pat
         try:
             await supervisor.ainvoke(
                 {"messages": [("user", "Validate the plan")]},
-                {"configurable": {"turn_state": SimpleNamespace(execution_audit=record)}},
+                {
+                    "configurable": {
+                        "thread_id": thread,
+                        "turn_state": SimpleNamespace(execution_audit=record),
+                    },
+                    "metadata": {AUDIT_RUN_METADATA_KEY: record.run_id},
+                },
             )
         finally:
             await record.finish("completed", {}, task_id=8)
@@ -244,11 +260,71 @@ async def test_native_task_collects_delegated_events_and_scopes_qa_reads(tmp_pat
                 database,
                 session_id=session_id,
                 thread_id=thread,
+                checkpointer=checkpointer,
             )
         }
         listing = await tools["list_execution_runs"].ainvoke({})
         assert listing["runs"][0]["task_id"] == 8
         summary = await tools["get_execution_summary"].ainvoke({"run_id": record.run_id})
+        assert summary["summary_status"] == "ready"
+        async with database.session() as db:
+            saved = await db.get(ExecutionRun, record.run_id)
+            assert saved.summary["counts"] == summary["counts"]
+            saved.summary = None
+        assert await tools["get_execution_summary"].ainvoke({"run_id": record.run_id}) == summary
+        async with database.session() as db:
+            saved = await db.get(ExecutionRun, record.run_id)
+            assert saved.summary["counts"] == summary["counts"]
+
+        checkpoint_reader = tools["list_execution_checkpoints"]
+        page = await checkpoint_reader.ainvoke({"run_id": record.run_id, "limit": 1})
+        assert page["checkpoints"][0]["messages"][-1]["text"] == "Done"
+        assert page["next_before_id"]
+        older = await checkpoint_reader.ainvoke(
+            {"run_id": record.run_id, "before_id": page["next_before_id"], "limit": 1}
+        )
+        assert older["checkpoints"][0]["checkpoint_id"] != page["next_before_id"]
+
+        await create_agent(
+            _FakeModel(messages=iter([AIMessage(content="Different run")])),
+            checkpointer=checkpointer,
+        ).ainvoke(
+            {"messages": [("user", "Different run")]},
+            {"configurable": {"thread_id": thread}, "metadata": {AUDIT_RUN_METADATA_KEY: str(uuid4())}},
+        )
+        assert await checkpoint_reader.ainvoke({"run_id": record.run_id, "limit": 1}) == page
+
+        for use_fallback in (False, True):
+            diagnostic_model = _FakeModel(messages=iter([
+                AIMessage(content="", tool_calls=[
+                    {"name": "list_execution_runs", "id": "runs", "args": {}},
+                ]),
+                AIMessage(content="", tool_calls=[
+                    {"name": "get_execution_summary", "id": "summary", "args": {
+                        "run_id": record.run_id,
+                    }},
+                ]),
+                AIMessage(content="", tool_calls=[
+                    {"name": "list_execution_events", "id": "events", "args": {
+                        "run_id": record.run_id,
+                    }},
+                ]),
+                AIMessage(content="Diagnosis based on the audited run."),
+            ]))
+            qa = create_agent(
+                _DisconnectedModel(messages=iter(())) if use_fallback else diagnostic_model,
+                tools=list(tools.values()),
+                system_prompt=QA_AGENT_PROMPT,
+                middleware=[FallbackMiddleware(
+                    role="qa", agent="main", fallback=diagnostic_model,
+                )] if use_fallback else [],
+            )
+            response = await qa.ainvoke({"messages": [("user", "分析下上一轮为什么报错")]})
+            evidence = [message for message in response["messages"] if isinstance(message, ToolMessage)]
+            assert [message.name for message in evidence] == [
+                "list_execution_runs", "get_execution_summary", "list_execution_events",
+            ]
+            assert record.run_id in evidence[0].content
         assert {
             "actor": "coder",
             "parent_call_id": "delegated-1",

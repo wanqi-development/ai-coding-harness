@@ -602,6 +602,7 @@ echo "__HARNESS_RECOVERY_SAVED__ $recovery_dir/$stamp"
             database=self._db,
             plan_ctx=plan_ctx,
             audit_thread_id=SessionManager.thread_id(session),
+            audit_checkpointer=self._checkpointer,
             user_id=user_id,
             store=self._store,
             # 规划阶段由工具注册表排除交接出口。

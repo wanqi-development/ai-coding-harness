@@ -29,7 +29,7 @@ from ai_coding_harness.backends.user_preferences import (
 )
 from ai_coding_harness.config import Settings
 from ai_coding_harness.db import Database
-from ai_coding_harness.observability.execution_audit import ExecutionRecorder
+from ai_coding_harness.observability.execution_audit import AUDIT_RUN_METADATA_KEY, ExecutionRecorder
 from ai_coding_harness.observability.logging import MAIN_AGENT
 from ai_coding_harness.safety.redact import redact
 from ai_coding_harness.session.manager import (
@@ -174,7 +174,10 @@ class TurnExecutor:
         agent = self._manager.get_agent(runtime, session, profile)
         if started_at is None:
             started_at = time.perf_counter()
+        approval_turn = {"message": message, "intent": intent, "clarification": clarification}
+        audit = state.execution_audit
         config = RunnableConfig(
+            metadata={AUDIT_RUN_METADATA_KEY: audit.run_id} if audit is not None else {},
             configurable={
                 "thread_id": self._manager.thread_id(session),
                 "session_id": session.public_id,
@@ -188,11 +191,7 @@ class TurnExecutor:
                 "log_outer_turn_calls": True,
                 # RunHub grants one turn at a time. A planning turn has no active coder.
                 "allow_stopped_plan_close": profile.form == PLAN_FORM,
-                "git_approval_turn": {
-                    "message": message,
-                    "intent": intent,
-                    "clarification": clarification,
-                },
+                "git_approval_turn": approval_turn,
             },
             recursion_limit=self._settings.agent_recursion_limit,
         )
@@ -319,6 +318,7 @@ class TurnExecutor:
                         session,
                         payload["approval_id"],
                         item.id,
+                        **approval_turn,
                         **TurnContinuation.capture(state, collector, terms).to_details(),
                     )
                     yield {"type": "approval", "approval": redact_run_payload(approval, terms)}

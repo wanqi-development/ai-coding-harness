@@ -7,12 +7,15 @@ from typing import Any, Literal
 from uuid import UUID
 
 from langchain_core.tools import BaseTool, tool
+from langgraph.checkpoint.base import BaseCheckpointSaver
 from pydantic import BaseModel, Field
 from sqlalchemy import func, or_, select
 
 from ai_coding_harness.db import Database
+from ai_coding_harness.db.execution_summary import event_header, summarize_execution
 from ai_coding_harness.db.models import ExecutionEvent, ExecutionRun
 from ai_coding_harness.observability.execution_audit import current_recorder
+from ai_coding_harness.tools.execution_checkpoints import build_execution_checkpoint_tool
 
 
 class RunListArgs(BaseModel):
@@ -80,27 +83,12 @@ def _run(row: ExecutionRun) -> dict[str, Any]:
     }
 
 
-def _event(row: ExecutionEvent, has_content: bool) -> dict[str, Any]:
-    return {
-        "event_id": row.id,
-        "at": _date(row.occurred_at),
-        "actor": row.actor,
-        "kind": row.kind,
-        "name": row.name,
-        "status": row.status,
-        "duration_ms": row.duration_ms,
-        "call_id": row.call_id,
-        "parent_call_id": row.parent_call_id,
-        "detail": row.detail,
-        "has_content": has_content,
-    }
-
-
 def build_execution_audit_tools(
     database: Database,
     *,
     session_id: int,
     thread_id: str,
+    checkpointer: BaseCheckpointSaver | None = None,
 ) -> list[BaseTool]:
     scope = (ExecutionRun.session_id == session_id, ExecutionRun.thread_id == thread_id)
     headers = select(ExecutionEvent, ExecutionEvent.full_content.is_not(None))
@@ -108,7 +96,7 @@ def build_execution_audit_tools(
 
     @tool(args_schema=RunListArgs)
     async def list_execution_runs(limit: int = 10, offset: int = 0) -> dict[str, Any]:
-        """List recent audited executions in the current chat."""
+        """Find a previous run in this chat before diagnosing its errors or tool calls."""
         statement = select(ExecutionRun).where(*scope)
         if audit := current_recorder():
             statement = statement.where(ExecutionRun.id != audit.run_id)
@@ -128,52 +116,11 @@ def build_execution_audit_tools(
             run = await db.scalar(select(ExecutionRun).where(*scope, ExecutionRun.id == key))
             if run is None:
                 return unavailable
-            event = ExecutionEvent
-            keys = (event.actor, event.parent_call_id, event.kind, event.status)
-            grouped = (
-                select(*keys, func.count())
-                .where(event.run_id == key, event.status != "started")
-                .group_by(*keys)
-                .order_by(*keys)
-            )
-            counts = [
-                {
-                    "actor": actor,
-                    "parent_call_id": parent_call_id,
-                    "kind": kind,
-                    "status": status,
-                    "count": count,
-                }
-                for actor, parent_call_id, kind, status, count in await db.execute(
-                    grouped.limit(201)
-                )
-            ]
-            failures = await db.execute(
-                headers.where(
-                    event.run_id == key,
-                    event.status.in_(("blocked", "rejected", "error", "failed")),
-                )
-                .order_by(event.id.desc())
-                .limit(8)
-            )
-            tools = await db.execute(
-                select(event.name, func.count().label("calls"))
-                .where(
-                    event.run_id == key,
-                    event.kind == "tool",
-                    event.status != "started",
-                )
-                .group_by(event.name)
-                .order_by(func.count().desc(), event.name)
-                .limit(12)
-            )
-            return {
-                "run": _run(run),
-                "counts": counts[:200],
-                "counts_truncated": len(counts) > 200,
-                "top_tools": [{"name": name, "count": count} for name, count in tools],
-                "recent_failures": [_event(row, has_content) for row, has_content in failures],
-            }
+            if run.finished_at is None:
+                return {"run": _run(run), "summary_status": "pending"}
+            if run.summary is None:
+                run.summary = await summarize_execution(db, key)
+            return {"run": _run(run), "summary_status": "ready", **run.summary}
 
     @tool(args_schema=EventListArgs)
     async def list_execution_events(
@@ -214,7 +161,7 @@ def build_execution_audit_tools(
                 )
                 end = content_offset + 4_000
                 return {
-                    "event": _event(item, has_content),
+                    "event": event_header(item, has_content),
                     "content": content[:4_000] if content is not None else None,
                     "next_content_offset": end
                     if content is not None and len(content) > 4_000
@@ -237,8 +184,11 @@ def build_execution_audit_tools(
                 )
             rows = (await db.execute(statement.order_by(event.id).limit(limit + 1))).all()
             return {
-                "events": [_event(row, has_content) for row, has_content in rows[:limit]],
+                "events": [event_header(row, has_content) for row, has_content in rows[:limit]],
                 "next_after_id": rows[limit - 1][0].id if len(rows) > limit else None,
             }
 
-    return [list_execution_runs, get_execution_summary, list_execution_events]
+    tools = [list_execution_runs, get_execution_summary, list_execution_events]
+    if checkpointer is not None:
+        tools.append(build_execution_checkpoint_tool(database, checkpointer, session_id, thread_id))
+    return tools

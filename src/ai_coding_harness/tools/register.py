@@ -8,6 +8,7 @@ from typing import Any
 from deepagents.backends.protocol import BackendProtocol
 from langchain_core.runnables import Runnable
 from langchain_core.tools import BaseTool
+from langgraph.checkpoint.base import BaseCheckpointSaver
 from langgraph.store.base import BaseStore
 
 from ai_coding_harness.agent.profiles import (
@@ -59,6 +60,7 @@ _FORM_TOOLS: dict[str, tuple[str, ...]] = {
         "list_execution_runs",
         "get_execution_summary",
         "list_execution_events",
+        "list_execution_checkpoints",
     ),
     # 主控核对方案并传入执行清单，coder 按步骤编号读取具体正文。
     ORCHESTRATE_FORM: (
@@ -125,6 +127,7 @@ def build_main_tools(
     skill_context: SkillToolContext | None = None,
     assigned_skill_script: BaseTool | None = None,
     audit_thread_id: str | None = None,
+    audit_checkpointer: BaseCheckpointSaver | None = None,
 ) -> list[BaseTool | Callable[[Callable[..., Any] | Runnable[Any, Any]], BaseTool]]:
     """主智能体工具：联网 + 该形态该有的那几个（表见 ``_FORM_TOOLS``）。
 
@@ -237,6 +240,7 @@ def build_main_tools(
                 pool.update({
                     tool.name: tool for tool in build_execution_audit_tools(
                         database, session_id=plan_ctx.session_db_id, thread_id=audit_thread_id,
+                        checkpointer=audit_checkpointer,
                     )
                 })
         pool.update(

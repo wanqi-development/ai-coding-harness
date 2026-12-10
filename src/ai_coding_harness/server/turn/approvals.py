@@ -7,7 +7,7 @@ from functools import partial
 from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
-from langchain_core.messages import AIMessage
+from langchain_core.messages import AIMessage, HumanMessage
 from langgraph.types import Command
 
 from ai_coding_harness.agent.profiles import profile_for
@@ -124,12 +124,9 @@ class ApprovalFlow:
         async with self._db.session() as db:
             row = await dao.get_approval(db, session_id=session.db_id, approval_id=approval_id)
             details = dict(row.details) if row is not None else {}
+            action = row.action if row is not None else None
             git_plan_id = git_approvals.paused_git_plan_id(row) if row is not None else None
-            plan_id = (
-                details.get("plan_id")
-                if row is not None and row.action == git_approvals.PLAN_DELETE_ACTION
-                else None
-            )
+            plan_id = details.get("plan_id") if action == git_approvals.PLAN_DELETE_ACTION else None
         if choice == git_approvals.REQUEST_PLAN_CLOSE:
             if git_plan_id is None:
                 yield {"type": "error", "error": "这条审批已失效，或没有对应的执行方案。"}
@@ -155,7 +152,8 @@ class ApprovalFlow:
         interrupt_id = details.get("_interrupt_id")
         thread_id = self._manager.thread_id(session)
         if (
-            not turn
+            not isinstance(turn, dict)
+            or not turn
             or not interrupt_id
             or details.get("_resume_finished")
             or details.get("_resume_thread", details.get("thread_id")) != thread_id
@@ -163,8 +161,17 @@ class ApprovalFlow:
             yield {"type": "error", "error": "审批已失效或对应的轮次不存在。"}
             yield {"type": "done"}
             return
+        intent = turn.get("intent")
+        message = turn.get("message")
+        # Older Skill approvals persisted the graph snapshot without the original turn input.
+        legacy_skill_publish = action == git_approvals.SKILL_PUBLISH_ACTION
+        if legacy_skill_publish and intent is None:
+            intent = "skill-manager"
+        if intent not in TASK_TYPES or (not isinstance(message, str) and not legacy_skill_publish):
+            yield {"type": "error", "error": "审批缺少恢复所需的轮次信息。"}
+            yield {"type": "done"}
+            return
         runtime = await self._manager.ensure_runtime(session)
-        intent = turn["intent"]
         profile = profile_for(intent)
         agent = self._manager.get_agent(runtime, session, profile)
         snapshot = await agent.aget_state({"configurable": {"thread_id": thread_id}})
@@ -178,13 +185,25 @@ class ApprovalFlow:
             yield {"type": "error", "error": "审批对应的中断已结束。"}
             yield {"type": "done"}
             return
+        if not isinstance(message, str):
+            message = next(
+                (
+                    item.text
+                    for item in reversed(snapshot.values.get("messages", ()))
+                    if isinstance(item, HumanMessage)
+                ),
+                None,
+            )
+            if message is None:
+                yield {"type": "error", "error": "审批对应的检查点缺少原始用户消息。"}
+                yield {"type": "done"}
+                return
         async with self._db.session() as db:
             row = await dao.resolve_approval(
                 db, session_id=session.db_id, approval_id=approval_id, choice=choice
             )
             decision = row.choice if row is not None and row.status != "expired" else None
 
-        message = turn["message"]
         continuation = TurnContinuation.from_details(turn)
         state = continuation.restore_state(
             message=message,

@@ -13,10 +13,12 @@ from uuid import uuid4
 from sqlalchemy import insert, update
 
 from ai_coding_harness.db import Database
+from ai_coding_harness.db.execution_summary import summarize_execution
 from ai_coding_harness.db.models import ExecutionEvent, ExecutionRun
 from ai_coding_harness.safety.redact import redact
 
 logger = logging.getLogger(__name__)
+AUDIT_RUN_METADATA_KEY = "execution_audit_run_id"
 parent_call: ContextVar[str | None] = ContextVar("audit_parent_call", default=None)
 _BATCH_SIZE = 32
 _QUEUE_SIZE = 256
@@ -98,6 +100,7 @@ class ExecutionRecorder:
                 elif (row.session_id, row.thread_id) == (self._session_id, self._thread_id):
                     row.status = "running"
                     row.finished_at = None
+                    row.summary = None
                     self._dropped = row.dropped_events
                 else:
                     return
@@ -256,6 +259,7 @@ class ExecutionRecorder:
                     row.finished_at = datetime.now(UTC)
                     row.stop_detail = sanitize(detail, self.terms)
                     row.dropped_events = self._dropped
+                    row.summary = await summarize_execution(db, self.run_id)
                     if task_id is not None:
                         row.task_id = task_id
         except Exception:

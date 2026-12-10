@@ -1341,6 +1341,7 @@ class ExecutionRun(Base):
     finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     stop_detail: Mapped[dict[str, Any] | None] = mapped_column(_JSON)
     dropped_events: Mapped[int] = mapped_column(Integer, default=0)
+    summary: Mapped[dict[str, Any] | None] = mapped_column(_JSON)
 
 
 class ExecutionEvent(Base):
