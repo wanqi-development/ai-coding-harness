@@ -234,26 +234,6 @@ def build_plan_tools(database: Database, ctx: PlanContext) -> list[BaseTool]:
             return _format_plan(plan)
 
     @tool
-    async def confirmRevisedPlan(plan_id: int) -> str:
-        """按用户偏好确认刚发布的修订版。调用前须核对修订仍在原方案的实施授权范围内。"""
-        state = get_configurable("turn_state")
-        if not isinstance(state, TurnState) or not state.auto_confirm_plan_revision:
-            return f"请用户回复「确认实施 #{plan_id}」。"
-        source_id = state.confirmed_plan_id
-        if source_id is None or state.awaiting_plan_confirmation_id != plan_id:
-            return f"本轮未获授权自动确认此修订版，请用户回复「确认实施 #{plan_id}」。"
-        async with database.session() as db:
-            plan = await dao.get_latest_plan(db, session_id=ctx.session_db_id)
-            if plan is None or plan.id != plan_id or plan.replaces_plan_id != source_id:
-                return "请核对本会话最新修订版和本轮已获授权的原方案编号。"
-            if not await structured.confirm_plan(db, session_id=ctx.session_db_id, plan_id=plan_id):
-                return "修订版状态已变化，请重新核对后再派发。"
-
-        state.plan_id = state.confirmed_plan_id = plan_id
-        state.awaiting_plan_confirmation_id = None
-        return f"修订版 #{plan_id} 已按用户偏好确认，状态为 pending。"
-
-    @tool
     async def updatePlanStatus(plan_id: int, status: str) -> str:
         """更新方案整体状态，由主 Agent 在派发 coder 前和收集结果后调用。
 
@@ -303,7 +283,6 @@ def build_plan_tools(database: Database, ctx: PlanContext) -> list[BaseTool]:
         planExists,
         deletePlan,
         get_unexecuted_plan,
-        confirmRevisedPlan,
         updatePlanStatus,
         *build_structured_plan_tools(database, ctx),
     ]

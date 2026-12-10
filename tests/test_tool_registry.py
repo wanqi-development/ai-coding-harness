@@ -106,7 +106,6 @@ def test_main_can_read_and_post_pr_comments():
         "close_pr",
         "getPlanReference",
         "get_unexecuted_plan",
-        "confirmRevisedPlan",
         "updatePlanStatus",
         "planExists",
         "save_repo_memory",

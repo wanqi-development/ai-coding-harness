@@ -686,6 +686,15 @@ async function loadOlder() {
       .map(recordToMessage)
       .filter((m): m is Message => m !== null && m.parts.length > 0)
     if (older.length) {
+      for (const message of older) {
+        const plan = planPart(message)
+        if (!plan) continue
+        const duplicate = messages.value.find((m) => planPart(m)?.plan_id === plan.plan_id)
+        if (!duplicate) continue
+        const livePlan = planPart(duplicate)
+        if (livePlan?.updated_at) pushPlan(message.parts, livePlan)
+        pushPlan(duplicate.parts, null)
+      }
       messages.value = [...older, ...messages.value]
       fillElapsedFromUser(messages.value)
     }
@@ -1761,8 +1770,9 @@ function attachStream(msg: Message, isCurrent: () => boolean) {
       activity.value =
         SUBAGENT_ACTIVITY[ev.agent ?? ''] ?? TOOL_ACTIVITY[ev.name ?? ''] ?? '正在处理'
     } else if (ev.type === 'plan') {
-      // 后端每次推的都是全量快照：同一份方案只占一块，就地替换（`plan: null` = 方案被删）
-      pushPlan(msg.parts, ev.plan ?? null)
+      const plan = ev.plan ?? null
+      const existing = plan && messages.value.find((m) => planPart(m)?.plan_id === plan.plan_id)
+      pushPlan((existing || msg).parts, plan)
     } else if (ev.type === 'plan_closed' && ev.plan_id !== undefined) {
       for (const message of messages.value) {
         if (planPart(message)?.plan_id === ev.plan_id) pushPlan(message.parts, null)

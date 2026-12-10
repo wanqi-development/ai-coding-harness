@@ -71,7 +71,6 @@ _FORM_TOOLS: dict[str, tuple[str, ...]] = {
         "close_pr",
         "getPlanReference",
         "get_unexecuted_plan",
-        "confirmRevisedPlan",
         "updatePlanStatus",
         # 首先核对方案引用，用户确认后由主 Agent 读取执行清单并传给 coder。
         "planExists",

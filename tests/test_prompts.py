@@ -99,7 +99,7 @@ class TestPlan:
             before, body = prompt.split(f"## {heading}\n", 1)
             section, after = body.split("\n## ", 1)
             assert "`revisePlan`" in section
-            assert "`revisePlan(plan_id)`" in section
+            assert "`revisePlan(plan_id, steps=[...])`" in section
             assert "revisePlan" not in before + after
 
     def test_first_plan_saves_verified_repo_memory_before_design(self) -> None:
@@ -152,15 +152,14 @@ class TestCoding:
         assert "服务入口会执行同一重置逻辑" in implementation
         assert "沿用原编号继续" in implementation
 
-    def test_coding_separates_confirming_a_revision_from_handling_blockers(self) -> None:
+    def test_coding_resumes_revised_plan_without_confirmation(self) -> None:
         duties = CODING_PROMPT.split("## 你的职责\n", 1)[1].split("\n## ", 1)[0]
-        implementation, blockers = duties.split("- **处理实施阻塞**", 1)
+        _, blockers = duties.split("- **处理实施阻塞**", 1)
         blockers = blockers.split("- **管理代码任务**", 1)[0]
-        assert "**确认修订版**" in implementation and "**确认修订版**" not in blockers
-        assert "系统提示词中已注入的用户偏好" in implementation
-        assert "偏好缺失、要求确认或工具未确认" in implementation
-        assert "get_user_preferences" not in duties
+        assert "confirmRevisedPlan" not in duties
         assert "直接对原方案调用 `revisePlan`" in blockers
+        assert "按原编号调用 `get_unexecuted_plan(plan_id)`" in blockers
+        assert "直接派 coder 续跑，无需用户再次确认" in blockers
         assert "resetPlanStatus" not in blockers
         assert "**环境前置条件缺失**" in blockers and "等用户选择" in blockers
 

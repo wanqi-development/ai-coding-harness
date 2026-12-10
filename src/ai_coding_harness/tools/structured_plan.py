@@ -4,11 +4,12 @@ from __future__ import annotations
 
 import json
 from datetime import UTC, datetime
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING, Annotated, Literal
 
 from langchain_core.tools import BaseTool, tool
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from ai_coding_harness.agent.turn_state import TurnState
 from ai_coding_harness.db import Database, dao
@@ -24,9 +25,8 @@ PLANNER_TOOLS = (
     *DRAFT_TOOLS, "getPlan", "deletePlan",
     "updatePlanStatus", "resetPlanStatus",
 )
-_REPLACEABLE_PLAN_STATUSES = (
-    "pending", "failed", "executing", structured.AWAITING_CONFIRMATION,
-)
+_RESUMABLE_PLAN_STATUSES = ("pending", "failed", "executing")
+_REPLACEABLE_PLAN_STATUSES = (*_RESUMABLE_PLAN_STATUSES, structured.AWAITING_CONFIRMATION)
 
 
 class StepOutline(BaseModel):
@@ -39,10 +39,23 @@ class StepOutline(BaseModel):
 
 class StepRevision(BaseModel):
     model_config = ConfigDict(str_strip_whitespace=True, extra="forbid")
-    step_id: str = Field(pattern=r"^[A-Za-z][A-Za-z0-9_-]{0,31}$")
-    goal: str | None = Field(default=None, min_length=1)
-    depends_on: list[str] | None = None
-    write_scope: list[str] | None = None
+    step_id: str = Field(pattern=r"^[A-Za-z][A-Za-z0-9_-]{0,31}$", description="原步骤 ID。")
+    goal: str | None = Field(default=None, min_length=1, description="新目标，省略则保留。")
+    depends_on: list[str] | None = Field(default=None, description="完整的新依赖 ID 列表，空列表清空依赖。")
+    write_scope: list[str] | None = Field(default=None, description="完整的新写入范围，空列表清空范围。")
+    content_md: Annotated[str, StringConstraints(strip_whitespace=False)] | None = Field(
+        default=None, min_length=1, description="新 Markdown 正文，省略则保留。",
+    )
+    done_criteria: list[str] | None = Field(default=None, min_length=1, description="完整的新验收标准，省略则保留。")
+
+
+class RevisePlanArgs(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    plan_id: int = Field(gt=0, description="要原地修订的方案编号。")
+    title: str | None = Field(default=None, description="新标题，仅适用于草稿。")
+    content: str | None = Field(default=None, description="完整的新全局说明，仅适用于草稿。")
+    steps: list[StepRevision] | None = Field(default=None, description="步骤补丁。已确认方案仅允许修改现有失败或未执行的步骤。")
+    remove_step_ids: list[str] | None = Field(default=None, description="要删除的步骤 ID，仅适用于草稿。")
 
 
 class StepDetails(BaseModel):
@@ -70,6 +83,78 @@ def _validate_outline(steps: list[StepOutline], *, parallel_execution: bool) -> 
     if len(graph) != len(steps):
         raise ValueError("步骤 ID 重复。")
     structured.validate_dependencies(graph)
+
+
+def _revision_fields(step: StepRevision) -> dict:
+    fields = step.model_dump(exclude={"step_id"}, exclude_none=True)
+    if step.content_md is not None and not step.content_md.strip():
+        raise ValueError(f"步骤 {step.step_id} 的正文不能留空。")
+    if step.done_criteria is not None:
+        criteria = [criterion.strip() for criterion in step.done_criteria]
+        if any(not criterion for criterion in criteria):
+            raise ValueError(f"步骤 {step.step_id} 的验收标准不能包含空项。")
+        fields["done_criteria"] = criteria
+    return fields
+
+
+def _apply_step_revisions(
+    db: AsyncSession,
+    plan: Plan,
+    rows: list[PlanStep],
+    patches: dict[str, dict],
+    removed: set[str],
+) -> tuple[list[str], list[str]]:
+    existing = {row.step_id: row for row in rows}
+    if missing := removed - existing.keys():
+        raise ValueError(f"方案不存在这些步骤：{', '.join(sorted(missing))}。")
+    if plan.status != "draft":
+        if running := [row.step_id for row in rows if row.status == "running"]:
+            raise ValueError(f"方案仍有 running 步骤，请等待当前批次结束：{', '.join(running)}。")
+        if unknown := patches.keys() - existing.keys():
+            raise ValueError(f"已确认方案只能修改现有步骤：{', '.join(sorted(unknown))}。")
+        if protected := [key for key in patches if existing[key].status not in ("pending", "failed")]:
+            raise ValueError(f"只能修订 pending 或 failed 步骤：{', '.join(protected)}。")
+
+    outline = {
+        row.step_id: StepOutline(
+            step_id=row.step_id, goal=row.goal, depends_on=row.depends_on, write_scope=row.write_scope,
+        )
+        for row in rows if row.step_id not in removed
+    }
+    for step_id, fields in patches.items():
+        structural = {name: value for name, value in fields.items() if name in StepOutline.model_fields}
+        if step_id in outline:
+            outline[step_id] = outline[step_id].model_copy(update=structural)
+        else:
+            if "goal" not in structural:
+                raise ValueError(f"新增步骤 {step_id} 需要填写目标 goal。")
+            outline[step_id] = StepOutline(step_id=step_id, **structural)
+    _validate_outline(list(outline.values()), parallel_execution=plan.parallel_execution)
+
+    position = rows[-1].position if rows else 0
+    updated = []
+    reset = []
+    now = datetime.now(UTC)
+    for step_id, fields in patches.items():
+        row = existing.get(step_id)
+        if row is None:
+            position += 1
+            db.add(PlanStep(
+                plan_id=plan.id, position=position,
+                content_md=fields.get("content_md"), done_criteria=fields.get("done_criteria", []),
+                **outline[step_id].model_dump(),
+            ))
+        else:
+            changed = {name: value for name, value in fields.items() if getattr(row, name) != value}
+            if not changed:
+                continue
+            for name, value in changed.items():
+                setattr(row, name, value)
+            if row.status == "failed":
+                structured.reset_failed_step(row, reset_at=now.isoformat())
+                reset.append(step_id)
+        updated.append(step_id)
+    return updated, reset
 
 
 async def format_manifest(db, plan: Plan, *, max_step_retries: int = 3) -> str:
@@ -145,7 +230,7 @@ def build_structured_plan_tools(
                 "missing": await structured.missing_step_bodies(db, plan.id),
             })
 
-    @tool
+    @tool(args_schema=RevisePlanArgs)
     async def revisePlan(
         plan_id: int,
         title: str | None = None,
@@ -153,11 +238,12 @@ def build_structured_plan_tools(
         steps: list[StepRevision] | None = None,
         remove_step_ids: list[str] | None = None,
     ) -> str:
-        """局部修订本会话的分步方案。草稿原地修改，已发布的当前方案复制为修订草稿。
+        """原地修订本会话的分步方案，沿用原 plan_id。
 
-        content 是完整的新全局说明；省略字段保留原值。steps 按 step_id 局部修改或新增步骤，
-        新增时必填 goal，空列表清空依赖或写入范围。正文和验收标准用 savePlanSteps 保存。
-        只改正文时，可仅传已发布方案的 plan_id 获取可编辑副本。发布后仍需用户确认才可实施。
+        草稿可改标题、全局说明和步骤结构。已确认的当前方案只允许修改现有
+        pending 或 failed 步骤，支持同时提交目标、依赖、写入范围、正文和验收标准；
+        等当前批次结束后再修订。修订成功后状态为 executing，由主控读取清单并继续派发，
+        无需再调用 publishPlan。被修订的失败步骤归档失败证据后恢复为 pending。
         """
         if (title is not None and not title.strip()) or (content is not None and not content.strip()):
             return "方案标题和全局说明不能留空。"
@@ -170,7 +256,9 @@ def build_structured_plan_tools(
         if changed_ids & removed_ids:
             return "同一步骤不能同时修改和移除。"
 
+        state = get_configurable("turn_state")
         try:
+            patches = {step.step_id: _revision_fields(step) for step in steps}
             async with database.session() as db:
                 await db.scalar(
                     select(AgentSession.id)
@@ -179,89 +267,74 @@ def build_structured_plan_tools(
                 )
                 if not await structured.lock_structured_plan(
                     db, session_id=ctx.session_db_id, plan_id=plan_id,
-                    statuses=("draft", *_REPLACEABLE_PLAN_STATUSES), touch=False,
+                    statuses=("draft", *_RESUMABLE_PLAN_STATUSES), touch=False,
                 ):
-                    return "未找到本会话可修订的分步方案。"
-                source = await db.get(Plan, plan_id)
-                assert source is not None
-                editing_draft = source.status == "draft"
+                    return "未找到本会话可修订的草稿或已确认方案。"
+                plan = await db.get(Plan, plan_id)
+                assert plan is not None
+                editing_draft = plan.status == "draft"
                 if not editing_draft:
                     latest = await dao.get_latest_plan(db, session_id=ctx.session_db_id)
-                    if latest is None or latest.id != source.id:
-                        raise ValueError("只能修订本会话当前已发布的方案。")
+                    if latest is None or latest.id != plan_id:
+                        raise ValueError("只能修订本会话当前已确认的方案。")
+                    if (
+                        isinstance(state, TurnState)
+                        and state.confirmed_plan_id not in (None, plan_id)
+                    ):
+                        raise ValueError("修订方案编号与本轮已获授权的方案编号不一致。")
+                    if title is not None or content is not None or removed:
+                        raise ValueError("已确认方案只允许修改现有步骤，标题、全局说明和步骤数量不可变。")
+                    if not patches:
+                        raise ValueError("请提供要修订的失败或未执行步骤。")
 
-                rows = await structured.list_plan_steps(db, source.id)
-                existing = {row.step_id: row for row in rows}
-                if missing := removed_ids - existing.keys():
-                    raise ValueError(f"方案不存在这些步骤：{', '.join(sorted(missing))}。")
-                outline = {
-                    row.step_id: StepOutline(
-                        step_id=row.step_id, goal=row.goal,
-                        depends_on=row.depends_on, write_scope=row.write_scope,
-                    )
-                    for row in rows if row.step_id not in removed_ids
-                }
-                for step in steps:
-                    fields = step.model_dump(exclude_none=True)
-                    if current := outline.get(step.step_id):
-                        outline[step.step_id] = current.model_copy(update=fields)
-                    else:
-                        if step.goal is None:
-                            raise ValueError(f"新增步骤 {step.step_id} 需要填写目标 goal。")
-                        outline[step.step_id] = StepOutline(**fields)
-                _validate_outline(list(outline.values()), parallel_execution=source.parallel_execution)
-
-                draft = source
-                if not editing_draft:
-                    draft = Plan(
-                        session_id=source.session_id, owner=source.owner, repo=source.repo,
-                        title=source.title, content=source.content, format_version=source.format_version,
-                        parallel_execution=source.parallel_execution, status="draft",
-                        replaces_plan_id=source.id,
-                    )
-                    db.add(draft)
-                    await db.flush()
+                rows = await structured.list_plan_steps(db, plan_id)
+                updated, reset = _apply_step_revisions(db, plan, rows, patches, removed_ids)
                 if title is not None:
-                    draft.title = title.strip()
+                    plan.title = title.strip()
                 if content is not None:
-                    draft.content = content
-                if editing_draft:
-                    if title is not None or content is not None or steps or removed:
-                        draft.updated_at = datetime.now(UTC)
+                    plan.content = content
+                if removed:
+                    existing = {row.step_id: row for row in rows}
                     for step_id in removed:
                         await db.delete(existing[step_id])
-
-                position = rows[-1].position if rows else 0
-                for step_id, step in outline.items():
-                    row = existing.get(step_id)
-                    if row is not None and editing_draft:
-                        if step_id in changed_ids:
-                            row.goal = step.goal
-                            row.depends_on = step.depends_on
-                            row.write_scope = step.write_scope
-                        continue
-                    if row is None:
-                        position += 1
-                    db.add(PlanStep(
-                        plan_id=draft.id, position=row.position if row is not None else position,
-                        content_md=row.content_md if row is not None else None,
-                        done_criteria=row.done_criteria if row is not None else [],
-                        **step.model_dump(),
-                    ))
-                return _json({
-                    "plan_id": draft.id,
-                    "status": "draft",
-                    "replaces_plan_id": draft.replaces_plan_id,
-                    "updated_fields": [
-                        name for name, value in (("title", title), ("content", content))
-                        if value is not None
-                    ],
-                    "updated_steps": [step.step_id for step in steps],
-                    "removed_steps": removed,
-                    "missing": await structured.missing_step_bodies(db, draft.id),
-                })
+                now = datetime.now(UTC)
+                if not editing_draft:
+                    if not updated:
+                        raise ValueError("步骤没有实际变更，方案状态保持原样。")
+                    plan.status = "executing"
+                    plan.started_at = plan.started_at or now
+                    plan.finished_at = None
+                    plan.parallel_validation = None
+                if updated or removed or title is not None or content is not None:
+                    plan.updated_at = now
+                result = {
+                    "plan_id": plan_id,
+                    "status": plan.status,
+                    "updated_steps": updated,
+                    "reset_steps": reset,
+                }
+                if editing_draft:
+                    result.update({
+                        "replaces_plan_id": plan.replaces_plan_id,
+                        "updated_fields": [
+                            name for name, value in (("title", title), ("content", content))
+                            if value is not None
+                        ],
+                        "removed_steps": removed,
+                        "missing": await structured.missing_step_bodies(db, plan_id),
+                    })
         except ValueError as exc:
             return str(exc)
+
+        if not editing_draft:
+            if isinstance(state, TurnState):
+                state.plan_id = state.confirmed_plan_id = plan_id
+                if state.awaiting_plan_confirmation_id == plan_id:
+                    state.awaiting_plan_confirmation_id = None
+                for step_id in reset:
+                    state.plan_step_attempts.pop((plan_id, step_id), None)
+            result["next_action"] = "resume_execution"
+        return _json(result)
 
     @tool
     async def savePlanSteps(plan_id: int, steps: list[StepDetails]) -> str:
@@ -277,7 +350,7 @@ def build_structured_plan_tools(
             if not await structured.lock_structured_plan(
                 db, session_id=ctx.session_db_id, plan_id=plan_id, statuses=("draft",)
             ):
-                return "未找到本会话可编辑的草稿；已发布的方案需另出版本，可用 revisePlan 创建修订草稿。"
+                return "未找到本会话可编辑的草稿；已确认方案用 revisePlan 原地修订步骤。"
             rows = await structured.list_plan_steps(db, plan_id, list(pending))
             missing = sorted(pending.keys() - {row.step_id for row in rows})
             if missing:
@@ -291,7 +364,7 @@ def build_structured_plan_tools(
 
     @tool
     async def publishPlan(plan_id: int, replaces_plan_id: int | None = None) -> str:
-        """发布完整草稿供用户确认。修订草稿按记录替代原方案，其他草稿须显式指定执行中的原方案。"""
+        """发布完整草稿供用户确认。替代执行中的原方案时须显式指定原方案编号。"""
         async with database.session() as db:
             await db.scalar(
                 select(AgentSession.id).where(AgentSession.id == ctx.session_db_id).with_for_update()

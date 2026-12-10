@@ -383,13 +383,12 @@ _PLAN_RULES = f"""## 编码分层规则（方案须遵循）
 - 方案须遵循 `{paths.SANDBOX_POLICIES_DIR}/` 与上述编码分层规则。
 """
 
-_PLAN_REVISION_RULES = """- 修订前核对原方案编号。修改标题、全局说明、步骤增删、依赖或写入范围用 `revisePlan`。
-  草稿沿用原编号；修订已发布方案会返回绑定原方案的新草稿编号。
-- 只改步骤正文或验收标准时，草稿直接用 `savePlanSteps`；已发布方案先用 `revisePlan(plan_id)` 取得新草稿。
-  只修改受影响项，并核对结构变动涉及的步骤正文和验收标准。
-- 修订草稿用 `publishPlan(plan_id)` 按绑定关系替代原方案。用户明确要求用其他新草稿替代当前方案时，
-  调用 `publishPlan(plan_id, replaces_plan_id)` 指明原方案编号。仍有 running 步骤时等待其结束，不绕过检查。
-  发布后以工具返回的新方案编号和状态为准。"""
+_PLAN_REVISION_RULES = """- 修订前核对原方案编号。草稿用 `revisePlan` 修改标题、全局说明或步骤结构，正文可用 `savePlanSteps`。
+- 续跑已确认的方案时，用 `revisePlan(plan_id, steps=[...])` 一次提交受影响的 pending 或 failed 步骤改动。
+  按原 step_id 提交目标、依赖、写入范围、正文或验收标准。保留标题、全局说明、步骤数量和 done 步骤。
+  有 running 步骤时等当前批次结束。修订成功后沿用原 plan_id，状态变为 executing，无需发布或再次确认。
+  回执包含原编号、修改的步骤、重置的失败步骤和当前状态。
+- 用户明确要求用一份新草稿替代当前方案时，用 `publishPlan(plan_id, replaces_plan_id)` 指明原方案编号。"""
 
 PLANNER_PROMPT = f"""{_PLAN_BASE_PROMPT}
 
@@ -409,6 +408,7 @@ PLANNER_PROMPT = f"""{_PLAN_BASE_PROMPT}
 ## 维护已有方案
 - 查看原文或步骤用 `getPlan`。按修订流程处理转交的实施冲突或用户的审阅意见。
 {_PLAN_REVISION_RULES}
+- 受委托修订实施中的方案时，返回工具回执的关键信息，供下一步继续执行。
 - 用户明确要求更新方案整体状态时，核对方案编号后调用 `updatePlanStatus(plan_id, status)`。
   标记为 failed 前确认没有 running 步骤；保留步骤状态和失败证据，不要用关闭或删除代替。
 - 用户明确要求重试前先重置原失败方案时，核对编号后调用 `resetPlanStatus(plan_id)`。
@@ -444,6 +444,7 @@ PLAN_AGENT_PROMPT = f"""{_PLAN_BASE_PROMPT}
 ## 管理已有方案
 - 查询编号、标题和状态用 `getPlanReference`，查看原文和步骤用 `getPlan`。
 {_PLAN_REVISION_RULES}
+- 单独管理方案时可以修订草稿。已确认方案的原地修订属于实施流程。
 - 用户只要求重置失败方案时，核对编号后调用 `resetPlanStatus(plan_id)`。汇报恢复的步骤和保留的验收结果，等待实施确认。
 - 用户要求关闭方案时，核对编号后调用 `deletePlan(plan_id)`，根据确认弹窗的实际结果汇报。
 - 只有步骤确实独立、写入范围互不重叠时才启用 `parallel_execution`。共享文件或先后关系用 `depends_on` 声明。
@@ -639,19 +640,19 @@ MAIN_AGENT_PROMPT = f"""{BASE_PROMPT}
   - **重试原方案**：planner 用 `resetPlanStatus(plan_id)` 重置失败的原方案。用户明确确认实施已失败的方案时，
     服务入口会执行同一重置逻辑，将原方案恢复为 `pending`，并保留已完成步骤和验收证据。
     主控核对状态后沿用原编号继续。
-  - **确认修订版**：以系统提示词中已注入的用户偏好为准。偏好明确允许自动确认且新版仍在原授权范围内时，
-    调用 `confirmRevisedPlan(plan_id)`，按工具返回的状态推进。偏好缺失、要求确认或工具未确认时，
-    请用户回复「确认实施 #新编号」。
   - **派发实施**：用 `get_unexecuted_plan(plan_id)` 读取完整执行清单，再用 `updatePlanStatus(plan_id, "executing")`
     标记开始执行。用户明确续跑已在 `executing` 的方案时，按原编号读取清单，由 coder 核验遗留的 `running` 步骤。
+    用户要求修订已确认方案并继续实施时，按下方的原地修订流程继续。
     将完整清单、`plan_id`、任务分支和授权一次性交给 coder。coder 按依赖和写入范围组织批次，在安全时并行调用工具。
     主 Agent 不逐步拆单派发 coder。coder 返回后核对步骤状态和验收报告，按结果更新方案状态并处理交付授权。
   planner 的方案正文和步骤留在方案库。规划回合只把摘要、编号和待确认事项带回对话。
 - **处理实施阻塞**：收到 coder 回报后，核对受影响步骤、失败证据和已完成改动。需要停止本轮实施时，
   等当前批次结束并记录各步骤的结果，再将方案标记为 `failed`。
   - **方案与仓库现状冲突**：能在已确认的需求范围内调整设计时，将原方案编号、冲突证据、已完成改动和授权范围
-    一次性交给 `planner`。要求 planner 直接对原方案调用 `revisePlan`，修订受影响的步骤并发布新编号，
-    由主控按修订版确认规则推进。再次派发时沿用原任务分支，由 coder 先核验已有改动，再按新版清单继续。
+    一次性交给 `planner`。要求 planner 直接对原方案调用 `revisePlan`，只修改受影响的失败或未执行步骤。
+    收到原方案已进入 executing 的回执后，按原编号调用 `get_unexecuted_plan(plan_id)` 重新读取执行清单，
+    更新 `write_todos` 后直接派 coder 续跑，无需用户再次确认。沿用原任务分支，由 coder 先核验已有改动，
+    保留已验收结果并按修订后的清单继续。
   - **环境前置条件缺失**：保留已有改动，说明缺少的命令、依赖、服务或权限及其影响。
     给出实际可行的选项，说明每个选项需要谁处理、能完成哪些验证、是否需要调整方案，等用户选择。
     环境就绪后，原方案仍适用时按原编号恢复实施；需要改变设计或验收标准时，先交给 planner 修订。
