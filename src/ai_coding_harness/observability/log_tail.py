@@ -29,7 +29,7 @@ from __future__ import annotations
 import logging
 import re
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 logger = logging.getLogger(__name__)
@@ -123,6 +123,36 @@ def _parse(line: str) -> LogLine:
     )
 
 
+@dataclass(frozen=True)
+class LogFilter:
+    session_id: str
+    floor: int = 0
+    needle: str = ""
+    with_http: bool = False
+
+    @classmethod
+    def for_session(cls, session_id: str, level: str | None, query: str | None, with_http: bool) -> LogFilter:
+        return cls(session_id, _threshold(level), (query or "").strip().lower(), with_http)
+
+    def parse(self, line: str, last_ts: str) -> tuple[LogLine | None, str]:
+        if not line:
+            return None, last_ts
+        item = _parse(line)
+        if item.ts:
+            last_ts = item.ts
+        elif last_ts:
+            item = replace(item, ts=last_ts)
+        if (
+            not _matches(line, self.session_id)
+            or _is_log_endpoint_line(line, self.session_id)
+            or (not self.with_http and item.logger in HTTP_NOISE_LOGGERS)
+            or (self.floor and _LEVELS.get(item.level, 0) < self.floor)
+            or (self.needle and self.needle not in line.lower())
+        ):
+            return None, last_ts
+        return item, last_ts
+
+
 def read_session_logs(
     paths: Sequence[Path],
     session_id: str,
@@ -141,8 +171,7 @@ def read_session_logs(
     两个条件都在 ``limit`` **之前**生效 —— 否则「搜出 0 行的那屏」只是因为尾部那 300 行里没有，
     而不是整个会话里没有。
     """
-    floor = _threshold(level)
-    needle = (query or "").strip().lower()
+    log_filter = LogFilter.for_session(session_id, level, query, with_http)
     picked: list[LogLine] = []
 
     for path in paths:
@@ -151,35 +180,9 @@ def read_session_logs(
             with path.open("r", encoding="utf-8", errors="replace") as handle:
                 last_ts = ""
                 for raw in handle:
-                    line = raw.rstrip("\n")
-                    if not line:
-                        continue
-                    item = _parse(line)
-                    # 续行（多行 message、第三方库的裸输出）没有自己的时间戳：沿用它上面那条 ——
-                    # 它本来就是这个条目的一部分，给空串会让它排到最前、还可能被 tail 丢掉
-                    if item.ts:
-                        last_ts = item.ts
-                    elif last_ts:
-                        item = LogLine(
-                            ts=last_ts,
-                            level=item.level,
-                            logger=item.logger,
-                            text=item.text,
-                            run_id=item.run_id,
-                            parent_run_id=item.parent_run_id,
-                        )
-                    if not _matches(line, session_id):
-                        continue
-                    # 日志接口自己的请求：永远不显示（且没有开关 —— 看日志不该污染日志）
-                    if _is_log_endpoint_line(line, session_id):
-                        continue
-                    if not with_http and item.logger in HTTP_NOISE_LOGGERS:
-                        continue
-                    if floor and _LEVELS.get(item.level, 0) < floor:
-                        continue
-                    if needle and needle not in line.lower():
-                        continue
-                    picked.append(item)
+                    item, last_ts = log_filter.parse(raw.rstrip("\n"), last_ts)
+                    if item is not None:
+                        picked.append(item)
         except FileNotFoundError:
             continue
         except OSError:

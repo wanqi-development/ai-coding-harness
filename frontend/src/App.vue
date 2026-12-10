@@ -2931,7 +2931,7 @@ onUnmounted(() => {
         <!-- PR：本仓库的 PR 列表（查不到会显示成错误，不是空列表） -->
         <PrPanel v-else-if="!activeResource && activeTab === 'pulls'" :session-id="currentId" />
         <!-- 日志：这个会话自己的日志（面板只显示尾部；整份走「下载」） -->
-        <LogPanel v-else-if="!activeResource && activeTab === 'logs'" :session-id="currentId" />
+        <LogPanel v-else-if="!activeResource && activeTab === 'logs'" :session-id="currentId" :active="view === 'chat'" />
         <!-- Token：本会话消耗（只读聚合；缺数据的轮次会如实说出来，不显示成 0） -->
         <UsagePanel
           v-else-if="!activeResource"

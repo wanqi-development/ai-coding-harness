@@ -14,6 +14,7 @@ from typing import Any
 from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import FileResponse, PlainTextResponse, RedirectResponse
 from pydantic import BaseModel
+from sse_starlette.sse import EventSourceResponse
 
 from ai_coding_harness.agent.middleware.repo_memory_pack import document_entries
 from ai_coding_harness.api.schemas import (
@@ -52,7 +53,8 @@ from ai_coding_harness.backends.composite import (
 )
 from ai_coding_harness.db import dao
 from ai_coding_harness.db.models import AgentSession, SessionArchive
-from ai_coding_harness.observability.log_tail import read_session_logs
+from ai_coding_harness.observability.log_stream import SessionLogStream, stream_session_logs
+from ai_coding_harness.observability.log_tail import LogFilter, read_session_logs
 from ai_coding_harness.observability.run_log import account_key
 from ai_coding_harness.safety.redact import redact, secret_terms
 from ai_coding_harness.server.archive_storage import (
@@ -692,6 +694,30 @@ async def get_logs(
             )
             for item in picked.lines
         ],
+    )
+
+
+@router.get("/{session_id}/logs/stream")
+async def follow_logs(
+    session_id: str,
+    request: Request,
+    limit: int = 300,
+    level: str | None = None,
+    q: str | None = None,
+    with_http: bool = False,
+) -> EventSourceResponse:
+    session = await resolve_session(request, session_id)
+    terms = _redaction_terms(session, request)
+    stream = SessionLogStream(
+        _log_paths(request),
+        LogFilter.for_session(session.public_id, level, q, with_http),
+        limit=max(1, min(limit, 300)),
+        backups=request.app.state.settings.log_backup_count,
+    )
+    return EventSourceResponse(
+        stream_session_logs(stream, request.headers.get("last-event-id"), lambda text: redact(text, terms)),
+        ping=15,
+        send_timeout=15,
     )
 
 
