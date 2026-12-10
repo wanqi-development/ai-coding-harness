@@ -36,7 +36,7 @@ from ai_coding_harness.agent.middleware.tool_integrity import (
     HistoryRepairMiddleware,
     ToolCallIdMiddleware,
 )
-from ai_coding_harness.agent.profiles import PLAN_FORM, SKILL_CREATOR_FORM, AgentProfile
+from ai_coding_harness.agent.profiles import PLAN_FORM, SKILL_CREATOR_FORM, AgentProfile, QA_FORM
 from ai_coding_harness.config import Settings
 from ai_coding_harness.core.codeplatform import RepoSpec
 from ai_coding_harness.infra.circuit import CircuitStore
@@ -108,7 +108,7 @@ def get_middleware(
 
     # Reads and delegations rejected by these guards do not count as repeated work.
     middleware.append(ReadGuardMiddleware())
-    if is_main:
+    if is_main and profile.form not in (QA_FORM, PLAN_FORM) :
         middleware.append(DelegationGateMiddleware())
     middleware.extend(
         [

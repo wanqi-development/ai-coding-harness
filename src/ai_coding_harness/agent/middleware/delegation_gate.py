@@ -52,14 +52,6 @@ logger = logging.getLogger(__name__)
 class DelegationGateMiddleware(AgentMiddleware):
     """主控专用：每次 ``task`` 之前都必须有一段新的 ``write_todos``。"""
 
-    def __init__(self) -> None:
-        # 建 agent 时打一行：排查「闸门到底加载了没有」不用再靠推断（2026-10-20 那次
-        # 9:20 的漏拦就是跑在了一个没重载代码的旧进程上）。
-        logger.info(
-            "委派闸门已挂载：主控每次 task 前检查清单更新",
-            extra={"agent": MAIN_AGENT},
-        )
-
     async def awrap_tool_call(
         self,
         request: ToolCallRequest,
