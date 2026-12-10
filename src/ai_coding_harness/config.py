@@ -53,7 +53,8 @@ class ModelConfig:
     # 温度是**逐家**的，不是全局常量：kimi-k2.6 只收 1，传 0.3 直接 400
     # （``invalid temperature: only 1 is allowed for this model``），而其余几家 0.3
     # 是调优结果（温度高时方案发散）。默认 0.3，例外的那家在属性里显式给。
-    temperature: float = 0.3
+    temperature: float = 0.3,
+    max_retries: int = 3,
 
 
 #: 「模型配置」界面上的行：稳定键 → 中文名（2026-10-13 用户口径：按**智能体**配，名字用中文）。

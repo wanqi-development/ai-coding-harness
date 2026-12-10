@@ -102,6 +102,7 @@ class OpenAICompatibleAdapter:
             "base_url": config.base_url,
             "stream_usage": options.stream_usage,
             "streaming": options.streaming,
+            "max_retries": config.max_retries,
             **model_options,
         }
         if accepts_temperature(config.model):
