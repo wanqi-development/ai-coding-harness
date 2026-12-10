@@ -189,6 +189,14 @@ class TestQA:
 
 
 class TestCoder:
+    def test_coder_recovers_before_escalating_actionable_blockers(self) -> None:
+        recovery = CODER_PROMPT.split("## 需求一致性与异常自愈", 1)[1].split("\n## ", 1)[0]
+        assert "先定位原因" in recovery and "修复并复验" in recovery
+        for blocker in ("方案与仓库现状冲突", "环境前置条件缺失", "授权待确认"):
+            assert f"**{blocker}**" in recovery
+        assert "已尝试的自愈动作" in recovery
+        assert "**授权待确认**" in CODING_PROMPT
+
     def test_coder_gets_the_implementation_method(self) -> None:
         assert "编写与测试时使用适用技能" in CODER_PROMPT
         assert "测试" in CODER_PROMPT
