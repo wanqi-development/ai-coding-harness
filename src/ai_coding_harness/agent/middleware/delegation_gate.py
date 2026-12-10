@@ -93,24 +93,7 @@ class DelegationGateMiddleware(AgentMiddleware):
 
         role = subagent_name(call.get("args"))
         state = get_configurable("turn_state")
-        delivery = state.delivery if isinstance(state, TurnState) else None
-        if role == "reviewer" and delivery is not None and delivery.candidate is not None:
-            waiver = delivery.candidate.waiver
-            if waiver:
-                return ToolMessage(
-                    content="当前候选版本已按适用规则跳过审查，可以汇报验收。",
-                    name=name,
-                    tool_call_id=call.get("id") or "",
-                    status="error",
-                )
         if role == "coder":
-            if delivery is not None and delivery.request.candidate_only:
-                return ToolMessage(
-                    content="本轮处理现有候选的验收或 PR，请按现有提交继续。",
-                    name=name,
-                    tool_call_id=call.get("id") or "",
-                    status="error",
-                )
             if isinstance(state, TurnState) and state.awaiting_plan_confirmation_id is not None:
                 return ToolMessage(
                     content=f"方案 #{state.awaiting_plan_confirmation_id} 等待用户确认，本轮未派发 coder。",

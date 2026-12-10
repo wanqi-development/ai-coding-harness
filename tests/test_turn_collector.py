@@ -7,11 +7,9 @@ from langchain_core.messages import AIMessage
 
 from ai_coding_harness.agent.turn_state import PrReviewTarget, TurnState
 from ai_coding_harness.config import Settings
-from ai_coding_harness.core.delivery_policy import DeliveryRequest
 from ai_coding_harness.core.stream import RUN_EVENT_KIND
 from ai_coding_harness.server.turn.collector import StreamSignal, ToolFinished, TurnStreamCollector
 from ai_coding_harness.server.turn.continuation import TurnContinuation
-from ai_coding_harness.tools.delivery import DeliveryCandidate, DeliveryTurn, GitCandidate
 from tests.v3_events import message_finish, reasoning, text, tool_finish, tool_start
 
 
@@ -75,29 +73,10 @@ def test_approval_snapshot_round_trip_restores_usage_and_replay_state():
     state.repeat_call_ids.add("resume-call")
     state.review_snapshot_dirs.add("snapshot")
     state.review_targets[2] = PrReviewTarget(2, "main", "base", "feature/test", "head", "snapshot")
-    candidate = DeliveryCandidate(
-        1,
-        2,
-        "head",
-        "feature/test",
-        "main",
-        GitCandidate("base", "digest", "code"),
-        None,
-        True,
-        "",
-    )
-    state.delivery = DeliveryTurn(
-        DeliveryRequest(create_pr=True),
-        (),
-        2,
-        "head",
-        candidate=candidate,
-        review_snapshot_dirs=state.review_snapshot_dirs,
-    )
     paused = TurnContinuation.capture(state, collector, ())
     payload = json.loads(json.dumps(paused.to_details()))
     payload["state"]["pr_state_known"] = True  # legacy field
-    payload["state"]["delivery"]["review_started_id"] = 3  # legacy dispatch marker
+    payload["state"]["delivery"] = {"request": {"create_pr": True}}  # legacy payload
     resumed = TurnContinuation.from_details(payload)
 
     async def rejudge(*args):
@@ -118,8 +97,7 @@ def test_approval_snapshot_round_trip_restores_usage_and_replay_state():
     assert restored.accounting.last_usage_frame is None
     assert restored.replaying_tool_attempts == restored.replaying_repeat_calls == {"resume-call"}
     assert restored.review_targets == state.review_targets
-    assert restored.delivery.candidate == candidate
-    assert restored.delivery.review_snapshot_dirs is restored.review_snapshot_dirs
+    assert restored.review_snapshot_dirs == state.review_snapshot_dirs
     assert resumed.pr_refs == state.pr_refs
     continued = _collector(saved=resumed.stream)
     assert continued.run_log.usage_snapshot()["totals"] == {"input": 10, "output": 2, "calls": 1}

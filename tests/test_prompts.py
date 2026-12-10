@@ -116,7 +116,6 @@ class TestPlan:
 class TestCoding:
     def test_orchestrator_dispatches_instead_of_editing(self) -> None:
         assert "所有工作区和 Git 写操作都用 `task` 交给 `coder`" in MAIN_AGENT_PROMPT
-        assert "`delivery.review_required` 为准" in MAIN_AGENT_PROMPT
         assert "`write_todos` 更新清单，再通过 `task` 派发 `reviewer`" in MAIN_AGENT_PROMPT
         assert "等用户确认首次发布的方案并授权实施后再派发" in CODING_PROMPT
         assert "## 你的职责" in CODING_PROMPT
@@ -134,12 +133,9 @@ class TestCoding:
         assert "recordTaskSubmission" in CODING_PROMPT
         assert "合并本次和此前提交的内容" in CODING_PROMPT
 
-    def test_pr_creation_requires_scope_and_authorization(self) -> None:
+    def test_pr_creation_follows_delivery_intent_and_review_status(self) -> None:
         assert "默认停在待验收" in CODING_PROMPT
-        assert "「验收通过，创建 PR」同时授权创建" in CODING_PROMPT
-        assert "由主控调用\n" in CODING_PROMPT and "`create_pr(" in CODING_PROMPT
-        assert "跳过审查与创建 PR 分别按各自授权" in CODING_PROMPT
-        assert "候选提交更新后" in CODING_PROMPT
+        assert "`create_pr(task_id=..., title=..., body=...)`" in CODING_PROMPT
 
     def test_memory_writeback_is_limited_to_code_changing_forms(self) -> None:
         assert "save_repo_memory" in CODING_PROMPT
@@ -173,7 +169,7 @@ class TestReviewer:
         assert "不改代码" in REVIEWER_PROMPT
         assert "由主控按授权决定是否发布评论" in REVIEWER_PROMPT
         assert "save_review" in REVIEWER_PROMPT
-        assert '`stage="local"` 和委派提供的 `submission_id`' in REVIEWER_PROMPT
+        assert '`stage="local"`' in REVIEWER_PROMPT
         assert '`stage="pr"`' in REVIEWER_PROMPT
 
     def test_reviewer_does_not_receive_memory(self) -> None:

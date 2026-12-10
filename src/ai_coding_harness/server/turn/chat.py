@@ -8,12 +8,6 @@ from typing import Any
 
 from ai_coding_harness.agent.turn_state import TurnAccounting, TurnState
 from ai_coding_harness.config import Settings
-from ai_coding_harness.core.delivery_policy import (
-    parse_delivery_preference,
-    parse_delivery_request,
-    read_delivery_preferences,
-    save_delivery_preference,
-)
 from ai_coding_harness.db import Database, dao
 from ai_coding_harness.safety.redact import (
     detect_credential,
@@ -32,7 +26,6 @@ from ai_coding_harness.session.manager import (
     SessionManager,
     WorkspaceError,
 )
-from ai_coding_harness.tools.delivery import DeliveryError, DeliveryTurn, record_acceptance
 from ai_coding_harness.tools.review import cleanup_pr_review_snapshots
 
 logger = logging.getLogger(__name__)
@@ -91,7 +84,6 @@ class ChatTurn:
         每个会话级请求都从那儿过，连 ``/workspace`` 触发的 provisioning 也算这个会话的日志。
         """
         started_at = time.perf_counter()
-        delivery_request = parse_delivery_request(message)
         terms = secret_terms(
             session.repo.token,
             # 两家平台的令牌都可能被模型复述（设置页配的那份）
@@ -124,29 +116,6 @@ class ChatTurn:
             yield {"type": "done"}
             return
         user_id = getattr(session, "user_id", None)
-        repo_key = (
-            f"{session.repo.platform.value}/{session.repo.owner}/{session.repo.repo}".casefold()
-            if user_id is not None
-            else ""
-        )
-        store = getattr(self._manager, "store", None)
-        preference = parse_delivery_preference(message, repo_key) if user_id is not None else None
-        if preference is not None and user_id is not None and store is not None:
-            try:
-                await save_delivery_preference(store, user_id, preference)
-            except Exception:
-                logger.exception("保存 Coding 交付偏好失败")
-                yield {"type": "error", "error": "交付偏好保存失败，请重试。"}
-                yield {"type": "done"}
-                return
-            reply = f"已保存交付偏好，下轮生效。\n\n{preference.content}"
-            await self._records.record(session, type="user", summary=message[:200], content=message)
-            await self._records.record(
-                session, type="assistant", summary=reply[:200], content=reply
-            )
-            yield {"type": "ai", "content": reply}
-            yield {"type": "done"}
-            return
         context = await self._intents.load_context(session)
         history = context.history
         previous_reply = context.previous_reply
@@ -167,32 +136,6 @@ class ChatTurn:
                         active_work = dao.work_task_payload(*current_task)
             except Exception:
                 logger.exception("读取当前代码任务失败（本轮仍继续）")
-        latest_sha = str((active_work or {}).get("latest_commit_sha") or "")
-        active_task_id = int(active_work["task_id"]) if active_work is not None else None
-        if delivery_request.accept and delivery_request.candidate_only:
-            if user_id is None or active_task_id is None or not latest_sha:
-                yield {"type": "error", "error": "当前仓库没有可验收的候选提交。"}
-                yield {"type": "done"}
-                return
-            try:
-                await record_acceptance(
-                    self._db, scope, active_task_id, delivery_request, latest_sha
-                )
-            except DeliveryError as exc:
-                yield {"type": "error", "error": str(exc)}
-                yield {"type": "done"}
-                return
-            if delivery_request.create_pr is not True:
-                reply = f"已记录提交 `{latest_sha[:12]}` 验收通过。需要创建 PR 时，请明确提出。"
-                await self._records.record(
-                    session, type="user", summary=message[:200], content=message
-                )
-                await self._records.record(
-                    session, type="assistant", summary=reply[:200], content=reply
-                )
-                yield {"type": "ai", "content": reply}
-                yield {"type": "done"}
-                return
         accounting = TurnAccounting()
         try:
             confirmed_plan_id = (
@@ -211,8 +154,6 @@ class ChatTurn:
                 SOURCE_CLARIFY_CHOICE,
                 "用户选择了澄清候选",
             )
-        elif delivery_request.create_pr is True and delivery_request.candidate_only:
-            decision = IntentDecision("coding", SOURCE_KEYWORD, "用户明确要求为当前候选创建 PR")
         elif confirmed_plan_id is not None:
             decision = IntentDecision(
                 "coding", SOURCE_KEYWORD, f"用户确认实施方案 #{confirmed_plan_id}"
@@ -293,21 +234,6 @@ class ChatTurn:
                 allowed_intents=TASK_TYPES,
             ),
         )
-        if user_id is not None:
-            rules = ()
-            if store is not None:
-                try:
-                    rules = await read_delivery_preferences(store, user_id, repo_key)
-                except Exception:
-                    logger.exception("读取交付偏好失败（本轮使用默认规则）")
-            state.delivery = DeliveryTurn(
-                delivery_request,
-                rules,
-                active_task_id,
-                latest_sha,
-                review_snapshot_dirs=state.review_snapshot_dirs,
-            )
-
         try:
             # 工作区到这一跳才准备：拒收的消息上面就 return 了，不会白建一个容器
             runtime = await self._manager.ensure_runtime(session)

@@ -591,7 +591,7 @@ _REVIEW_METHOD = f"""## 工作流程
 4. **大 PR 分模块收口**：一个模块审完，先把结论（分级 + 位置 + 建议）写进
    `{paths.SANDBOX_REVIEW_DIR}/` 的报告，再开下一个模块；不要把几十个文件的内容都攒在一条上下文里。
 5. **先持久化 Review**：调用 `save_review`，传入完整报告、结构化 findings、base_ref、
-   stage。登记过的本地交付候选用 `stage="local"` 和委派提供的 `submission_id`；普通工作区审查省略 `submission_id`。
+   stage。本地工作区用 `stage="local"`。
    PR 最终 diff 用 `stage="pr"`，优先传 pull_request_number。
    每条 finding 用 P0/P1/P2/P3，带文件、行号、说明与状态。工具返回 review_id 与更新后的
    代码版本。
@@ -671,27 +671,19 @@ MAIN_AGENT_PROMPT = f"""{BASE_PROMPT}
   已完成的独立操作未关联 PR 且无需继续交付时，可将任务标为 `closed`。
   收到完整交付记录且已验证的本地提交与远端 head 一致时，调用 `recordTaskSubmission`，
   在 `merged_summary` 中合并本次和此前提交的内容。
-- **协调审查与 PR**：按下方候选版本与人工验收规则完成交付。主控可查询 PR 评论，并按用户授权发评论或关闭 PR。
+- **协调审查与 PR**：根据对话安排审查与交付。主控可查询 PR 评论，并按用户授权发评论或关闭 PR。
 
 ## 候选版本与代码审查
 - 由 coder 完成已授权的仓库改动和测试，回报提交 SHA、变更范围和测试结果。主控必须先用
   `recordTaskSubmission` 登记候选提交。
-- 以 `recordTaskSubmission` 返回的 `delivery.review_required` 为准。平台根据实际 diff、当轮要求和账号偏好
-  判定是否需要审查。纯文档默认直接验收，当轮明确要求优先于偏好。
-- 需要审查时，先通过 `write_todos` 更新清单，再通过 `task` 派发 `reviewer`。传递 `review_target` 中的
-  `submission_id`、`base_sha`、`head_sha` 和非空的 `review_dir`，要求审查这两个固定提交之间的变更，
-  调用 `save_review(stage="local", submission_id=...)` 并回报 `review_id`。
-- 等 reviewer 保存结论后再汇报提交 SHA、测试结果、主要发现和未验证项。审查未完成时，说明原因并保留待验收状态。
-  用户授权修复后，由 coder 修复，再按更新后的候选版本判断是否需要审查。
+- 主控根据本轮要求安排审查。纯文档默认直接验收。需要审查时，通过 `write_todos` 更新清单，再通过 `task` 派发 `reviewer`，
+  提供待审分支和提交，使用 `save_review(stage="local")` 保存结论。
 
-## 人工验收与创建 PR
+## 创建 PR
 - 默认停在待验收。告诉用户本次改了什么、如何验收，以及当前候选提交 SHA。
-- 「验收通过」记录该提交的验收结果。「验收通过，创建 PR」同时授权创建。仅要求创建 PR 时，
-  直接读取任务记录，按现有候选调用 `create_pr`。如果工具报候选需要审查，按返回的 `review_target`
-  派发 reviewer，确认审查已保存后再重试 `create_pr`。
-- 用户明确要求「改完直接提 PR」，或候选版本命中自动创建偏好时，在完成适用的审查后由主控调用
-  `create_pr(task_id=..., title=..., body=...)`。跳过审查与创建 PR 分别按各自授权处理。
-- 创建 PR 时以工具校验结果为准。候选提交更新后，重新核对授权和审查状态。
+- 主控根据当前对话判断是否创建 PR。用户要求为当前版本创建 PR 时读取任务记录，要求改完后创建时先完成修改并登记新提交。
+  用户仅在询问、举例、明确要求暂缓或交付意图不清楚时，保持待验收。
+- 决定创建后调用 `create_pr(task_id=..., title=..., body=...)`。
   PR 由用户在代码平台合并。
 
 ## 工作目录
