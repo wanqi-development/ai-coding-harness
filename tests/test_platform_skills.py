@@ -5,6 +5,7 @@ import json
 import shlex
 import subprocess
 import sys
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -12,6 +13,7 @@ from uuid import uuid4
 
 import httpx
 import pytest
+from langchain.agents import create_agent
 from langchain_core.language_models.chat_models import BaseChatModel
 from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, SystemMessage, ToolMessage
 from langchain_core.outputs import ChatGeneration, ChatResult
@@ -28,16 +30,18 @@ from ai_coding_harness.agent.middleware.assembly import MiddlewareContext, get_m
 from ai_coding_harness.agent.middleware.role_skills import TurnSkills
 from ai_coding_harness.agent.middleware.skill_validation import SkillToolValidationMiddleware
 from ai_coding_harness.agent.profiles import SKILL_CREATOR_FORM, profile_for
+from ai_coding_harness.agent.turn_state import TurnState
 from ai_coding_harness.backends.opensandbox_backend import OpenSandboxBackend
 from ai_coding_harness.config import Settings
 from ai_coding_harness.constants.paths import draft_root, import_root
-from ai_coding_harness.core.codeplatform import parse_repo_url
+from ai_coding_harness.core.codeplatform import Platform, RepoSpec, parse_repo_url
 from ai_coding_harness.db import Database
 from ai_coding_harness.db.dao import git_approvals
 from ai_coding_harness.db.models import AgentSession, User
 from ai_coding_harness.sandbox import skill_scripts as scripts
 from ai_coding_harness.sandbox.client import CommandResult
 from ai_coding_harness.server.intent import detect_intent
+from ai_coding_harness.server.service import HarnessService
 from ai_coding_harness.session.manager import Session, SessionManager
 from ai_coding_harness.session.skill_drafts import restore_session_drafts
 from ai_coding_harness.tools import github_import
@@ -113,6 +117,17 @@ class _TrialModel(BaseChatModel):
                     }
                 )
             )
+        elif isinstance(messages[-1], HumanMessage) and messages[-1].content == "发布 release-notes":
+            reply = AIMessage(
+                content="",
+                tool_calls=[{
+                    "id": "publish-through-turn",
+                    "name": "bind_and_publish_skill",
+                    "args": {"name": "release-notes", "revision": 1},
+                }],
+            )
+        elif isinstance(messages[-1], ToolMessage) and messages[-1].name == "bind_and_publish_skill":
+            reply = AIMessage(content=messages[-1].content)
         elif self.role == SKILL_CREATOR_FORM and messages[-1].content == "创建一个技能":
             reply = AIMessage(
                 content="",
@@ -654,6 +669,85 @@ async def test_trial_and_publish_are_bound_to_the_session_draft(skill_env):
     }
 
 
+@pytest.mark.parametrize("legacy", [False, True], ids=["current", "legacy-expired"])
+async def test_skill_publish_resumes_through_chat_approval(skill_env, legacy):
+    database, sandbox, tools = skill_env
+    manager_tools = tools()
+    name = "release-notes"
+    await sandbox.write_file(f"{draft_root('work')}/{name}/SKILL.md", DOCUMENT)
+    assert (await manager_tools["save_skill_draft"].ainvoke({"name": name}))["revision"] == 1
+    assert (await manager_tools["run_skill_trial"].ainvoke({"name": name, "cases": CASES}))["passed"]
+
+    agent = create_agent(
+        _TrialModel(role=SKILL_CREATOR_FORM, calls=[]),
+        [manager_tools["bind_and_publish_skill"]],
+        middleware=[SkillToolValidationMiddleware()],
+        checkpointer=InMemorySaver(),
+    )
+    runtime = SimpleNamespace(backend=None)
+    profile = profile_for("skill-manager")
+
+    def get_agent(_runtime, _session, selected_profile):
+        assert selected_profile == profile
+        return agent
+
+    manager = SimpleNamespace(
+        thread_id=SessionManager.thread_id,
+        ensure_runtime=AsyncMock(return_value=runtime),
+        get_agent=get_agent,
+    )
+    settings = Settings(_env_file=None, context_summary_enabled=False)
+    service = HarnessService(settings=settings, manager=manager, database=database)
+    repo_url = "https://github.com/acme/demo"
+    session = Session(
+        public_id="work",
+        db_id=1,
+        repo=RepoSpec(platform=Platform.GITHUB, owner="acme", repo="demo"),
+        repo_url=repo_url,
+        user_id=1,
+    )
+    message = "发布 release-notes"
+    before = [
+        event async for event in service._executor.execute(
+            session, runtime, message, "skill-manager", (), state=TurnState()
+        )
+    ]
+    [approval] = [event["approval"] for event in before if event["type"] == "approval"]
+    approval_id = approval["approval_id"]
+    assert before[-1] == {"type": "done", "paused": True}
+    async with database.session() as db:
+        row = await git_approvals.get_approval(db, session_id=1, approval_id=approval_id)
+        assert row.details["_turn"]["intent"] == "skill-manager"
+        assert row.details["_turn"]["message"] == message
+        if legacy:
+            row.details = {
+                **row.details,
+                "_turn": {
+                    key: value for key, value in row.details["_turn"].items()
+                    if key not in {"intent", "message", "clarification"}
+                },
+            }
+            row.expires_at = datetime.now(UTC) - timedelta(minutes=1)
+
+    after = [
+        event async for event in service.resume_git_approval(session, approval_id, "allow:planner")
+    ]
+    assert after[-1] == {"type": "done"}
+    assert not any(event["type"] == "error" for event in after)
+    assert await service.pending_git_approval(session) is None
+    query = build_skill_queries(database)[0]
+    result = await query.ainvoke({"name": name})
+    if legacy:
+        assert "error" in result
+        assert any("发布确认无效或已过期" in event.get("content", "") for event in after)
+    else:
+        assert result["roles"] == ["planner"]
+    async with database.session() as db:
+        row = await git_approvals.get_approval(db, session_id=1, approval_id=approval_id)
+        assert row.status == ("expired" if legacy else "approved")
+        assert row.details["_resume_finished"] == "yes"
+
+
 async def test_recreated_sandbox_only_loads_drafts_for_the_request_owner(skill_env, tmp_path):
     database, original, tools = skill_env
     root = f"{draft_root('work')}/release-notes"
@@ -668,6 +762,30 @@ async def test_recreated_sandbox_only_loads_drafts_for_the_request_owner(skill_e
     await restore_session_drafts(database, recreated, session, 1)
     assert await recreated.read_file(f"{root}/SKILL.md") == DOCUMENT
     assert await recreated.read_bytes(f"{root}/assets/image.bin") == b"\x00\xff"
+
+
+async def test_recreated_sandbox_skips_published_draft_until_edited(skill_env, tmp_path):
+    database, original, tools = skill_env
+    manager = tools()
+    root = f"{draft_root('work')}/release-notes"
+    await original.write_file(f"{root}/SKILL.md", DOCUMENT)
+    assert (await manager["save_skill_draft"].ainvoke({"name": "release-notes"}))["revision"] == 1
+    assert (await manager["run_skill_trial"].ainvoke({"name": "release-notes", "cases": CASES}))["passed"]
+    assert (await publish_tested(database, manager, 1))["version"] == 1
+
+    recreated = SandboxFiles(tmp_path / "recreated")
+    session = SimpleNamespace(public_id="work", db_id=1, user_id=1)
+    await restore_session_drafts(database, recreated, session, 1)
+    assert await recreated.read_optional_file(f"{root}/SKILL.md") is None
+
+    updated = DOCUMENT + "\nUnpublished draft change.\n"
+    await original.write_file(f"{root}/SKILL.md", updated)
+    saved = await manager["save_skill_draft"].ainvoke(
+        {"name": "release-notes", "expected_revision": 1}
+    )
+    assert saved["revision"] == 2
+    await restore_session_drafts(database, recreated, session, 1)
+    assert await recreated.read_file(f"{root}/SKILL.md") == updated
 
 
 async def test_role_loading_refreshes_from_database_after_assignment_and_delete(

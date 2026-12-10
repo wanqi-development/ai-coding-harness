@@ -6,15 +6,51 @@
 
 from __future__ import annotations
 
+import json
 import shlex
+from email import policy
+from email.parser import BytesParser
 from pathlib import Path
+from types import SimpleNamespace
+
+import httpx
+from opensandbox.adapters.filesystem_adapter import FilesystemAdapter
+from opensandbox.config import ConnectionConfig
+from opensandbox.models.sandboxes import SandboxEndpoint
 
 from ai_coding_harness.config import Settings
-from ai_coding_harness.sandbox.client import CommandResult
+from ai_coding_harness.sandbox.client import CommandResult, SandboxClient
 from ai_coding_harness.sandbox.provider import SandboxProvider
 
 SKILLS_DIR = "/ai_coding/skills"
 REPO = Path(__file__).resolve().parents[1]
+
+
+async def test_upload_sends_permissions_as_octal_digits():
+    uploads = {}
+
+    async def upload(request: httpx.Request) -> httpx.Response:
+        header = f"Content-Type: {request.headers['content-type']}\r\n\r\n".encode("ascii")
+        multipart = BytesParser(policy=policy.default).parsebytes(header + await request.aread())
+        metadata = next(
+            json.loads(part.get_content())
+            for part in multipart.iter_parts()
+            if part.get_param("name", header="content-disposition") == "metadata"
+        )
+        uploads[metadata["path"]] = int(str(metadata["mode"]), 8)
+        return httpx.Response(200)
+
+    files = FilesystemAdapter(
+        ConnectionConfig(use_server_proxy=True, transport=httpx.MockTransport(upload)),
+        SandboxEndpoint(endpoint="127.0.0.1:8080"),
+    )
+    async with await files._get_httpx_client():
+        client = SandboxClient(SimpleNamespace(files=files))
+        await client.write_file("/SKILL.md", "text", mode=0o644)
+        await client.write_file("/script.sh", b"script", mode=0o755)
+        await client.write_file("/default.txt", "default")
+
+    assert uploads == {"/SKILL.md": 0o644, "/script.sh": 0o755, "/default.txt": 0o755}
 
 
 class FakeClient:

@@ -45,6 +45,7 @@ from ai_coding_harness.agent.middleware.context_calibration import CalibratedTok
 from ai_coding_harness.agent.reasoning_history import strip_reasoning_history
 from ai_coding_harness.agent.turn_state import TurnStop
 from ai_coding_harness.config import Settings
+from ai_coding_harness.observability.execution_audit import current_recorder
 from ai_coding_harness.observability.logging import MAIN_AGENT
 from ai_coding_harness.safety.redact import redact
 from ai_coding_harness.tools.context import get_configurable, get_redact_terms
@@ -152,6 +153,11 @@ class HarnessSummarizationMiddleware(SummarizationMiddleware):
         return request_context_compaction
 
     def _audit(self, stage: str, **fields: Any) -> None:
+        if audit := current_recorder():
+            audit.record(
+                actor=self._agent, kind="decision", name="context_compaction",
+                status=stage, detail=fields,
+            )
         turn = get_configurable("turn_state")
         logger.info(
             "CONTEXT_COMPACTION %s %s",

@@ -85,7 +85,8 @@ class SandboxClient:
         if mode is None:
             await self._sandbox.files.write_file(path, content)
         else:
-            await self._sandbox.files.write_file(path, content, mode=mode)
+            # The SDK sends this integer as JSON, and execd parses its digits as octal.
+            await self._sandbox.files.write_file(path, content, mode=int(format(mode, "o")))
 
     async def read_bytes(self, path: str) -> bytes:
         return await self._sandbox.files.read_bytes(path)

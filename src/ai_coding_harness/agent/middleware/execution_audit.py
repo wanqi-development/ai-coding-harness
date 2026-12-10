@@ -1,0 +1,182 @@
+"""Collect execution evidence directly at LangChain middleware boundaries."""
+
+from __future__ import annotations
+
+import asyncio
+import time
+from collections.abc import Awaitable, Callable
+from typing import Any
+from uuid import uuid4
+
+from langchain.agents.middleware import (
+    AgentMiddleware,
+    ExtendedModelResponse,
+    ModelRequest,
+    ModelResponse,
+)
+from langchain_core.messages import AIMessage, ToolMessage
+from langgraph.errors import GraphInterrupt
+from langgraph.prebuilt.tool_node import ToolCallRequest
+from langgraph.runtime import Runtime
+from langgraph.types import Command
+
+from ai_coding_harness.agent.middleware.logging import current_model_route, model_name
+from ai_coding_harness.agent.turn_state import TurnStop
+from ai_coding_harness.observability.execution_audit import current_recorder, parent_call
+from ai_coding_harness.observability.run_log import usage_numbers
+from ai_coding_harness.observability.tool_audit_policy import tool_evidence, tool_failure_evidence
+from ai_coding_harness.safety.redact import redact
+
+
+def error_detail(exc: BaseException, terms: tuple[str, ...]) -> dict[str, Any]:
+    data = {"error_type": type(exc).__name__, "message": redact(str(exc), terms)[:800]}
+    code = getattr(exc, "status_code", None)
+    if isinstance(code, int):
+        data["status_code"] = code
+    return data
+
+
+def _error_status(exc: BaseException) -> str:
+    if isinstance(exc, GraphInterrupt):
+        return "paused"
+    if isinstance(exc, TurnStop):
+        return "blocked"
+    if isinstance(exc, asyncio.CancelledError):
+        return "cancelled"
+    return "error"
+
+
+class ExecutionAuditMiddleware(AgentMiddleware):
+    """Record tool attempts outside the guards and link delegated graph activity."""
+
+    def __init__(self, actor: str) -> None:
+        self.actor = actor
+
+    async def abefore_agent(self, state: dict, runtime: Runtime[Any]) -> None:
+        if audit := current_recorder():
+            audit.record(actor=self.actor, kind="agent", name=self.actor, status="started")
+
+    async def aafter_agent(self, state: dict, runtime: Runtime[Any]) -> None:
+        if audit := current_recorder():
+            audit.record(actor=self.actor, kind="agent", name=self.actor, status="completed")
+
+    async def awrap_tool_call(
+        self,
+        request: ToolCallRequest,
+        handler: Callable[[ToolCallRequest], Awaitable[ToolMessage | Command[Any]]],
+    ) -> ToolMessage | Command[Any]:
+        audit = current_recorder()
+        if audit is None:
+            return await handler(request)
+        name = request.tool_call["name"]
+        args = request.tool_call.get("args")
+        call_id = request.tool_call.get("id")
+        input_detail, full_input = tool_failure_evidence(name, args, audit.terms)
+        event_id = await audit.start_tool(
+            actor=self.actor,
+            name=name,
+            call_id=call_id,
+            detail=input_detail,
+            full=full_input,
+        )
+        token = parent_call.set(call_id) if name == "task" and call_id else None
+        started = time.monotonic()
+        try:
+            result = await handler(request)
+        except (Exception, asyncio.CancelledError) as exc:
+            await audit.finish_tool(
+                event_id,
+                status=_error_status(exc),
+                duration_ms=round((time.monotonic() - started) * 1000),
+                detail={
+                    **input_detail,
+                    **error_detail(exc, audit.terms),
+                    **(exc.extra if isinstance(exc, TurnStop) else {}),
+                },
+                full=None,
+            )
+            raise
+        finally:
+            if token is not None:
+                parent_call.reset(token)
+        try:
+            status, detail, full = tool_evidence(name, args, result, audit.terms, call_id=call_id)
+        except Exception as exc:  # noqa: BLE001 - audit extraction must not mask the tool result
+            status, detail, full = (
+                "unavailable",
+                {**input_detail, **error_detail(exc, audit.terms)},
+                None,
+            )
+        await audit.finish_tool(
+            event_id,
+            status=status,
+            detail=detail,
+            full=full,
+            duration_ms=round((time.monotonic() - started) * 1000),
+        )
+        return result
+
+
+class ExecutionModelAuditMiddleware(AgentMiddleware):
+    """Record individual provider attempts inside the fallback wrapper."""
+
+    def __init__(self, actor: str) -> None:
+        self.actor = actor
+
+    async def awrap_model_call(
+        self,
+        request: ModelRequest,
+        handler: Callable[[ModelRequest], Awaitable[ModelResponse]],
+    ) -> ModelResponse:
+        audit = current_recorder()
+        if audit is None:
+            return await handler(request)
+        started = time.monotonic()
+        name = model_name(request.model)
+        call_id = str(uuid4())
+        detail = {
+            "route": current_model_route(),
+            "messages": len(request.messages),
+            "tools_available": len(request.tools),
+            "recent_message_types": [message.type for message in request.messages[-4:]],
+        }
+        try:
+            response = await handler(request)
+        except (Exception, asyncio.CancelledError) as exc:
+            audit.record(
+                actor=self.actor,
+                kind="model",
+                call_id=call_id,
+                name=name,
+                status=_error_status(exc),
+                duration_ms=round((time.monotonic() - started) * 1000),
+                detail={**detail, **error_detail(exc, audit.terms)},
+            )
+            raise
+        observed = (
+            response.model_response if isinstance(response, ExtendedModelResponse) else response
+        )
+        result = next(
+            (item for item in reversed(observed.result) if isinstance(item, AIMessage)), None
+        )
+        if result is not None:
+            usage = usage_numbers(result.usage_metadata)
+            detail.update(
+                input_tokens=usage[0] if usage else None,
+                output_tokens=usage[1] if usage else None,
+                tool_calls=[
+                    {"name": call["name"], "id": call.get("id")} for call in result.tool_calls
+                ],
+                finish_reason=result.response_metadata.get("finish_reason")
+                or result.response_metadata.get("stop_reason"),
+            )
+        audit.record(
+            actor=self.actor,
+            kind="model",
+            call_id=call_id,
+            name=name,
+            status="success",
+            detail=detail,
+            duration_ms=round((time.monotonic() - started) * 1000),
+        )
+        return response

@@ -12,6 +12,10 @@ from langchain_core.language_models.chat_models import BaseChatModel
 from ai_coding_harness.agent.middleware.boundary import BoundaryMiddleware
 from ai_coding_harness.agent.middleware.context_inject import PromptContextMiddleware
 from ai_coding_harness.agent.middleware.delegation_gate import DelegationGateMiddleware
+from ai_coding_harness.agent.middleware.execution_audit import (
+    ExecutionAuditMiddleware,
+    ExecutionModelAuditMiddleware,
+)
 from ai_coding_harness.agent.middleware.fallback import FallbackMiddleware
 from ai_coding_harness.agent.middleware.guard import LoopGuardMiddleware, ToolBudgetMiddleware
 from ai_coding_harness.agent.middleware.logging import LoggingMiddleware
@@ -84,6 +88,7 @@ def get_middleware(
 
     # The shared budget counts requests before the boundary can reject them.
     middleware: list[AgentMiddleware] = [
+        ExecutionAuditMiddleware(actor=role),
         ToolCallLimitMiddleware(run_limit=settings.agent_tool_call_limit, exit_behavior="end"),
         ToolBudgetMiddleware(agent=role),
         BoundaryMiddleware(policy, context.safety, context.git_approval),
@@ -140,6 +145,7 @@ def get_middleware(
         [
             ReasoningHistoryMiddleware(),
             StreamUsageMiddleware(agent=role),
+            ExecutionModelAuditMiddleware(actor=role),
             # Keep this innermost: rejected requests never enter the execution logger.
             LoggingMiddleware(
                 agent=role,

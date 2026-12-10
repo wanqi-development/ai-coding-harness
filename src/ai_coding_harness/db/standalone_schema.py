@@ -20,6 +20,7 @@ from sqlalchemy.schema import CreateIndex, CreateTable
 
 from ai_coding_harness.db import models as _models  # noqa: F401
 from ai_coding_harness.db.base import Base
+from ai_coding_harness.db.execution_audit_schema import upgrade_sqlite_audit_links
 
 SCHEMA_VERSION = 1
 SCHEMA_NAME = "standalone-schema-reconcile-v1"
@@ -271,6 +272,7 @@ def repair_standalone_schema(
             _upgrade_work_tasks(connection)
         for fix in plan.column_fixes:
             connection.execute(fix.ddl)
+        upgrade_sqlite_audit_links(connection)
         _record_version(connection)
         repaired = _inspect_schema(connection)
         if not repaired.healthy:

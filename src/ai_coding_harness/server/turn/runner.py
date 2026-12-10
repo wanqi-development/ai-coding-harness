@@ -4,6 +4,7 @@ import asyncio
 import logging
 import time
 from collections.abc import AsyncIterator
+from contextlib import aclosing
 from typing import Any
 
 from langchain_core.runnables import RunnableConfig
@@ -27,7 +28,10 @@ from ai_coding_harness.backends.user_preferences import (
     render_preferences,
 )
 from ai_coding_harness.config import Settings
+from ai_coding_harness.db import Database
+from ai_coding_harness.observability.execution_audit import AUDIT_RUN_METADATA_KEY, ExecutionRecorder
 from ai_coding_harness.observability.logging import MAIN_AGENT
+from ai_coding_harness.safety.redact import redact
 from ai_coding_harness.session.manager import (
     Session,
     SessionManager,
@@ -66,6 +70,7 @@ class TurnExecutor:
         clarifications: TurnClarifications,
         records: TurnRecords,
         usage: TurnUsage,
+        database: Database | None = None,
     ) -> None:
         self._settings = settings
         self._manager = manager
@@ -74,8 +79,62 @@ class TurnExecutor:
         self._clarifications = clarifications
         self._records = records
         self._usage = usage
+        self._database = database
 
     async def execute(
+        self,
+        session: Session,
+        runtime: SessionRuntime,
+        message: str,
+        intent: str,
+        terms: tuple[str, ...],
+        *,
+        state: TurnState,
+        clarification: dict[str, Any] | None = None,
+        initial_pr_refs: dict[str, Any] | None = None,
+        started_at: float | None = None,
+        resume: Command | None = None,
+        continuation: TurnContinuation | None = None,
+    ) -> AsyncIterator[dict[str, Any]]:
+        audit = None
+        if self._database is not None:
+            audit = ExecutionRecorder(
+                self._database, session_id=session.db_id,
+                thread_id=self._manager.thread_id(session),
+                project=getattr(getattr(session, "repo", None), "full_name", ""),
+                intent=intent, terms=terms, task_id=state.work_task_id,
+                run_id=continuation.audit_run_id if continuation is not None else None,
+            )
+            await audit.start()
+        state.execution_audit = audit
+        status = "completed"
+        detail: dict[str, Any] = {}
+        try:
+            async with aclosing(self._execute(
+                session, runtime, message, intent, terms, state=state,
+                clarification=clarification, initial_pr_refs=initial_pr_refs, started_at=started_at,
+                resume=resume, continuation=continuation,
+            )) as stream:
+                async for frame in stream:
+                    if frame["type"] == "done" and frame.get("paused"):
+                        status = "paused"
+                    yield frame
+        except (asyncio.CancelledError, GeneratorExit):
+            status = "cancelled"
+            raise
+        except Exception as exc:
+            status = "failed"
+            detail = {"error_type": type(exc).__name__, "message": redact(str(exc), terms)[:800]}
+            raise
+        finally:
+            state.execution_audit = None
+            if audit is not None:
+                if state.aborted is not None:
+                    status = "interrupted"
+                    detail = {"message": state.aborted.marker, **state.aborted.extra}
+                await audit.finish(status, detail, task_id=state.work_task_id)
+
+    async def _execute(
         self,
         session: Session,
         runtime: SessionRuntime,
@@ -115,7 +174,10 @@ class TurnExecutor:
         agent = self._manager.get_agent(runtime, session, profile)
         if started_at is None:
             started_at = time.perf_counter()
+        approval_turn = {"message": message, "intent": intent, "clarification": clarification}
+        audit = state.execution_audit
         config = RunnableConfig(
+            metadata={AUDIT_RUN_METADATA_KEY: audit.run_id} if audit is not None else {},
             configurable={
                 "thread_id": self._manager.thread_id(session),
                 "session_id": session.public_id,
@@ -129,11 +191,7 @@ class TurnExecutor:
                 "log_outer_turn_calls": True,
                 # RunHub grants one turn at a time. A planning turn has no active coder.
                 "allow_stopped_plan_close": profile.form == PLAN_FORM,
-                "git_approval_turn": {
-                    "message": message,
-                    "intent": intent,
-                    "clarification": clarification,
-                },
+                "git_approval_turn": approval_turn,
             },
             recursion_limit=self._settings.agent_recursion_limit,
         )
@@ -260,6 +318,7 @@ class TurnExecutor:
                         session,
                         payload["approval_id"],
                         item.id,
+                        **approval_turn,
                         **TurnContinuation.capture(state, collector, terms).to_details(),
                     )
                     yield {"type": "approval", "approval": redact_run_payload(approval, terms)}

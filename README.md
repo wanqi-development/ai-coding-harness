@@ -4,13 +4,13 @@
 
 ## 是什么
 
-每轮对话先读取仓库真实状态，再决定该走问答、方案还是编码；已有 PR 的审查、回评和修改都归编码形态。代码与命令只允许在隔离沙箱中执行，事件通过 SSE 流式返回。仓库记忆、方案、代码任务、PR 状态、历史记录和 token 账都持久化，刷新页面或重连后可以继续。
+每轮对话结合仓库状态判断是问答、方案还是编码。已有 PR 的审查、回评和修改归入编码形态。Agent 的命令在隔离沙箱中执行，事件通过 SSE 流式返回。仓库记忆、方案、代码任务、PR 状态、历史记录和 Token 用量会持久化。
 
 当前重点能力：
 
 - 意图只负责识别 `qa / plan / coding`；当前 PR 状态不再改写意图，也不再当写操作闸门。
 - 三种主形态：`qa`、`plan`、`orchestrate`；coding 挂 planner / coder / reviewer 三个子智能体。
-- 代码任务持久化：每次开始写代码前由主控建立或绑定 PG 中的 work task；同一任务的 coder
+- 代码任务持久化：每次开始写代码前由主控建立或绑定数据库中的 work task；同一任务的 coder
   提交、累计摘要、分支与 PR 都归在同一条任务下。明显的新需求必须等当前任务创建并合并 PR
   后再开始。
 - PR 感知：轮首读取最近 10 条 PR 用于记忆，另分页读取全部 open PR；PR 归属、方案关联和
@@ -19,6 +19,7 @@
   提供 P0-P3 与修改建议，不阻断创建 PR。
 - 上下文工程：中英混合 token 估算、在线校准、Agent 请求压缩、紧急摘要与完整历史 offload。
 - 流式可观测：正文、reasoning、待办、工具、方案、token、文件 diff、handoff 内层 run 树。
+- QA 执行诊断：查询本会话历史轮次的统计、模型与工具事件，并按需从 LangGraph checkpoint 补充证据。
 - Markdown 图表：完整回复里的 Mermaid 流程图与状态图渲染为可缩放 SVG，支持源码、复制、
   下载和全屏查看。
 - 本地工作台：聊天、代码、记忆、PR、日志、Token，以及整页设置。
@@ -48,13 +49,13 @@
 - **思考展示**：模型思考以 `reasoning` 帧单独下发，主控与子智能体按角色分段显示；它用于当轮前端与 RunHub 帧缓冲，**不进入后续模型请求，也不落业务表**。流式期间正文按纯文本显示，任务结束后一次性 Markdown 化。
 - **文件后端**：CompositeBackend 将普通文件、`/memories/`、`/conversation_history/`、`/large_tool_results/` 路由到沙箱或持久 StoreBackend。
 - **持久化**：standalone 用同一个 SQLite 文件保存业务表、LangGraph checkpoint 与 Store；multi 用 PostgreSQL 保存业务数据，并使用 PostgreSQL checkpoint/store。Session 使用 5 分钟版本化快照缓存。
-- **Redis**：multi 必须配置 Redis，用于运行帧缓冲、会话运行权、模型熔断状态与加密 Session 快照，并要求 `REDIS_REQUIRED=true`；standalone 固定使用进程内运行状态，不连接 Redis。
+- **Redis**：`distributed` 必须配置 Redis，用于任务队列、运行帧回放、会话运行权和共享状态。默认的 `inline` 使用进程内运行状态。
 
 ## 意图与形态
 
 | 意图 | 形态 | 主要职责 |
 |---|---|---|
-| `qa` | `qa` | 问答、解释、排查、需求澄清；可受控 clone/fast-forward 代码、沉淀代码验证过的分析记忆 |
+| `qa` | `qa` | 问答、解释、需求澄清和执行诊断，可受控 clone/fast-forward 代码并保存经过验证的分析记忆 |
 | `plan` | `plan` | 方案讨论、方案落库、步骤设计；不写任务代码 |
 | `coding` | `orchestrate` | 新任务实施与既有 PR 跟进：按当前 work task 决定派 planner、coder 或 reviewer；纯文档可跳过 planner；PR 仅在用户最后授权后由主控创建 |
 
@@ -103,7 +104,7 @@
 
 ## 中间件
 
-装配点在 `agent/graph.py`、`agent/subagents.py`，主要能力如下：
+中间件在 `agent/middleware/assembly.py` 按形态和角色装配，并由主 Agent 与子 Agent 的建图入口接入。
 
 | 模块 | 作用 |
 |---|---|
@@ -115,11 +116,12 @@
 | `ToolCallIdMiddleware` | 补空 tool-call id；invalid tool call 带错误原因最多重试 3 次，仍失败则降级成正文 |
 | `ToolErrorGuardMiddleware` | 工具异常转换成错误 ToolMessage，不掀翻整个 superstep |
 | `HistoryRepairMiddleware` | 修复历史消息中的空 id、孤儿工具调用与畸形内容块 |
-| `IntentMiddleware` | 注入当前代码任务、PR 快照与澄清块；不注入抽象意图标签 |
+| `PromptContextMiddleware` | 注入当前代码任务、PR 快照与澄清块 |
 | `RedactionMiddleware` | 工具返回与模型输出脱敏 |
 | `HarnessSummarizationMiddleware` | 上下文压缩、按角色配置策略和历史 offload |
 | `FallbackMiddleware` | 主模型失败时切兜底模型，并配合熔断 |
 | `StreamUsageMiddleware` | 兼容不同网关的流式 token usage |
+| `ExecutionAuditMiddleware` / `ExecutionModelAuditMiddleware` | 保存工具调用和模型调用的诊断证据 |
 
 ## 上下文工程
 
@@ -127,7 +129,7 @@
 
 - token 估算按中英文实际比例混合：中文约 1.6 字符/token，代码/英文约 3.8。
 - 每次真实模型调用后用供应商 usage 做在线 EMA 校准。
-- Agent 可请求压缩。默认使用率达到 70% 时提醒评估，请求需满足冗余率、预计净节省量和冷却条件。
+- 窗口大小来自模型 profile 的 `max_input_tokens`。使用率达到默认的 70% 时，中间件提醒 Agent 评估，并可通过 `request_context_compaction` 请求压缩。普通压缩要求 Agent 估计的冗余率至少为 30%、预计净节省至少 4,000 Token，并满足冷却条件。
 - 默认使用率达到 90% 时启动紧急保护。压缩在完整的工具调用批次之后执行。
 - 旧 checkpoint 里的工具剪裁事件会被忽略，已有摘要继续用于恢复模型上下文。
 
@@ -136,8 +138,20 @@
 - 模型上下文由已有摘要和保留的原始消息构成。
 - 被逐出的历史写到 `/conversation_history/{thread_id}.md`。
 - 摘要消息里保留历史文件路径，模型需要时可以回读。
-- 思考只用于当轮展示，不写业务表；LangGraph checkpoint 可保留原始消息供审计，但每次
-  发给模型前都会剥离 reasoning / thinking 历史。
+- 思考内容单独流式展示。历史 reasoning / thinking 字段会在新响应进入图状态前及构造后续模型请求时剥离。
+
+## QA 执行诊断
+
+问「上一轮为什么报错」「哪个工具反复调用」或「子 Agent 做了什么」时，QA 提示词要求先查本会话的执行证据。
+
+1. `list_execution_runs` 定位历史轮次，取得 `run_id`。
+2. `get_execution_summary` 读取轮次状态、调用统计、常用工具和近期失败。轮次收尾时生成并保存摘要，旧轮次首次读取时补算。
+3. `list_execution_events` 筛选模型、工具或决策记录，并按需分页读取保留的参数和结果。
+4. `list_execution_checkpoints` 在事件证据不足时补查图状态，包括脱敏后的消息片段、待执行节点和中断标记。工具按当前会话和轮次标记查询，旧快照缺少标记时无法关联。
+
+`execution_runs` 保存轮次及摘要，`execution_events` 保存调用和决策。工具进入前写一条记录，结束后更新同一条。`call_id` 与 `parent_call_id` 关联委派和子 Agent 事件。保留内容按工具选择，`task`、`readPlanStep` 和 `write_todos` 保留诊断所需的证据，文件读取主要保留元数据。
+
+代码入口见 [轮次记录器](src/ai_coding_harness/observability/execution_audit.py)、[审计工具](src/ai_coding_harness/tools/execution_audit.py)和 [checkpoint 查询](src/ai_coding_harness/tools/execution_checkpoints.py)。
 
 ## PR、仓库记忆与文件变更
 
@@ -177,6 +191,7 @@
 - reasoning 与正文按到达顺序交错，结束后隐藏 reasoning；
 - 待办树、方案、澄清弹窗、handoff 内嵌 run 树；
 - 右侧栏：代码、记忆、PR、日志、Token；
+- 发送按钮旁的圆环显示主 Agent 的上下文使用率，悬停可查看主 Agent 和最近一次委派的子 Agent 用量；
 - 代码面板支持目录、文件、分支切换和左右 diff；“本轮改动”使用左侧文件树 + 右侧左右
   Diff，目录可逐级或一键展开/折叠，文件树本身也可收起；
 - 日志面板支持关键字、级别、HTTP 噪声开关和 run 树视图；
@@ -191,7 +206,7 @@
 - 模型配置；
 - 提供商目录（仅管理员）。
 
-基本设置与外观存本机 localStorage；模型配置和运行期参数存 PostgreSQL。
+界面偏好存本机 localStorage。用户模型配置保存在部署所用的业务数据库中。
 
 ## 代码平台
 
@@ -286,11 +301,11 @@ src/ai_coding_harness/
 ├── backends/            # 沙箱文件 / Shell 后端与 CompositeBackend
 ├── db/                  # ORM、engine、按表拆分的 dao
 ├── infra/               # Redis、本地只读 repo_cache、熔断
-├── observability/       # 日志、run log、日志筛选、tracing
+├── observability/       # 日志、tracing、执行审计与工具证据保留策略
 ├── sandbox/             # 沙箱供给、代理、卷
 ├── safety/              # 工具/目录策略、命令安全、脱敏
 ├── session/             # 会话管理与 checkpointer/store
-└── tools/               # PR、方案、记忆、handoff、web、工具注册
+└── tools/               # PR、方案、记忆、handoff、web、QA 审计工具与注册
 
 frontend/src/
 ├── components/
@@ -356,12 +371,13 @@ Windows 的 `start.bat` 是启动监督器，而不是简单串联命令：
 
 - 后端/前端作为受监控子进程运行，监督器、预检与失败时的服务输出摘要统一写入
   `logs/launcher.log`，每行包含时间与级别；
-- 每次启动覆盖重建 `launcher.log`，不再为每次启动创建时间戳目录或多份子日志；
+- 每次启动覆盖重建 `logs/launcher.log`。前后端服务输出分别见 `logs/services/backend.log` 和 `logs/services/frontend.log`；
 - 任一进程提前退出会立即终止本次启动并返回失败，不再盲目等待健康探测超时；
 - 只有两个服务都健康才打开浏览器；
 - 双击启动时窗口保留最终状态并等待按键；运行 `stop.bat` 可停止本次服务。
 - `stop.bat` 会先请求后端优雅退出，等待运行任务收尾并保存工作区 recovery 快照；超时后才
   强制结束进程。coding 重启时若工作区仍在目标 PR head，会保留未提交改动并继续执行。
+- 每次启动生成独立的 `logs/services/shutdown-<id>.request` 路径，停止命令根据本次启动状态定位并清理请求文件。
 
 `.venv` 是生成目录，不提交到 Git。若在普通终端中 `--check-env` 报项目 Python 无法
 加载 `ssl`，先确认底层 CPython 安装完整；修复解释器后删除 `.venv`，再执行
@@ -493,16 +509,16 @@ AUTH_LOGIN_LOCK_SECONDS=60
   thinking content block 展示当轮思考，历史 thinking block 同样不回传；
 - 主模型、兜底模型和意图分类共用 `build_chat_model()` 入口；分类固定关闭思考。
 
-历史 reasoning 在模型请求副本中统一剥离，checkpoint 原文保持不变。这样切换模型或协议时
-不会把另一家模型无法解释的思考块、签名或协议 ID 带进新请求。
+模型请求会清理历史 reasoning 字段，新响应写入图状态前也会剥离这些字段。
 
 管理员在「提供商」里配置该家的运行时协议、模型清单地址和额外请求头。模型行会保存实际选择
 的 provider；旧数据没有该字段时仍按 `base_url` 反推，升级后重新保存即可写入显式值。
 
-### 运行期参数
+### 启动配置与用户设置
 
-上下文告警线和意图澄清阈值等全局参数存 `app_settings`，仅管理员可改。
-代码缓存路径、默认分支和模型配置按用户独立存储；提供商栏仅管理员可见，同时作为模型配置弹窗的只读目录。
+上下文告警线和意图澄清阈值由服务端 `Settings` 在启动时确定。压缩策略可在启动前通过 `CONTEXT_COMPACTION_POLICIES` 配置默认策略及角色覆盖项。单个模型的输入窗口在「模型配置」中设置。
+
+代码缓存路径、默认分支和模型配置按用户独立存储。提供商目录由管理员维护，用户可在模型配置中选择提供商。
 
 ### 部署档位
 
