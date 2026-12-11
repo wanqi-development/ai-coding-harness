@@ -55,7 +55,7 @@ from ai_coding_harness.sandbox.volumes import (
     build_workspace_volume,
     workspace_volume_name,
 )
-from ai_coding_harness.session.skill_drafts import restore_session_drafts
+from ai_coding_harness.session.skill_drafts import sync_skill_workspace
 from ai_coding_harness.session.user_runtime import (
     UserRuntimeSettings,
     load_user_runtime_settings,
@@ -202,9 +202,11 @@ class SessionManager:
         checkpointer: BaseCheckpointSaver,
         database: Database,
         circuit_store: CircuitStore | None = None,
+        skill_model_for: Callable[[str, int | None], BaseChatModel] | None = None,
     ) -> None:
         self._settings = settings
         self._model_for = _model_factory(model_for)
+        self._skill_model_for = _model_factory(skill_model_for) if skill_model_for else self._model_for
         self._fallback_for = _model_factory(fallback_for)
         self._web_search = web_search_tool
         self._fetch_url = build_fetch_url_tool()
@@ -414,9 +416,6 @@ class SessionManager:
                     self._runtimes.pop(public_id, None)
                     runtime = None
             if runtime is not None:
-                await restore_session_drafts(
-                    self._db, runtime.sandbox, session, getattr(session, "request_actor_id", None),
-                )
                 return runtime
 
         loop = asyncio.get_running_loop()
@@ -439,9 +438,6 @@ class SessionManager:
                 error = exc
             else:
                 self._runtimes[public_id] = runtime
-                await restore_session_drafts(
-                    self._db, runtime.sandbox, session, getattr(session, "request_actor_id", None),
-                )
                 return runtime
             self._abandon(pending)
         raise error or WorkspaceError("代码工作区创建失败")
@@ -547,6 +543,13 @@ echo "__HARNESS_RECOVERY_SAVED__ $recovery_dir/$stamp"
         if main_skill_role is not None:
             skill_roles.add(main_skill_role)
         turn_skills = TurnSkills(self._db, runtime.sandbox, settings.sandbox_skills_dir, skill_roles)
+
+        async def prepare_skill_workspace() -> None:
+            await sync_skill_workspace(
+                self._db, runtime.sandbox, session, session.request_actor_id,
+                published_root=settings.sandbox_skills_dir,
+            )
+
         middleware_context = MiddlewareContext(
             settings=settings,
             repo=None if is_skill_creator else session.repo,
@@ -555,11 +558,13 @@ echo "__HARNESS_RECOVERY_SAVED__ $recovery_dir/$stamp"
             git_approval=git_approval,
             fallback_model_for=lambda role: self._fallback_for(role, user_id),
             circuit_store=self._circuit_store,
+            user_id=user_id,
             skill_draft_root=draft_root(session.public_id) if is_skill_creator else None,
             skill_import_root=import_root(session.public_id) if is_skill_creator else None,
             turn_skills=turn_skills,
             main_skill_role=main_skill_role,
             skill_authoring_sandbox=runtime.sandbox if is_skill_creator else None,
+            prepare_skill_workspace=prepare_skill_workspace if is_skill_creator else None,
         )
 
         def middleware_for(role: str, model: BaseChatModel) -> list[AgentMiddleware]:
@@ -583,11 +588,12 @@ echo "__HARNESS_RECOVERY_SAVED__ $recovery_dir/$stamp"
         skill_context = (
             SkillToolContext(
                 sandbox=runtime.sandbox,
-                model_for=self._model_for,
+                model_for=self._skill_model_for,
                 session_id=session.public_id,
                 session_db_id=session.db_id,
                 request_actor_id=session.request_actor_id,
                 script_runner=script_runner,
+                published_root=settings.sandbox_skills_dir,
             )
             if is_skill_creator else None
         )

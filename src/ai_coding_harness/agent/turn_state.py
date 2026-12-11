@@ -15,10 +15,10 @@ from typing import TYPE_CHECKING, Any
 from ai_coding_harness.config import DEFAULT_TURN_TOOL_CALL_LIMIT, DEFAULT_TURN_TOOL_CALL_WARNING
 
 if TYPE_CHECKING:
-    from ai_coding_harness.observability.execution_audit import ExecutionRecorder
     from deepagents.backends.protocol import BackendProtocol
 
-    from ai_coding_harness.tools.delivery import DeliveryTurn
+    from ai_coding_harness.observability.execution_audit import ExecutionRecorder
+
 
 #: 中止这一轮时写进记录正文的标记（与「〔已由用户终止〕」同一位置、同一口径）。
 LOOP_ABORT_MARKER = "〔已中止：同一工具重复调用〕"
@@ -111,9 +111,7 @@ class TurnState:
         self.message = message
         self.accounting = accounting if accounting is not None else TurnAccounting()
         self.history: tuple[str, ...] = tuple(history)
-        self.delivery: DeliveryTurn | None = None
         self.user_preferences: str | None = None
-        self.auto_confirm_plan_revision = False
         self.repeats = repeats
         self.tool_call_limit = tool_call_limit
         self.tool_call_warning = (

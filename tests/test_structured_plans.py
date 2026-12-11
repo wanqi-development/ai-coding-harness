@@ -22,6 +22,7 @@ from ai_coding_harness.agent.middleware.plan_step_context import PlanStepContext
 from ai_coding_harness.agent.profiles import PLAN_FORM, profile_for
 from ai_coding_harness.agent.subagents import build_subagents
 from ai_coding_harness.agent.turn_state import TurnState
+from ai_coding_harness.api.routes import sessions as session_routes
 from ai_coding_harness.config import Settings
 from ai_coding_harness.core.codeplatform import RepoSpec
 from ai_coding_harness.db import Database, dao
@@ -382,131 +383,173 @@ async def test_revise_draft_preserves_saved_content_and_rejects_invalid_edits(pl
         assert (step.content_md, step.done_criteria) == ("已保存正文", ["验证"])
 
 
-async def test_revise_published_plan_keeps_source_history_and_pins_replacement(plans):
-    database, session_id, _ = plans
-    tools = _tools(database, session_id)
-    created = await tools["createPlanDraft"].ainvoke({
-        "title": "原方案", "content": "保留约束",
-        "steps": [
-            {"step_id": "S1", "goal": "接口", "write_scope": ["src/api.py"]},
-            {"step_id": "S2", "goal": "后续", "depends_on": ["S1"]},
-        ],
-    })
-    plan_id = int(re.search(r"plan_id=(\d+)", created)[1])
-    selected = {"plan_id": plan_id}
-    await tools["savePlanSteps"].ainvoke({
-        **selected, "steps": [
-            {"step_id": "S1", "content_md": "原正文", "done_criteria": ["测试通过"]},
-            {"step_id": "S2", "content_md": "后续正文", "done_criteria": ["验证通过"]},
-        ],
-    })
-    assert "已发布" in await tools["publishPlan"].ainvoke(selected)
-    async with database.session() as db:
-        await dao.set_plan_status(db, plan_id, "executing", session_id=session_id)
-        first = await db.get(PlanStep, (plan_id, "S1"))
-        first.status = "done"
-        first.evidence = {"checks": [{"criterion": 1, "observation": "已通过"}]}
-        second = await db.get(PlanStep, (plan_id, "S2"))
-        second.status = "running"
-        original = await dao.get_plan(db, session_id=session_id, plan_id=plan_id)
-        original_updated_at = original.updated_at
-
-    revision = json.loads(await tools["revisePlan"].ainvoke(selected))
-    stale = json.loads(await tools["revisePlan"].ainvoke({**selected, "title": "竞争草稿"}))
-    assert revision["plan_id"] != plan_id
-    assert revision["replaces_plan_id"] == plan_id
-    assert revision["missing"] == []
-    new = {"plan_id": revision["plan_id"]}
-    draft = json.loads(await tools["getPlanDraft"].ainvoke(new))
-    assert draft["replaces_plan_id"] == plan_id
-    assert draft["content"] == "保留约束"
-    assert draft["steps"][0]["write_scope"] == ["src/api.py"]
-    assert draft["steps"][1]["depends_on"] == ["S1"]
-    assert [step["status"] for step in draft["steps"]] == ["pending", "pending"]
-    async with database.session() as db:
-        original = await dao.get_plan(db, session_id=session_id, plan_id=plan_id)
-        assert (original.status, original.updated_at) == ("executing", original_updated_at)
-        copy = await db.get(PlanStep, (new["plan_id"], "S1"))
-        assert (copy.content_md, copy.done_criteria, copy.evidence) == ("原正文", ["测试通过"], None)
-
-    assert "请核对要替代" in await tools["publishPlan"].ainvoke({
-        **new, "replaces_plan_id": stale["plan_id"],
-    })
-    assert "仍有运行中的步骤 S2" in await tools["publishPlan"].ainvoke(new)
-    async with database.session() as db:
-        second = await db.get(PlanStep, (plan_id, "S2"))
-        second.status = "failed"
-    await tools["savePlanSteps"].ainvoke({
-        **new, "steps": [{"step_id": "S1", "content_md": "修订正文", "done_criteria": ["新增验证"]}],
-    })
-    assert "确认实施" in await tools["publishPlan"].ainvoke(new)
-    assert "不是本会话当前方案" in await tools["publishPlan"].ainvoke({"plan_id": stale["plan_id"]})
-    async with database.session() as db:
-        original = await dao.get_plan(db, session_id=session_id, plan_id=plan_id)
-        latest = await dao.get_latest_plan(db, session_id=session_id)
-        first = await db.get(PlanStep, (plan_id, "S1"))
-        assert original.status == "superseded"
-        assert (latest.id, latest.status) == (new["plan_id"], "awaiting_confirmation")
-        assert (first.content_md, first.status) == ("原正文", "done")
-        assert first.evidence["checks"][0]["observation"] == "已通过"
-
-
-@pytest.mark.parametrize("auto_confirm", [False, True])
-async def test_revision_confirmation_uses_preference_and_current_authorization(plans, auto_confirm):
-    database, session_id, other_id = plans
+async def _published_revision_fixture(database, session_id):
     tools = _tools(database, session_id)
     await tools["createPlanDraft"].ainvoke({
-        "title": "原方案", "content": "核对接口",
-        "steps": [{"step_id": "S1", "goal": "更新实现"}],
+        "title": "原方案", "content": "保留约束", "parallel_execution": True,
+        "steps": [
+            {"step_id": "S1", "goal": "接口", "write_scope": ["src/api.py"]},
+            {"step_id": "S2", "goal": "更新实现", "depends_on": ["S1"]},
+            {"step_id": "S3", "goal": "后续", "depends_on": ["S2"]},
+        ],
     })
-    await tools["savePlanSteps"].ainvoke({"plan_id": 1, "steps": [
-        {"step_id": "S1", "content_md": "更新接口", "done_criteria": ["契约测试通过"]},
-    ]})
+    await tools["savePlanSteps"].ainvoke({
+        "plan_id": 1, "steps": [
+            {"step_id": step_id, "content_md": f"原正文 {step_id}", "done_criteria": ["测试通过"]}
+            for step_id in ("S1", "S2", "S3")
+        ],
+    })
     await tools["publishPlan"].ainvoke({"plan_id": 1})
-    evidence = {"failure_reason": "接口与计划不一致"}
+    return tools
+
+
+async def _set_revision_execution_state(database, session_id):
+    done = {"checks": [{"criterion": 1, "observation": "已通过"}], "artifacts": ["src/api.py"]}
+    failure = {"failure_reason": "接口与计划不一致", "attempts": [{"status": "failed"}]}
     async with database.session() as db:
+        await dao.set_plan_status(db, 1, "executing", session_id=session_id)
         await dao.set_plan_status(db, 1, "failed", session_id=session_id)
-        step = await db.get(PlanStep, (1, "S1"))
-        step.status, step.evidence = "failed", evidence
+        first = await db.get(PlanStep, (1, "S1"))
+        second = await db.get(PlanStep, (1, "S2"))
+        first.status, first.evidence = "done", done
+        second.status, second.evidence = "failed", failure
+    return done, failure
 
-    state = TurnState(confirmed_plan_id=1)
-    state.auto_confirm_plan_revision = auto_confirm
-    config = {"configurable": {"turn_state": state}}
-    revision = json.loads(await tools["revisePlan"].ainvoke({"plan_id": 1, "title": "修订版"}))
-    plan_id = revision["plan_id"]
-    payload = {"plan_id": plan_id}
-    await tools["publishPlan"].ainvoke(payload, config=config)
-    assert state.awaiting_plan_confirmation_id == plan_id
 
-    if auto_confirm:
-        state.confirmed_plan_id = 99
-        assert "核对" in await tools["confirmRevisedPlan"].ainvoke(payload, config=config)
-        state.confirmed_plan_id = 1
-        other_tools = _tools(database, other_id)
-        assert "核对" in await other_tools["confirmRevisedPlan"].ainvoke(payload, config=config)
-
-    result = await tools["confirmRevisedPlan"].ainvoke(payload, config=config)
-    if auto_confirm:
-        assert "状态为 pending" in result
-        assert state.plan_id == state.confirmed_plan_id == plan_id
-        assert state.awaiting_plan_confirmation_id is None
-        assert "executing" in await tools["updatePlanStatus"].ainvoke({
-            **payload, "status": "executing",
-        }, config=config)
-        assert "running" in await tools["recordPlanStep"].ainvoke({
-            **payload, "step_id": "S1", "status": "running",
-        }, config=config)
-    else:
-        assert f"确认实施 #{plan_id}" in result
-        assert state.confirmed_plan_id == 1 and state.awaiting_plan_confirmation_id == plan_id
-
+async def test_revise_published_plan_validates_entire_patch_before_writing(plans):
+    database, session_id, other_id = plans
+    tools = await _published_revision_fixture(database, session_id)
+    revise = tools["revisePlan"].ainvoke
+    selected = {"plan_id": 1, "steps": [{"step_id": "S2", "goal": "新目标"}]}
+    assert "未找到本会话可修订" in await revise(selected)
+    assert "未找到本会话可修订" in await _tools(database, other_id)["revisePlan"].ainvoke(selected)
+    await _set_revision_execution_state(database, session_id)
+    assert "标题、全局说明和步骤数量不可变" in await revise({**selected, "title": "改标题"})
+    assert "标题、全局说明和步骤数量不可变" in await revise({**selected, "remove_step_ids": ["S3"]})
+    assert "只能修改现有步骤" in await revise({
+        **selected, "steps": [*selected["steps"], {"step_id": "S4", "goal": "新增"}],
+    })
+    assert "只能修订 pending 或 failed 步骤" in await revise({
+        **selected, "steps": [*selected["steps"], {"step_id": "S1", "content_md": "改已完成正文"}],
+    })
+    assert "步骤依赖成环" in await revise({
+        **selected, "steps": [{"step_id": "S2", "depends_on": ["S3"]}],
+    })
+    assert "不能包含通配符" in await revise({
+        **selected, "steps": [{"step_id": "S2", "write_scope": ["src/*"]}],
+    })
+    assert "步骤没有实际变更" in await revise({
+        **selected, "steps": [{"step_id": "S2", "goal": "更新实现"}],
+    })
+    other_state = TurnState(confirmed_plan_id=19)
+    assert "本轮已获授权的方案编号不一致" in await revise(
+        selected, config={"configurable": {"turn_state": other_state}},
+    )
     async with database.session() as db:
-        previous = await db.get(PlanStep, (1, "S1"))
-        assert (previous.status, previous.evidence) == ("failed", evidence)
-        assert await dao.plan_status(db, session_id=session_id, plan_id=1) == "superseded"
-        assert await dao.plan_status(db, session_id=session_id, plan_id=plan_id) == (
-            "executing" if auto_confirm else "awaiting_confirmation"
-        )
+        pending = await db.get(PlanStep, (1, "S3"))
+        pending.status = "running"
+    assert "仍有 running 步骤" in await revise(selected)
+    async with database.session() as db:
+        assert await dao.plan_status(db, session_id=session_id, plan_id=1) == "failed"
+        failed = await db.get(PlanStep, (1, "S2"))
+        assert (failed.status, failed.goal, failed.content_md) == ("failed", "更新实现", "原正文 S2")
+
+
+async def test_revision_resumes_same_plan_through_main_planner_and_coder(plans, monkeypatch):
+    database, session_id, _ = plans
+    tools = await _published_revision_fixture(database, session_id)
+    repo = RepoSpec(owner="team", repo="project")
+    session = Session(str(uuid.uuid4()), session_id, repo, repo.web_url)
+    records = TurnRecords(database=database)
+    await records.record_plan_once(session, await records.plan_snapshot(session))
+    async with database.session() as db:
+        [(original_record, _)] = await dao.list_records_with_detail(db, session_id=session_id)
+        record_id = original_record.id
+    done, failure = await _set_revision_execution_state(database, session_id)
+    planner = _PlanningModel(replies=[
+        _call("revisePlan", "revise", plan_id=1, steps=[
+            {"step_id": "S2", "goal": "兼容现有接口", "content_md": "修订正文 S2",
+             "done_criteria": ["兼容测试通过"]},
+            {"step_id": "S3", "write_scope": ["tests/"]},
+        ]),
+        AIMessage(content="原方案 #1 已进入 executing，S2 和 S3 已修订。"),
+    ])
+    coder = _PlanningModel(replies=[
+        _call("readPlanStep", "body", plan_id=1, step_id="S2"),
+        _call("recordPlanStep", "start", plan_id=1, step_id="S2", status="running"),
+        AIMessage(content="S2 已按新正文开始执行。"),
+    ])
+    main = _PlanningModel(replies=[
+        _call("write_todos", "todo", todos=[{"content": "修订方案", "status": "in_progress"}]),
+        _call("task", "plan", subagent_type="planner", description="修订原方案 #1"),
+        _call("get_unexecuted_plan", "manifest", plan_id=1),
+        _call("write_todos", "todo2", todos=[{"content": "续跑方案", "status": "in_progress"}]),
+        _call("task", "code", subagent_type="coder", description="用原方案 #1 在原分支继续 S2"),
+        AIMessage(content="已续跑方案 #1。"),
+    ])
+    profile = profile_for("coding")
+    models = {"planner": planner, "coder": coder}
+    graph = build_agent(
+        model=main, backend=None, tools=[tools["get_unexecuted_plan"]], store=None,
+        checkpointer=InMemorySaver(), system_prompt="修订后续跑",
+        middleware=graph_middleware("main", main, profile=profile),
+        subagents=build_subagents(
+            tools_by_role={
+                "planner": [tools["revisePlan"]],
+                "coder": [tools["readPlanStep"], tools["recordPlanStep"]],
+            },
+            model_for=lambda role: models.get(role, main),
+            middleware_for=lambda role, model: graph_middleware(role, model, profile=profile),
+        ),
+    )
+    state = TurnState(confirmed_plan_id=1, work_task_payload={"task_id": 1})
+    state.plan_step_attempts[(1, "S2")] = 4
+    result = await graph.ainvoke({"messages": [HumanMessage("修订受阻的步骤并继续")]}, config={
+        "configurable": {"thread_id": "resume-original", "turn_state": state},
+    })
+    manifest = next(m for m in result["messages"] if isinstance(m, ToolMessage)
+                    and m.tool_call_id == "manifest")
+    payload = json.loads(manifest.content)
+    assert payload["status"] == "executing"
+    assert payload["ready"] == ["S2"]
+    assert json.loads(next(
+        m.content for prompt in planner.prompts for m in prompt
+        if isinstance(m, ToolMessage) and m.tool_call_id == "revise"
+    )) == {
+        "plan_id": 1, "status": "executing", "updated_steps": ["S2", "S3"],
+        "reset_steps": ["S2"], "next_action": "resume_execution",
+    }
+    body = json.loads(next(
+        m.content for prompt in coder.prompts for m in prompt
+        if isinstance(m, ToolMessage) and m.tool_call_id == "body"
+    ))
+    assert body["upstream"] == {"S1": done}
+    assert body["content_md"] == "修订正文 S2"
+    assert body["done_criteria"] == ["兼容测试通过"]
+    assert body["evidence"]["reset_history"][0]["evidence"] == failure
+    assert state.plan_id == state.confirmed_plan_id == 1
+    assert state.awaiting_plan_confirmation_id is None
+    assert state.plan_step_attempts[(1, "S2")] == 1
+    async with database.session() as db:
+        plan = await dao.get_latest_plan(db, session_id=session_id)
+        assert (plan.id, plan.status, plan.replaces_plan_id) == (1, "executing", None)
+        assert plan.finished_at is None
+        assert await dao.get_plan(db, session_id=session_id, plan_id=2) is None
+        first, second, third = await dao.structured_plans.list_plan_steps(db, 1)
+        assert (first.status, first.content_md, first.evidence) == ("done", "原正文 S1", done)
+        assert second.status == "running"
+        assert (third.status, third.write_scope) == ("pending", ["tests/"])
+
+    async def resolve(*args, **kwargs):
+        return session
+
+    monkeypatch.setattr(session_routes, "resolve_session", resolve)
+    request = SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace(database=database)))
+    page = await session_routes.get_records(session.public_id, request)
+    [card] = page.items
+    assert card.id == record_id
+    assert card.extra["plan_id"] == 1 and card.extra["status"] == "executing"
+    assert "修订正文 S2" in card.content and "原正文 S2" not in card.content
 
 
 async def test_structured_plan_workflow_on_sqlite(plans):
@@ -539,7 +582,7 @@ async def test_structured_plan_workflow_on_sqlite(plans):
     assert "未找到本会话已确认" in await tools["readPlanStep"].ainvoke({
         **selected, "step_id": "S1",
     })
-    assert "已发布的方案需另出版本" in await tools["savePlanSteps"].ainvoke({
+    assert "已确认方案用 revisePlan 原地修订步骤" in await tools["savePlanSteps"].ainvoke({
         **selected, "steps": [{
             "step_id": "S1", "content_md": "替换正文", "done_criteria": ["替换验收标准"],
         }],

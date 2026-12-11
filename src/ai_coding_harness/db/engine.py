@@ -11,7 +11,7 @@ from sqlalchemy import event
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
 from ai_coding_harness.config import Settings
-from ai_coding_harness.db.standalone_schema import repair_standalone_schema
+from ai_coding_harness.db.standalone_schema import backup_sqlite, repair_standalone_schema
 
 logger = logging.getLogger(__name__)
 
@@ -48,9 +48,29 @@ class Database:
         if not self._settings.is_standalone:
             return
         from ai_coding_harness.db.skill_schema import upgrade_skill_schema
+        from ai_coding_harness.db.skill_version_schema import (
+            needs_unified_skill_upgrade,
+            upgrade_unified_skill_schema,
+        )
 
         async with self._engine.begin() as connection:
             await connection.run_sync(upgrade_skill_schema)
+        async with self._engine.connect() as connection:
+            if await connection.run_sync(needs_unified_skill_upgrade):
+                await connection.exec_driver_sql("PRAGMA foreign_keys=OFF")
+                try:
+                    await connection.exec_driver_sql("BEGIN IMMEDIATE")
+                    if await connection.run_sync(needs_unified_skill_upgrade):
+                        backup = backup_sqlite(
+                            self._settings.standalone_database_path,
+                            self._settings.standalone_backup_path,
+                        )
+                        logger.warning("Skill 存储升级前已备份 SQLite：%s", backup)
+                        await connection.run_sync(upgrade_unified_skill_schema)
+                    await connection.commit()
+                finally:
+                    await connection.rollback()
+                    await connection.exec_driver_sql("PRAGMA foreign_keys=ON")
         report = repair_standalone_schema(
             self._settings.standalone_database_path,
             backup_dir=self._settings.standalone_backup_path,

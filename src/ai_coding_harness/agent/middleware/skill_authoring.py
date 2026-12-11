@@ -7,9 +7,14 @@ from ai_coding_harness.constants.paths import SKILL_CREATOR_CORE_GUIDE
 
 
 class SkillCreatorMiddleware(AgentMiddleware):
-    def __init__(self, sandbox):
+    def __init__(self, sandbox, prepare=None):
         self._sandbox = sandbox
+        self._prepare = prepare
         self._core: str | None = None
+
+    async def abefore_agent(self, state, runtime, config):
+        if self._prepare is not None:
+            await self._prepare()
 
     async def awrap_model_call(self, request, handler):
         if self._core is None:

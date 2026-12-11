@@ -1,7 +1,6 @@
 """Independent, code-versioned reviews.
 
-Findings are advisory. The delivery policy can require a saved review for a
-specific candidate before PR creation.
+Findings are advisory.
 """
 
 from __future__ import annotations
@@ -9,23 +8,20 @@ from __future__ import annotations
 import hashlib
 import re
 import shlex
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from typing import Any
 from uuid import uuid4
 
 import httpx
 from deepagents.backends.protocol import BackendProtocol
 from langchain_core.tools import BaseTool, tool
-from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 
 from ai_coding_harness.agent.turn_state import PrReviewTarget, TurnState
 from ai_coding_harness.core.codeplatform import Platform
 from ai_coding_harness.db import Database, dao
-from ai_coding_harness.db.models import AgentSession, TaskSubmissionDelivery
 from ai_coding_harness.server.pull_tracking import PullTracker
 from ai_coding_harness.tools.context import get_configurable
-from ai_coding_harness.tools.delivery import REVIEW_SNAPSHOT_PREFIX, lock_delivery_scope
 from ai_coding_harness.tools.pr_client import PrClient, pull_state, pull_summary
 
 SAVE_REVIEW_TOOL = "save_review"
@@ -35,6 +31,9 @@ _FULL_NAME = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
 
 class ReviewTargetError(RuntimeError):
     """The requested review target could not be resolved to readable commits."""
+
+
+REVIEW_SNAPSHOT_PREFIX = "/tmp/aih-pr-review-"
 
 
 @dataclass(frozen=True)
@@ -317,25 +316,14 @@ def build_review_tools(ctx: ReviewContext) -> list[BaseTool]:
         head_ref: str = "",
         provider: str = "",
         model_name: str = "",
-        submission_id: int | None = None,
     ) -> str:
         """Persist a code review bound to the exact current code revision.
 
-        Pass the submission_id from review_target when reviewing a registered
-        candidate (stage=local). Omit it for a worktree or final PR review.
         Do not report a review as complete until the report and findings are ready.
         """
         if stage not in {"local", "pr"}:
             return "审查未保存：stage 必须是 local 或 pr。"
         state = get_configurable("turn_state")
-        turn = state.delivery if isinstance(state, TurnState) else None
-        candidate = None
-        if submission_id is not None:
-            if stage != "local" or pull_request_id is not None or pull_request_number is not None:
-                return "审查未保存：submission_id 仅适用于本地候选审查。"
-            candidate = turn.candidate if turn is not None else None
-            if candidate is None or candidate.submission_id != submission_id:
-                return "审查未保存：submission_id 与本轮候选版本不一致。"
         target = None
         if stage == "local" and ctx.pr_client is not None and (
             pull_request_id is not None or pull_request_number is not None
@@ -376,12 +364,7 @@ def build_review_tools(ctx: ReviewContext) -> list[BaseTool]:
             return "审查未保存：report_markdown 不能为空。"
         plan_id = state.plan_id if isinstance(state, TurnState) else ctx.plan_id
         try:
-            if candidate is not None:
-                version = CodeVersion(
-                    candidate.base_ref, candidate.git.base_sha, candidate.branch,
-                    candidate.commit_sha, candidate.git.code_digest, dirty=False,
-                )
-            elif target is None:
+            if target is None:
                 version = await current_code_version(
                     ctx.backend, ctx.repo_dir, base_ref=base_ref, head_ref=head_ref,
                 )
@@ -392,27 +375,6 @@ def build_review_tools(ctx: ReviewContext) -> list[BaseTool]:
                     dirty=False,
                 )
             async with ctx.database.session() as db:
-                delivery = None
-                if candidate is not None:
-                    user_id = await db.scalar(
-                        select(AgentSession.user_id).where(AgentSession.id == ctx.session_id)
-                    )
-                    if user_id is None:
-                        return "审查未保存：本会话没有绑定用户，无法关联候选版本。"
-                    scope = dao.WorkTaskScope(user_id, ctx.platform, ctx.owner, ctx.repo)
-                    await lock_delivery_scope(db, scope)
-                    task = await dao.get_work_task(db, scope=scope, task_id=candidate.task_id)
-                    submission = task[1][-1] if task is not None and task[1] else None
-                    delivery = await db.get(TaskSubmissionDelivery, candidate.submission_id)
-                    if (
-                        submission is None
-                        or submission.id != candidate.submission_id
-                        or submission.commit_sha != candidate.commit_sha
-                        or delivery is None
-                        or delivery.base_sha != candidate.git.base_sha
-                        or delivery.code_digest != candidate.git.code_digest
-                    ):
-                        return "审查未保存：待审查候选版本已变化，请重新读取提交。"
                 review, items = await dao.store_review(
                     db,
                     session_id=ctx.session_id,
@@ -430,23 +392,19 @@ def build_review_tools(ctx: ReviewContext) -> list[BaseTool]:
                     reviewer_agent="reviewer",
                     provider=provider,
                     model_name=model_name,
-                    scope_to_target=ctx.pr_client is not None or candidate is not None,
+                    scope_to_target=ctx.pr_client is not None,
                     next_action=(
                         "审查结论已保存。需要修改代码时，请由用户确认修复范围。"
-                        if ctx.pr_client is not None or candidate is not None
+                        if ctx.pr_client is not None
                         else None
                     ),
                 )
                 payload = dao.review_payload(review, items)
-                if delivery is not None:
-                    delivery.review_id = review.id
         except (TypeError, ValueError) as exc:
             return f"审查未保存：{exc}"
         if isinstance(state, TurnState):
             state.review_id = review.id
             state.review_payload = payload
-        if candidate is not None and turn is not None and turn.candidate == candidate:
-            turn.candidate = replace(candidate, review_id=review.id, needs_review=False)
         text, _, reminder = _review_summary(
             [
                 {"severity": item.severity, "status": item.status}
@@ -454,7 +412,7 @@ def build_review_tools(ctx: ReviewContext) -> list[BaseTool]:
             ],
             stage=stage,
         )
-        if ctx.pr_client is not None or candidate is not None:
+        if ctx.pr_client is not None:
             reminder = ""
         return (
             f"审查已保存：review_id={review.id}，{text}，"

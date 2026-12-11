@@ -14,10 +14,10 @@
  * - **下载给全**：面板里的按钮是指向接口的普通链接（服务端 `Content-Disposition` 管附件名），
  *   要看更早的那些行就从这儿拿走 —— 面板不追日志的 `.1`/`.2` 备份文件。
  */
-import { computed, nextTick, ref, watch } from 'vue'
-import { getLogs, logsDownloadUrl, type LogPage } from '../../lib/api'
+import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
+import { logsDownloadUrl, logsStreamUrl, type LogPage } from '../../lib/api'
 
-const props = defineProps<{ sessionId: string }>()
+const props = defineProps<{ sessionId: string; active: boolean }>()
 
 const LIMIT = 300
 /** 级别是**阈值**：选了 WARNING 就是 WARNING 及以上（排障时的常见诉求） */
@@ -35,9 +35,11 @@ const keyword = ref('')
 /** 把 HTTP 请求行也算进来（默认不算：那是浏览器的轮询噪声，不是这个会话干的事） */
 const withHttp = ref(false)
 const treeMode = ref(true)
-const error = ref('')
-const loading = ref(false)
 const box = ref<HTMLElement | null>(null)
+const status = ref<'loading' | 'live' | 'reconnecting' | 'closed'>('loading')
+const following = ref(true)
+const pending = ref<LogPage | null>(null)
+let stream: EventSource | null = null
 
 type LogGroup = {
   id: string
@@ -80,32 +82,91 @@ function rowClass(line: { level: string }): string {
   return line.level ? line.level.toLowerCase() : 'plain'
 }
 
-async function load() {
-  const id = props.sessionId
-  if (!id || loading.value) return
-  loading.value = true
-  error.value = ''
-  try {
-    const result = await getLogs(id, {
-      limit: LIMIT,
-      level: level.value || undefined,
-      q: keyword.value.trim() || undefined,
-      withHttp: withHttp.value,
-    })
-    // 用户可能已经切走：旧会话的日志不许盖到新会话上
-    if (props.sessionId !== id) return
-    data.value = result
-    // 最新的在最后：读出来就贴到底，省得每次手动拖
-    await nextTick()
-    if (box.value) box.value.scrollTop = box.value.scrollHeight
-  } catch (e: any) {
-    if (props.sessionId === id) {
-      data.value = null
-      error.value = e?.message ?? '日志加载失败'
-    }
-  } finally {
-    loading.value = false
+function closeStream() {
+  stream?.close()
+  stream = null
+}
+
+function jumpToLatest() {
+  following.value = true
+  if (pending.value) {
+    data.value = pending.value
+    pending.value = null
   }
+  void nextTick(() => {
+    if (following.value && box.value) box.value.scrollTop = box.value.scrollHeight
+  })
+}
+
+function onLogScroll() {
+  const el = box.value
+  if (!el) return
+  following.value = el.scrollHeight - el.clientHeight - el.scrollTop <= 24
+  if (following.value && pending.value) jumpToLatest()
+}
+
+function connect() {
+  closeStream()
+  if (!props.active || !props.sessionId) return
+  data.value = null
+  pending.value = null
+  following.value = true
+  status.value = 'loading'
+  const source = new EventSource(logsStreamUrl(props.sessionId, {
+    limit: LIMIT,
+    level: level.value,
+    q: keyword.value.trim(),
+    withHttp: withHttp.value,
+  }))
+  stream = source
+  let fragments = ''
+  source.onopen = () => {
+    if (stream !== source) return
+    // Only the last fragment carries the resume ID. A reconnect replays an
+    // interrupted batch from its beginning.
+    fragments = ''
+    status.value = data.value ? 'live' : 'loading'
+  }
+  source.onerror = () => {
+    if (stream !== source) return
+    status.value = source.readyState === EventSource.CLOSED ? 'closed' : 'reconnecting'
+  }
+  source.addEventListener('log_chunk', (event) => {
+    if (stream === source) fragments += event.data
+  })
+  function receive(event: MessageEvent, snapshot: boolean) {
+    if (stream !== source) return
+    let page: LogPage
+    try {
+      page = JSON.parse(fragments + event.data) as LogPage
+    } catch {
+      closeStream()
+      status.value = 'closed'
+      return
+    }
+    fragments = ''
+    status.value = 'live'
+    if (snapshot || !data.value) {
+      if (data.value && !following.value) {
+        pending.value = page
+        return
+      }
+      data.value = page
+      pending.value = null
+      jumpToLatest()
+      return
+    }
+    const base = pending.value ?? data.value
+    const next = { total: page.total, lines: [...base.lines, ...page.lines].slice(-LIMIT) }
+    if (!following.value) {
+      pending.value = next
+      return
+    }
+    data.value = next
+    jumpToLatest()
+  }
+  source.addEventListener('snapshot', (event) => receive(event, true))
+  source.addEventListener('append', (event) => receive(event, false))
 }
 
 /**
@@ -115,29 +176,33 @@ async function load() {
  * 会话的关键字/级别**去查新会话 —— 界面上看不见的筛选条件最坑人。
  */
 watch(
-  () => props.sessionId,
-  () => {
-    keyword.value = ''
-    level.value = ''
-    withHttp.value = false
-    treeMode.value = true
-    void load()
+  () => [props.sessionId, props.active] as const,
+  ([id], previous) => {
+    if (id !== previous?.[0]) {
+      keyword.value = ''
+      level.value = ''
+      withHttp.value = false
+      treeMode.value = true
+    }
+    connect()
   },
   { immediate: true },
 )
+onBeforeUnmount(closeStream)
 </script>
 
 <template>
   <div class="log-panel">
     <div class="log-bar">
-      <select v-model="level" class="log-level" :disabled="loading" @change="load">
+      <select v-model="level" class="log-level" @change="connect">
         <option v-for="item in LEVELS" :key="item.value" :value="item.value">
           {{ item.label }}
         </option>
       </select>
-      <button class="log-reload" :disabled="loading" @click="load">
-        {{ loading ? '读取中…' : '重新读取' }}
-      </button>
+      <span class="log-meta" role="status">
+        {{ { loading: '读取历史…', live: '实时更新', reconnecting: '正在重连…', closed: '连接已断开' }[status] }}
+      </span>
+      <button v-if="status === 'closed'" class="log-reload" @click="connect">重连</button>
       <a class="log-download" :href="logsDownloadUrl(sessionId)">下载</a>
     </div>
 
@@ -148,13 +213,12 @@ watch(
         class="log-input"
         type="search"
         placeholder="搜关键字（如 tool、PR #7、error）"
-        :disabled="loading"
-        @keydown.enter.prevent="load"
+        @keydown.enter.prevent="connect"
       />
-      <button class="log-reload" :disabled="loading" @click="load">搜索</button>
+      <button class="log-reload" @click="connect">搜索</button>
     </div>
     <label class="log-toggle">
-      <input v-model="withHttp" type="checkbox" :disabled="loading" @change="load" />
+      <input v-model="withHttp" type="checkbox" @change="connect" />
       含 HTTP 请求行
       <span class="log-toggle-hint">（默认不显示：那是浏览器轮询的噪声）</span>
     </label>
@@ -164,19 +228,20 @@ watch(
       <span class="log-toggle-hint">（旧日志没有 run_id 时作为根节点）</span>
     </label>
 
-    <p v-if="error" class="repo-error">{{ error }}</p>
-
-    <template v-else-if="data">
+    <template v-if="data">
       <p class="log-meta">
         命中 {{ data.total }} 行<template v-if="data.total > data.lines.length">，显示最后 {{ data.lines.length }} 行</template>
         <span v-if="data.total > data.lines.length">（更早的请下载）</span>
       </p>
+      <button v-if="!following && pending" class="log-reload log-latest" @click="jumpToLatest">
+        回到最新<template v-if="pending.total > data.total">（{{ pending.total - data.total }} 条新日志）</template>
+      </button>
       <p v-if="!data.total" class="repo-hint">
         <template v-if="keyword || level">当前条件下没有命中的行 —— 换个关键字、放宽级别，或勾上「含 HTTP 请求行」。</template>
         <template v-else>这个会话还没有日志。</template>
       </p>
       <!-- 只读展示：不选中、不换行截断，一行就是一行 -->
-      <div v-else ref="box" class="log-body">
+      <div v-else ref="box" class="log-body" @scroll.passive="onLogScroll">
         <template v-if="treeMode">
           <div
             v-for="(item, i) in groupedLines"
@@ -206,7 +271,7 @@ watch(
       </div>
     </template>
 
-    <p v-else class="repo-hint">
+    <p v-else-if="status === 'loading'" class="repo-hint">
       <span class="thinking-dots"><i></i><i></i><i></i></span>
       正在读取日志…
     </p>
@@ -214,6 +279,7 @@ watch(
 </template>
 
 <style scoped>
+.log-latest { align-self: flex-start; }
 .log-run-group + .log-run-group { margin-top: 8px; }
 .log-run-head {
   margin: 6px 0 3px;

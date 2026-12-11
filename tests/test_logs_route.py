@@ -10,8 +10,11 @@
 
 from __future__ import annotations
 
+import asyncio
+import json
 import logging
 import re
+from contextlib import aclosing
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -19,6 +22,7 @@ from typing import Any
 import httpx
 import pytest
 from fastapi import FastAPI
+from sse_starlette.event import ServerSentEvent
 
 from ai_coding_harness.api.routes import sessions as sessions_route
 from ai_coding_harness.config import Settings
@@ -382,6 +386,62 @@ async def test_the_endpoint_passes_the_search_and_the_http_switch(tmp_path: Path
     assert noisy.json()["total"] == 3, "开关打开时请求行也回来"
 
 
+async def test_log_stream_resumes_across_rotation_and_waits_for_complete_records(tmp_path: Path) -> None:
+    path = tmp_path / "agent.log"
+    path.write_text(
+        _line("2026-10-11 09:00:01", "INFO", f"first {TOKEN}", session=SESSION) + "\n"
+        + _line("2026-10-11 09:00:02", "INFO", "foreign", session=OTHER) + "\n",
+        encoding="utf-8",
+    )
+    app = _app(tmp_path)
+    request = SimpleNamespace(app=app, headers={})
+    response = await sessions_route.follow_logs(SESSION, request)
+    async with aclosing(response.body_iterator) as body:
+        first = await anext(body)
+    assert first["event"] == "snapshot"
+    assert json.loads(first["data"])["total"] == 1
+    assert TOKEN not in first["data"]
+
+    with path.open("a", encoding="utf-8") as target:
+        target.write(_line("2026-10-11 09:00:03", "INFO", "old file tail", session=SESSION) + "\n")
+    path.rename(path.with_name("agent.log.1"))
+    path.write_text(
+        _line("2026-10-11 09:00:04", "INFO", "partial", session=SESSION), encoding="utf-8",
+    )
+    request.headers["last-event-id"] = first["id"]
+    response = await sessions_route.follow_logs(SESSION, request)
+    async with aclosing(response.body_iterator) as body:
+        delta = await asyncio.wait_for(anext(body), timeout=3)
+        assert delta["event"] == "append"
+        assert json.loads(delta["data"])["total"] == 2
+        assert [line["text"].split(": ")[-1] for line in json.loads(delta["data"])["lines"]] == [
+            "old file tail",
+        ]
+        with path.open("a", encoding="utf-8") as target:
+            target.write(" record\n")
+        after = await asyncio.wait_for(anext(body), timeout=3)
+    assert json.loads(after["data"])["total"] == 3
+    assert "partial record" in json.loads(after["data"])["lines"][0]["text"]
+
+
+async def test_log_stream_chunks_oversized_records_without_losing_text(tmp_path: Path) -> None:
+    message = "长" * 7000
+    line = _line("2026-10-11 09:00:01", "ERROR", message, session=SESSION)
+    (tmp_path / "agent.log").write_text(line + "\n", encoding="utf-8")
+    response = await sessions_route.follow_logs(SESSION, SimpleNamespace(app=_app(tmp_path), headers={}))
+    async with aclosing(response.body_iterator) as body:
+        pieces = []
+        async for frame in body:
+            assert len(ServerSentEvent(**frame).encode()) <= 16 * 1024
+            pieces.append(frame["data"])
+            if frame["event"] == "snapshot":
+                assert frame["id"]
+                break
+            assert frame["event"] == "log_chunk" and "id" not in frame
+    assert len(pieces) > 1
+    assert json.loads("".join(pieces))["lines"][0]["text"] == line
+
+
 async def test_the_download_is_an_attachment_with_the_whole_slice(tmp_path: Path) -> None:
     (tmp_path / "agent.log").write_text(
         "\n".join(
@@ -423,3 +483,5 @@ async def test_an_unknown_session_is_rejected(
     resp = await _get(app, "/sessions/6f1a7c58-0000-4000-8000-000000000009/logs")
 
     assert resp.status_code == 404
+    stream = await _get(app, "/sessions/6f1a7c58-0000-4000-8000-000000000009/logs/stream")
+    assert stream.status_code == 404

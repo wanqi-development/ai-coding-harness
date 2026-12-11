@@ -223,7 +223,9 @@ class HarnessSummarizationMiddleware(SummarizationMiddleware):
         *,
         has_summary: bool,
     ) -> dict[str, Any]:
+        # 纯上下文的token数量
         history_tokens = self._count_tokens(messages, None, None)
+        # 可使用的总的token数，去除系统提示词，工具信息，输出。安全余量
         budget = self._budget(request)
         return {
             "usage_ratio": history_tokens / max(1, budget),
@@ -325,6 +327,7 @@ class HarnessSummarizationMiddleware(SummarizationMiddleware):
         messages = self._get_effective_messages(request)
         stored = state.get(COMPACTION_STATE_KEY) or {}
         cooldown = stored.get("since_compaction")
+        # 拿到有效消息的范围id，以及保留的索引坐标
         cutoff, refs = self._candidate(messages, previous)
         snapshot = self._snapshot(
             request, messages, cutoff, refs, cooldown, has_summary=bool(previous)

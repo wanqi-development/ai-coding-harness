@@ -10,21 +10,24 @@
 
 from __future__ import annotations
 
+import asyncio
+import json
 import logging
 from typing import Any
 
 import httpx
 import openai
 import pytest
-from langchain.agents.middleware import ModelRequest, ModelResponse
+from langchain.agents.middleware import ModelRequest, ModelResponse, ModelRetryMiddleware
 from langchain.chat_models import init_chat_model
 from langchain_core.language_models.chat_models import BaseChatModel
 from langchain_core.messages import AIMessage
 from langgraph.errors import GraphBubbleUp
 
 from ai_coding_harness.agent import graph as graph_module
+from ai_coding_harness.agent import model_adapters
 from ai_coding_harness.agent.graph import build_agent
-from ai_coding_harness.agent.llm import build_fallback
+from ai_coding_harness.agent.llm import build_fallback, build_model
 from ai_coding_harness.agent.middleware import (
     FALLBACK_LOG_TAG,
     FallbackMiddleware,
@@ -37,13 +40,16 @@ from ai_coding_harness.agent.middleware.assembly import MiddlewareContext
 from ai_coding_harness.agent.middleware.execution_audit import ExecutionModelAuditMiddleware
 from ai_coding_harness.agent.middleware.fallback import (
     CIRCUIT_LOG_TAG,
+    _circuit_key,
     _error_summary,
     reset_circuits,
 )
 from ai_coding_harness.agent.middleware.logging import LoggingMiddleware
+from ai_coding_harness.agent.model_errors import is_retryable_model_error
 from ai_coding_harness.agent.profiles import ORCHESTRATE_FORM
 from ai_coding_harness.agent.subagents import build_subagents
 from ai_coding_harness.config import ModelConfig, Settings
+from ai_coding_harness.infra.circuit import MemoryCircuitStore
 from ai_coding_harness.observability.logging import MAIN_AGENT
 from tests.agent_middleware import graph_middleware
 
@@ -86,7 +92,105 @@ def _ok(text: str) -> ModelResponse:
 # -- 中间件行为 --------------------------------------------------------------
 
 
+def _retry() -> ModelRetryMiddleware:
+    return ModelRetryMiddleware(
+        max_retries=3, retry_on=is_retryable_model_error, on_failure="error", initial_delay=0,
+    )
+
+
 class TestFallbackMiddleware:
+    async def test_middleware_retries_native_timeouts_before_switching_and_counts_one_failure(
+        self, monkeypatch,
+    ):
+        attempts: list[tuple[str, float]] = []
+
+        async def provider(request: httpx.Request) -> httpx.Response:
+            host = request.url.host
+            attempts.append((host, request.extensions["timeout"]["read"]))
+            if host == "primary.test" or len(attempts) == 5:
+                raise httpx.ReadTimeout("simulated request timeout", request=request)
+            chunk = {
+                "id": "test-chunk", "object": "chat.completion.chunk", "created": 0,
+                "model": "fallback", "choices": [{
+                    "index": 0, "delta": {"role": "assistant", "content": "备用回答"},
+                    "finish_reason": "stop",
+                }],
+            }
+            return httpx.Response(
+                200, headers={"content-type": "text/event-stream"},
+                text=f"data: {json.dumps(chunk)}\n\ndata: [DONE]\n\n",
+            )
+
+        settings = Settings(
+            _env_file=None, model_primary_timeout_seconds=0.5, model_fallback_timeout_seconds=1.5,
+            agent_models={
+                "qa": ModelConfig(
+                    model="primary", api_key="dummy", base_url="https://primary.test/v1",
+                    max_retries=1,
+                ),
+                "fallback": ModelConfig(
+                    model="fallback", api_key="dummy", base_url="https://fallback.test/v1",
+                    max_retries=1,
+                ),
+            },
+        )
+        model_class = model_adapters.ReasoningContentChatOpenAI
+        async with httpx.AsyncClient(transport=httpx.MockTransport(provider)) as client:
+            monkeypatch.setattr(
+                model_adapters, "ReasoningContentChatOpenAI",
+                lambda **kwargs: model_class(http_async_client=client, **kwargs),
+            )
+            primary = build_model(settings, role="qa")
+            fallback = build_fallback(settings, role="qa")
+            assert fallback is not None
+            store = MemoryCircuitStore()
+            routing = FallbackMiddleware(
+                role="qa", agent=MAIN_AGENT, fallback=fallback, circuit=store, circuit_threshold=2,
+            )
+            retry = _retry()
+
+            async def handler(request: ModelRequest) -> ModelResponse:
+                return ModelResponse(result=[await request.model.ainvoke("继续")])
+
+            async def with_retry(request: ModelRequest) -> ModelResponse:
+                return await retry.awrap_model_call(request, handler)
+
+            result = await routing.awrap_model_call(_request(primary), with_retry)
+            state = await store.acquire(_circuit_key(primary, None), cooldown=60, lease_seconds=60)
+            assert state.ticket is not None and not state.ticket.probe_token
+            opened = await store.complete(state.ticket, "failure", threshold=2)
+            assert opened and (opened.state, opened.failures) == ("open", 2)
+
+        assert result.result[0].content == "备用回答"
+        assert attempts == [("primary.test", 0.5)] * 4 + [("fallback.test", 1.5)] * 2
+
+    @pytest.mark.parametrize("status", [400, 401, 403, 404])
+    async def test_nonretryable_provider_status_can_fall_back_without_opening_circuit(self, status):
+        primary, fallback = _model("primary"), _model("fallback")
+        routing = FallbackMiddleware(
+            role="qa", agent=MAIN_AGENT, fallback=fallback, circuit=MemoryCircuitStore(),
+            circuit_threshold=1,
+        )
+        retry = _retry()
+        tried: list[BaseChatModel] = []
+
+        async def handler(request: ModelRequest) -> ModelResponse:
+            tried.append(request.model)
+            if request.model is primary:
+                raise openai.APIStatusError(
+                    "permanent error",
+                    response=httpx.Response(status, request=httpx.Request("POST", _UNREACHABLE)),
+                    body=None,
+                )
+            return _ok("备用回答")
+
+        async def with_retry(request: ModelRequest) -> ModelResponse:
+            return await retry.awrap_model_call(request, handler)
+
+        for _ in range(2):
+            assert (await routing.awrap_model_call(_request(primary), with_retry)).result
+        assert tried == [primary, fallback] * 2
+
     async def test_primary_failure_switches_to_the_fallback_and_logs(
         self, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch,
     ):
@@ -545,6 +649,45 @@ class TestCircuitBreaker:
         assert [m.content for m in out.result] == ["主导恢复了"]
         assert "state=closed" in _circuit_logs(caplog)[-1].getMessage()
 
+    async def test_cancelling_a_probe_releases_it_for_the_next_request(self, monkeypatch):
+        clock = _Clock()
+        monkeypatch.setattr(fallback_module, "_now", clock)
+        middleware = self._middleware(threshold=1)
+        primary = _model("glm-5.3-flash")
+        await middleware.awrap_model_call(
+            _request(primary), self._handler([], primary_fails=[True]),
+        )
+        clock.advance(60)
+        entered = asyncio.Event()
+
+        async def blocked(request: ModelRequest) -> ModelResponse:
+            assert request.model is primary
+            entered.set()
+            await asyncio.Future()
+            raise AssertionError("probe should have been cancelled")
+
+        probe = asyncio.create_task(middleware.awrap_model_call(_request(primary), blocked))
+        await asyncio.wait_for(entered.wait(), timeout=2)
+        probe.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await probe
+
+        result = await middleware.awrap_model_call(
+            _request(primary), self._handler([], primary_fails=[False]),
+        )
+        assert result.result[0].content == "主导恢复了"
+
+    def test_circuit_key_separates_users_backends_and_models(self):
+        primary = _model("primary")
+        other_endpoint = init_chat_model(
+            model="primary", model_provider="openai", api_key="dummy",
+            base_url="https://other.test/v1",
+        )
+        assert len({
+            _circuit_key(primary, 1), _circuit_key(primary, 2),
+            _circuit_key(other_endpoint, 1), _circuit_key(_model("other"), 1),
+        }) == 4
+
 
 # -- 兜底模型怎么挑（llm.build_fallback）------------------------------------
 
@@ -648,13 +791,14 @@ class TestWiring:
         )
 
         assert captured["middleware"] is stack
-        fallback, reasoning, usage, audit, execution_log = stack[-5:]
+        fallback, reasoning, usage, audit, execution_log, retry = stack[-6:]
         assert isinstance(fallback, FallbackMiddleware)
         assert (fallback._role, fallback._agent) == (ORCHESTRATE_FORM, MAIN_AGENT)
         assert isinstance(reasoning, ReasoningHistoryMiddleware)
         assert isinstance(usage, StreamUsageMiddleware)
         assert isinstance(audit, ExecutionModelAuditMiddleware)
         assert isinstance(execution_log, LoggingMiddleware)
+        assert isinstance(retry, ModelRetryMiddleware)
 
     def test_build_agent_without_a_fallback_only_logs(self):
         model = _model("glm-5.3-flash")
@@ -664,11 +808,12 @@ class TestWiring:
         )
         stack = graph_middleware(MAIN_AGENT, model, context=context)
 
-        assert isinstance(stack[-5], HistoryRepairMiddleware)
-        assert isinstance(stack[-4], ReasoningHistoryMiddleware)
-        assert isinstance(stack[-3], StreamUsageMiddleware)
-        assert isinstance(stack[-2], ExecutionModelAuditMiddleware)
-        assert isinstance(stack[-1], LoggingMiddleware)
+        assert isinstance(stack[-6], HistoryRepairMiddleware)
+        assert isinstance(stack[-5], ReasoningHistoryMiddleware)
+        assert isinstance(stack[-4], StreamUsageMiddleware)
+        assert isinstance(stack[-3], ExecutionModelAuditMiddleware)
+        assert isinstance(stack[-2], LoggingMiddleware)
+        assert isinstance(stack[-1], ModelRetryMiddleware)
 
     def test_subagents_take_a_fallback_each(self):
         fallback_model = _model("deepseek-v4-pro")
@@ -683,13 +828,14 @@ class TestWiring:
         )
 
         by_name = {spec["name"]: spec for spec in specs}
-        fallback, reasoning, usage, audit, execution_log = by_name["planner"]["middleware"][-5:]
+        fallback, reasoning, usage, audit, execution_log, retry = by_name["planner"]["middleware"][-6:]
         assert isinstance(fallback, FallbackMiddleware)
         assert (fallback._role, fallback._agent) == ("planner", "planner")
         assert isinstance(reasoning, ReasoningHistoryMiddleware)
         assert isinstance(usage, StreamUsageMiddleware)
         assert isinstance(audit, ExecutionModelAuditMiddleware)
         assert isinstance(execution_log, LoggingMiddleware)
+        assert isinstance(retry, ModelRetryMiddleware)
         assert not any(
             isinstance(m, FallbackMiddleware) for m in by_name["coder"]["middleware"]
         )

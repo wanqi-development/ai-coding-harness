@@ -3,7 +3,7 @@
 from pathlib import Path
 from uuid import NAMESPACE_URL, uuid5
 
-from sqlalchemy import Connection, MetaData, Table, select
+from sqlalchemy import Connection, MetaData, Table, func, select
 
 from ai_coding_harness.core.skill_spec import DEFAULT_BUILTINS, SkillDraft, SkillFile
 from ai_coding_harness.db.dao.skills import package_rows
@@ -52,6 +52,7 @@ def seed_builtin_skills(
                     description=description,
                     digest=draft.digest,
                     creation_run_id=builtin_run_id(name),
+                    **({"name": name, "published_at": func.now()} if "status" in versions.c else {}),
                 )
                 .returning(versions.c.id)
             )

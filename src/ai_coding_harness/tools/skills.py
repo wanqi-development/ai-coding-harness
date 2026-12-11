@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import shlex
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
@@ -14,7 +15,12 @@ from langgraph.store.base import BaseStore
 from langgraph.types import interrupt
 from pydantic import ValidationError
 
-from ai_coding_harness.constants.paths import SKILL_CREATOR_GUIDES_DIR, draft_root, import_root
+from ai_coding_harness.constants.paths import (
+    SANDBOX_SKILLS_DIR,
+    SKILL_CREATOR_GUIDES_DIR,
+    draft_root,
+    import_root,
+)
 from ai_coding_harness.core.skill_spec import (
     SkillCase,
     SkillDraft,
@@ -28,9 +34,19 @@ from ai_coding_harness.db.dao import skill_drafts as drafts
 from ai_coding_harness.db.dao import skills as library
 from ai_coding_harness.sandbox.proxy import OpenSandboxProxy
 from ai_coding_harness.sandbox.skill_dependencies import build_skill_dependency_preparer
-from ai_coding_harness.sandbox.skill_packages import read_draft, write_package
+from ai_coding_harness.sandbox.skill_packages import (
+    clear_published_draft,
+    read_draft,
+    write_package,
+)
 from ai_coding_harness.sandbox.skill_scripts import ScriptRunner
 from ai_coding_harness.server.skill_trials import ModelFor, run_trials
+from ai_coding_harness.session.skill_drafts import (
+    draft_ready_path,
+    draft_ready_value,
+    published_location,
+)
+from ai_coding_harness.tools.context import get_configurable
 from ai_coding_harness.tools.github_import import build_github_download_tool
 from ai_coding_harness.tools.skill_args import (
     AssignSkillRolesArgs,
@@ -52,6 +68,8 @@ from ai_coding_harness.tools.skill_args import (
     SkillNameArgs,
 )
 
+logger = logging.getLogger(__name__)
+
 
 @dataclass(frozen=True, slots=True)
 class SkillToolContext:
@@ -61,6 +79,7 @@ class SkillToolContext:
     session_db_id: int
     request_actor_id: int | None
     script_runner: ScriptRunner
+    published_root: str = SANDBOX_SKILLS_DIR
 
 
 def build_skill_creator_tools(
@@ -84,6 +103,7 @@ def build_skill_creator_tools(
             script_runner=context.script_runner,
             session_db_id=context.session_db_id,
             request_actor_id=context.request_actor_id,
+            published_root=context.published_root,
         ),
         build_authoring_guide_tool(context.sandbox),
     ]
@@ -156,6 +176,7 @@ def build_skill_management(
     script_runner: ScriptRunner | None = None,
     session_db_id: int | None = None,
     request_actor_id: int | None = None,
+    published_root: str = SANDBOX_SKILLS_DIR,
 ) -> list[BaseTool]:
     namespace = ("skill_trials", session_id, str(user_id))
     root = draft_root(session_id)
@@ -250,6 +271,7 @@ def build_skill_management(
                     document=snapshot.document if path == "SKILL.md" else existing.document,
                     files=files,
                 )
+            audit = getattr(get_configurable("turn_state"), "execution_audit", None)
             row = await drafts.persist(
                 database,
                 session_db_id,
@@ -258,9 +280,9 @@ def build_skill_management(
                 bundle,
                 expected_revision=expected_revision,
                 base_version=base_version,
+                run_id=getattr(audit, "run_id", None),
             )
-            if bundle.digest == snapshot.digest:
-                await sandbox.write_file(f"{root}/.{name}.revision", str(row.revision))
+            await sandbox.write_file(draft_ready_path(session_id, name), draft_ready_value(row))
             return {"revision": row.revision, "digest": bundle.digest, "name": name}
         except (
             SkillSpecError,
@@ -310,9 +332,24 @@ def build_skill_management(
         """Pause to let the user select roles, then publish the tested saved revision."""
         if not await is_admin() or request_actor_id not in {None, user_id}:
             return {"error": "仅管理员可管理平台 Skill"}
-        stored = await drafts.load_draft(database, session_db_id, user_id, name)
         receipt = await store.aget(namespace, name)
-        if stored is None or receipt is None:
+        if receipt is None or receipt.value.get("revision") != revision:
+            return {"error": "当前草稿尚未通过试跑"}
+        draft_id = receipt.value.get("draft_id")
+        request_id = str(
+            uuid5(NAMESPACE_URL, json.dumps([namespace, draft_id, revision, tool_call_id]))
+        )
+        stored = await drafts.load_draft(database, session_db_id, user_id, name)
+        if stored is None or stored[0].id != draft_id:
+            async with database.session() as db:
+                prior = await git_approvals.get_approval_by_hash(
+                    db, session_id=session_db_id, request_hash=request_id,
+                )
+            if prior is not None and prior.status == "approved" and request_actor_id == user_id:
+                item = await library.published_by_run(database, prior.id)
+                roles = git_approvals.skill_publish_roles(prior.choice)
+                if item is not None and roles is not None:
+                    return await refresh_published_skill(item, roles)
             return {"error": "当前草稿尚未通过试跑"}
         row, bundle = stored
         if row.revision != revision or receipt.value != {
@@ -322,9 +359,6 @@ def build_skill_management(
             "passed": True,
         }:
             return {"error": "当前草稿尚未通过试跑"}
-        request_id = str(
-            uuid5(NAMESPACE_URL, json.dumps([namespace, row.id, revision, tool_call_id]))
-        )
         async with database.session() as db:
             approval = await git_approvals.create_or_get_approval(
                 db,
@@ -369,10 +403,30 @@ def build_skill_management(
                 trial_passed=True,
                 draft_id=row.id,
                 draft_revision=revision,
+                session_id=session_db_id,
             )
-            return {"name": name, "version": item.version, "roles": roles}
+            return await refresh_published_skill(item, roles, bundle)
         except library.SkillConflict as exc:
             return {"error": str(exc)}
+
+    async def refresh_published_skill(item, roles, bundle=None) -> dict:
+        result = {"name": item.name, "version": item.version, "roles": roles}
+        try:
+            # Replay returns the original receipt. Only refresh the live platform version.
+            current = await library.catalog(database, item.name)
+            if current and current[0].version.id == item.id:
+                directory, marker = published_location(published_root, item.name, item.digest)
+                package = bundle or await library.load_package(database, item.id)
+                await write_package(sandbox, directory, package)
+                await sandbox.write_file(marker, item.digest)
+                await clear_published_draft(
+                    sandbox, f"{root}/{item.name}", draft_ready_path(session_id, item.name),
+                    draft_ready_value(item),
+                )
+        except Exception:
+            logger.exception("Skill 已发布，沙箱刷新待重试：name=%s version=%s", item.name, item.version)
+            result["sync_pending"] = True
+        return result
 
     @tool(args_schema=AssignSkillRolesArgs)
     async def assign_skill_roles(

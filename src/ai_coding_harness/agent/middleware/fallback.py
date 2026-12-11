@@ -1,28 +1,15 @@
-"""兜底中间件：主导模型彻底失败时切到另一家，并留一条可查的痕。
-
-上游 ``ModelFallbackMiddleware`` 已经实现了重试循环（``langchain/agents/middleware/
-model_fallback.py:373``）：先 ``await handler(request)``，抛错就逐个
-``handler(fallback_request.override(model=兜底))``，全败再把**最后一个**异常抛出。
-它唯一缺的是痕迹 —— 兜底成功时整条链路一声不响，事后反查不出「这一轮到底跑在哪家
-模型上」。所以这里只覆写 ``awrap_model_call``：把 ``handler`` 包一层计数闭包，第 2 次
-被调用即「主导已失败、兜底接手」，此刻记一条 WARNING；重试循环仍旧交给 ``super()``。
-
-再加一层**熔断**（自己写的状态机，没引依赖）：主导连续失败到阈值就开闸，冷却期内不再
-撞它 —— 省掉每一轮「先撞一次已死的模型」那段等待。这不是优化细节：智能体一轮对话要跑
-多次模型节点（model → tools → model …），主导死着的时候，**每一轮**都得先撞死一次才轮到
-兜底，含半路断流那种情形还会把半截句子重复吐进流里。按**主导模型名**记状态，所以同一家
-挂了，用这家的所有角色一起受益；状态存哪见 ``agent/circuit.py`` —— 默认进程内（模块级
-一份、跨角色共享），配了 Redis 则跨 worker 共享（多 worker 下各记一份等于没有熔断）。
-
-只实现异步版：服务端统一走 ``astream_events``（与 ``boundary.py`` 同一约定）。
-"""
+"""Route failed model calls to a backup and apply the primary model circuit breaker."""
 
 from __future__ import annotations
 
+import asyncio
+import hashlib
+import json
 import logging
 import time
 from collections.abc import Awaitable, Callable
 from typing import Any
+from urllib.parse import urlsplit
 
 from langchain.agents.middleware import (
     ExtendedModelResponse,
@@ -34,10 +21,14 @@ from langchain_core.language_models.chat_models import BaseChatModel
 from langgraph.errors import GraphBubbleUp
 
 from ai_coding_harness.agent.middleware.logging import model_log_route, model_name
+from ai_coding_harness.agent.model_errors import is_retryable_model_error
 from ai_coding_harness.infra.circuit import (
-    CircuitState,
+    PROBE_LEASE_SECONDS,
+    CircuitDecision,
     CircuitStore,
+    CircuitTicket,
     MemoryCircuitStore,
+    Outcome,
 )
 from ai_coding_harness.safety.redact import redact
 from ai_coding_harness.tools.context import get_redact_terms
@@ -101,15 +92,25 @@ def _error_summary(exc: Exception | None) -> str:
     return summary
 
 
-# 默认那份状态：进程内、按**主导模型名**记、跨角色跨请求共享 —— 同一家坏了，用这家的所有
-# 角色一起受益（``reviewer`` 撞死 kimi 开到闸，别的 kimi 角色也免撞）。**必须**是模块级
-# 单例：每个角色各 new 一个中间件实例，状态要是跟着实例走就串不成一份了。
-_MEMORY_CIRCUITS = MemoryCircuitStore()
+_MEMORY_CIRCUITS = MemoryCircuitStore(lambda: _now())
 
 
 def reset_circuits() -> None:
-    """清空默认那份熔断状态（单测用：它是模块级单例，会跨用例串味）。"""
     _MEMORY_CIRCUITS.clear()
+
+
+def _circuit_key(model: BaseChatModel, user_id: int | None) -> str:
+    endpoint = (
+        getattr(model, "openai_api_base", None) or getattr(model, "anthropic_api_url", None)
+        or getattr(model, "base_url", None) or ""
+    )
+    parts = urlsplit(str(endpoint))
+    identity = (
+        user_id, getattr(model, "_llm_type", type(model).__name__),
+        parts.scheme.lower(), parts.netloc.rsplit("@", 1)[-1].lower(),
+        parts.path.rstrip("/"), model_name(model),
+    )
+    return hashlib.sha256(json.dumps(identity).encode()).hexdigest()
 
 
 class _PrimarySkipped(Exception):
@@ -121,17 +122,7 @@ class _PrimarySkipped(Exception):
 
 
 class FallbackMiddleware(ModelFallbackMiddleware):
-    """主导失败时切 ``fallback``，并记 ``MODEL_FALLBACK`` / ``MODEL_CIRCUIT`` 的痕。
-
-    ``role`` 是路由表（``llm._AGENT_KEY``）里的角色名 —— 主控的角色名就是形态名
-    （``profile.form``）；``agent`` 是日志 ``%(agent)s`` 那一列的标注（主控用
-    ``MAIN_AGENT``、子智能体用角色名）。子智能体两者同值，主控不同，所以分开给：主控
-    那一行既要认得出是主控（和其它运行日志一致），又要认得出是哪个形态。
-
-    这类实例**每个角色各 new 一个**（与 ``BoundaryMiddleware`` 同理）：它持有该角色的
-    角色名与兜底模型，共用一个会串台。熔断状态**不**随实例走，而是挂在模块级字典上、
-    按主导模型名共享 —— 这正是要的：同一家模型的多个角色不该各记各的账。
-    """
+    """Route primary failures to the backup, scoring only final primary outcomes."""
 
     def __init__(
         self,
@@ -142,6 +133,7 @@ class FallbackMiddleware(ModelFallbackMiddleware):
         circuit_threshold: int = 0,
         circuit_cooldown: float = 60.0,
         circuit: CircuitStore | None = None,
+        user_id: int | None = None,
     ) -> None:
         """``fallback`` 是**兜底**模型（上游的首参语义就是「第一个兜底」）。
 
@@ -153,6 +145,7 @@ class FallbackMiddleware(ModelFallbackMiddleware):
         """
         super().__init__(fallback)
         self._role = role
+        self._user_id = user_id
         self._agent = agent
         # 熔断期那行要报兜底是谁，而那一刻 handler 还没拿到兜底请求，所以先存下来
         self._fallback_name = model_name(fallback)
@@ -166,126 +159,91 @@ class FallbackMiddleware(ModelFallbackMiddleware):
         handler: Callable[[ModelRequest], Awaitable[ModelResponse]],
     ) -> ModelResponse | ExtendedModelResponse:
         primary = model_name(request.model)
-        attempts = 0
+        attempted_primary = False
         cause: Exception | None = None
-        skipped = False
-        started_call = False
 
         async def counted(request_: ModelRequest) -> ModelResponse:
-            nonlocal attempts, cause, skipped, started_call
-            attempts += 1
-            first = attempts == 1
-            if first:
-                may_try, state = await self._may_try(primary)
-                if not may_try:
-                    # 熔断中：这一步就是本层的全部收益 —— 不碰网络，直接落给兜底
-                    skipped = True
-                    cause = _PrimarySkipped()
-                    self._log_skip(primary, state)
-                    raise cause
-            if not first and not skipped:
-                # 第 2 次进来＝主导已失败、兜底正接手；再次进来＝上一个兜底也失败了
+            nonlocal attempted_primary, cause
+            if not attempted_primary:
+                attempted_primary = True
+                try:
+                    return await self._call_primary(primary, request_, handler)
+                except Exception as exc:
+                    cause = exc
+                    raise
+            skipped = isinstance(cause, _PrimarySkipped)
+            if not skipped:
                 logger.warning(
                     "%s role=%s primary=%s fallback=%s error=%s",
-                    FALLBACK_LOG_TAG,
-                    self._role,
-                    primary,
-                    model_name(request_.model),
-                    _error_summary(cause),
-                    extra={"agent": self._agent},
+                    FALLBACK_LOG_TAG, self._role, primary, model_name(request_.model),
+                    _error_summary(cause), extra={"agent": self._agent},
                 )
-            try:
-                with model_log_route("主模型" if first else "备用模型", count_call=not started_call):
-                    started_call = True
-                    result = await handler(request_)
-            except GraphBubbleUp as exc:
-                # 控制流异常（暂停/恢复/嵌套图的跳转）不是供应商故障：原样抛、不计数，
-                # 但探针标志要放掉，否则这个熔断窗再也不会被探
-                cause = exc
-                if first:
-                    await self._note_primary(primary, failed=False)
-                raise
-            except Exception as exc:
-                cause = exc
-                if first:
-                    await self._note_primary(primary, failed=True)
-                raise
-            if first:
-                await self._note_primary(primary, failed=False)
-            return result
+            with model_log_route("备用模型", count_call=skipped):
+                return await handler(request_)
 
         return await super().awrap_model_call(request, counted)
 
-    # -- 熔断状态机 ----------------------------------------------------------
+    async def _call_primary(
+        self,
+        primary: str,
+        request: ModelRequest,
+        handler: Callable[[ModelRequest], Awaitable[ModelResponse]],
+    ) -> ModelResponse:
+        ticket = None
+        heartbeat = None
+        if self._threshold > 0:
+            decision = await self._circuit.acquire(
+                _circuit_key(request.model, self._user_id),
+                cooldown=self._cooldown,
+                lease_seconds=PROBE_LEASE_SECONDS,
+            )
+            ticket = decision.ticket
+            if ticket is None:
+                self._log_skip(primary, decision)
+                raise _PrimarySkipped
+            if ticket.probe_token:
+                heartbeat = asyncio.create_task(self._renew_probe(ticket))
 
-    def _log_skip(self, primary: str, state: CircuitState) -> None:
-        age = int(_now() - state.opened_at) if state.opened_at is not None else 0
+        outcome: Outcome = "ignored"
+        try:
+            with model_log_route("主模型"):
+                result = await handler(request)
+            outcome = "success"
+            return result
+        except GraphBubbleUp:
+            raise
+        except Exception as exc:
+            if is_retryable_model_error(exc):
+                outcome = "failure"
+            raise
+        finally:
+            if heartbeat is not None:
+                heartbeat.cancel()
+                await asyncio.gather(heartbeat, return_exceptions=True)
+            if ticket is not None:
+                transition = await self._circuit.complete(ticket, outcome, threshold=self._threshold)
+                if transition is not None:
+                    if transition.state == "closed":
+                        logger.warning(
+                            "%s role=%s primary=%s state=closed failures=0 probe=ok",
+                            CIRCUIT_LOG_TAG, self._role, primary, extra={"agent": self._agent},
+                        )
+                    else:
+                        logger.warning(
+                            "%s role=%s primary=%s state=%s failures=%d cooldown=%gs",
+                            CIRCUIT_LOG_TAG, self._role, primary, transition.state,
+                            transition.failures, self._cooldown, extra={"agent": self._agent},
+                        )
+
+    async def _renew_probe(self, ticket: CircuitTicket) -> None:
+        while True:
+            await asyncio.sleep(PROBE_LEASE_SECONDS / 3)
+            if not await self._circuit.renew(ticket, lease_seconds=PROBE_LEASE_SECONDS):
+                return
+
+    def _log_skip(self, primary: str, decision: CircuitDecision) -> None:
         logger.warning(
             "%s role=%s primary=%s state=open failures=%d age=%ds fallback=%s",
-            CIRCUIT_LOG_TAG,
-            self._role,
-            primary,
-            state.failures,
-            age,
-            self._fallback_name,
-            extra={"agent": self._agent},
-        )
-
-    async def _may_try(self, primary: str) -> tuple[bool, CircuitState]:
-        """这会儿能不能撞主导，外加当时的状态（日志要用）。
-
-        关着＝能；开着＝冷却到点后放**一次**探针。
-        """
-        state = await self._circuit.load(primary)
-        if self._threshold <= 0:
-            return True, state
-        if state.failures < self._threshold:
-            return True, state
-        if state.probing:
-            return False, state  # 探针已经放出去了，别同时放第二个
-        opened_at = state.opened_at
-        if opened_at is None or _now() - opened_at < self._cooldown:
-            return False, state
-        state.probing = True
-        await self._circuit.save(primary, state)
-        return True, state
-
-    async def _note_primary(self, primary: str, *, failed: bool) -> None:
-        """主导这一次的结局。``failed=False`` 覆盖「成功」与「控制流异常」两种。
-
-        控制流异常不能算主导的账：它跟供应商是否健康无关，算进去会让熔断被无关的中断
-        顶开。但探针标志得放掉，否则那一轮之后不再有探针，熔断窗就永不开闸。
-        """
-        if self._threshold <= 0:
-            return
-        state = await self._circuit.load(primary)
-        was_probing, state.probing = state.probing, False
-        if not failed:
-            if was_probing:
-                logger.warning(
-                    "%s role=%s primary=%s state=closed failures=0 probe=ok",
-                    CIRCUIT_LOG_TAG,
-                    self._role,
-                    primary,
-                    extra={"agent": self._agent},
-                )
-            state.failures = 0
-            state.opened_at = None
-            await self._circuit.save(primary, state)
-            return
-        state.failures += 1
-        if state.failures < self._threshold:
-            await self._circuit.save(primary, state)
-            return
-        state.opened_at = _now()
-        await self._circuit.save(primary, state)
-        logger.warning(
-            "%s role=%s primary=%s state=%s failures=%d cooldown=%gs",
-            CIRCUIT_LOG_TAG,
-            self._role,
-            primary,
-            "reopen" if was_probing else "open",
-            state.failures,
-            self._cooldown,
-            extra={"agent": self._agent},
+            CIRCUIT_LOG_TAG, self._role, primary, decision.failures, decision.age_seconds,
+            self._fallback_name, extra={"agent": self._agent},
         )

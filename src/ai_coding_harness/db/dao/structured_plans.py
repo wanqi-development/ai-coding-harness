@@ -1,4 +1,4 @@
-"""Storage and lifecycle for immutable published plans."""
+"""Storage and lifecycle for structured plans."""
 
 from __future__ import annotations
 
@@ -119,6 +119,15 @@ async def confirm_plan(
     return bool(result.rowcount)
 
 
+def reset_failed_step(step: PlanStep, *, reset_at: str) -> None:
+    """Open a fresh attempt while retaining evidence from the previous attempts."""
+    evidence = dict(step.evidence or {})
+    history = [item for item in (evidence.pop("reset_history", None) or []) if isinstance(item, dict)]
+    history.append({"reset_at": reset_at, "evidence": evidence})
+    step.status = "pending"
+    step.evidence = {"reset_history": history}
+
+
 async def reset_failed_plan(
     db: AsyncSession, *, session_id: int, plan_id: int, confirmed: bool,
 ) -> dict:
@@ -139,11 +148,7 @@ async def reset_failed_plan(
     for step in steps:
         if step.status != "failed":
             continue
-        evidence = dict(step.evidence or {})
-        history = [item for item in (evidence.pop("reset_history", None) or []) if isinstance(item, dict)]
-        history.append({"reset_at": reset_at, "evidence": evidence})
-        step.status = "pending"
-        step.evidence = {"reset_history": history}
+        reset_failed_step(step, reset_at=reset_at)
         reset_steps.append(step.step_id)
 
     plan.status = "pending" if confirmed else AWAITING_CONFIRMATION

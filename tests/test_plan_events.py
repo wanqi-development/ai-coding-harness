@@ -334,7 +334,7 @@ class TestPlanEventWiring:
 
     @pytest.mark.parametrize(
         "name",
-        ["publishPlan", "deletePlan", "updatePlanStatus", "resetPlanStatus", "recordPlanStep"],
+        ["publishPlan", "deletePlan", "updatePlanStatus", "resetPlanStatus", "revisePlan", "recordPlanStep"],
     )
     async def test_every_plan_writing_tool_pushes_a_snapshot(self, name, plan_reads):
         """改方案的每一个工具都要推快照 —— 漏一个，前端面板就停在旧状态上。"""

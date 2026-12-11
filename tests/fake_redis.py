@@ -11,7 +11,9 @@ from __future__ import annotations
 
 import asyncio
 import time
-from typing import Any
+from typing import Any, Self
+
+from redis.exceptions import WatchError
 
 #: 需要「每条命令让出一次」的包装名单（与下面实现的方法一一对应）
 _COMMANDS = (
@@ -28,6 +30,7 @@ _COMMANDS = (
     "hgetall",
     "hset",
     "ping",
+    "time",
 )
 
 
@@ -184,6 +187,10 @@ class FakeRedis:
         self._record("ping")
         return True
 
+    async def time(self) -> tuple[int, int]:
+        self._record("time")
+        return int(self._now), int((self._now % 1) * 1_000_000)
+
     # -- 内部 ---------------------------------------------------------------
     def _record(self, command: str) -> None:
         self.calls.append(command)
@@ -215,12 +222,33 @@ class _Pipeline:
     def __init__(self, redis: FakeRedis) -> None:
         self._redis = redis
         self._queued: list[tuple[str, tuple[Any, ...], dict[str, Any]]] = []
+        self._watched: dict[str, str | None] = {}
+        self._in_multi = False
+
+    async def __aenter__(self) -> Self:
+        return self
+
+    async def __aexit__(self, *_: object) -> None:
+        self._queued.clear()
+        self._watched.clear()
+        self._in_multi = False
+
+    async def watch(self, key: str) -> None:
+        self._watched[key] = await self._redis.get(key)
+
+    async def time(self) -> tuple[int, int]:
+        return await self._redis.time()
+
+    def multi(self) -> None:
+        self._in_multi = True
 
     def _queue(self, name: str, *args: Any, **kwargs: Any) -> _Pipeline:
         self._queued.append((name, args, kwargs))
         return self
 
-    def get(self, key: str) -> _Pipeline:
+    def get(self, key: str) -> Any:
+        if self._watched and not self._in_multi:
+            return self._redis.get(key)
         return self._queue("get", key)
 
     def set(self, key: str, value: str, **kw: Any) -> _Pipeline:
@@ -252,6 +280,11 @@ class _Pipeline:
 
     async def execute(self) -> list[Any]:
         """按排队顺序执行并返回每条命令的结果（与 redis-py 同形）。"""
+        if self._watched and self._redis._round_trip:
+            await asyncio.sleep(0)
+        for key, value in self._watched.items():
+            if await FakeRedis.get(self._redis, key) != value:
+                raise WatchError("watched key changed")
         results = [
             await getattr(FakeRedis, name)(self._redis, *args, **kwargs)
             for name, args, kwargs in self._queued

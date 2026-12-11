@@ -353,16 +353,24 @@ async def test_current_code_version_stays_stable_across_commit(
     assert before.dirty and after.dirty
 
 
+@pytest.mark.parametrize("existing", [False, True])
 async def test_create_pr_uses_task_and_submission_from_a_previous_session(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    existing: bool,
 ) -> None:
     calls: list[str] = []
+    pull_data = {"number": 8, "state": "open", "html_url": "https://example/pr/8"}
 
     class _Client:
         async def find_open_pull(self, *, head, base):
             calls.append("find")
-            return {"number": 8, "state": "open", "html_url": "https://example/pr/8"}
+            return pull_data if existing else None
+
+        async def create_pr(self, *, title, head, base, body):
+            assert (head, base) == ("feature/x", "master")
+            calls.append("create")
+            return pull_data
 
     async with _database(tmp_path) as (db, session_id):
         async with db.session() as session:
@@ -433,9 +441,9 @@ async def test_create_pr_uses_task_and_submission_from_a_previous_session(
             stored = await dao.get_work_task(session, scope=TASK_SCOPE, task_id=task_id)
             assert stored is not None and stored[0].status == "merged"
 
-    assert "PR 已存在，直接复用" in allowed
+    assert ("PR 已存在，直接复用" if existing else "PR 已创建") in allowed
     assert state.pr == 8
-    assert calls == ["find"]
+    assert calls == (["find"] if existing else ["find", "create"])
 
 
 async def test_create_pr_rejects_task_and_submission_ref_mismatch_before_remote(

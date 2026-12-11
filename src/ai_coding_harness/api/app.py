@@ -35,7 +35,7 @@ from ai_coding_harness.config import (
     provider_metas_of,
 )
 from ai_coding_harness.db import Database, dao
-from ai_coding_harness.infra.circuit import RedisCircuitStore
+from ai_coding_harness.infra.circuit import PROBE_LEASE_SECONDS, RedisCircuitStore
 from ai_coding_harness.infra.redis_cache import build_redis, command_guard_seconds
 from ai_coding_harness.observability.logging import setup_logging
 from ai_coding_harness.observability.tracing import setup_tracing
@@ -262,6 +262,9 @@ def create_app(settings: Settings) -> FastAPI:
             fallback_for=lambda role, user_id: build_fallback(
                 settings, role=role, user_id=user_id
             ),
+            skill_model_for=lambda role, user_id: build_model(
+                settings, role=role, user_id=user_id, use_sdk_retries=True
+            ),
             web_search_tool=web_search,
             store=store,
             checkpointer=checkpointer,
@@ -270,6 +273,9 @@ def create_app(settings: Settings) -> FastAPI:
                 RedisCircuitStore(
                     redis,
                     prefix=settings.redis_prefix,
+                    ttl_seconds=max(
+                        3600, int(settings.fallback_circuit_cooldown_seconds) + PROBE_LEASE_SECONDS
+                    ),
                     cooldown_seconds=settings.redis_degrade_cooldown_seconds,
                     guard_seconds=command_guard_seconds(settings),
                 )

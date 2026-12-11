@@ -14,6 +14,7 @@ from typing import Any
 from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import FileResponse, PlainTextResponse, RedirectResponse
 from pydantic import BaseModel
+from sse_starlette.sse import EventSourceResponse
 
 from ai_coding_harness.agent.middleware.repo_memory_pack import document_entries
 from ai_coding_harness.api.schemas import (
@@ -51,8 +52,10 @@ from ai_coding_harness.backends.composite import (
     read_memory_document,
 )
 from ai_coding_harness.db import dao
+from ai_coding_harness.db.dao.structured_plans import STRUCTURED_FORMAT
 from ai_coding_harness.db.models import AgentSession, SessionArchive
-from ai_coding_harness.observability.log_tail import read_session_logs
+from ai_coding_harness.observability.log_stream import SessionLogStream, stream_session_logs
+from ai_coding_harness.observability.log_tail import LogFilter, read_session_logs
 from ai_coding_harness.observability.run_log import account_key
 from ai_coding_harness.safety.redact import redact, secret_terms
 from ai_coding_harness.server.archive_storage import (
@@ -262,19 +265,33 @@ async def get_records(
             before_id=before_id,
             limit=max(1, min(limit, 100)),
         )
-    return RecordPage(
-        items=[
-            RecordItem(
+        items = []
+        for rec, det in rows:
+            summary = rec.summary
+            content = det.content if det else None
+            extra = det.extra if det else None
+            # An in-place revision keeps the original chat record and its timeline position.
+            if (
+                rec.type == "plan" and rec.ref_id is not None and isinstance(extra, dict)
+                and extra.get("format_version") == STRUCTURED_FORMAT
+            ):
+                plan = await dao.get_plan(s, session_id=session.db_id, plan_id=rec.ref_id)
+                if plan is not None:
+                    snapshot = await load_plan_payload(s, plan)
+                    summary = snapshot["title"] or summary
+                    content = snapshot["content"]
+                    extra = {**extra, "status": snapshot["status"], "steps": snapshot["steps"]}
+            items.append(RecordItem(
                 id=rec.id,
                 type=rec.type,
-                summary=rec.summary,
-                content=(det.content if det else None),
-                extra=(det.extra if det else None),
-                usage=_usage_detail(det.extra if det else None),
+                summary=summary,
+                content=content,
+                extra=extra,
+                usage=_usage_detail(extra),
                 created_at=rec.created_at,
-            )
-            for rec, det in rows
-        ],
+            ))
+    return RecordPage(
+        items=items,
         has_more=has_more,
         next_before_id=next_before_id,
     )
@@ -692,6 +709,30 @@ async def get_logs(
             )
             for item in picked.lines
         ],
+    )
+
+
+@router.get("/{session_id}/logs/stream")
+async def follow_logs(
+    session_id: str,
+    request: Request,
+    limit: int = 300,
+    level: str | None = None,
+    q: str | None = None,
+    with_http: bool = False,
+) -> EventSourceResponse:
+    session = await resolve_session(request, session_id)
+    terms = _redaction_terms(session, request)
+    stream = SessionLogStream(
+        _log_paths(request),
+        LogFilter.for_session(session.public_id, level, q, with_http),
+        limit=max(1, min(limit, 300)),
+        backups=request.app.state.settings.log_backup_count,
+    )
+    return EventSourceResponse(
+        stream_session_logs(stream, request.headers.get("last-event-id"), lambda text: redact(text, terms)),
+        ping=15,
+        send_timeout=15,
     )
 
 

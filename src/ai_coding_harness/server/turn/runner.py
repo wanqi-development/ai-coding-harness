@@ -22,14 +22,16 @@ from ai_coding_harness.agent.profiles import (
 )
 from ai_coding_harness.agent.turn_state import TurnState, TurnStop
 from ai_coding_harness.backends.user_preferences import (
-    PLAN_REVISION_AUTO_CONFIRM_KEY,
     PREFERENCE_CONTEXT_MAX_CHARS,
     UserPreferenceStore,
     render_preferences,
 )
 from ai_coding_harness.config import Settings
 from ai_coding_harness.db import Database
-from ai_coding_harness.observability.execution_audit import AUDIT_RUN_METADATA_KEY, ExecutionRecorder
+from ai_coding_harness.observability.execution_audit import (
+    AUDIT_RUN_METADATA_KEY,
+    ExecutionRecorder,
+)
 from ai_coding_harness.observability.logging import MAIN_AGENT
 from ai_coding_harness.safety.redact import redact
 from ai_coding_harness.session.manager import (
@@ -160,10 +162,6 @@ class TurnExecutor:
                     render_preferences(entries, max_chars=PREFERENCE_CONTEXT_MAX_CHARS)
                     if entries
                     else ""
-                )
-                state.auto_confirm_plan_revision = any(
-                    entry.key == PLAN_REVISION_AUTO_CONFIRM_KEY and entry.content == "true"
-                    for entry in entries
                 )
             except Exception:  # noqa: BLE001 - a store failure must not interrupt the turn
                 logger.warning("加载用户偏好失败（本轮继续）")

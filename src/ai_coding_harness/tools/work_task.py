@@ -16,14 +16,6 @@ from ai_coding_harness.db.models import PullRequest, TaskSubmission, WorkTask
 from ai_coding_harness.server.pr_workspace import pull_head, pull_refs
 from ai_coding_harness.server.pull_tracking import PullTracker
 from ai_coding_harness.tools.context import get_configurable
-from ai_coding_harness.tools.delivery import (
-    DeliveryContext,
-    DeliveryError,
-    authorization_source,
-    inspect_candidate,
-    lock_delivery_scope,
-    prepare_delivery,
-)
 from ai_coding_harness.tools.pr_client import PrLookupError
 
 TASK_RELATION = Literal["same", "new", "unclear"]
@@ -36,7 +28,6 @@ _TERMINAL_PULL_STATES = {"merged", "closed"}
 class WorkTaskContext:
     database: Database
     scope: dao.WorkTaskScope
-    delivery: DeliveryContext | None = None
     pulls: PullTracker | None = None
 
 
@@ -348,16 +339,8 @@ def build_work_task_tools(ctx: WorkTaskContext) -> list[BaseTool]:
                 "请先确认 push 成功后再记录。"
             )
         state = _state()
-        turn = state.delivery if state is not None else None
-        facts = None
         try:
-            if ctx.delivery is not None:
-                if turn is None:
-                    return "提交记录未保存：缺少本轮交付上下文。"
-                facts = await inspect_candidate(ctx.delivery, base_ref.strip(), values["commit_sha"])
             async with ctx.database.session() as db:
-                if ctx.delivery is not None:
-                    await lock_delivery_scope(db, ctx.scope)
                 result = await dao.append_task_submission(
                     db,
                     scope=ctx.scope,
@@ -373,31 +356,12 @@ def build_work_task_tools(ctx: WorkTaskContext) -> list[BaseTool]:
                 )
                 if result is None:
                     return f"提交记录未保存：当前仓库没有任务 #{task_id}。"
-                task, submission = result
+                task, _ = result
                 payload = dao.work_task_payload(
                     task, await dao.submissions_for(db, task.id)
                 )
-                candidate = (
-                    await prepare_delivery(db, submission, facts, turn)
-                    if facts is not None and turn is not None
-                    else None
-                )
-        except (ValueError, DeliveryError) as exc:
+        except ValueError as exc:
             return f"提交记录未保存：{exc}"
-        if turn is not None and candidate is not None:
-            turn.candidate = candidate
-            turn.submitted_id = candidate.submission_id
-            payload["delivery"] = {
-                "review_required": candidate.needs_review,
-                "review_target": candidate.review_target() if candidate.needs_review else None,
-                "review_id": candidate.review_id,
-                "review_waiver": candidate.waiver,
-                "change_kind": candidate.git.kind,
-                "pr_authorization": authorization_source(
-                    turn, candidate.git.kind, candidate.task_id,
-                    candidate.submission_id, candidate.commit_sha,
-                ),
-            }
         if state is not None:
             state.work_task_id = task.id
             state.work_task_payload = payload

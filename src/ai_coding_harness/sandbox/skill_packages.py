@@ -111,3 +111,67 @@ async def materialize_package(
     await write_package(sandbox, directory, draft)
     await sandbox.write_file(ready_path, digest)
     return draft
+
+_SYNC_CHECK = """# skill-sync-manifest
+import json, sys
+from pathlib import Path
+manifest = Path(sys.argv[1])
+try:
+    entries, cleanup = json.loads(manifest.read_text(encoding="utf-8"))
+finally:
+    manifest.unlink(missing_ok=True)
+needed = {}
+for version_id, directory, marker, expected, paths in entries:
+    ready = Path(marker)
+    if not ready.is_file() or ready.is_symlink() or ready.read_text(encoding="utf-8") != expected:
+        needed[version_id] = "marker"
+        continue
+    root = Path(directory)
+    if any(not (root / path).is_file() for path in paths):
+        needed[version_id] = "missing_files"
+pending_cleanup = []
+for version_id, marker, expected in cleanup:
+    ready = Path(marker)
+    if ready.is_file() and not ready.is_symlink() and ready.read_text(encoding="utf-8") == expected:
+        pending_cleanup.append(version_id)
+print(json.dumps([needed, pending_cleanup]))
+"""
+
+_CLEAN_DRAFT = """# skill-clean-published-draft
+import shutil, sys
+from pathlib import Path
+directory, marker = map(Path, sys.argv[1:3])
+expected = sys.argv[3]
+if marker.is_file() and not marker.is_symlink() and marker.read_text(encoding="utf-8") == expected:
+    if directory.is_dir() and directory.resolve() == directory:
+        shutil.rmtree(directory)
+    marker.unlink()
+"""
+
+
+async def stale_packages(
+    sandbox, manifest_path: str, entries: list[tuple[int, str, str, str, list[str]]],
+    cleanup: list[tuple[int, str, str]],
+) -> tuple[dict[int, str], list[int]]:
+    if not entries:
+        return {}, []
+    await sandbox.write_file(
+        manifest_path, json.dumps([entries, cleanup], ensure_ascii=True), mode=0o600,
+    )
+    result = await sandbox.run(
+        shlex.join(["python3", "-I", "-c", _SYNC_CHECK, manifest_path]),
+        timeout=timedelta(seconds=15),
+    )
+    if not result.ok:
+        raise SkillSpecError("Skill 沙箱批量核验失败")
+    needed, pending_cleanup = json.loads(result.stdout)
+    return {int(key): reason for key, reason in needed.items()}, pending_cleanup
+
+
+async def clear_published_draft(sandbox, directory: str, marker: str, expected: str) -> None:
+    result = await sandbox.run(
+        shlex.join(["python3", "-I", "-c", _CLEAN_DRAFT, directory, marker, expected]),
+        timeout=timedelta(seconds=15),
+    )
+    if not result.ok:
+        raise SkillSpecError("Skill 已发布，当前会话的草稿目录清理失败")

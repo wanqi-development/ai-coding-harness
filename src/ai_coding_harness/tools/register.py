@@ -20,7 +20,6 @@ from ai_coding_harness.agent.profiles import (
 from ai_coding_harness.config import Settings
 from ai_coding_harness.db import Database, dao
 from ai_coding_harness.server.pull_tracking import PullTracker
-from ai_coding_harness.tools.delivery import DeliveryContext
 from ai_coding_harness.tools.environment import build_environment_tools
 from ai_coding_harness.tools.execution_audit import build_execution_audit_tools
 from ai_coding_harness.tools.git import RepoSpec, build_git_client, build_pr_tools
@@ -71,7 +70,6 @@ _FORM_TOOLS: dict[str, tuple[str, ...]] = {
         "close_pr",
         "getPlanReference",
         "get_unexecuted_plan",
-        "confirmRevisedPlan",
         "updatePlanStatus",
         # 首先核对方案引用，用户确认后由主 Agent 读取执行清单并传给 coder。
         "planExists",
@@ -179,10 +177,6 @@ def build_main_tools(
         WorkTaskContext(
             database,
             scope,
-            DeliveryContext(
-                database, scope, backend, f"{settings.sandbox_project_dir.rstrip('/')}/{repo.repo}",
-                f"{repo.web_url}.git",
-            ) if form == ORCHESTRATE_FORM and not review_only else None,
             pulls=pulls,
         )
         if database is not None and scope is not None

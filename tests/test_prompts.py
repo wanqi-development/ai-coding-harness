@@ -99,7 +99,7 @@ class TestPlan:
             before, body = prompt.split(f"## {heading}\n", 1)
             section, after = body.split("\n## ", 1)
             assert "`revisePlan`" in section
-            assert "`revisePlan(plan_id)`" in section
+            assert "`revisePlan(plan_id, steps=[...])`" in section
             assert "revisePlan" not in before + after
 
     def test_first_plan_saves_verified_repo_memory_before_design(self) -> None:
@@ -116,7 +116,6 @@ class TestPlan:
 class TestCoding:
     def test_orchestrator_dispatches_instead_of_editing(self) -> None:
         assert "所有工作区和 Git 写操作都用 `task` 交给 `coder`" in MAIN_AGENT_PROMPT
-        assert "`delivery.review_required` 为准" in MAIN_AGENT_PROMPT
         assert "`write_todos` 更新清单，再通过 `task` 派发 `reviewer`" in MAIN_AGENT_PROMPT
         assert "等用户确认首次发布的方案并授权实施后再派发" in CODING_PROMPT
         assert "## 你的职责" in CODING_PROMPT
@@ -134,12 +133,9 @@ class TestCoding:
         assert "recordTaskSubmission" in CODING_PROMPT
         assert "合并本次和此前提交的内容" in CODING_PROMPT
 
-    def test_pr_creation_requires_scope_and_authorization(self) -> None:
+    def test_pr_creation_follows_delivery_intent_and_review_status(self) -> None:
         assert "默认停在待验收" in CODING_PROMPT
-        assert "「验收通过，创建 PR」同时授权创建" in CODING_PROMPT
-        assert "由主控调用\n" in CODING_PROMPT and "`create_pr(" in CODING_PROMPT
-        assert "跳过审查与创建 PR 分别按各自授权" in CODING_PROMPT
-        assert "候选提交更新后" in CODING_PROMPT
+        assert "`create_pr(task_id=..., title=..., body=...)`" in CODING_PROMPT
 
     def test_memory_writeback_is_limited_to_code_changing_forms(self) -> None:
         assert "save_repo_memory" in CODING_PROMPT
@@ -152,15 +148,14 @@ class TestCoding:
         assert "服务入口会执行同一重置逻辑" in implementation
         assert "沿用原编号继续" in implementation
 
-    def test_coding_separates_confirming_a_revision_from_handling_blockers(self) -> None:
+    def test_coding_resumes_revised_plan_without_confirmation(self) -> None:
         duties = CODING_PROMPT.split("## 你的职责\n", 1)[1].split("\n## ", 1)[0]
-        implementation, blockers = duties.split("- **处理实施阻塞**", 1)
+        _, blockers = duties.split("- **处理实施阻塞**", 1)
         blockers = blockers.split("- **管理代码任务**", 1)[0]
-        assert "**确认修订版**" in implementation and "**确认修订版**" not in blockers
-        assert "系统提示词中已注入的用户偏好" in implementation
-        assert "偏好缺失、要求确认或工具未确认" in implementation
-        assert "get_user_preferences" not in duties
+        assert "confirmRevisedPlan" not in duties
         assert "直接对原方案调用 `revisePlan`" in blockers
+        assert "按原编号调用 `get_unexecuted_plan(plan_id)`" in blockers
+        assert "直接派 coder 续跑，无需用户再次确认" in blockers
         assert "resetPlanStatus" not in blockers
         assert "**环境前置条件缺失**" in blockers and "等用户选择" in blockers
 
@@ -174,7 +169,7 @@ class TestReviewer:
         assert "不改代码" in REVIEWER_PROMPT
         assert "由主控按授权决定是否发布评论" in REVIEWER_PROMPT
         assert "save_review" in REVIEWER_PROMPT
-        assert '`stage="local"` 和委派提供的 `submission_id`' in REVIEWER_PROMPT
+        assert '`stage="local"`' in REVIEWER_PROMPT
         assert '`stage="pr"`' in REVIEWER_PROMPT
 
     def test_reviewer_does_not_receive_memory(self) -> None:
@@ -189,6 +184,14 @@ class TestQA:
 
 
 class TestCoder:
+    def test_coder_recovers_before_escalating_actionable_blockers(self) -> None:
+        recovery = CODER_PROMPT.split("## 需求一致性与异常自愈", 1)[1].split("\n## ", 1)[0]
+        assert "先定位原因" in recovery and "修复并复验" in recovery
+        for blocker in ("方案与仓库现状冲突", "环境前置条件缺失", "授权待确认"):
+            assert f"**{blocker}**" in recovery
+        assert "已尝试的自愈动作" in recovery
+        assert "**授权待确认**" in CODING_PROMPT
+
     def test_coder_gets_the_implementation_method(self) -> None:
         assert "编写与测试时使用适用技能" in CODER_PROMPT
         assert "测试" in CODER_PROMPT

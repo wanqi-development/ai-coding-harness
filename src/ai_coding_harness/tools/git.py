@@ -25,10 +25,8 @@ from ai_coding_harness.core.codeplatform import (
     parse_repo_url,
 )
 from ai_coding_harness.db import Database, dao
-from ai_coding_harness.db.models import TaskSubmissionDelivery
 from ai_coding_harness.server.pull_tracking import PullTracker
 from ai_coding_harness.tools.context import get_configurable
-from ai_coding_harness.tools.delivery import DeliveryError, authorized_delivery, verify_remote_head
 from ai_coding_harness.tools.gitee_client import GiteeClient
 from ai_coding_harness.tools.github_client import GitHubClient
 from ai_coding_harness.tools.pr_client import (
@@ -157,8 +155,6 @@ def build_pr_tools(
         """
         state = get_configurable("turn_state")
         work_task_id: int | None = None
-        delivery = None
-        authorization = ""
         if work_task_ctx is not None:
             if task_id is None:
                 return (
@@ -193,20 +189,6 @@ def build_pr_tools(
                     f"（task={task.branch!r}->{task.base_ref!r}，"
                     f"submission={head!r}->{base!r}）。"
                 )
-            if work_task_ctx.delivery is not None:
-                turn = state.delivery if isinstance(state, TurnState) else None
-                if turn is None or state.work_task_id != task.id:
-                    return "创建 PR 被拒绝：本轮没有绑定此任务的交付上下文。"
-                if (latest.commit_sha, latest.head_sha) != (
-                    task.latest_commit_sha, task.latest_head_sha,
-                ):
-                    return "创建 PR 被拒绝：任务与最新候选提交版本不一致。"
-                try:
-                    delivery, authorization = await authorized_delivery(
-                        work_task_ctx.delivery, turn, latest,
-                    )
-                except DeliveryError as exc:
-                    return f"创建 PR 被拒绝：{exc}"
             work_task_id = task.id
         if not head.strip() or not base.strip():
             return "创建 PR 被拒绝：缺少 head/base。"
@@ -224,11 +206,6 @@ def build_pr_tools(
             )
             existing = None
         data = existing
-        if delivery is not None and work_task_ctx is not None and work_task_ctx.delivery is not None:
-            try:
-                await verify_remote_head(work_task_ctx.delivery, delivery.branch, delivery.commit_sha)
-            except DeliveryError as exc:
-                return f"创建 PR 被拒绝：{exc}"
         if data is None:
             try:
                 data = await client.create_pr(title=title, head=head, base=base, body=body)
@@ -237,10 +214,6 @@ def build_pr_tools(
         if "error" in data:
             return f"创建 PR 失败：{data['error']}"
         number = int(data.get("number") or 0)
-        if delivery is not None:
-            remote = data.get("head")
-            if not isinstance(remote, dict) or remote.get("sha") != delivery.commit_sha:
-                return f"PR #{number or '?'} 的平台 head 与已授权候选提交不同，请核对平台上的 PR。"
         if number > 0 and isinstance(state, TurnState):
             state.pr = number
             state.pr_refs = {"head": head, "base": base}
@@ -253,10 +226,6 @@ def build_pr_tools(
                     task_id=work_task_id,
                     pull_request_id=pull_id,
                 )
-                if delivery is not None:
-                    recorded = await db.get(TaskSubmissionDelivery, delivery.submission_id)
-                    if recorded is not None:
-                        recorded.pr_authorization = authorization
         if existing is not None:
             return (
                 f"PR 已存在，直接复用：{data.get('html_url')}"

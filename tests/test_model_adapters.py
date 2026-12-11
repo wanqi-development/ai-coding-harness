@@ -7,6 +7,7 @@ from langchain_anthropic import ChatAnthropic
 from langchain_core.language_models import BaseChatModel
 
 from ai_coding_harness.agent.chat_model import ReasoningContentChatOpenAI
+from ai_coding_harness.agent.llm import build_fallback, build_model
 from ai_coding_harness.agent.model_adapters import (
     ModelBuildOptions,
     build_chat_model,
@@ -14,8 +15,36 @@ from ai_coding_harness.agent.model_adapters import (
 from ai_coding_harness.config import (
     ANTHROPIC_PROTOCOL,
     ModelConfig,
+    Settings,
     load_provider_seed,
 )
+
+
+@pytest.mark.parametrize("override", [False, True])
+def test_primary_and_fallback_receive_independent_native_request_timeouts(monkeypatch, override):
+    monkeypatch.delenv("MODEL_PRIMARY_TIMEOUT_SECONDS", raising=False)
+    monkeypatch.delenv("MODEL_FALLBACK_TIMEOUT_SECONDS", raising=False)
+    if override:
+        monkeypatch.setenv("MODEL_PRIMARY_TIMEOUT_SECONDS", "30")
+        monkeypatch.setenv("MODEL_FALLBACK_TIMEOUT_SECONDS", "75.5")
+    settings = Settings(
+        _env_file=None,
+        agent_models={
+            "qa": ModelConfig(model="glm", api_key="k", base_url="https://primary.test/v1"),
+            "fallback": ModelConfig(
+                model="claude-sonnet-4-5", api_key="k", base_url="https://fallback.test",
+                provider="anthropic", protocol=ANTHROPIC_PROTOCOL,
+            ),
+        },
+    )
+    primary = build_model(settings, role="qa")
+    fallback = build_fallback(settings, role="qa")
+    assert isinstance(primary, ReasoningContentChatOpenAI)
+    assert isinstance(fallback, ChatAnthropic)
+    assert primary.request_timeout == (30.0 if override else 120.0)
+    assert fallback.default_request_timeout == (75.5 if override else 120.0)
+    assert primary.max_retries == fallback.max_retries == 0
+    assert build_model(settings, role="qa", use_sdk_retries=True).max_retries == 3
 
 
 def test_anthropic_seed_declares_native_protocol_and_headers() -> None:

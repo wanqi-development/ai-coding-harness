@@ -52,14 +52,6 @@ logger = logging.getLogger(__name__)
 class DelegationGateMiddleware(AgentMiddleware):
     """主控专用：每次 ``task`` 之前都必须有一段新的 ``write_todos``。"""
 
-    def __init__(self) -> None:
-        # 建 agent 时打一行：排查「闸门到底加载了没有」不用再靠推断（2026-10-20 那次
-        # 9:20 的漏拦就是跑在了一个没重载代码的旧进程上）。
-        logger.info(
-            "委派闸门已挂载：主控每次 task 前检查清单更新",
-            extra={"agent": MAIN_AGENT},
-        )
-
     async def awrap_tool_call(
         self,
         request: ToolCallRequest,
@@ -93,24 +85,7 @@ class DelegationGateMiddleware(AgentMiddleware):
 
         role = subagent_name(call.get("args"))
         state = get_configurable("turn_state")
-        delivery = state.delivery if isinstance(state, TurnState) else None
-        if role == "reviewer" and delivery is not None and delivery.candidate is not None:
-            waiver = delivery.candidate.waiver
-            if waiver:
-                return ToolMessage(
-                    content="当前候选版本已按适用规则跳过审查，可以汇报验收。",
-                    name=name,
-                    tool_call_id=call.get("id") or "",
-                    status="error",
-                )
         if role == "coder":
-            if delivery is not None and delivery.request.candidate_only:
-                return ToolMessage(
-                    content="本轮处理现有候选的验收或 PR，请按现有提交继续。",
-                    name=name,
-                    tool_call_id=call.get("id") or "",
-                    status="error",
-                )
             if isinstance(state, TurnState) and state.awaiting_plan_confirmation_id is not None:
                 return ToolMessage(
                     content=f"方案 #{state.awaiting_plan_confirmation_id} 等待用户确认，本轮未派发 coder。",
