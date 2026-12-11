@@ -551,6 +551,7 @@ async def test_skill_creator_graph_uses_the_chat_checkpoint_and_loads_guides(
     manager = SimpleNamespace(
         settings_for=lambda session: settings,
         _model_for=lambda role, actor_id: _TrialModel(role=role, calls=[]),
+        _skill_model_for=lambda role, actor_id: _TrialModel(role=role, calls=[]),
         _fallback_for=lambda role, actor_id: None,
         _store=InMemoryStore(),
         _db=database,

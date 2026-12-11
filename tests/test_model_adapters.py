@@ -43,7 +43,8 @@ def test_primary_and_fallback_receive_independent_native_request_timeouts(monkey
     assert isinstance(fallback, ChatAnthropic)
     assert primary.request_timeout == (30.0 if override else 120.0)
     assert fallback.default_request_timeout == (75.5 if override else 120.0)
-    assert primary.max_retries == fallback.max_retries == 3
+    assert primary.max_retries == fallback.max_retries == 0
+    assert build_model(settings, role="qa", use_sdk_retries=True).max_retries == 3
 
 
 def test_anthropic_seed_declares_native_protocol_and_headers() -> None:

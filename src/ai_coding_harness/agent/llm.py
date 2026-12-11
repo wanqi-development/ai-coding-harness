@@ -263,6 +263,7 @@ def _config_for(
 
 def _model_from(
     cfg: ModelConfig, *, label: str, timeout_seconds: float | None = None,
+    sdk_max_retries: int = 0,
 ) -> BaseChatModel:
     """按一份配置走协议 Adapter 建模型；``label`` 只用于报错时指认是谁。"""
     if not cfg.model:
@@ -276,19 +277,22 @@ def _model_from(
             streaming=True,
             stream_usage=True,
             timeout_seconds=timeout_seconds,
+            sdk_max_retries=sdk_max_retries,
         ),
     )
 
 
 def build_model(
-    settings: Settings, *, role: str, user_id: int | None = None
+    settings: Settings, *, role: str, user_id: int | None = None, use_sdk_retries: bool = False,
 ) -> BaseChatModel:
     """按**角色**构造模型。角色路由见 ``_AGENT_KEY``，协议构造见
     ``_model_from``。这一行没配模型时抛 ``ValueError``（文案见 ``_unconfigured``）。"""
+    cfg = _config_for(settings, role, user_id)
     return _model_from(
-        _config_for(settings, role, user_id),
+        cfg,
         label=f"角色 {role!r}",
         timeout_seconds=settings.model_primary_timeout_seconds,
+        sdk_max_retries=cfg.max_retries if use_sdk_retries else 0,
     )
 
 

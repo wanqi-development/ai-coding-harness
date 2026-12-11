@@ -110,10 +110,10 @@ class TestMiddlewareAssembly:
         stack = get_middleware(profile, role=role, model=SimpleNamespace(), context=context)
 
         expected = [
-            "ToolCallLimitMiddleware", "ToolBudgetMiddleware", "BoundaryMiddleware",
+            "ExecutionAuditMiddleware", "ToolCallLimitMiddleware", "ToolBudgetMiddleware", "BoundaryMiddleware",
             "MemoryMiddleware", "ReadGuardMiddleware",
         ]
-        if role == "main":
+        if role == "main" and profile.form not in (profiles_module.QA_FORM, profiles_module.PLAN_FORM):
             expected.append("DelegationGateMiddleware")
         expected.extend([
             "LoopGuardMiddleware", "ToolCallIdMiddleware", "PromptContextMiddleware",
@@ -122,10 +122,13 @@ class TestMiddlewareAssembly:
         ])
         if role == "coder":
             expected.append("PlanStepContextMiddleware")
-        expected.extend(["ReasoningHistoryMiddleware", "StreamUsageMiddleware", "LoggingMiddleware"])
+        expected.extend([
+            "ReasoningHistoryMiddleware", "StreamUsageMiddleware", "ExecutionModelAuditMiddleware",
+            "LoggingMiddleware", "ModelRetryMiddleware",
+        ])
 
         assert [type(middleware).__name__ for middleware in stack] == expected
-        boundary, memory = stack[2:4]
+        boundary, memory = stack[3:5]
         assert boundary._policy.name == policy_name
         assert boundary._safety is safety
         assert boundary._approval is approval

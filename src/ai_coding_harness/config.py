@@ -433,13 +433,13 @@ class Settings(BaseSettings):
     model_fallback_timeout_seconds: float = Field(default=120.0, gt=0, allow_inf_nan=False)
 
     # 兜底（2026-10-15 起**只有**「兜底模型」那一行这一个来源，``FALLBACK_PROVIDER`` 作废）：
-    # 主模型在 SDK 重试后仍然失败时切换；那一行留空 = 关掉兜底。
+    # 主模型在中间件重试后仍然失败时切换；那一行留空 = 关掉兜底。
     #
     # 兜底的重试有代价：智能体一轮对话要跑多次模型节点（model → tools → model …），
     # 主导死着的时候**每一轮**都得先撞死一次才轮到兜底，半路断流那种还会把半截句子重复
     # 吐进流里。所以主导连续失败到阈值就开闸，冷却期内不再撞它，直接走兜底。
     # 阈值 0 = 关掉熔断（退回每轮都撞）；冷却到点放**一次**探针，探针成功即恢复。
-    # 状态按主导模型名记、进程内共享（多个 worker 各记一份，跨进程要做就得进 Redis）。
+    # 状态按用户和模型连接共享；分布式部署使用 Redis。
     fallback_circuit_threshold: int = int(os.getenv("FALLBACK_CIRCUIT_THRESHOLD", "3"))
     fallback_circuit_cooldown_seconds: float = float(
         os.getenv("FALLBACK_CIRCUIT_COOLDOWN_SECONDS", "60")

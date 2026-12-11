@@ -6,7 +6,11 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 
 from deepagents.backends.protocol import BackendProtocol
-from langchain.agents.middleware import AgentMiddleware, ToolCallLimitMiddleware
+from langchain.agents.middleware import (
+    AgentMiddleware,
+    ModelRetryMiddleware,
+    ToolCallLimitMiddleware,
+)
 from langchain_core.language_models.chat_models import BaseChatModel
 
 from ai_coding_harness.agent.middleware.boundary import BoundaryMiddleware
@@ -36,7 +40,8 @@ from ai_coding_harness.agent.middleware.tool_integrity import (
     HistoryRepairMiddleware,
     ToolCallIdMiddleware,
 )
-from ai_coding_harness.agent.profiles import PLAN_FORM, SKILL_CREATOR_FORM, AgentProfile, QA_FORM
+from ai_coding_harness.agent.model_errors import is_retryable_model_error
+from ai_coding_harness.agent.profiles import PLAN_FORM, QA_FORM, SKILL_CREATOR_FORM, AgentProfile
 from ai_coding_harness.config import Settings
 from ai_coding_harness.core.codeplatform import RepoSpec
 from ai_coding_harness.infra.circuit import CircuitStore
@@ -62,6 +67,7 @@ class MiddlewareContext:
     main_skill_role: str | None = None
     skill_authoring_sandbox: OpenSandboxProxy | None = None
     prepare_skill_workspace: Callable[[], Awaitable[None]] | None = None
+    user_id: int | None = None
 
 
 def get_middleware(
@@ -108,7 +114,7 @@ def get_middleware(
 
     # Reads and delegations rejected by these guards do not count as repeated work.
     middleware.append(ReadGuardMiddleware())
-    if is_main and profile.form not in (QA_FORM, PLAN_FORM) :
+    if is_main and profile.form not in (QA_FORM, PLAN_FORM):
         middleware.append(DelegationGateMiddleware())
     middleware.extend(
         [
@@ -140,6 +146,7 @@ def get_middleware(
                     circuit_threshold=settings.fallback_circuit_threshold,
                     circuit_cooldown=settings.fallback_circuit_cooldown_seconds,
                     circuit=context.circuit_store,
+                    user_id=context.user_id,
                 )
             )
     middleware.extend(
@@ -147,7 +154,7 @@ def get_middleware(
             ReasoningHistoryMiddleware(),
             StreamUsageMiddleware(agent=role),
             ExecutionModelAuditMiddleware(actor=role),
-            # Keep this innermost: rejected requests never enter the execution logger.
+            # Keep tool logging inside the guards, and model logging around the retry chain.
             LoggingMiddleware(
                 agent=role,
                 arg_limit=settings.log_tool_arg_max,
@@ -168,4 +175,8 @@ def get_middleware(
         middleware.append(SkillCreatorMiddleware(
             context.skill_authoring_sandbox, context.prepare_skill_workspace,
         ))
+    # Fallback and model logging receive one final outcome after this retry chain.
+    middleware.append(ModelRetryMiddleware(
+        max_retries=3, retry_on=is_retryable_model_error, on_failure="error",
+    ))
     return middleware

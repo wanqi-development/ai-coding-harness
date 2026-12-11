@@ -202,9 +202,11 @@ class SessionManager:
         checkpointer: BaseCheckpointSaver,
         database: Database,
         circuit_store: CircuitStore | None = None,
+        skill_model_for: Callable[[str, int | None], BaseChatModel] | None = None,
     ) -> None:
         self._settings = settings
         self._model_for = _model_factory(model_for)
+        self._skill_model_for = _model_factory(skill_model_for) if skill_model_for else self._model_for
         self._fallback_for = _model_factory(fallback_for)
         self._web_search = web_search_tool
         self._fetch_url = build_fetch_url_tool()
@@ -556,6 +558,7 @@ echo "__HARNESS_RECOVERY_SAVED__ $recovery_dir/$stamp"
             git_approval=git_approval,
             fallback_model_for=lambda role: self._fallback_for(role, user_id),
             circuit_store=self._circuit_store,
+            user_id=user_id,
             skill_draft_root=draft_root(session.public_id) if is_skill_creator else None,
             skill_import_root=import_root(session.public_id) if is_skill_creator else None,
             turn_skills=turn_skills,
@@ -585,7 +588,7 @@ echo "__HARNESS_RECOVERY_SAVED__ $recovery_dir/$stamp"
         skill_context = (
             SkillToolContext(
                 sandbox=runtime.sandbox,
-                model_for=self._model_for,
+                model_for=self._skill_model_for,
                 session_id=session.public_id,
                 session_db_id=session.db_id,
                 request_actor_id=session.request_actor_id,
