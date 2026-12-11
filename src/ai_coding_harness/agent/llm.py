@@ -261,7 +261,9 @@ def _config_for(
     return _row_config(row, window=resolve_window(settings, role, user_id))
 
 
-def _model_from(cfg: ModelConfig, *, label: str) -> BaseChatModel:
+def _model_from(
+    cfg: ModelConfig, *, label: str, timeout_seconds: float | None = None,
+) -> BaseChatModel:
     """按一份配置走协议 Adapter 建模型；``label`` 只用于报错时指认是谁。"""
     if not cfg.model:
         raise ValueError(f"{label} 的模型名未配置")
@@ -273,6 +275,7 @@ def _model_from(cfg: ModelConfig, *, label: str) -> BaseChatModel:
             thinking="enabled",
             streaming=True,
             stream_usage=True,
+            timeout_seconds=timeout_seconds,
         ),
     )
 
@@ -282,7 +285,11 @@ def build_model(
 ) -> BaseChatModel:
     """按**角色**构造模型。角色路由见 ``_AGENT_KEY``，协议构造见
     ``_model_from``。这一行没配模型时抛 ``ValueError``（文案见 ``_unconfigured``）。"""
-    return _model_from(_config_for(settings, role, user_id), label=f"角色 {role!r}")
+    return _model_from(
+        _config_for(settings, role, user_id),
+        label=f"角色 {role!r}",
+        timeout_seconds=settings.model_primary_timeout_seconds,
+    )
 
 
 def build_fallback(
@@ -314,7 +321,9 @@ def build_fallback(
         logger.warning("「兜底模型」那一行缺 key/base_url，本角色无兜底：role=%s", role)
         return None
     return _model_from(
-        _row_config(row, window=row.context_window), label="兜底模型（界面配置）"
+        _row_config(row, window=row.context_window),
+        label="兜底模型（界面配置）",
+        timeout_seconds=settings.model_fallback_timeout_seconds,
     )
 
 # 分类只看一个词 + 一句理由；给足余量是因为思考关不掉时（供应商强制思考）

@@ -32,6 +32,7 @@ class ModelBuildOptions:
     stream_usage: bool = True
     max_tokens: int | None = None
     temperature_override: float | None = None
+    timeout_seconds: float | None = None
 
 
 class ChatModelAdapter(Protocol):
@@ -102,6 +103,7 @@ class OpenAICompatibleAdapter:
             "base_url": config.base_url,
             "stream_usage": options.stream_usage,
             "streaming": options.streaming,
+            "timeout": options.timeout_seconds,
             "max_retries": config.max_retries,
             **model_options,
         }
@@ -134,6 +136,8 @@ class AnthropicAdapter:
             "temperature": temperature,
             "streaming": options.streaming,
             "stream_usage": options.stream_usage,
+            "timeout": options.timeout_seconds,
+            "max_retries": config.max_retries,
         }
         if options.max_tokens is not None:
             kwargs["max_tokens"] = options.max_tokens

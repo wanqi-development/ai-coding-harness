@@ -428,8 +428,12 @@ class Settings(BaseSettings):
         os.getenv("TURN_COST_WARN_TOKENS", "3000000")
     )
 
+    # 主模型和备用模型分别传入 LangChain 客户端的请求超时。
+    model_primary_timeout_seconds: float = Field(default=120.0, gt=0, allow_inf_nan=False)
+    model_fallback_timeout_seconds: float = Field(default=120.0, gt=0, allow_inf_nan=False)
+
     # 兜底（2026-10-15 起**只有**「兜底模型」那一行这一个来源，``FALLBACK_PROVIDER`` 作废）：
-    # 主模型重试耗尽时换它再试一次；那一行留空 = 关掉兜底。
+    # 主模型在 SDK 重试后仍然失败时切换；那一行留空 = 关掉兜底。
     #
     # 兜底的重试有代价：智能体一轮对话要跑多次模型节点（model → tools → model …），
     # 主导死着的时候**每一轮**都得先撞死一次才轮到兜底，半路断流那种还会把半截句子重复

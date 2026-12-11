@@ -10,6 +10,7 @@
 
 from __future__ import annotations
 
+import json
 import logging
 from typing import Any
 
@@ -23,8 +24,9 @@ from langchain_core.messages import AIMessage
 from langgraph.errors import GraphBubbleUp
 
 from ai_coding_harness.agent import graph as graph_module
+from ai_coding_harness.agent import model_adapters
 from ai_coding_harness.agent.graph import build_agent
-from ai_coding_harness.agent.llm import build_fallback
+from ai_coding_harness.agent.llm import build_fallback, build_model
 from ai_coding_harness.agent.middleware import (
     FALLBACK_LOG_TAG,
     FallbackMiddleware,
@@ -87,6 +89,61 @@ def _ok(text: str) -> ModelResponse:
 
 
 class TestFallbackMiddleware:
+    async def test_native_timeout_retries_each_provider_before_failing_over(self, monkeypatch):
+        attempts: list[tuple[str, float]] = []
+
+        async def provider(request: httpx.Request) -> httpx.Response:
+            host = request.url.host
+            attempts.append((host, request.extensions["timeout"]["read"]))
+            if host == "primary.test" or len(attempts) == 3:
+                raise httpx.ReadTimeout("simulated request timeout", request=request)
+            chunk = {
+                "id": "test-chunk", "object": "chat.completion.chunk", "created": 0,
+                "model": "fallback", "choices": [{
+                    "index": 0, "delta": {"role": "assistant", "content": "备用回答"},
+                    "finish_reason": "stop",
+                }],
+            }
+            return httpx.Response(
+                200, headers={"content-type": "text/event-stream"},
+                text=f"data: {json.dumps(chunk)}\n\ndata: [DONE]\n\n",
+            )
+
+        settings = Settings(
+            _env_file=None, model_primary_timeout_seconds=0.5, model_fallback_timeout_seconds=1.5,
+            agent_models={
+                "qa": ModelConfig(
+                    model="primary", api_key="dummy", base_url="https://primary.test/v1",
+                    max_retries=1,
+                ),
+                "fallback": ModelConfig(
+                    model="fallback", api_key="dummy", base_url="https://fallback.test/v1",
+                    max_retries=1,
+                ),
+            },
+        )
+        model_class = model_adapters.ReasoningContentChatOpenAI
+        async with httpx.AsyncClient(transport=httpx.MockTransport(provider)) as client:
+            monkeypatch.setattr(
+                model_adapters, "ReasoningContentChatOpenAI",
+                lambda **kwargs: model_class(http_async_client=client, **kwargs),
+            )
+            primary = build_model(settings, role="qa")
+            fallback = build_fallback(settings, role="qa")
+            assert fallback is not None
+            routing = FallbackMiddleware(role="qa", agent=MAIN_AGENT, fallback=fallback)
+
+            async def handler(request: ModelRequest) -> ModelResponse:
+                return ModelResponse(result=[await request.model.ainvoke("继续")])
+
+            result = await routing.awrap_model_call(_request(primary), handler)
+
+        assert result.result[0].content == "备用回答"
+        assert attempts == [
+            ("primary.test", 0.5), ("primary.test", 0.5),
+            ("fallback.test", 1.5), ("fallback.test", 1.5),
+        ]
+
     async def test_primary_failure_switches_to_the_fallback_and_logs(
         self, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch,
     ):
