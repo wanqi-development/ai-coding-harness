@@ -10,6 +10,19 @@ import asyncio
 from typing import Any
 
 
+from ai_coding_harness.server.runs import RunHub
+from tests.memory_run_store import MemoryRunBuffer, MemoryRunLock
+
+
+def build_test_run_hub(service, *, buffer=None, lock=None, **kwargs) -> RunHub:
+    return RunHub(
+        service,
+        buffer=buffer if buffer is not None else MemoryRunBuffer(),
+        lock=lock if lock is not None else MemoryRunLock(),
+        **kwargs,
+    )
+
+
 class StubSession:
     """运行只需要它的 ``public_id``（出错时进日志）。"""
 

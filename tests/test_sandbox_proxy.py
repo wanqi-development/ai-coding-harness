@@ -19,7 +19,7 @@ from opensandbox.exceptions import (
 
 from ai_coding_harness.config import Settings
 from ai_coding_harness.sandbox import proxy as proxy_mod
-from ai_coding_harness.sandbox.client import CommandResult
+from ai_coding_harness.sandbox.types import CommandResult
 from ai_coding_harness.sandbox.proxy import OpenSandboxProxy
 
 

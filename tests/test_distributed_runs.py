@@ -10,7 +10,7 @@ import pytest
 from ai_coding_harness.server.agent_worker import AgentWorker
 from ai_coding_harness.server.distributed_runs import DistributedRunHub
 from ai_coding_harness.server.run_queue import AgentJob, RedisRunQueue
-from ai_coding_harness.server.run_store import MemoryRunBuffer, MemoryRunLock
+from tests.memory_run_store import MemoryRunBuffer, MemoryRunLock
 from ai_coding_harness.server.runs import RunInProgress
 
 

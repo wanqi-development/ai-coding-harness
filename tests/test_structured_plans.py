@@ -3,7 +3,6 @@ from __future__ import annotations
 import json
 import logging
 import re
-import sqlite3
 import uuid
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
@@ -25,12 +24,11 @@ from ai_coding_harness.agent.turn_state import TurnState
 from ai_coding_harness.api.routes import sessions as session_routes
 from ai_coding_harness.config import Settings
 from ai_coding_harness.core.codeplatform import RepoSpec
-from ai_coding_harness.db import Database, dao
+from ai_coding_harness.db import dao
+from tests.sqlite_database import SQLiteTestDatabase
 from ai_coding_harness.db.dao.git_approvals import REQUEST_PLAN_CLOSE
 from ai_coding_harness.db.dao.structured_plans import validate_dependencies
 from ai_coding_harness.db.models import AgentSession, PlanStep
-from ai_coding_harness.db.standalone_schema import repair_standalone_schema
-from ai_coding_harness.sandbox.wsl import WslSandboxProvider
 from ai_coding_harness.server.service import HarnessService
 from ai_coding_harness.server.turn.common import load_plan_payload
 from ai_coding_harness.server.turn.records import TurnRecords
@@ -43,8 +41,8 @@ from tests.test_plan_events import FAKE_SETTINGS
 
 @pytest.fixture
 async def plans(tmp_path):
-    database = Database(Settings(
-        _env_file=None, deployment_mode="standalone", sqlite_path=str(tmp_path / "plans.sqlite3"),
+    database = SQLiteTestDatabase(Settings(
+        _env_file=None, database_url=f"sqlite+aiosqlite:///{(tmp_path / "plans.sqlite3").as_posix()}",
     ))
     await database.prepare()
     async with database.session() as db:
@@ -707,103 +705,6 @@ async def test_failed_plan_reset_preserves_evidence_and_waits_only_when_unconfir
     assert "已更新为 executing" in await tools["updatePlanStatus"].ainvoke({
         "plan_id": 1, "status": "executing",
     })
-
-
-async def test_independent_plan_publishes_before_coding_executes(plans, tmp_path):
-    from deepagents.backends.filesystem import FilesystemBackend
-
-    database, session_id, _ = plans
-    tools = _tools(database, session_id)
-    repo = RepoSpec(owner="team", repo="project")
-    session = Session(str(uuid.uuid4()), session_id, repo, repo.web_url)
-    plan = _PlanningModel(replies=[
-        _call("createPlanDraft", "draft", title="支付确认", content="核对状态",
-              steps=[{"step_id": "S1", "goal": "核对状态"}]),
-        _call("savePlanSteps", "steps", plan_id=1, steps=[
-            {"step_id": "S1", "content_md": "读取并检查状态", "done_criteria": ["检查通过"]},
-        ]),
-        _call("publishPlan", "publish", plan_id=1),
-        AIMessage(content="方案已发布，请确认实施 #1。"),
-    ])
-    coder = _PlanningModel(replies=[
-        _call("recordPlanStep", "start-step", plan_id=1, step_id="S1", status="running"),
-        AIMessage(content="S1 已开始"),
-    ])
-    main = _PlanningModel(replies=[
-        _call("updatePlanStatus", "start-plan", plan_id=1, status="executing"),
-        _call("write_todos", "todo", todos=[{"content": "实施 S1", "status": "in_progress"}]),
-        _call("task", "code", subagent_type="coder", description="实施方案 #1 的 S1"),
-        AIMessage(content="稍后继续"),
-    ])
-    settings = FAKE_SETTINGS.model_copy(update={
-        "deployment_mode": "standalone", "context_summary_enabled": False,
-        "wsl_root": str(tmp_path / "sandboxes"),
-    })
-    selected_roles = []
-
-    def model_for(role):
-        selected_roles.append(role)
-        return {PLAN_FORM: plan, "coder": coder}.get(role, main)
-
-    manager = SessionManager(
-        settings=settings, model_for=model_for,
-        fallback_for=lambda role: None, web_search_tool=build_web_search_tool(settings),
-        store=None, checkpointer=InMemorySaver(), database=database,
-    )
-    sandbox = await WslSandboxProvider(settings).create(
-        session_id=session.public_id, initialize=False,
-    )
-    runtime = SessionRuntime(sandbox, FilesystemBackend(root_dir=tmp_path, virtual_mode=True))
-    service = HarnessService(settings=settings, manager=manager, database=database)
-    frames = [event async for event in service._executor.execute(
-        session, runtime, "出一份支付确认方案", "plan", (), state=TurnState(),
-    )]
-    assert selected_roles == [PLAN_FORM]
-    assert "你是独立的方案智能体 Plan" in repr(plan.prompts)
-    assert {frame["name"] for frame in frames if frame["type"] == "tool"} == {
-        "createPlanDraft", "savePlanSteps", "publishPlan",
-    }
-    [published] = [frame["plan"] for frame in frames if frame["type"] == "plan"]
-    assert published["plan_id"] == 1 and published["status"] == "awaiting_confirmation"
-    usage = [frame["usage"] for frame in frames if frame["type"] == "usage"][-1]
-    assert usage["tool_calls"] == 3 and usage["calls_by_role"] == {"main": (4, 3)}
-    assert await service._executor._records.confirm_requested_plan(session, "确认实施 #1") == 1
-
-    graph = manager.get_agent(runtime, session, profile_for("coding"))
-    state = TurnState(confirmed_plan_id=1, work_task_payload={"task_id": 1})
-    await graph.ainvoke({"messages": [HumanMessage("确认实施 #1")]}, config={
-        "configurable": {"thread_id": session.public_id, "turn_state": state},
-    })
-    manifest = json.loads(await tools["get_unexecuted_plan"].ainvoke({"plan_id": 1}))
-    assert manifest["status"] == "executing"
-    assert manifest["steps"][0]["status"] == "running"
-
-
-def test_additive_sqlite_upgrade_preserves_legacy_plan(tmp_path):
-    path = tmp_path / "legacy.sqlite3"
-    with sqlite3.connect(path) as db:
-        db.executescript("""
-            CREATE TABLE plans (
-                id INTEGER PRIMARY KEY, session_id BIGINT NOT NULL,
-                owner TEXT NOT NULL, repo TEXT NOT NULL, title TEXT,
-                content TEXT NOT NULL, steps JSON, status TEXT NOT NULL DEFAULT 'pending',
-                created_at DATETIME DEFAULT CURRENT_TIMESTAMP NOT NULL,
-                updated_at DATETIME DEFAULT CURRENT_TIMESTAMP NOT NULL,
-                started_at DATETIME, finished_at DATETIME
-            );
-            INSERT INTO plans (id, session_id, owner, repo, content, steps)
-            VALUES (3, 1, 'team', 'project', '旧方案全文', '[{"goal":"旧步骤"}]');
-        """)
-
-    report = repair_standalone_schema(path, backup_dir=tmp_path / "backups")
-    assert report.plan.healthy
-    assert report.backup_path is None
-    assert not (tmp_path / "backups").exists()
-    with sqlite3.connect(path) as db:
-        assert db.execute(
-            "SELECT format_version, replaces_plan_id, content, steps FROM plans WHERE id = 3"
-        ).fetchone() == (1, None, "旧方案全文", '[{"goal":"旧步骤"}]')
-        assert db.execute("SELECT count(*) FROM plan_steps").fetchone() == (0,)
 
 
 @pytest.mark.parametrize("graph", [

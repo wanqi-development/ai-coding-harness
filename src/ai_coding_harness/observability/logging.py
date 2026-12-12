@@ -137,7 +137,10 @@ def _rotating_file(
         return handler, fallback
 
 
-def setup_logging(settings: Settings) -> Path:
+WORKER_LOG_DIR = "workers"
+
+
+def setup_logging(settings: Settings, *, worker_log_id: str | None = None) -> Path:
     """配置日志（控制台 + api.log + agent.log），返回 api 日志路径。"""
     level = getattr(logging, settings.log_level.upper(), logging.INFO)
     log_dir = Path(settings.log_dir)
@@ -147,11 +150,19 @@ def setup_logging(settings: Settings) -> Path:
     console.setFormatter(logging.Formatter(_FORMAT, datefmt=_DATEFMT))
     console.addFilter(_TraceIdFilter())
 
-    api_file, api_path = _rotating_file(log_dir / settings.log_api_file, settings)
-    if api_file is not None:
-        api_file.addFilter(_NamePrefixFilter(_API_PREFIXES))
+    api_path = log_dir / settings.log_api_file
+    api_file = None
+    if worker_log_id is None:
+        api_file, api_path = _rotating_file(api_path, settings)
+        if api_file is not None:
+            api_file.addFilter(_NamePrefixFilter(_API_PREFIXES))
+        agent_path = log_dir / settings.log_agent_file
+    else:
+        workers_dir = log_dir / WORKER_LOG_DIR
+        workers_dir.mkdir(exist_ok=True)
+        agent_path = workers_dir / f"{worker_log_id}.log"
 
-    agent_file, _ = _rotating_file(log_dir / settings.log_agent_file, settings)
+    agent_file, _ = _rotating_file(agent_path, settings)
     if agent_file is not None:
         agent_file.addFilter(_NamePrefixFilter(_AGENT_PREFIXES))
 

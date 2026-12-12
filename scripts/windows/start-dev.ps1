@@ -16,6 +16,8 @@ $statePath = Join-Path $logDir "launcher-state.json"
 $serviceLogDir = Join-Path $logDir "services"
 $launcherEncoding = New-Object System.Text.UTF8Encoding($false)
 $backend = $null
+$worker = $null
+$workerReadyFile = $null
 $frontend = $null
 $projectPython = Join-Path $repoRoot ".venv\Scripts\python.exe"
 
@@ -105,10 +107,11 @@ function Write-ConsoleLogTail {
 
 function Merge-ServiceLogTails {
     foreach ($entry in @(
-        @{ label = "backend"; path = Join-Path $serviceLogDir "backend.log" },
-        @{ label = "frontend"; path = Join-Path $serviceLogDir "frontend.log" }
+        @{ label = "backend"; path = Join-Path $serviceLogDir "backend.log"; process = $backend },
+        @{ label = "worker"; path = Join-Path $serviceLogDir "worker.log"; process = $worker },
+        @{ label = "frontend"; path = Join-Path $serviceLogDir "frontend.log"; process = $frontend }
     )) {
-        if (-not (Test-Path -LiteralPath $entry.path)) {
+        if ($null -eq $entry.process -or -not (Test-Path -LiteralPath $entry.path)) {
             continue
         }
         Write-LauncherLog -Level WARN -Message "[$($entry.label)] recent output follows"
@@ -230,6 +233,30 @@ try {
     Wait-HttpReady -Process $backend -Uri "http://${backendHost}:$backendPort/health" `
         -Attempts $backendAttempts -Name "Backend"
 
+    $workerServiceLog = Join-Path $serviceLogDir "worker.log"
+    $workerReadyFile = Join-Path $serviceLogDir "worker-ready-$([guid]::NewGuid().ToString('N')).request"
+    $workerShutdownFile = Join-Path $serviceLogDir "worker-shutdown-$([guid]::NewGuid().ToString('N')).request"
+    $env:HARNESS_WORKER_READY_FILE = $workerReadyFile
+    $env:HARNESS_WORKER_SHUTDOWN_FILE = $workerShutdownFile
+    Write-LauncherLog "Starting Agent Worker"
+    $worker = Start-Process -FilePath $cmdExe `
+        -ArgumentList "/d /c `"`"$projectPython`" -m ai_coding_harness.worker_main >> `"$workerServiceLog`" 2>&1`"" `
+        -WorkingDirectory $repoRoot -WindowStyle Hidden -PassThru
+    for ($attempt = 1; $attempt -le $backendAttempts; $attempt++) {
+        $worker.Refresh()
+        if ($worker.HasExited) {
+            throw "Agent Worker exited before becoming ready (exit code $($worker.ExitCode))"
+        }
+        if (Test-Path -LiteralPath $workerReadyFile) { break }
+        Start-Sleep -Seconds 1
+    }
+    if (-not (Test-Path -LiteralPath $workerReadyFile)) {
+        throw "Agent Worker did not become ready after $backendAttempts attempts"
+    }
+    Remove-Item -LiteralPath $workerReadyFile -Force
+    $workerReadyFile = $null
+    Write-LauncherLog "Agent Worker is ready."
+
     Write-LauncherLog "Starting frontend on port $frontendPort"
     $frontend = Start-Process -FilePath $cmdExe `
         -ArgumentList "/d /c `"call `"$frontendBat`" >> `"$frontendServiceLog`" 2>&1`"" `
@@ -241,6 +268,9 @@ try {
         started_at = (Get-Date).ToString("o")
         backend_pid = $backend.Id
         backend_started_at = $backend.StartTime.ToUniversalTime().ToString("o")
+        worker_pid = $worker.Id
+        worker_started_at = $worker.StartTime.ToUniversalTime().ToString("o")
+        worker_shutdown_file = $workerShutdownFile
         frontend_pid = $frontend.Id
         frontend_started_at = $frontend.StartTime.ToUniversalTime().ToString("o")
         backend_port = $backendPort
@@ -265,7 +295,9 @@ try {
 catch {
     Write-LauncherLog -Level ERROR -Message $_.Exception.Message
     Stop-ProcessTree $frontend
+    Stop-ProcessTree $worker
     Stop-ProcessTree $backend
+    if ($workerReadyFile) { Remove-Item -LiteralPath $workerReadyFile -Force -ErrorAction SilentlyContinue }
     Merge-ServiceLogTails
     Write-ConsoleLogTail
     if ($null -ne $backend -or $null -ne $frontend) {

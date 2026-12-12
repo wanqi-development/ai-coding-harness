@@ -1,6 +1,6 @@
 """Chat route — SSE streaming; 业务逻辑在 server 层。
 
-运行本身在 ``RunHub`` 里，HTTP 只是订阅者：请求断了断的是订阅，不是这一轮。
+运行本身在 ``RunAccess`` 里，HTTP 只是订阅者：请求断了断的是订阅，不是这一轮。
 """
 
 from __future__ import annotations
@@ -17,7 +17,7 @@ from ai_coding_harness.api.schemas import ChatRequest
 from ai_coding_harness.api.session_guard import session_mutation
 from ai_coding_harness.api.session_lookup import resolve_session
 from ai_coding_harness.server.run_store import RunCursorExpired
-from ai_coding_harness.server.runs import RunHub, RunInProgress
+from ai_coding_harness.server.runs import RunAccess, RunInProgress
 
 router = APIRouter(prefix="/chat", tags=["chat"])
 
@@ -38,7 +38,7 @@ def _sse(seq: int, event: dict[str, Any]) -> dict[str, str]:
 
 
 async def _stream(
-    runs: RunHub, session_id: str, after: int, run_id: str | None
+    runs: RunAccess, session_id: str, after: int, run_id: str | None
 ) -> AsyncIterator[dict[str, str]]:
     try:
         kwargs = {"run_id": run_id} if run_id else {}
@@ -60,7 +60,7 @@ async def chat(
     本轮已在跑时返回 409 —— 运行不再挂在请求上，同一个会话并发两轮会互相踩
     （同一个 thread_id、同一个工作区）。
     """
-    runs: RunHub = request.app.state.runs
+    runs: RunAccess = request.app.state.runs
     try:
         async with session_mutation(request, session_id):
             session = await resolve_session(request, session_id)
@@ -96,7 +96,7 @@ async def stream(
     本轮已结束（缓冲还在）也能用 —— 拿到的是完整重放，前端据此把这一轮补全。
     """
     session = await resolve_session(request, session_id, allow_admin_read=True)
-    runs: RunHub = request.app.state.runs
+    runs: RunAccess = request.app.state.runs
     if run_id is not None:
         if not re.fullmatch(r"[0-9a-f]{32}", run_id):
             raise HTTPException(status_code=400, detail="invalid run_id")

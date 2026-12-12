@@ -42,7 +42,6 @@ import {
 import { renderMarkdown } from './lib/markdown'
 import MarkdownContent from './components/MarkdownContent.vue'
 import MemoryPanel from './components/panels/MemoryPanel.vue'
-import LogPanel from './components/panels/LogPanel.vue'
 import PrPanel from './components/panels/PrPanel.vue'
 import UsagePanel from './components/panels/UsagePanel.vue'
 import RepoPanel from './components/panels/RepoPanel.vue'
@@ -854,8 +853,8 @@ const {
   invert: true,
 })
 
-// 右侧栏：代码 / 记忆 / PR / 日志 / Token。初始固定为代码，之后可自由切换。
-const rightTab = ref<'code' | 'memory' | 'pulls' | 'logs' | 'usage'>('code')
+// 右侧栏：代码 / 记忆 / PR / Token。初始固定为代码，之后可自由切换。
+const rightTab = ref<'code' | 'memory' | 'pulls' | 'usage'>('code')
 // 方案链接里展开的步骤（按 index 记）：随会话切换重置
 const expandedSteps = ref<number[]>([])
 // 右侧栏「全屏」（面板盖满整个窗口）：临时状态，不持久化
@@ -1488,7 +1487,7 @@ function toggleStep(index: number) {
     : [...expandedSteps.value, index]
 }
 
-const activeTab = computed<'code' | 'memory' | 'pulls' | 'logs' | 'usage'>(
+const activeTab = computed<'code' | 'memory' | 'pulls' | 'usage'>(
   () => rightTab.value,
 )
 
@@ -1498,15 +1497,14 @@ const activeTab = computed<'code' | 'memory' | 'pulls' | 'logs' | 'usage'>(
  * **加标签只往这张表里加一项** —— 模板是 `v-for` 渲染的，不用动结构。
  *
  * 「计划」不再在这里：方案改成聊天流里的一条链接（面板取消，2026-10-06）。第二批加的
- * 是「仓库记忆 / PR / 日志」，最后加的是「Token」（本会话消耗，只读聚合）。
+ * 是「仓库记忆 / PR」，最后加的是「Token」（本会话消耗，只读聚合）。
  */
 const panelTabs = computed<
-  { key: 'code' | 'memory' | 'pulls' | 'logs' | 'usage'; label: string; dot?: string }[]
+  { key: 'code' | 'memory' | 'pulls' | 'usage'; label: string; dot?: string }[]
 >(() => [
   { key: 'code', label: '代码' },
   { key: 'memory', label: '记忆' },
   { key: 'pulls', label: 'PR' },
-  { key: 'logs', label: '日志' },
   { key: 'usage', label: 'Token' },
 ])
 
@@ -1514,7 +1512,7 @@ const panelTabs = computed<
  * 点竖标签：切过去并展开；**再点当前标签＝收起**（2026-10-21 用户口径）。
  * 「本轮改动」内嵌页开着时，点任意标签先关掉那一页、再切过去。
  */
-function selectTab(tab: 'code' | 'memory' | 'pulls' | 'logs' | 'usage') {
+function selectTab(tab: 'code' | 'memory' | 'pulls' | 'usage') {
   if (changesPage.value || activeResource.value) {
     changesPage.value = null
     activeResource.value = null
@@ -2940,8 +2938,6 @@ onUnmounted(() => {
         <MemoryPanel v-else-if="!activeResource && activeTab === 'memory'" :session-id="currentId" />
         <!-- PR：本仓库的 PR 列表（查不到会显示成错误，不是空列表） -->
         <PrPanel v-else-if="!activeResource && activeTab === 'pulls'" :session-id="currentId" />
-        <!-- 日志：这个会话自己的日志（面板只显示尾部；整份走「下载」） -->
-        <LogPanel v-else-if="!activeResource && activeTab === 'logs'" :session-id="currentId" :active="view === 'chat'" />
         <!-- Token：本会话消耗（只读聚合；缺数据的轮次会如实说出来，不显示成 0） -->
         <UsagePanel
           v-else-if="!activeResource"

@@ -27,7 +27,7 @@ from ai_coding_harness.agent.turn_state import TurnAccounting
 from ai_coding_harness.api.routes import sessions as sessions_route
 from ai_coding_harness.api.schemas import UsageContext
 from ai_coding_harness.config import ModelConfig, Settings
-from ai_coding_harness.db import Database
+from tests.sqlite_database import SQLiteTestDatabase
 from ai_coding_harness.db.models import AgentSession
 from ai_coding_harness.observability.logging import MAIN_AGENT_NAME
 from ai_coding_harness.observability.run_log import (
@@ -585,9 +585,9 @@ async def _get(
 
 async def test_history_preserves_persisted_tool_counts(tmp_path) -> None:
     settings = Settings(
-        _env_file=None, deployment_mode="standalone", sqlite_path=str(tmp_path / "usage.sqlite"),
+        _env_file=None, database_url=f"sqlite+aiosqlite:///{(tmp_path / "usage.sqlite").as_posix()}",
     )
-    database = Database(settings)
+    database = SQLiteTestDatabase(settings)
     await database.prepare()
     try:
         async with database.session() as db:

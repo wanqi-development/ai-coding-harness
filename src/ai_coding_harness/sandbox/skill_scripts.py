@@ -105,17 +105,16 @@ def build_script_runner(settings: Settings) -> ScriptRunner:
             raise SkillSpecError("脚本输入不能覆盖 Skill 包内文件")
         isolated_settings = settings.model_copy(
             update={
-                "wsl_allow_network": False,
                 "sandbox_timeout_minutes": min(settings.sandbox_timeout_minutes, 5),
             }
         )
         provider = build_sandbox_provider(isolated_settings, persistent_projects=False)
-        options = {}
-        if settings.effective_sandbox_provider == "opensandbox":
-            options = {"initialize": False, "network_policy": NetworkPolicy(default_action="deny")}
+        options = {"initialize": False, "network_policy": NetworkPolicy(default_action="deny")}
+        sandbox_errors = (SandboxException, OSError)
+        create_errors = (*sandbox_errors, RuntimeError)
         try:
             sandbox = await provider.create(session_id=f"skill-script-{uuid4().hex}", **options)
-        except (SandboxException, OSError, RuntimeError) as exc:
+        except create_errors as exc:
             logger.warning("无法创建 Skill 脚本沙箱：%s", type(exc).__name__)
             raise SkillSpecError("无法启动隔离的 Skill 脚本沙箱") from exc
         try:
@@ -142,7 +141,7 @@ def build_script_runner(settings: Settings) -> ScriptRunner:
             if not result.ok:
                 raise SkillSpecError("无法执行脚本或读取脚本结果，请核对沙箱和运行时")
             return json.loads(result.stdout.replace("\r", "").replace("\n", ""))
-        except (SandboxException, OSError) as exc:
+        except sandbox_errors as exc:
             raise SkillSpecError("Skill 脚本沙箱读写失败，可重新试跑") from exc
         finally:
             try:

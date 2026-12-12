@@ -1,8 +1,22 @@
 """Repository, sandbox, and memory paths shared by prompts and runtime code."""
 
+import os
 from pathlib import Path
 
-ROOT_DIR = Path(__file__).resolve().parents[3]
+
+def _project_root() -> Path:
+    if override := os.environ.get("HARNESS_PROJECT_ROOT"):
+        return Path(override).expanduser().resolve()
+    cwd = Path.cwd()
+    if (cwd / "config" / "model_providers.toml").is_file():
+        return cwd
+    for parent in Path(__file__).resolve().parents:
+        if (parent / "config" / "model_providers.toml").is_file():
+            return parent
+    return cwd
+
+
+ROOT_DIR = _project_root()
 OUTPUT_STYLE_FILE = "adhd/AGENT.md"
 ENV_FILE = ".env"
 

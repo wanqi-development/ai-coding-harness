@@ -83,7 +83,7 @@ async def get_model_config(request: Request) -> ModelConfigSnapshot:
     """
     settings: Settings = request.app.state.settings
     user_id = request_user_id(request)
-    from ai_coding_harness.api.app import apply_model_endpoints
+    from ai_coding_harness.server.model_settings import apply_model_endpoints
 
     await apply_model_endpoints(settings, request.app.state.database)
     async with request.app.state.database.session() as db:
@@ -208,7 +208,7 @@ async def put_model_config(
             row.agent: row
             for row in await dao.list_model_endpoints(db, user_id=user_id)
         }
-    from ai_coding_harness.api.app import apply_model_endpoints  # 局部 import：避免装配期循环
+    from ai_coding_harness.server.model_settings import apply_model_endpoints  # 局部 import：避免装配期循环
 
     await apply_model_endpoints(request.app.state.settings, request.app.state.database)
     if user_id is not None:
@@ -230,7 +230,7 @@ async def delete_model_config(agent: str, request: Request) -> ModelConfigSnapsh
             for row in await dao.list_model_endpoints(db, user_id=user_id)
         }
         metas = await _provider_metas(request.app.state.settings, db)
-    from ai_coding_harness.api.app import apply_model_endpoints  # 局部 import：避免装配期循环
+    from ai_coding_harness.server.model_settings import apply_model_endpoints  # 局部 import：避免装配期循环
 
     await apply_model_endpoints(request.app.state.settings, request.app.state.database)
     if user_id is not None:

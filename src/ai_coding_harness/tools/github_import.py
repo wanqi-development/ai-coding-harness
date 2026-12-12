@@ -13,7 +13,7 @@ import httpx
 from langchain_core.tools import BaseTool, tool
 
 from ai_coding_harness.constants.paths import import_root
-from ai_coding_harness.sandbox.proxy import OpenSandboxProxy
+from typing import Any
 from ai_coding_harness.server.resources import relative_path
 from ai_coding_harness.tools.skill_args import (
     DownloadGithubPathArgs,
@@ -83,7 +83,7 @@ async def _download_bytes(client: httpx.AsyncClient, url: str, commit: str, expe
 
 
 def build_github_download_tool(
-    sandbox: OpenSandboxProxy,
+    sandbox: Any,
     session_id: str,
     token: str = "",
 ) -> BaseTool:

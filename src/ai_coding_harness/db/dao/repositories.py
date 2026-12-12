@@ -88,8 +88,8 @@ async def lock_repo(
     """
     bind = db.get_bind()
     if bind.dialect.name == "sqlite":
-        # standalone 固定单 worker；进程内同一会话的并发由 RunHub 收口。
-        # SQLite 没有 advisory lock，也不该为一个本地单用户部署引入额外锁服务。
+        # SQLite 只用于测试夹具，不支持 PostgreSQL advisory lock。
+        # 正式部署走下方的 PostgreSQL 事务锁。
         return
     scope = f"{Platform.of(platform).value}:{owner}/{name}".lower()
     if user_id is not None:

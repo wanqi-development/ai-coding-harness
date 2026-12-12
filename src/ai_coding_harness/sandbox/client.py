@@ -23,19 +23,7 @@ def build_connection_config(settings: Settings) -> ConnectionConfig:
     )
 
 
-@dataclass
-class CommandResult:
-    """Normalized result of a sandbox command execution."""
-
-    exit_code: int | None
-    stdout: str
-    stderr: str
-    text: str
-
-    @property
-    def ok(self) -> bool:
-        return self.exit_code == 0
-
+from ai_coding_harness.sandbox.types import CommandResult
 
 class SandboxClient:
     """Thin wrapper over ``opensandbox.Sandbox`` with normalized helpers."""

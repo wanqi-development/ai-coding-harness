@@ -8,13 +8,11 @@ import uuid
 from collections.abc import Iterable, Mapping
 from contextlib import nullcontext
 from datetime import datetime
-from pathlib import Path
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Request
-from fastapi.responses import FileResponse, PlainTextResponse, RedirectResponse
+from fastapi.responses import FileResponse, RedirectResponse
 from pydantic import BaseModel
-from sse_starlette.sse import EventSourceResponse
 
 from ai_coding_harness.agent.middleware.repo_memory_pack import document_entries
 from ai_coding_harness.api.schemas import (
@@ -22,8 +20,6 @@ from ai_coding_harness.api.schemas import (
     CreateSessionRequest,
     GitApprovalInfo,
     GitApprovalResolveRequest,
-    LogLineItem,
-    LogPage,
     MemoryDocumentRef,
     MemoryDocumentSnapshot,
     MemorySnapshot,
@@ -54,12 +50,8 @@ from ai_coding_harness.backends.composite import (
 from ai_coding_harness.db import dao
 from ai_coding_harness.db.dao.structured_plans import STRUCTURED_FORMAT
 from ai_coding_harness.db.models import AgentSession, SessionArchive
-from ai_coding_harness.observability.log_stream import SessionLogStream, stream_session_logs
-from ai_coding_harness.observability.log_tail import LogFilter, read_session_logs
 from ai_coding_harness.observability.run_log import account_key
-from ai_coding_harness.safety.redact import redact, secret_terms
 from ai_coding_harness.server.archive_storage import (
-    LocalArchiveStore,
     archive_store,
     discard_uncommitted_archive,
 )
@@ -371,9 +363,7 @@ async def archive_and_continue(session_id: str, request: Request) -> SessionResp
         transaction = nullcontext(locked_db) if locked_db else state.database.session()
         async with transaction as db:
             pending = await dao.resumable_approval(db, session_id=source.id)
-        if pending is not None or await state.runs.is_busy_for_archive(
-            session_id, distributed=state.settings.run_execution_mode == "distributed"
-        ):
+        if pending is not None or await state.runs.is_busy_for_archive(session_id):
             raise HTTPException(status_code=409, detail="请等当前轮次结束后再归档")
         if source.workspace_status != WORKSPACE_READY:
             raise HTTPException(status_code=409, detail="请等代码工作区就绪后再归档")
@@ -464,12 +454,13 @@ async def download_archive(session_id: str, request: Request):
     entry, _ = await _archive_entry(request, session_id)
     try:
         store = archive_store(request.app.state.settings)
-        if isinstance(store, LocalArchiveStore):
-            path = store.path(entry.object_key)
+        if (path := store.local_path(entry.object_key)) is not None:
             if not path.is_file():
                 raise OSError("Archive file is missing")
             return FileResponse(path, filename=path.name, media_type="application/zip")
         url = await asyncio.to_thread(store.download_url, entry.object_key)
+        if not url:
+            raise OSError("Archive download is unavailable")
     except Exception as exc:
         logger.warning("下载归档失败：session=%s error=%s", session_id, type(exc).__name__)
         raise HTTPException(status_code=503, detail="暂时无法下载聊天归档") from exc
@@ -646,115 +637,6 @@ def _aggregate_usage(rows: Iterable[Any]) -> UsageSnapshot:
         rounds_with_usage=with_usage,
         rounds_interrupted=interrupted,
         missing=missing,
-    )
-
-
-def _log_paths(request: Request) -> list[Path]:
-    """要看/要下载的日志文件。顺序固定（先接口后运行时），合并时间线时由时间戳决定先后。"""
-    settings = request.app.state.settings
-    log_dir = Path(settings.log_dir)
-    return [log_dir / settings.log_api_file, log_dir / settings.log_agent_file]
-
-
-def _redaction_terms(session: Session, request: Request) -> tuple[str, ...]:
-    """读日志时用的凭据词表：会话令牌 + 该平台的兜底令牌。
-
-    日志**写盘时**已经过一遍脱敏；但读出来是第五条出口，多过一道不吃亏（词表在这里算得出
-    来，是因为我们手上有这个会话）。
-    """
-    settings = request.app.state.settings
-    return secret_terms(
-        session.repo.token,
-        settings.token_for(session.repo.platform),
-        # 模型凭据同样要脱敏（2026-10-13）：日志接口读的就是日志，词表少一格就漏一格
-        *settings.model_secret_values(),
-    )
-
-
-@router.get("/{session_id}/logs", response_model=LogPage)
-async def get_logs(
-    session_id: str,
-    request: Request,
-    limit: int = 300,
-    level: str | None = None,
-    q: str | None = None,
-    with_http: bool = False,
-) -> LogPage:
-    """该会话的日志（尾部 ``limit`` 行，按时间合并成一条线）。
-
-    **按会话筛**而不是把整份日志倒出来：命中 ``[<会话id>]``（格式里的会话格）、
-    ``/sessions/<id>`` ``/chat/<id>``（接口请求行只带路径）、``public_id=<id>``（老行兼容）
-    这四种写法之一。``level`` 是**阈值**（给 WARNING 就是 WARNING 及以上），``q`` 是关键字
-    （大小写不敏感的子串），``with_http=true`` 才把 HTTP 请求噪声算进来（默认滤掉，见
-    ``observability/log_tail.py`` 的两条噪声口径 —— 其中「日志接口自己」那类永远不显示）。
-
-    只读当前那份文件，不追 ``.1``/``.2`` 备份 —— 「尾部 N 行」的含义不该取决于轮转状态；
-    要看更早的整份，用同目录的下载接口。
-    """
-    session = await resolve_session(request, session_id)
-    terms = _redaction_terms(session, request)
-    picked = read_session_logs(
-        _log_paths(request),
-        session_id,
-        limit=max(1, min(limit, 5000)),
-        level=level,
-        query=q,
-        with_http=with_http,
-    )
-    return LogPage(
-        total=picked.total,
-        lines=[
-            LogLineItem(
-                ts=item.ts, level=item.level, logger=item.logger, text=redact(item.text, terms)
-            )
-            for item in picked.lines
-        ],
-    )
-
-
-@router.get("/{session_id}/logs/stream")
-async def follow_logs(
-    session_id: str,
-    request: Request,
-    limit: int = 300,
-    level: str | None = None,
-    q: str | None = None,
-    with_http: bool = False,
-) -> EventSourceResponse:
-    session = await resolve_session(request, session_id)
-    terms = _redaction_terms(session, request)
-    stream = SessionLogStream(
-        _log_paths(request),
-        LogFilter.for_session(session.public_id, level, q, with_http),
-        limit=max(1, min(limit, 300)),
-        backups=request.app.state.settings.log_backup_count,
-    )
-    return EventSourceResponse(
-        stream_session_logs(stream, request.headers.get("last-event-id"), lambda text: redact(text, terms)),
-        ping=15,
-        send_timeout=15,
-    )
-
-
-@router.get("/{session_id}/logs/download", response_class=PlainTextResponse)
-async def download_logs(session_id: str, request: Request) -> PlainTextResponse:
-    """把**这个会话的**日志整份下载下来（``.txt`` 附件）。
-
-    面板里那个「下载」按钮走它：界面只显示尾部若干行，这里给全（同样只读当前文件）。
-    内容一样过一遍脱敏。
-    """
-    session = await resolve_session(request, session_id)
-    terms = _redaction_terms(session, request)
-    # 下载与面板同一套噪声口径（HTTP 请求默认不算），但不带 limit / 关键字 —— 它给的是整份
-    picked = read_session_logs(_log_paths(request), session_id)
-    body = redact("\n".join(item.text for item in picked.lines), terms)
-    owner, name = session.repo.owner, session.repo.repo
-    return PlainTextResponse(
-        body + ("\n" if body else ""),
-        media_type="text/plain; charset=utf-8",
-        headers={
-            "Content-Disposition": f'attachment; filename="{owner}-{name}-logs.txt"'
-        },
     )
 
 

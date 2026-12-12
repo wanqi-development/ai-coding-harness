@@ -9,17 +9,18 @@ from httpx import ASGITransport, AsyncClient
 
 from ai_coding_harness.api.routes import chat, sessions
 from ai_coding_harness.config import Settings
-from ai_coding_harness.db import Database, dao
+from ai_coding_harness.db import dao
+from tests.sqlite_database import SQLiteTestDatabase
 from ai_coding_harness.db.models import AgentSession, SessionRecord, User
 
 
 @pytest.mark.asyncio
 async def test_session_owner_and_read_only_admin_access(tmp_path):
     settings = Settings(
-        _env_file=None, deployment_mode="standalone",
-        sqlite_path=str(tmp_path / "harness.sqlite3"),
+        _env_file=None,
+        database_url=f"sqlite+aiosqlite:///{(tmp_path / "harness.sqlite3").as_posix()}",
     )
-    db = Database(settings)
+    db = SQLiteTestDatabase(settings)
     await db.prepare()
     public_id = uuid4()
     try:

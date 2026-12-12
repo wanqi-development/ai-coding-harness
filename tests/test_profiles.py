@@ -269,7 +269,7 @@ class TestPrompts:
         prompt = build_main_prompt("https://gitee.com/o/r.git")
 
         assert '通过 `task` 派发 `reviewer`' in prompt
-        assert 'save_review(stage="local", submission_id=...)' in prompt
+        assert 'save_review(stage="local")' in prompt
         assert "所有工作区和 Git 写操作都用 `task` 交给 `coder`" in prompt
 
     def test_coding_responsibilities_are_built_into_the_form_prompt(self) -> None:

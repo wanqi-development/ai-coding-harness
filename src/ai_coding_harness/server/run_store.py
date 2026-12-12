@@ -2,14 +2,10 @@
 
 from __future__ import annotations
 
-import asyncio
 import logging
 import os
 import socket
 import uuid
-from collections import deque
-from dataclasses import dataclass, field
-from itertools import islice
 from typing import Any, Protocol
 
 from ai_coding_harness.infra.redis_cache import RedisBacked
@@ -63,135 +59,6 @@ class RunLock(Protocol):
         kill / 重启之后锁最多一个 TTL 就没了 —— 而缓冲只是数据、没有心跳，有 ``seq`` 但
         永远等不到 ``done`` 的残留状态会一直骗人（见 ``RunHub.is_running`` 的注释）。
         """
-
-
-@dataclass
-class _MemoryRun:
-    frames: deque[dict[str, Any]]
-    seq: int = 0
-    done: bool = False
-    cancel: bool = False
-    changed: asyncio.Event = field(default_factory=asyncio.Event)
-
-
-class MemoryRunBuffer:
-    """Inline replay, retained until TTL after completion, never across process restarts."""
-
-    def __init__(self, *, ttl_seconds: float = 3600, max_frames: int = 2000) -> None:
-        self._ttl = max(0.001, ttl_seconds)
-        self._max_frames = max(1, max_frames)
-        self._runs: dict[str, _MemoryRun] = {}
-        self._latest: dict[str, str] = {}
-
-    async def open(self, session_id: str) -> str:
-        run_id = uuid.uuid4().hex
-        self._runs[run_buffer_key(session_id, run_id)] = _MemoryRun(
-            frames=deque(maxlen=self._max_frames),
-        )
-        self._latest[session_id] = run_id
-        return run_id
-
-    async def latest_run_id(self, session_id: str) -> str | None:
-        return self._latest.get(session_id)
-
-    def _resolve(self, key: str) -> str:
-        if ":" in key:
-            return key
-        run_id = self._latest.get(key)
-        return run_buffer_key(key, run_id) if run_id is not None else key
-
-    def _require_run(self, key: str) -> _MemoryRun:
-        run = self._runs.get(self._resolve(key))
-        if run is None:
-            raise RunCursorExpired(key)
-        return run
-
-    async def append(self, key: str, frame: dict[str, Any]) -> int:
-        run = self._require_run(key)
-        if run.done:
-            raise RunCursorExpired(key)
-        run.seq += 1
-        run.frames.append(frame)
-        run.changed.set()
-        return run.seq
-
-    @staticmethod
-    def _read(run: _MemoryRun, key: str, after: int) -> list[tuple[int, dict[str, Any]]]:
-        trimmed = run.seq - len(run.frames)
-        if after < trimmed or after > run.seq:
-            raise RunCursorExpired(key)
-        # A live subscriber normally wants only a small suffix; don't scan the history.
-        unread = list(islice(reversed(run.frames), run.seq - after))
-        return list(enumerate(reversed(unread), after + 1))
-
-    async def read(self, key: str, after: int) -> list[tuple[int, dict[str, Any]]]:
-        return self._read(self._require_run(key), key, after)
-
-    async def read_wait(self, key: str, after: int) -> list[tuple[int, dict[str, Any]]]:
-        # Pin the run before waiting even when the caller uses a bare session key.
-        key = self._resolve(key)
-        while True:
-            run = self._require_run(key)
-            frames = self._read(run, key, after)
-            if frames or run.done:
-                return frames
-            # No await between the last read and clearing the event.
-            run.changed.clear()
-            await run.changed.wait()
-
-    async def exists(self, key: str) -> bool:
-        return self._resolve(key) in self._runs
-
-    async def is_done(self, key: str) -> bool:
-        run = self._runs.get(self._resolve(key))
-        return run is None or run.done
-
-    async def finish(self, key: str) -> None:
-        key = self._resolve(key)
-        run = self._runs.get(key)
-        if run is not None and not run.done:
-            run.done = True
-            run.changed.set()
-            asyncio.get_running_loop().call_later(self._ttl, self._expire, key)
-
-    def _expire(self, key: str) -> None:
-        self._runs.pop(key, None)
-        session_id, _, run_id = key.partition(":")
-        if self._latest.get(session_id) == run_id:
-            self._latest.pop(session_id, None)
-
-    async def request_cancel(self, key: str) -> None:
-        run = self._runs.get(self._resolve(key))
-        if run is not None:
-            run.cancel = True
-
-    async def cancel_requested(self, key: str) -> bool:
-        run = self._runs.get(self._resolve(key))
-        return bool(run is not None and run.cancel)
-
-
-class MemoryRunLock:
-    """Reserve the session even while start() is awaiting the approval lookup."""
-
-    cross_process = False
-
-    def __init__(self) -> None:
-        self._held: set[str] = set()
-
-    async def acquire(self, session_id: str) -> bool:
-        if session_id in self._held:
-            return False
-        self._held.add(session_id)
-        return True
-
-    async def renew(self, session_id: str) -> bool:
-        return session_id in self._held
-
-    async def release(self, session_id: str) -> None:
-        self._held.discard(session_id)
-
-    async def held(self, session_id: str) -> bool:
-        return session_id in self._held
 
 
 class RedisRunLock(RedisBacked):

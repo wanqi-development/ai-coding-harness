@@ -8,6 +8,7 @@ import os
 import socket
 
 from ai_coding_harness.config import Settings
+from ai_coding_harness.observability.context import reset_session_id, set_session_id
 from ai_coding_harness.server.run_queue import AgentJob, RedisRunQueue
 from ai_coding_harness.server.runs import RunHub, RunInProgress
 
@@ -67,6 +68,7 @@ class AgentWorker:
         logger.info("Agent worker 已停止：consumer=%s", self.consumer)
 
     async def _execute(self, job: AgentJob, slots: asyncio.Semaphore) -> None:
+        session_token = set_session_id(job.session_id)
         heartbeat = asyncio.create_task(
             self._heartbeat(job.session_id),
             name=f"agent-job-heartbeat:{job.session_id}",
@@ -138,9 +140,12 @@ class AgentWorker:
                 message_id=job.message_id,
             )
         finally:
-            heartbeat.cancel()
-            await asyncio.gather(heartbeat, return_exceptions=True)
-            slots.release()
+            try:
+                heartbeat.cancel()
+                await asyncio.gather(heartbeat, return_exceptions=True)
+            finally:
+                reset_session_id(session_token)
+                slots.release()
 
     async def _heartbeat(self, session_id: str) -> None:
         while True:

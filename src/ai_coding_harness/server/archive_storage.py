@@ -1,64 +1,46 @@
-"""Private chat archive storage for standalone SQLite and multi-worker MinIO."""
+"""Multi Worker object-store interfaces and construction."""
 
 from __future__ import annotations
 
 import hashlib
 import io
-import logging
 import os
-import shutil
-from collections.abc import Callable
 from datetime import timedelta
+from collections.abc import Callable
 from pathlib import Path
-from tempfile import NamedTemporaryFile
+from typing import BinaryIO, Protocol
 
 from ai_coding_harness.config import Settings
 
-logger = logging.getLogger(__name__)
+
+class ObjectStore(Protocol):
+    def save(self, key: str, source: Path, sha256: str, *, content_type: str = "application/zip") -> None: ...
+    def open(self, key: str, size: int) -> BinaryIO: ...
+    def size(self, key: str) -> int: ...
+    def remove(self, key: str) -> None: ...
+    def local_path(self, key: str) -> Path | None: ...
+    def download_url(self, key: str) -> str | None: ...
 
 
 def archive_digest(file) -> str:
     return hashlib.file_digest(file, "sha256").hexdigest()
 
 
-class LocalArchiveStore:
-    def __init__(self, root: Path) -> None:
-        self.root = root
+def discard_uncommitted_archive(store: ObjectStore, key: str) -> None:
+    try:
+        store.remove(key)
+    except Exception:
+        import logging
 
-    def path(self, key: str) -> Path:
-        return self.root / key
+        logging.getLogger(__name__).exception("清理未提交归档失败：key=%s", key)
 
-    def save(self, key: str, source: Path, sha256: str) -> None:
-        target = self.path(key)
-        target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        with NamedTemporaryFile(dir=target.parent, delete=False) as tmp:
-            staging = Path(tmp.name)
-        try:
-            with source.open("rb") as src, staging.open("wb") as dst:
-                shutil.copyfileobj(src, dst)
-                dst.flush()
-                os.fsync(dst.fileno())
-            with staging.open("rb") as saved:
-                if archive_digest(saved) != sha256:
-                    raise OSError("Archive digest verification failed")
-            staging.replace(target)
-            if os.name == "posix":
-                directory_fd = os.open(target.parent, os.O_RDONLY | os.O_DIRECTORY)
-                try:
-                    os.fsync(directory_fd)
-                finally:
-                    os.close(directory_fd)
-        finally:
-            staging.unlink(missing_ok=True)
 
-    def open(self, key: str, size: int):
-        return self.path(key).open("rb")
+def build_object_store(settings: Settings, *, local_directory: str) -> ObjectStore:
+    return MinioArchiveStore(settings)
 
-    def size(self, key: str) -> int:
-        return self.path(key).stat().st_size
 
-    def remove(self, key: str) -> None:
-        self.path(key).unlink(missing_ok=True)
+def archive_store(settings: Settings) -> ObjectStore:
+    return MinioArchiveStore(settings)
 
 
 class _ObjectReader(io.RawIOBase):
@@ -143,8 +125,18 @@ class MinioArchiveStore:
 
         return _ObjectReader(size, fetch)
 
+    def local_path(self, key: str) -> None:
+        return None
+
     def size(self, key: str) -> int:
-        return self._client.stat_object(self._bucket, key).size
+        from minio.error import S3Error
+
+        try:
+            return self._client.stat_object(self._bucket, key).size
+        except S3Error as exc:
+            if exc.code in {"NoSuchKey", "NoSuchObject"}:
+                raise FileNotFoundError(key) from exc
+            raise
 
     def download_url(self, key: str) -> str:
         return self._client.presigned_get_object(
@@ -158,16 +150,3 @@ class MinioArchiveStore:
 
     def remove(self, key: str) -> None:
         self._client.remove_object(self._bucket, key)
-
-
-def discard_uncommitted_archive(store: LocalArchiveStore | MinioArchiveStore, key: str) -> None:
-    try:
-        store.remove(key)
-    except Exception as exc:  # noqa: BLE001 - cleanup must preserve the original error
-        logger.warning("清理未提交归档失败：key=%s error=%s", key, type(exc).__name__)
-
-
-def archive_store(settings: Settings) -> LocalArchiveStore | MinioArchiveStore:
-    if settings.is_standalone:
-        return LocalArchiveStore(settings.standalone_database_path.parent / "archives")
-    return MinioArchiveStore(settings)

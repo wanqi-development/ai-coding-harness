@@ -8,7 +8,7 @@ from datetime import timedelta
 from typing import Literal
 
 from ai_coding_harness.constants.paths import SKILL_CREATOR_DIR
-from ai_coding_harness.sandbox.proxy import OpenSandboxProxy
+from typing import Any
 
 CLI_NAME_PATTERN = r"^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,79}$"
 _COMMAND = re.compile(CLI_NAME_PATTERN)
@@ -37,7 +37,7 @@ def validate_dependency_package(manager: str, package: str | None, release_url: 
     return package
 
 
-def build_skill_dependency_preparer(sandbox: OpenSandboxProxy, session_id: str):
+def build_skill_dependency_preparer(sandbox: Any, session_id: str):
     root = f"{SKILL_CREATOR_DIR}/dependencies/{session_id}"
     bins = (f"{root}/bin", f"{root}/npm/node_modules/.bin")
     search_path = f'export PATH={shlex.quote(":".join(bins))}:"$PATH"'

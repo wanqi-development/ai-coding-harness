@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import base64
 import json
+from io import BytesIO
 import re
 import shlex
 import uuid
@@ -14,7 +15,7 @@ from fastapi import FastAPI
 from ai_coding_harness.api.routes import resources as route
 from ai_coding_harness.config import Settings
 from ai_coding_harness.core.codeplatform import Platform, RepoSpec
-from ai_coding_harness.db import Database
+from tests.sqlite_database import SQLiteTestDatabase
 from ai_coding_harness.db.models import AgentSession, Plan, User
 from ai_coding_harness.server.resources import PREVIEW_BYTES, ResourceError, relative_path
 from ai_coding_harness.db.dao import skill_drafts as drafts
@@ -49,9 +50,43 @@ class Sandbox:
 @pytest.fixture
 async def resources(tmp_path, monkeypatch):
     settings = Settings(
-        _env_file=None, deployment_mode="standalone", sqlite_path=str(tmp_path / "resources.db"),
+        _env_file=None, database_url=f"sqlite+aiosqlite:///{(tmp_path / "resources.db").as_posix()}",
     )
-    database = Database(settings)
+    settings = settings.model_copy(update={
+        "archive_minio_access_key": "test-key", "archive_minio_secret_key": "test-secret",
+    })
+    objects = {}
+
+    class MinioResponse(BytesIO):
+        def stream(self, chunk_size):
+            while chunk := self.read(chunk_size):
+                yield chunk
+
+        def release_conn(self):
+            pass
+
+    class FakeMinio:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def fput_object(self, bucket, key, source, *, content_type):
+            from pathlib import Path
+            objects[bucket, key] = Path(source).read_bytes()
+
+        def get_object(self, bucket, key, *, offset=0, length=None):
+            return MinioResponse(objects[bucket, key][offset:None if length is None else offset + length])
+
+        def stat_object(self, bucket, key):
+            from minio.error import S3Error
+            if (bucket, key) not in objects:
+                raise S3Error(None, "NoSuchKey", "Missing test object", key, "test", "test")
+            return SimpleNamespace(size=len(objects[bucket, key]))
+
+        def remove_object(self, bucket, key):
+            objects.pop((bucket, key), None)
+
+    monkeypatch.setattr("minio.Minio", FakeMinio)
+    database = SQLiteTestDatabase(settings)
     await database.prepare()
     session_ids = [uuid.uuid4(), uuid.uuid4()]
     async with database.session() as sql:

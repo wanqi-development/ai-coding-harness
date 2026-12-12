@@ -2,12 +2,11 @@
 
 用法（在仓库根目录）：
 
-    $env:PYTHONPATH='src'
-    conda run -n aicoding --no-capture-output python scripts/eval_intent.py collect \
+    uv run --locked python scripts/eval_intent.py collect \
         --out docs/intent-eval.jsonl --limit 200
 
     # 人工把每行的 expected 填成期望意图（可留空，留空的样本不参与统计）
-    conda run -n aicoding --no-capture-output python scripts/eval_intent.py run \
+    uv run --locked python scripts/eval_intent.py run \
         docs/intent-eval.jsonl
 
 ``collect`` / ``enrich`` 只读业务库；``run`` 只读一次库里的模型配置（不写库）。
@@ -23,8 +22,6 @@ from collections import Counter
 from pathlib import Path
 from typing import Any
 
-from sqlalchemy import select
-
 from ai_coding_harness.agent.llm import build_classifier_model
 from ai_coding_harness.config import Settings
 from ai_coding_harness.db import Database
@@ -35,6 +32,7 @@ from ai_coding_harness.server.intent import (
     detect_intent,
     head_tail_excerpt,
 )
+from sqlalchemy import select
 
 
 def _read_rows(path: Path) -> list[dict[str, Any]]:
@@ -205,7 +203,7 @@ async def _load_model_endpoints(settings: Settings) -> None:
     """独立脚本不会走 app 启动钩子；从库里只读载入「模型配置」那几行。"""
     database = Database(settings)
     try:
-        from ai_coding_harness.api.app import apply_model_endpoints
+        from ai_coding_harness.server.model_settings import apply_model_endpoints
 
         await apply_model_endpoints(settings, database)
     except Exception as exc:  # noqa: BLE001
