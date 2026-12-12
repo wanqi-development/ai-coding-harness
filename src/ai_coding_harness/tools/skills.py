@@ -32,7 +32,7 @@ from ai_coding_harness.db import Database, dao
 from ai_coding_harness.db.dao import git_approvals
 from ai_coding_harness.db.dao import skill_drafts as drafts
 from ai_coding_harness.db.dao import skills as library
-from ai_coding_harness.sandbox.proxy import OpenSandboxProxy
+from typing import Any
 from ai_coding_harness.sandbox.skill_dependencies import build_skill_dependency_preparer
 from ai_coding_harness.sandbox.skill_packages import (
     clear_published_draft,
@@ -73,7 +73,7 @@ logger = logging.getLogger(__name__)
 
 @dataclass(frozen=True, slots=True)
 class SkillToolContext:
-    sandbox: OpenSandboxProxy
+    sandbox: Any
     model_for: ModelFor
     session_id: str
     session_db_id: int
@@ -168,7 +168,7 @@ def build_skill_queries(database: Database) -> list[BaseTool]:
 def build_skill_management(
     database: Database,
     store: BaseStore,
-    sandbox: OpenSandboxProxy,
+    sandbox: Any,
     model_for: ModelFor,
     session_id: str,
     user_id: int | None,
@@ -494,7 +494,7 @@ def build_skill_management(
     ]
 
 
-def build_authoring_guide_tool(sandbox: OpenSandboxProxy) -> BaseTool:
+def build_authoring_guide_tool(sandbox: Any) -> BaseTool:
     @tool(args_schema=AuthoringGuideArgs)
     async def load_skill_creator_guide(section: GuideSection) -> str:
         """Load authoring guidance for description, references, or test-cases."""
@@ -526,5 +526,5 @@ def build_assigned_script_tool(
     return run_assigned_skill_script
 
 
-def build_skill_dependency_tool(sandbox: OpenSandboxProxy, session_id: str) -> BaseTool:
+def build_skill_dependency_tool(sandbox: Any, session_id: str) -> BaseTool:
     return tool(args_schema=PrepareSkillDependencyArgs)(build_skill_dependency_preparer(sandbox, session_id))

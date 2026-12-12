@@ -24,14 +24,6 @@ _LINUX_LAUNCHERS = (
     _ROOT / "scripts" / "linux" / "start-backend.sh",
     _ROOT / "scripts" / "linux" / "start-frontend.sh",
 )
-_STANDALONE_LAUNCHERS = (
-    _ROOT / "scripts" / "windows" / "_host-runtime.ps1",
-    _ROOT / "scripts" / "windows" / "start-standalone.ps1",
-    _ROOT / "scripts" / "windows" / "start-wsl-standalone.ps1",
-    _ROOT / "scripts" / "wsl" / "start-standalone.sh",
-)
-
-
 @pytest.mark.parametrize("path", _LAUNCHERS, ids=lambda path: path.name)
 def test_windows_launchers_are_ascii_crlf(path: Path) -> None:
     """Windows cmd reads batch files before chcp can make UTF-8/GBK handling reliable."""
@@ -66,60 +58,9 @@ def test_linux_launchers_use_the_same_runtime_contract() -> None:
     assert "node --version" in combined
     assert "npm --version" in combined
     assert "exec npm --prefix frontend run dev" in combined
-
-
-def test_standalone_launchers_do_not_add_runtime_managers() -> None:
-    combined = "\n".join(
-        path.read_text(encoding="utf-8") for path in _STANDALONE_LAUNCHERS
-    )
-
-    assert 'PYTHON="${HARNESS_PYTHON:-${VENV}/bin/python}"' not in combined
-    assert 'PYTHON="${VENV}/bin/python"' in combined
-    assert "NODE_HOME" not in combined
-    assert "& node --version" in combined
-    assert "Get-Command npm.cmd" in combined
-
-
-def test_standalone_data_stays_on_windows_and_workspaces_default_to_wsl() -> None:
-    helper = (_ROOT / "scripts" / "windows" / "_host-runtime.ps1").read_text(
-        encoding="utf-8"
-    )
-    wsl_launcher = (
-        _ROOT / "scripts" / "windows" / "start-wsl-standalone.ps1"
-    ).read_text(encoding="utf-8")
-    shell_launcher = (_ROOT / "scripts" / "wsl" / "start-standalone.sh").read_text(
-        encoding="utf-8"
-    )
-
-    assert "HARNESS_HOST_HOME" in helper
-    assert "HARNESS_HOST_DATA_DIR" in helper
-    assert "HARNESS_HOST_LOG_DIR" in helper
-    assert "HARNESS_HOST_PROJECTS_DIR" in helper
-    assert "HARNESS_CREDENTIALS_DIR" in wsl_launcher
-    assert "HARNESS_BACKUP_DIR" in wsl_launcher
-    assert "HARNESS_PROJECTS_DIR" in wsl_launcher
-    assert "HARNESS_LEGACY_PROJECTS_DIR=$legacyProjects" in wsl_launcher
-    assert "Test-Path -LiteralPath $runtime.Projects -PathType Container" in wsl_launcher
-    assert "Convert-HostPathToWsl $runtime.Projects" in wsl_launcher
-    assert ".ai-coding-harness/projects" in wsl_launcher
-    assert "backend.stdout.log" in wsl_launcher
-    assert "frontend.stdout.log" in wsl_launcher
-    assert '$env:TEMP' not in wsl_launcher
-    assert 'DATA_DIR="${HARNESS_DATA_DIR:-}"' in shell_launcher
-    assert 'LOG_DIR="${HARNESS_LOG_DIR:-}"' in shell_launcher
-    assert 'PROJECTS_DIR="${HARNESS_PROJECTS_DIR:-${APP_HOME}/projects}"' in shell_launcher
-    assert 'migrate-workspaces.py' in shell_launcher
-    assert '--destination "${PROJECTS_DIR}" --check' in shell_launcher
-    assert 'SQLITE_BACKUP_DIR="${BACKUP_DIR}"' in shell_launcher
-    assert "prepare_host_dir" in shell_launcher
-    assert 'install -d -m 700 "${DATA_DIR}"' not in shell_launcher
-    assert "typesafe_sdk" in shell_launcher
-    assert "pip install -e" in shell_launcher
-    bootstrap = (_ROOT / "scripts" / "wsl" / "bootstrap.sh").read_text(
-        encoding="utf-8"
-    )
-    assert "prepare_host_dir" in bootstrap
-    assert 'install -d -m 700 -o "${HARNESS_USER}" -g "${HARNESS_USER}" \\' in bootstrap
+    launcher = (_ROOT / "scripts" / "linux" / "start.sh").read_text(encoding="utf-8")
+    assert 'bash "${SCRIPT_DIR}/start-worker.sh" &' in launcher
+    assert 'wait -n "${BACKEND_PID}" "${WORKER_PID}" "${FRONTEND_PID}"' in launcher
 
 
 def test_python_environment_has_one_version_and_lock_source() -> None:

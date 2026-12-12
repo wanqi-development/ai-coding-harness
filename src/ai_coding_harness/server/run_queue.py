@@ -57,6 +57,10 @@ class RedisRunQueue:
     def _active_key(self, session_id: str) -> str:
         return f"{self._prefix}active-job:{session_id}"
 
+    async def prepare(self) -> None:
+        """Ensure the consumer group exists before accepting worker jobs."""
+        await self._ensure_group()
+
     async def _ensure_group(self) -> None:
         if self._group_ready:
             return

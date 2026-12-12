@@ -1,6 +1,6 @@
 # ai-coding-harness
 
-基于 [deepagents](https://github.com/langchain-ai/deepagents) 的本地优先、单部署多用户 coding agent harness。支持 WSL2 + SQLite 的 standalone 单 worker 部署，以及 PostgreSQL + Redis + OpenSandbox 的 multi 多 worker 部署。
+基于 [deepagents](https://github.com/langchain-ai/deepagents) 的本地优先、单部署多用户 coding agent harness。本项目是 PostgreSQL + Redis + OpenSandbox 的 Multi Worker 版；WSL2 + SQLite 的 Standalone 版位于同级目录 `../ai-coding-harness-standalone`。
 
 ## 是什么
 
@@ -22,7 +22,7 @@
 - QA 执行诊断：查询本会话历史轮次的统计、模型与工具事件，并按需从 LangGraph checkpoint 补充证据。
 - Markdown 图表：完整回复里的 Mermaid 流程图与状态图渲染为可缩放 SVG，支持源码、复制、
   下载和全屏查看。
-- 本地工作台：聊天、代码、记忆、PR、日志、Token，以及整页设置。
+- 本地工作台：聊天、代码、记忆、PR、Token，以及整页设置。
 - 多用户与 RBAC：管理员维护账号与角色；数据库-backed 不透明会话、HttpOnly Cookie、
   CSRF、强制首次改密和会话归属隔离。
 
@@ -35,12 +35,8 @@
   接口/数据契约和历史放在按需加载的子文档中。主索引每轮注入，详情由智能体按路径读取。
   主索引路径统一为 `/memories/<platform>/<owner>/<repo>/index.md`。
 - **装配轴**：`agent/profiles.py` 决定主形态挂哪些工具、子智能体和提示词，避免多套分支漂移。
-- **部署档位**：`standalone` 在 WSL2 内运行，使用单个 SQLite 文件、进程内运行状态和 bubblewrap 命令沙箱；`multi` 使用 PostgreSQL、Redis 与 OpenSandbox，可运行多个 worker。两套档位共用业务代码、工具和前端。
-- **执行进程**：默认 `RUN_EXECUTION_MODE=inline`，单机保持原有单进程行为。需要把 SSE 网关和 Agent 计算分开时使用 `RUN_EXECUTION_MODE=distributed`：ASGI 提交 Redis Stream job 并转发事件，独立 Agent worker 执行 LangGraph、模型、工具与沙箱命令；Gateway 仍保留工作区准备/重连接口。详见 [docs/asgi-worker-split.md](docs/asgi-worker-split.md)。
-- **沙箱**：standalone 每会话在 WSL ext4 建立隔离目录，`/ai_coding/project` 单独映射到宿主机
-  runtime 的 `projects/<session-id>`，Shell 命令经 bubblewrap 限制挂载与 namespace；multi
-  使用 Docker + OpenSandbox，每会话新建镜像 `opensandbox/code-interpreter:v1.1.0`。两套
-  provider 都使用 `/ai_coding` 虚拟根与会话资产。
+- **执行进程**：Gateway 接收 HTTP 请求、提交 Redis Stream 任务并转发 SSE。独立 Agent Worker 执行 LangGraph、模型与工具。Multi Worker 不再提供 inline 入口。详见 [Gateway 与 Worker](docs/asgi-worker-split.md)。
+- **沙箱**：使用 OpenSandbox，每个会话有独立沙箱，运行时加载沙箱资产。
 - **右侧栏「代码」面板**（`infra/repo_cache.py`）：界面看代码**不经沙箱** —— 宿主机的只读缓存按平台用户隔离，默认 **`~/.ai-coding-harness/users/<user_id>/repo_cache`**，每个用户可在基本设置里改自己的路径和默认分支；读文件走 `git ls-tree` / `git cat-file`。沙箱没建好、已被回收、甚至建失败，代码照样看得到；令牌经环境里的 git 配置注入，不进 URL、也不落 `.git/config`。
 - **代码平台**：Gitee（码云）与 GitHub。**平台由仓库地址判定**（`gitee.com` / `github.com`），PR 创建 / 评论 / 关闭走同一套 `create_pr` / `comment_pr` / `close_pr` 工具，内部按平台分流。令牌与 git 用户名按用户在设置页「代码平台」配置；建会话前先用当前用户凭据验证仓库访问权，失败不落会话。用户换令牌时会重写自己的活跃会话，并在下一轮把新凭据同步进沙箱。平台登录使用本地账号密码。
 - **认证与安全**：所有业务 API 先经过数据库-backed 登录认证，写请求校验 CSRF；业务会话按用户隔离。沙箱侧另有危险命令 denylist（`rm -rf /`、`mkfs`、`dd` 写盘、`shutdown` 等）+ 按角色的边界中间件（越界工具直接不给）+ 凭据脱敏覆盖四条出口（工具返回值、模型输出、SSE、落库与日志）。
@@ -48,8 +44,8 @@
 - **可观测**：日志记录会话、沙箱和智能体生命周期。模型调用记录供应商输入与输出 Token。用 `CONTEXT_COMPACTION` 查阅上下文压缩的请求、决策、执行结果和实际节省量。
 - **思考展示**：模型思考以 `reasoning` 帧单独下发，主控与子智能体按角色分段显示；它用于当轮前端与 RunHub 帧缓冲，**不进入后续模型请求，也不落业务表**。流式期间正文按纯文本显示，任务结束后一次性 Markdown 化。
 - **文件后端**：CompositeBackend 将普通文件、`/memories/`、`/conversation_history/`、`/large_tool_results/` 路由到沙箱或持久 StoreBackend。
-- **持久化**：standalone 用同一个 SQLite 文件保存业务表、LangGraph checkpoint 与 Store；multi 用 PostgreSQL 保存业务数据，并使用 PostgreSQL checkpoint/store。Session 使用 5 分钟版本化快照缓存。
-- **Redis**：`distributed` 必须配置 Redis，用于任务队列、运行帧回放、会话运行权和共享状态。默认的 `inline` 使用进程内运行状态。
+- **持久化**：PostgreSQL 保存业务数据与 LangGraph checkpoint/store；归档和产物保存在私有 MinIO 桶内。
+- **Redis**：用于任务队列、运行帧回放、会话运行权和共享状态。
 
 ## 意图与形态
 
@@ -178,7 +174,7 @@
 - 前端在 handoff 工具卡内嵌展示，不与外层正文混排；
 - reasoning 只实时展示，持久化时剔除；
 - 刷新后从记录 `extra.parts` 重建；
-- 文件日志带 `[run=... parent=...]`，日志面板默认按 run 父子树缩进。
+- 文件日志带 `[run=... parent=...]`。
 
 内层 token 会合并进本轮总账，并在 `by_actor` 中保留 planner/coder/reviewer 等角色。
 
@@ -190,11 +186,10 @@
 - 正文流式纯文本，结束后整体 Markdown 化；
 - reasoning 与正文按到达顺序交错，结束后隐藏 reasoning；
 - 待办树、方案、澄清弹窗、handoff 内嵌 run 树；
-- 右侧栏：代码、记忆、PR、日志、Token；
+- 右侧栏：代码、记忆、PR、Token；
 - 发送按钮旁的圆环显示主 Agent 的上下文使用率，悬停可查看主 Agent 和最近一次委派的子 Agent 用量；
 - 代码面板支持目录、文件、分支切换和左右 diff；“本轮改动”使用左侧文件树 + 右侧左右
   Diff，目录可逐级或一键展开/折叠，文件树本身也可收起；
-- 日志面板支持关键字、级别、HTTP 噪声开关和 run 树视图；
 - “本轮改动”只在本轮创建 PR 时出现。
 
 设置页是整页工作台，入口在左栏左下角的设置图标；同一行左侧的用户名点击后展开账号详情，
@@ -258,8 +253,6 @@ GET    /sessions/{id}/repo/diff?base=<ref>&head=<ref>&path=<file>
 
 GET    /sessions/{id}/memory
 GET    /sessions/{id}/pulls
-GET    /sessions/{id}/logs?limit=300&level=&q=&with_http=false
-GET    /sessions/{id}/logs/download
 GET    /sessions/{id}/usage
 
 
@@ -320,7 +313,7 @@ docs/                    # 设计、目录权限、PR API、认证与评测
 alembic/                 # 数据库迁移
 scripts/windows/         # Windows 合并 / 前后端独立启动脚本
 scripts/linux/           # Linux 合并 / 前后端独立启动脚本
-scripts/wsl/             # WSL 独立版初始化、工具链检查与后端启动
+src/ai_coding_harness/  # Gateway、Worker、Redis 队列及基础设施适配器
 start.bat                # Windows 兼容入口
 ```
 
@@ -333,8 +326,7 @@ start.bat                # Windows 兼容入口
 - Node：版本 20+，`node` 和 `npm` 必须可从 `PATH` 直接执行。
 - 依赖事实源：`pyproject.toml + uv.lock`；`.venv` 和 `node_modules` 都不提交。
 
-需要预先安装 [uv](https://docs.astral.sh/uv/) 和 Node.js 20+。先在仓库根目录同步
-Python 环境并初始化数据库：
+需要预先安装 [uv](https://docs.astral.sh/uv/) 和 Node.js 20+。在仓库根目录先按本项目的 `.env.example` 建立 `.env`，填入实际服务地址、凭据以及 Redis 会话加密密钥，再同步 Python 环境和初始化数据库：
 
 ```bash
 uv sync --extra dev
@@ -345,7 +337,6 @@ uv run python -m ai_coding_harness.manage create-admin --username admin --claim-
 Windows PowerShell：
 
 ```powershell
-Copy-Item .env.example .env
 node --version
 npm --version
 npm --prefix frontend install
@@ -356,7 +347,6 @@ npm --prefix frontend install
 Linux：
 
 ```bash
-cp .env.example .env
 node --version
 npm --version
 npm --prefix frontend install
@@ -371,9 +361,9 @@ Windows 的 `start.bat` 是启动监督器，而不是简单串联命令：
 
 - 后端/前端作为受监控子进程运行，监督器、预检与失败时的服务输出摘要统一写入
   `logs/launcher.log`，每行包含时间与级别；
-- 每次启动覆盖重建 `logs/launcher.log`。前后端服务输出分别见 `logs/services/backend.log` 和 `logs/services/frontend.log`；
+- 每次启动覆盖重建 `logs/launcher.log`。Gateway、Worker 和前端输出分别见 `logs/services/backend.log`、`logs/services/worker.log` 和 `logs/services/frontend.log`；
 - 任一进程提前退出会立即终止本次启动并返回失败，不再盲目等待健康探测超时；
-- 只有两个服务都健康才打开浏览器；
+- Gateway、Worker 和前端均就绪后才打开浏览器；
 - 双击启动时窗口保留最终状态并等待按键；运行 `stop.bat` 可停止本次服务。
 - `stop.bat` 会先请求后端优雅退出，等待运行任务收尾并保存工作区 recovery 快照；超时后才
   强制结束进程。coding 重启时若工作区仍在目标 PR head，会保留未提交改动并继续执行。
@@ -387,75 +377,18 @@ DLL，这种环境差异不等同于解释器损坏，应直接在普通终端�
 若主日志文件 `logs/api.log` 或 `logs/agent.log` 被旧进程/扫描器短暂占用，后端会降级到
 `api.<pid>.log` / `agent.<pid>.log` 并在控制台告警，不会因为日志 sink 不可用而退出。
 
-WSL2 standalone（后端运行在 WSL，Windows 只负责启动和打开界面）：
+Windows 下 `start.bat` 启动 Gateway、Agent Worker 和前端，`stop.bat` 负责停止这三个服务。
+Worker 启动输出记录在 `logs/services/worker.log`。
 
-standalone 使用自己的固定 WSL venv，不复用开发机的 `.venv`；Python 支持 3.11+。
-Windows 前端通过 `PATH` 中的 `node` / `npm` 启动。
-
-```text
-双击根目录 start-standalone.bat
-```
-
-也可以从终端执行：
-
-```powershell
-.\start-standalone.bat
-```
-
-入口会自动选择已安装的 Ubuntu WSL 发行版，并在首次运行时完成工具链初始化、管理员创建与
-Windows 前端依赖安装。需要指定发行版时设置 `WSL_DISTRO` 或传入
-`-Distro <发行版名称>`。
-
-停止 standalone 前后端：
-
-```text
-双击根目录 stop-standalone.bat
-```
-
-或执行 `.\stop-standalone.bat`。直接关闭启动窗口不会可靠终止后台子进程，应使用 stop 入口。
-
-standalone 首次没有用户时会自动创建 `admin`，随机密码同时显示在控制台并写入
-`~/.ai-coding-harness/logs/initial-admin.txt`（权限 `0600`）。首次登录后必须修改密码。
-
-standalone 的持久数据默认放在 Windows，而不是 WSL 内部：
-
-```text
-%LOCALAPPDATA%\ai-coding-harness\
-├── data\harness.sqlite3
-├── logs\
-├── credentials\
-├── backups\
-└── projects\<session-id>\   # 映射为沙箱内 /ai_coding/project
-```
-
-可用绝对 Windows 路径覆盖：
-
-```powershell
-$env:HARNESS_HOST_HOME = "D:\ai-coding-harness-runtime"
-.\start-standalone.bat
-```
-
-启动完成后控制台会打印实际 Data/Logs/Projects 路径。backend/frontend stdout、launcher、
-api.log、agent.log 都落在同一个 Windows 日志目录；项目代码在 `projects/<session-id>`，
-删除会话也不会自动删除。WSL 内部只保留需要 Linux 权限和文件系统语义的临时 sandbox 会话。
-
-分别启动：
+Linux 的 `bash scripts/linux/start.sh` 启动三项服务。也可以分开启动：
 
 ```bash
-# Windows
-scripts\windows\start-backend.bat
-scripts\windows\start-frontend.bat
-
-# Linux
 bash scripts/linux/start-backend.sh
+bash scripts/linux/start-worker.sh
 bash scripts/linux/start-frontend.sh
 ```
 
-Linux 脚本固定使用仓库 `.venv/bin/python`，Node 通过 `PATH` 中的 `npm` 启动：
-
-```bash
-bash scripts/linux/start.sh
-```
+产品拆分：Standalone 版自带源码、前端和部署脚本，在 WSL 中使用 Conda `aicoding`。Multi Worker 在根目录通过 `pyproject.toml` 和 `uv.lock` 安装和测试，不依赖 Standalone 目录或其他本地项目。本地拆分不复制数据库、工作区、日志或凭据。
 
 后端：`http://127.0.0.1:8000`
 
@@ -520,56 +453,19 @@ AUTH_LOGIN_LOCK_SECONDS=60
 
 代码缓存路径、默认分支和模型配置按用户独立存储。提供商目录由管理员维护，用户可在模型配置中选择提供商。
 
-### 部署档位
+### Multi Worker 配置
 
-```env
-DEPLOYMENT_MODE=standalone
-# 手工在 WSL 内启动时才需要；Windows 启动器会自动注入 /mnt/... 路径
-SQLITE_PATH=/mnt/d/ai-coding-harness-runtime/data/harness.sqlite3
-SQLITE_BACKUP_DIR=/mnt/d/ai-coding-harness-runtime/backups
-SANDBOX_PROVIDER=wsl
-WSL_DISTRO=ai-coding-harness
-WSL_USER=harness
-WSL_ROOT=/home/harness/.ai-coding-harness/sessions
-WSL_BWRAP=/usr/bin/bwrap
-WSL_ALLOW_NETWORK=true
+Gateway 和 Worker 都须连接同一组 PostgreSQL、Redis、OpenSandbox 和私有 MinIO 桶。环境变量以 `.env.example` 为准；旧 `.env` 的 `DEPLOYMENT_MODE`、`RUN_EXECUTION_MODE` 和 `APP_ROLE` 不再用于选择产品或进程角色。首次启动前配置 `REDIS_URL`，并为所有进程配置同一个 `SESSION_CACHE_ENCRYPTION_KEY`：
+
+```bash
+uv run python -m ai_coding_harness.manage generate-session-cache-key
 ```
 
-standalone 只支持单 worker，业务表、checkpoint 与 Store 共用一个 SQLite 文件；Windows
-不能直接运行该档位的后端。首次安装、目录布局与排错见
-[`docs/standalone-wsl.md`](docs/standalone-wsl.md)。
-
-multi 部署：
-
-```env
-DEPLOYMENT_MODE=multi
-RUN_EXECUTION_MODE=distributed
-OPENSANDBOX_*
-SANDBOX_*
-GIT_PROTECTED_BRANCHES
-POSTGRES_*
-POSTGRES_CONNECT_TIMEOUT_SECONDS=5
-REDIS_URL=redis://127.0.0.1:6379/0
-SESSION_CACHE_ENCRYPTION_KEY=
-SESSION_CACHE_KEY_VERSION=1
-REDIS_SESSION_CACHE_TTL_SECONDS=300
-REDIS_REQUIRED=true
-SANDBOX_PROVIDER=opensandbox
-```
-
-示例使用 `distributed`，启动时必须有可用的 Redis。若采用默认的 `inline`，只运行一个
-应用进程，不使用 Redis；每轮 SSE 仍有独立的 `run_id`，可在同一进程内按游标重连。
-
-`POSTGRES_CONNECT_TIMEOUT_SECONDS` 控制建立数据库连接的最长等待时间，避免地址不可达时
-CLI 或服务长时间无响应。
-
-`SESSION_CACHE_ENCRYPTION_KEY` 接受 32 字节 base64 或 64 位十六进制。multi 启用 Redis
-但没有有效密钥时服务直接启动失败，避免 token 明文进入 Redis 或多 worker 静默退回本地缓存。
-可用 `uv run python -m ai_coding_harness.manage generate-session-cache-key` 生成。
-
-`multi` 使用 PostgreSQL 和 OpenSandbox；仅 `distributed` 执行模式要求 Redis。
+Worker 写各自的 `LOG_DIR/workers/<host>-<pid>.log`，Gateway 写 `api.log` / `agent.log`。请在对应进程所在主机按会话 ID 查看日志；Gateway 不读取 Worker 的日志文件，无需共享挂载。也可为每个 Worker 配置互不重复的 `HARNESS_WORKER_LOG_ID` 复用日志文件名；不再使用的 Worker 日志可由部署侧按需归档。
 
 ## 验证
+
+根目录的回归测试可独立执行，无需同级 Standalone 目录。SQLite 仅用于部分 DAO 和 HTTP 测试的夹具，不是 Multi Worker 的运行依赖。
 
 ```powershell
 $env:PYTHONPATH='src'
@@ -584,7 +480,7 @@ npm --prefix frontend run build
 - `CHANGELOG.md`：逐次改动、动机、验证与遗留。
 - `docs/config-page-design.md`：设置页与模型配置设计。
 - `docs/auth-design.md`：多用户、RBAC、多 worker 会话与外部 IdP 扩展边界。
-- `docs/standalone-wsl.md`：WSL2 + SQLite standalone 的安装、目录、配置与安全边界。
+- Standalone 的 WSL 安装与配置见同级 Standalone 项目的 `docs/standalone-wsl.md`。
 - `docs/context-trim-event.md` 记录旧会话裁剪事件的格式。
 - `docs/workspace-directories.md`：工作区目录与权限。
 - `docs/code-platform-pr-api.md`：Gitee/GitHub PR API 差异。

@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
-from sqlalchemy.exc import OperationalError
-
 from ai_coding_harness.config import Settings
 from ai_coding_harness.db import engine as engine_module
 from ai_coding_harness.db.engine import Database
 from ai_coding_harness.manage import _database_error_message
+from sqlalchemy.exc import OperationalError
+
+from ai_coding_harness.db import engine as postgres
 
 
 def test_database_passes_configured_connect_timeout(monkeypatch) -> None:
@@ -18,7 +19,7 @@ def test_database_passes_configured_connect_timeout(monkeypatch) -> None:
         captured.update(kwargs)
         return object()
 
-    monkeypatch.setattr(engine_module, "create_async_engine", fake_engine)
+    monkeypatch.setattr(postgres, "create_async_engine", fake_engine)
     monkeypatch.setattr(
         engine_module, "async_sessionmaker", lambda *_args, **_kwargs: object()
     )

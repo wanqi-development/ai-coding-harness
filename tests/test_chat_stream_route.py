@@ -9,13 +9,15 @@ from __future__ import annotations
 import asyncio
 import json
 import re
+from contextlib import asynccontextmanager
+from types import SimpleNamespace
 from typing import Any
+from unittest.mock import AsyncMock
 
 from fastapi import FastAPI
 
 from ai_coding_harness.api.routes import chat as chat_route
-from ai_coding_harness.server.runs import RunHub
-from tests.run_fakes import GatedService, ScriptedService, StubSession, settle
+from tests.run_fakes import build_test_run_hub, GatedService, ScriptedService, StubSession, settle
 
 
 def _app(service: Any) -> FastAPI:
@@ -23,7 +25,13 @@ def _app(service: Any) -> FastAPI:
     app = FastAPI()
     app.include_router(chat_route.router)
     app.state.sessions = {"s-1": StubSession()}
-    app.state.runs = RunHub(service)
+    app.state.runs = build_test_run_hub(service)
+
+    @asynccontextmanager
+    async def database_session():
+        yield SimpleNamespace(scalar=AsyncMock(return_value=True))
+
+    app.state.database = SimpleNamespace(session=database_session)
     return app
 
 

@@ -48,13 +48,7 @@ from ai_coding_harness.observability.logging import MAIN_AGENT
 from ai_coding_harness.safety.git_approval import GitApprovalContext
 from ai_coding_harness.safety.permissions import CommandSafety
 from ai_coding_harness.sandbox.factory import build_sandbox_provider
-from ai_coding_harness.sandbox.proxy import OpenSandboxProxy
 from ai_coding_harness.sandbox.skill_scripts import build_script_runner
-from ai_coding_harness.sandbox.volumes import (
-    build_maven_cache_volume,
-    build_workspace_volume,
-    workspace_volume_name,
-)
 from ai_coding_harness.session.skill_drafts import sync_skill_workspace
 from ai_coding_harness.session.user_runtime import (
     UserRuntimeSettings,
@@ -768,11 +762,6 @@ echo "__HARNESS_RECOVERY_SAVED__ $recovery_dir/$stamp"
             inherited_id = getattr(row, "workspace_id", None)
         workspace_id = str(inherited_id or session.public_id)
         volumes, volume_name, env = self._runtime_inputs(session, workspace_id=workspace_id)
-        inherited_wsl = bool(
-            inherited_id and self._settings.effective_sandbox_provider == "wsl"
-        )
-        if inherited_wsl and not self._provider.workspace_exists(workspace_id):
-            raise WorkspaceError("原会话的工作区不可用")
 
         client = (
             await self._provider.reconnect(
@@ -841,15 +830,14 @@ echo "__HARNESS_RECOVERY_SAVED__ $recovery_dir/$stamp"
         """
         workspace_id = workspace_id or session.public_id
         volumes: list[Any] = []
-        volume_name = (
-            f"wsl-{workspace_id}"
-            if self._settings.effective_sandbox_provider == "wsl"
-            else None
-        )
-        if (
-            self._settings.effective_sandbox_provider == "opensandbox"
-            and self._settings.sandbox_volume_enabled
-        ):
+        volume_name = None
+        if self._settings.sandbox_volume_enabled:
+            from ai_coding_harness.sandbox.volumes import (
+                build_maven_cache_volume,
+                build_workspace_volume,
+                workspace_volume_name,
+            )
+
             volume = build_workspace_volume(self._settings, workspace_id)
             if volume is not None:
                 volumes.append(volume)
@@ -870,14 +858,8 @@ echo "__HARNESS_RECOVERY_SAVED__ $recovery_dir/$stamp"
         self, *, workspace_id: str, volume_name: str | None, sandbox_id: str | None
     ) -> None:
         """Check that the successor can attach the same persistent workspace."""
-        if self._settings.effective_sandbox_provider == "wsl":
-            if (
-                sandbox_id == f"wsl:{workspace_id}"
-                and volume_name == f"wsl-{workspace_id}"
-                and self._provider.workspace_exists(workspace_id)
-            ):
-                return
-            raise WorkspaceError("原会话的 WSL 工作区不可用")
+        from ai_coding_harness.sandbox.volumes import workspace_volume_name
+
         backend = self._settings.sandbox_volume_backend.strip().lower()
         if (
             not self._settings.sandbox_volume_enabled
@@ -970,9 +952,6 @@ echo "__HARNESS_RECOVERY_SAVED__ $recovery_dir/$stamp"
         重建后继续使用同一个工作区卷。
         """
 
-        if self._settings.effective_sandbox_provider == "wsl":
-            return client
-
         async def on_rebuild(new_sandbox_id: str) -> None:
             async with self._db.session() as db:
                 await dao.set_session_sandbox(
@@ -984,6 +963,8 @@ echo "__HARNESS_RECOVERY_SAVED__ $recovery_dir/$stamp"
             logger.info(
                 "沙箱重建后已回填：public_id=%s sandbox=%s", public_id, new_sandbox_id
             )
+
+        from ai_coding_harness.sandbox.proxy import OpenSandboxProxy
 
         return OpenSandboxProxy(
             settings=self._settings,

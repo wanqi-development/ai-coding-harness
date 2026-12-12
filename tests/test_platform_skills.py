@@ -36,7 +36,7 @@ from ai_coding_harness.backends.opensandbox_backend import OpenSandboxBackend
 from ai_coding_harness.config import Settings
 from ai_coding_harness.constants.paths import SANDBOX_SKILLS_DIR, draft_root, import_root
 from ai_coding_harness.core.codeplatform import Platform, RepoSpec, parse_repo_url
-from ai_coding_harness.db import Database
+from tests.sqlite_database import SQLiteTestDatabase
 from ai_coding_harness.db.dao import git_approvals, skills
 from ai_coding_harness.db.models import (
     AgentSession,
@@ -47,7 +47,7 @@ from ai_coding_harness.db.models import (
 from ai_coding_harness.db.skill_schema import _normalized_tables
 from ai_coding_harness.db.skill_version_schema import upgrade_unified_skill_schema
 from ai_coding_harness.sandbox import skill_scripts as scripts
-from ai_coding_harness.sandbox.client import CommandResult
+from ai_coding_harness.sandbox.types import CommandResult
 from ai_coding_harness.server.intent import detect_intent
 from ai_coding_harness.server.service import HarnessService
 from ai_coding_harness.session.manager import Session, SessionManager
@@ -283,14 +283,17 @@ class SandboxFiles:
 
 @pytest.fixture
 async def skill_env(tmp_path: Path):
-    database = Database(
-        Settings(
-            _env_file=None,
-            deployment_mode="standalone",
-            sqlite_path=str(tmp_path / "skills.sqlite3"),
-        )
+    from ai_coding_harness.constants.paths import ROOT_DIR
+    from ai_coding_harness.db.skill_bootstrap import seed_builtin_skills
+
+    settings = Settings(
+        _env_file=None,
+        database_url=f"sqlite+aiosqlite:///{(tmp_path / 'skills.sqlite3').as_posix()}",
     )
+    database = SQLiteTestDatabase(settings)
     await database.prepare()
+    async with database._engine.begin() as connection:
+        await connection.run_sync(seed_builtin_skills, ROOT_DIR / settings.sandbox_local_skills_dir)
     async with database.session() as db:
         db.add_all(
             [
@@ -474,7 +477,7 @@ async def test_complete_skill_package_runs_script_and_preserves_resources(
         return DisposableProvider()
 
     monkeypatch.setattr(scripts, "build_sandbox_provider", provider)
-    runner = scripts.build_script_runner(Settings(_env_file=None, deployment_mode="multi"))
+    runner = scripts.build_script_runner(Settings(_env_file=None))
     manager = tools(script_runner=runner)
     source = f"{import_root('work')}/download/release-notes"
     preview = DOCUMENT.replace("\n---\nUse", "\nallowed-tools: Bash\n---\nUse")

@@ -21,7 +21,9 @@ from fastapi import FastAPI
 
 from ai_coding_harness.api.routes import sessions as sessions_route
 from ai_coding_harness.server.runs import RUN_ERROR_MESSAGE, RunHub, RunInProgress
-from tests.run_fakes import BoomService, GatedService, ScriptedService, StubSession, settle
+from tests.run_fakes import (
+    BoomService, GatedService, ScriptedService, StubSession, build_test_run_hub, settle,
+)
 
 
 async def _drain(hub: RunHub, session_id: str, after: int = 0) -> list[tuple[int, dict]]:
@@ -68,7 +70,7 @@ async def test_a_lapsed_lock_is_taken_back_and_the_run_keeps_going(caplog) -> No
     """
     lock = _FlakyLock(reacquire=True)
     # 一帧都不放行：这一轮停在「跑到一半」，好让续期那一步真的发生
-    hub = RunHub(
+    hub = build_test_run_hub(
         GatedService([{"type": "ai", "content": "a"}]),
         lock=lock,
         renew_interval=0.01,
@@ -90,7 +92,7 @@ async def test_a_lock_stolen_by_another_worker_ends_this_run(caplog) -> None:
     """真被别人拿走时**干净收尾**：别在没有所有权的情况下继续写同一个会话。"""
     lock = _FlakyLock(reacquire=False)
     service = GatedService([{"type": "done"}])
-    hub = RunHub(service, lock=lock, renew_interval=0.01, poll_interval=0.01)
+    hub = build_test_run_hub(service, lock=lock, renew_interval=0.01, poll_interval=0.01)
     caplog.set_level("WARNING", logger="ai_coding_harness.server.runs")
     await hub.start("s", StubSession(), "hi")
 
@@ -107,7 +109,7 @@ async def test_a_lock_blip_does_not_close_a_live_local_subscription() -> None:
     收尾了界面就会显示成「跑完了」，而这一轮其实还在跑（真机上就是这么发生的）。
     """
     service = GatedService([{"type": "ai", "content": "a"}, {"type": "done"}])
-    hub = RunHub(
+    hub = build_test_run_hub(
         service,
         lock=_FlakyLock(reacquire=True, held=False),
         renew_interval=30.0,
@@ -137,7 +139,7 @@ def _texts(got: list[tuple[int, dict]]) -> list[Any]:
 
 
 async def test_subscriber_gets_every_frame_numbered_from_one() -> None:
-    hub = RunHub(ScriptedService([{"type": "ai", "content": "a"}, {"type": "done"}]))
+    hub = build_test_run_hub(ScriptedService([{"type": "ai", "content": "a"}, {"type": "done"}]))
     await hub.start("s", StubSession(), "hi")
     got = await _drain(hub, "s")
     assert [seq for seq, _ in got] == [1, 2]
@@ -146,7 +148,7 @@ async def test_subscriber_gets_every_frame_numbered_from_one() -> None:
 
 async def test_after_cursor_skips_the_frames_already_seen() -> None:
     """重连时带上已收到的最后一个帧号，只补后面的。"""
-    hub = RunHub(ScriptedService([{"type": "ai", "content": str(i)} for i in range(4)]))
+    hub = build_test_run_hub(ScriptedService([{"type": "ai", "content": str(i)} for i in range(4)]))
     await hub.start("s", StubSession(), "hi")
     await settle()
     got = await _drain(hub, "s", after=2)
@@ -156,7 +158,7 @@ async def test_after_cursor_skips_the_frames_already_seen() -> None:
 async def test_a_subscriber_joining_mid_run_replays_then_follows_live() -> None:
     """中途接进来的（刷新后接回）：先补已有的，再跟着新帧走。"""
     svc = GatedService([{"type": "ai", "content": c} for c in "abc"])
-    hub = RunHub(svc)
+    hub = build_test_run_hub(svc)
     await hub.start("s", StubSession(), "hi")
     await svc.advance(2)
 
@@ -182,7 +184,7 @@ async def test_abandoning_a_subscriber_does_not_kill_the_run() -> None:
     成果落库靠的是运行本身，不是那个订阅者。
     """
     svc = GatedService([{"type": "ai", "content": c} for c in "abcd"])
-    hub = RunHub(svc)
+    hub = build_test_run_hub(svc)
     await hub.start("s", StubSession(), "hi")
     await svc.advance(1)
 
@@ -198,7 +200,7 @@ async def test_abandoning_a_subscriber_does_not_kill_the_run() -> None:
 
 async def test_a_second_round_on_the_same_session_is_rejected() -> None:
     svc = GatedService([{"type": "done"}, {"type": "done"}])
-    hub = RunHub(svc)
+    hub = build_test_run_hub(svc)
     await hub.start("s", StubSession(), "hi")
     with pytest.raises(RunInProgress):
         await hub.start("s", StubSession(), "again")
@@ -208,7 +210,7 @@ async def test_a_second_round_on_the_same_session_is_rejected() -> None:
 
 async def test_a_cursor_stays_on_its_run_after_the_next_run_starts() -> None:
     svc = ScriptedService([{"type": "ai", "content": text} for text in ("old-1", "old-2")])
-    hub = RunHub(svc)
+    hub = build_test_run_hub(svc)
     first = await hub.start("s", StubSession(), "one")
     await hub.wait("s")
 
@@ -232,7 +234,7 @@ async def test_a_second_start_cannot_enter_during_approval_lookup() -> None:
             entered.set()
             await resume.wait()
 
-    hub = RunHub(Service([{"type": "done"}]))
+    hub = build_test_run_hub(Service([{"type": "done"}]))
     first = asyncio.create_task(hub.start("s", StubSession(), "first"))
     await asyncio.wait_for(entered.wait(), timeout=1)
     try:
@@ -245,7 +247,7 @@ async def test_a_second_start_cannot_enter_during_approval_lookup() -> None:
 
 
 async def test_cancel_before_pump_starts_keeps_run_owned_until_finalized() -> None:
-    hub = RunHub(ScriptedService([{"type": "ai", "content": "must not execute"}]))
+    hub = build_test_run_hub(ScriptedService([{"type": "ai", "content": "must not execute"}]))
     first = await hub.start("s", StubSession(), "first")
     assert await hub.cancel("s") is True
     assert await hub.cancel("s") is False
@@ -262,7 +264,7 @@ async def test_cancel_before_pump_starts_keeps_run_owned_until_finalized() -> No
 
 async def test_a_crash_inside_the_service_surfaces_a_fixed_message() -> None:
     """service 在它自己接不住的地方炸了：帧里只给固定措辞，原始异常只进日志。"""
-    hub = RunHub(BoomService())
+    hub = build_test_run_hub(BoomService())
     await hub.start("s", StubSession(), "hi")
     got = await _drain(hub, "s")
     assert got[0] == (1, {"type": "ai", "content": "开头"})
@@ -271,13 +273,13 @@ async def test_a_crash_inside_the_service_surfaces_a_fixed_message() -> None:
 
 
 async def test_subscribing_to_an_idle_session_ends_at_once() -> None:
-    hub = RunHub(ScriptedService([]))
+    hub = build_test_run_hub(ScriptedService([]))
     assert await _drain(hub, "nope") == []
 
 
 async def test_cancel_stops_the_run_but_retains_published_frames() -> None:
     svc = GatedService([{"type": "ai", "content": "published"}, {"type": "done"}])
-    hub = RunHub(svc)
+    hub = build_test_run_hub(svc)
     await hub.start("s", StubSession(), "hi")
     await svc.advance(1)
     assert await hub.is_running("s")
@@ -294,7 +296,7 @@ async def test_cancel_stops_the_run_but_retains_published_frames() -> None:
 async def test_cancel_reports_whether_a_round_was_really_running() -> None:
     """路由拿这个布尔值回 ``{"cancelled": ...}``：重按一次、或者刚好跑完了，都不是错误。"""
     svc = GatedService([{"type": "done"}, {"type": "done"}])
-    hub = RunHub(svc)
+    hub = build_test_run_hub(svc)
     assert await hub.cancel("s") is False  # 这个会话从没跑过
 
     await hub.start("s", StubSession(), "hi")
@@ -306,7 +308,7 @@ async def test_cancel_reports_whether_a_round_was_really_running() -> None:
 
 async def test_cancel_on_a_finished_round_is_not_an_error() -> None:
     """用户点慢了、这一轮刚好自己跑完：task 已结束，如实回 false。"""
-    hub = RunHub(ScriptedService([{"type": "done"}]))
+    hub = build_test_run_hub(ScriptedService([{"type": "done"}]))
     await hub.start("s", StubSession(), "hi")
     await settle()
     assert not await hub.is_running("s")
@@ -321,7 +323,7 @@ async def test_cancel_ends_an_attached_stream_without_an_error_frame() -> None:
     要「流结束了」，还要**没有** error 帧（有的话前端就会在正文后面接一行「错误」）。
     """
     svc = GatedService([{"type": "ai", "content": c} for c in "abc"])
-    hub = RunHub(svc)
+    hub = build_test_run_hub(svc)
     await hub.start("s", StubSession(), "hi")
     await svc.advance(1)
 
@@ -345,7 +347,7 @@ async def test_cancel_ends_an_attached_stream_without_an_error_frame() -> None:
 async def test_shutdown_cancels_the_in_flight_runs() -> None:
     """退出前必须收干净：不然它们会在连接池拆掉之后还去写库。"""
     svc = GatedService([{"type": "ai", "content": "published"}, {"type": "done"}])
-    hub = RunHub(svc)
+    hub = build_test_run_hub(svc)
     await hub.start("s", StubSession(), "hi")
     await svc.advance(1)
     assert await hub.is_running("s")
@@ -366,7 +368,7 @@ def _cancel_app(service: Any) -> FastAPI:
     """只装会话路由的最小应用 —— cancel 只碰 ``app.state.runs``，不查库、不建工作区。"""
     app = FastAPI()
     app.include_router(sessions_route.router)
-    app.state.runs = RunHub(service)
+    app.state.runs = build_test_run_hub(service)
     app.state.sessions = {"s": SimpleNamespace()}
     return app
 

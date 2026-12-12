@@ -8,14 +8,14 @@ import uuid
 from types import SimpleNamespace
 
 import pytest
+from ai_coding_harness.config import Settings
+from ai_coding_harness.server.run_store import RedisRunLock, RunCursorExpired, run_buffer_key
+from ai_coding_harness.server.runs import RunHub
 from redis.asyncio import Redis
 
-from ai_coding_harness.config import Settings
 from ai_coding_harness.server.agent_worker import AgentWorker
 from ai_coding_harness.server.distributed_runs import DistributedRunHub
 from ai_coding_harness.server.run_queue import RedisRunQueue
-from ai_coding_harness.server.run_store import RedisRunLock, RunCursorExpired, run_buffer_key
-from ai_coding_harness.server.runs import RunHub
 from ai_coding_harness.server.stream_run_buffer import RedisStreamRunBuffer
 
 
@@ -52,8 +52,9 @@ async def test_distributed_output_can_resume_from_each_gateway(redis_namespace):
             yield {"type": "done"}
 
     session = SimpleNamespace(public_id="session-1")
-    gateway = DistributedRunHub(Service(), queue=queue, buffer=new_buffer())
-    other_gateway = DistributedRunHub(Service(), queue=queue, buffer=new_buffer())
+    lock = RedisRunLock(redis, prefix=prefix)
+    gateway = DistributedRunHub(Service(), queue=queue, buffer=new_buffer(), lock=lock)
+    other_gateway = DistributedRunHub(Service(), queue=queue, buffer=new_buffer(), lock=lock)
     run_id = await gateway.start(session.public_id, session, "hello")
     assert run_id and await other_gateway.latest_run_id(session.public_id) == run_id
 

@@ -7,12 +7,12 @@ import asyncio
 import pytest
 
 from ai_coding_harness.server.run_store import (
-    MemoryRunBuffer,
     RedisRunLock,
     RunCursorExpired,
     run_buffer_key,
 )
 from tests.fake_redis import FakeRedis
+from tests.memory_run_store import MemoryRunBuffer
 
 
 async def test_inline_frame_numbers_keep_counting_after_trimming():

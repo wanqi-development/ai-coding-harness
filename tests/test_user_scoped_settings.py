@@ -14,7 +14,7 @@ from httpx import ASGITransport, AsyncClient
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from ai_coding_harness.agent.llm import effective_for, intent_mode_for, model_rows_for
-from ai_coding_harness.api.app import apply_model_endpoints
+from ai_coding_harness.server.model_settings import apply_model_endpoints
 from ai_coding_harness.api.routes import me as me_routes
 from ai_coding_harness.config import Settings
 from ai_coding_harness.db import dao

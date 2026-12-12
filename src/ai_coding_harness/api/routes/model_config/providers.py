@@ -55,7 +55,7 @@ async def upsert_provider(
     这一步是为了让 ``Settings.providers`` 那份（反推供应商、读库失败时兜底）也跟上，
     于是**不用重启后端**。
     """
-    from ai_coding_harness.api.app import (  # 局部 import：避免装配期循环
+    from ai_coding_harness.server.model_settings import (
         apply_model_endpoints,
         apply_model_providers,
     )
@@ -212,7 +212,7 @@ async def reload_providers(request: Request) -> ModelConfigSnapshot:
     启动时只在新库（表为空）灌一次 —— 改了种子文件、库又不为空时走这个接口（同名行整行覆盖，
     表里多出来的行不动）。**改完要重启后端**才反映到正在跑的装配上（与模型连接同口径）。
     """
-    from ai_coding_harness.api.app import reload_model_providers  # 局部 import：避免装配期循环
+    from ai_coding_harness.server.model_settings import reload_model_providers  # 局部 import：避免装配期循环
 
     settings: Settings = request.app.state.settings
     try:
@@ -220,7 +220,7 @@ async def reload_providers(request: Request) -> ModelConfigSnapshot:
     except FileNotFoundError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     logger.info("提供商目录已按种子文件对齐：%d 家", count)
-    from ai_coding_harness.api.app import apply_model_endpoints
+    from ai_coding_harness.server.model_settings import apply_model_endpoints
 
     await apply_model_endpoints(settings, request.app.state.database)
     # 种子对齐也会把那串名字灌进模型详情表，内存里那份跟着刷一遍

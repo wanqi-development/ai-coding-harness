@@ -29,7 +29,6 @@ from ai_coding_harness.infra.repo_cache import (
     read_file,
 )
 from ai_coding_harness.safety.redact import redact, secret_terms
-from ai_coding_harness.server.archive_storage import LocalArchiveStore
 from ai_coding_harness.server.pull_tracking import PullTracker
 from ai_coding_harness.server.resources import (
     IMAGE_TYPES,
@@ -147,11 +146,11 @@ async def _artifact_resource(request, session_id, name, offset, download, inline
         if inline and item.media_type not in IMAGE_TYPES:
             raise ResourceError("该文件只支持下载。")
         media = item.media_type if inline else "application/octet-stream"
-        if isinstance(store, LocalArchiveStore):
-            if not store.path(file_key).is_file():
+        if (path := store.local_path(file_key)) is not None:
+            if not path.is_file():
                 raise ResourceError("交付文件不存在。", 404)
             return FileResponse(
-                store.path(file_key), media_type=media, filename=item.filename,
+                path, media_type=media, filename=item.filename,
                 content_disposition_type="inline" if inline else "attachment", headers=_CACHE_HEADERS,
             )
         start, stop, status = _range(request.headers.get("Range"), item.size)

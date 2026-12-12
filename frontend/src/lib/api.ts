@@ -466,24 +466,6 @@ export interface PullList {
   pulls: PullItem[]
 }
 
-/** 一行日志：`text` 是原始整行，`level` 供着色（认不出就是空串）。 */
-export interface LogLineItem {
-  ts: string
-  level: string
-  /** 打这行的 logger 名（认不出就是空串） */
-  logger: string
-  text: string
-  /** handoff 内层日志的 run 父子关系；根层日志为空串 */
-  run_id?: string
-  parent_run_id?: string
-}
-
-export interface LogPage {
-  /** 命中的**总行数**（可能大于 `lines` 的长度 —— 面板只说最后 N 行） */
-  total: number
-  lines: LogLineItem[]
-}
-
 /** 一条待办：文本 + 状态（pending | in_progress | completed）。 */
 export interface TodoItem {
   content: string
@@ -796,37 +778,6 @@ export async function getPulls(id: string): Promise<PullList> {
   const r = await fetch(`/sessions/${id}/pulls`)
   if (!r.ok) throw new Error(await errorDetail(r, `PR 查询失败：${r.status}`))
   return r.json()
-}
-
-/**
- * 该会话的日志尾部（按时间合并了接口日志与运行日志）。
-
- * `level` 是**阈值**（给 `WARNING` 就是 WARNING 及以上），不是精确匹配。
- */
-type LogOptions = { limit?: number; level?: string; q?: string; withHttp?: boolean }
-
-function logQuery(options: LogOptions): string {
-  const q = new URLSearchParams()
-  if (options.limit) q.set('limit', String(options.limit))
-  if (options.level) q.set('level', options.level)
-  if (options.q) q.set('q', options.q)
-  if (options.withHttp) q.set('with_http', 'true')
-  return q.size ? `?${q}` : ''
-}
-
-export async function getLogs(id: string, options: LogOptions = {}): Promise<LogPage> {
-  const r = await fetch(`/sessions/${id}/logs${logQuery(options)}`)
-  if (!r.ok) throw new Error(await errorDetail(r, `日志加载失败：${r.status}`))
-  return r.json()
-}
-
-export function logsStreamUrl(id: string, options: LogOptions = {}): string {
-  return `/sessions/${encodeURIComponent(id)}/logs/stream${logQuery(options)}`
-}
-
-/** 下载这个会话的日志（整份 .txt 附件）。交给浏览器处理 `Content-Disposition`。 */
-export function logsDownloadUrl(id: string): string {
-  return `/sessions/${id}/logs/download`
 }
 
 /**

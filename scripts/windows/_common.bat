@@ -92,7 +92,7 @@ if errorlevel 1 (
   exit /b 1
 )
 cd /d "%REPO_ROOT%"
-"%PYTHON%" -c "import ai_coding_harness.main" >nul 2>&1
+"%PYTHON%" -c "import ai_coding_harness.main"
 if errorlevel 1 (
   echo [ERROR] Project dependencies are not installed for: "%PYTHON%"
   echo         Run: uv sync --extra dev

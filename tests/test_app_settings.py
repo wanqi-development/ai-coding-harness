@@ -3,9 +3,10 @@
 from pathlib import Path
 
 import pytest
-
 from ai_coding_harness.api.app import create_app
 from ai_coding_harness.config import Settings
+
+from ai_coding_harness.server.multi_runtime import open_http_runtime
 
 _THRESHOLDS = {
     "CONTEXT_WARN_RATIO": ("context_warn_ratio", 0.6, 0.65),
@@ -46,5 +47,5 @@ def test_thresholds_are_loaded_from_environment(monkeypatch: pytest.MonkeyPatch)
 
 
 def test_dynamic_settings_endpoint_is_absent() -> None:
-    app = create_app(Settings(_env_file=None))
+    app = create_app(Settings(_env_file=None), open_http_runtime)
     assert "/app-settings" not in app.openapi()["paths"]

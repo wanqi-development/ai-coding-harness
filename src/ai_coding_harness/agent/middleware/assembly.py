@@ -49,7 +49,7 @@ from ai_coding_harness.observability.logging import MAIN_AGENT
 from ai_coding_harness.safety.git_approval import GitApprovalContext
 from ai_coding_harness.safety.permissions import CommandSafety
 from ai_coding_harness.safety.policy import policy_for
-from ai_coding_harness.sandbox.proxy import OpenSandboxProxy
+from typing import Any
 
 
 @dataclass(frozen=True, slots=True)
@@ -65,7 +65,7 @@ class MiddlewareContext:
     skill_import_root: str | None = None
     turn_skills: TurnSkills | None = None
     main_skill_role: str | None = None
-    skill_authoring_sandbox: OpenSandboxProxy | None = None
+    skill_authoring_sandbox: Any | None = None
     prepare_skill_workspace: Callable[[], Awaitable[None]] | None = None
     user_id: int | None = None
 

@@ -17,8 +17,8 @@ import pytest
 
 from ai_coding_harness import config as config_mod
 from ai_coding_harness.agent import llm as llm_mod
-from ai_coding_harness.api import app as app_mod
-from ai_coding_harness.api.app import apply_model_endpoints, apply_model_providers
+from ai_coding_harness.server import model_settings as app_mod
+from ai_coding_harness.server.model_settings import apply_model_endpoints, apply_model_providers
 from ai_coding_harness.api.routes import model_config as route
 from ai_coding_harness.config import (
     FALLBACK_CONTEXT_WINDOW,

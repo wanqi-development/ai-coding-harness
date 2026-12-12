@@ -187,23 +187,6 @@ class MemorySnapshot(BaseModel):
     documents: list[MemoryDocumentRef] = Field(default_factory=list)
 
 
-class LogLineItem(BaseModel):
-    """一行日志。``text`` 是原始整行（前端直接显示），``level`` 供着色（认不出就是空串）。"""
-
-    ts: str = ""
-    level: str = ""
-    #: 打这行的 logger 名（认不出就是空串）；也给前端一个按来源分辨的依据
-    logger: str = ""
-    text: str
-
-
-class LogPage(BaseModel):
-    """该会话的日志尾部。``total`` 是命中的总行数（可能大于 ``lines`` 的长度）。"""
-
-    total: int = 0
-    lines: list[LogLineItem] = Field(default_factory=list)
-
-
 class PullItem(BaseModel):
     """一条 PR（平台差异已归一，见 ``tools/pr_client.pull_summary``）。
 

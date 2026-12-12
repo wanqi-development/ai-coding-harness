@@ -21,11 +21,17 @@ foreach ($entry in @(
         started_at = $state.frontend_started_at
     },
     @{
+        name = "worker"
+        pid = $state.worker_pid
+        started_at = $state.worker_started_at
+    },
+    @{
         name = "backend"
         pid = $state.backend_pid
         started_at = $state.backend_started_at
     }
 )) {
+    if (-not $entry.pid) { continue }
     $process = Get-Process -Id ([int]$entry.pid) -ErrorAction SilentlyContinue
     if ($null -eq $process) {
         continue
@@ -42,10 +48,11 @@ foreach ($entry in @(
         continue
     }
     $graceful = $false
-    if ($entry.name -eq "backend" -and $state.shutdown_file) {
+    $shutdownFile = if ($entry.name -eq "worker") { $state.worker_shutdown_file } elseif ($entry.name -eq "backend") { $state.shutdown_file } else { $null }
+    if ($shutdownFile) {
         try {
             [IO.File]::WriteAllText(
-                [string]$state.shutdown_file,
+                [string]$shutdownFile,
                 "stop",
                 (New-Object System.Text.UTF8Encoding($false))
             )
@@ -111,6 +118,16 @@ if (-not $failed) {
                         (Test-Path -LiteralPath $requestPath -PathType Leaf)
                     ) {
                         Remove-Item -LiteralPath $requestPath -Force
+                    }
+                }
+                if ($state.worker_shutdown_file) {
+                    $workerRequest = [IO.Path]::GetFullPath([string]$state.worker_shutdown_file)
+                    if (
+                        [string]::Equals([IO.Path]::GetDirectoryName($workerRequest), $resolvedServiceLogDir, [StringComparison]::OrdinalIgnoreCase) -and
+                        [IO.Path]::GetFileName($workerRequest) -match '^worker-shutdown-[0-9a-f]{32}\.request$' -and
+                        (Test-Path -LiteralPath $workerRequest -PathType Leaf)
+                    ) {
+                        Remove-Item -LiteralPath $workerRequest -Force
                     }
                 }
                 Write-Host "Preserving service logs: $resolvedServiceLogDir"

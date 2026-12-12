@@ -22,8 +22,7 @@ from ai_coding_harness.db.models import (
     SessionRecordDetail,
 )
 from ai_coding_harness.server.archive_storage import (
-    LocalArchiveStore,
-    MinioArchiveStore,
+    ObjectStore,
     archive_digest,
     discard_uncommitted_archive,
 )
@@ -99,7 +98,7 @@ async def write_archive(
 
 async def store_archive(
     database: Database,
-    store: LocalArchiveStore | MinioArchiveStore,
+    store: ObjectStore,
     session: AgentSession,
     repo: Repository,
 ) -> tuple[str, str, int, int]:
@@ -185,7 +184,7 @@ async def switch_session(
 
 
 def read_archive_page(
-    store: LocalArchiveStore | MinioArchiveStore,
+    store: ObjectStore,
     entry: SessionArchive,
     before_id: int | None,
     limit: int,

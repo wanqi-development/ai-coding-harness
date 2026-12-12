@@ -12,7 +12,6 @@ from typing import Any
 
 from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
-from sqlalchemy.engine import make_url
 
 from ai_coding_harness.constants import paths
 from ai_coding_harness.core.codeplatform import Platform
@@ -25,8 +24,6 @@ DEFAULT_TURN_TOOL_CALL_LIMIT = 1200
 DEFAULT_TURN_TOOL_CALL_WARNING = 1000
 DEFAULT_INTENT_HISTORY_TURNS = 6
 
-DEPLOYMENT_MODES: tuple[str, ...] = ("multi", "standalone")
-SANDBOX_PROVIDERS: tuple[str, ...] = ("opensandbox", "wsl")
 PROVIDER_PROTOCOLS: tuple[str, ...] = ("openai_compatible", "anthropic_messages")
 DEFAULT_PROVIDER_PROTOCOL = "openai_compatible"
 ANTHROPIC_PROTOCOL = "anthropic_messages"
@@ -445,8 +442,7 @@ class Settings(BaseSettings):
         os.getenv("FALLBACK_CIRCUIT_COOLDOWN_SECONDS", "60")
     )
 
-    # Redis only for distributed: queue, output replay, run locks and shared side state.
-    # Inline always uses local state, even if a URL is set.
+    # Redis: queue, output replay, run locks and shared side state.
     redis_url: str = os.getenv("REDIS_URL", "")
     # 密码单独一个键（而不是塞进 URL）：① URL 会被日志原样打出来，密码进去就跟着泄；
     # ② 两边都写时以这个键为准（见 infra/redis_cache.default_client_factory）。
@@ -493,11 +489,7 @@ class Settings(BaseSettings):
     archive_minio_access_key: str = Field(default="", repr=False)
     archive_minio_secret_key: str = Field(default="", repr=False)
     archive_minio_secure: bool = False
-    # Agent run execution:
-    # inline     = current single-process behavior (standalone and single-node multi);
-    # distributed = ASGI gateway enqueues jobs, separate agent worker processes execute.
-    run_execution_mode: str = os.getenv("RUN_EXECUTION_MODE", "inline").strip().lower()
-    app_role: str = os.getenv("APP_ROLE", "all").strip().lower()
+    # Gateway enqueues jobs; Agent Workers consume them.
     run_job_stream: str = os.getenv("RUN_JOB_STREAM", "agent-jobs")
     run_job_group: str = os.getenv("RUN_JOB_GROUP", "agent-workers")
     run_job_claim_idle_ms: int = int(os.getenv("RUN_JOB_CLAIM_IDLE_MS", "60000"))
@@ -535,32 +527,8 @@ class Settings(BaseSettings):
     host: str = "127.0.0.1"
     port: int = 8000
 
-    # 部署档位。默认 multi 保持现有 PostgreSQL + Redis + OpenSandbox 行为。
-    deployment_mode: str = os.getenv("DEPLOYMENT_MODE", "multi").strip().lower()
-    #: 空＝按 deployment_mode 推导。standalone 默认 SQLite，multi 默认 PostgreSQL。
+    # Multi Worker 固定使用 PostgreSQL + OpenSandbox。
     database_url: str = os.getenv("DATABASE_URL", "").strip()
-    #: standalone 未显式给 DATABASE_URL 时的统一 SQLite 文件。
-    sqlite_path: str = os.getenv("SQLITE_PATH", "").strip()
-    #: standalone schema 修复前备份目录；空＝SQLite 文件同级的 backups/。
-    sqlite_backup_dir: str = os.getenv("SQLITE_BACKUP_DIR", "").strip()
-    #: 空＝standalone 使用 wsl，multi 使用 opensandbox。
-    sandbox_provider: str = os.getenv("SANDBOX_PROVIDER", "").strip().lower()
-
-    # WSL 本地沙箱（standalone）。后端在 WSL 内运行时这些路径就是 Linux 原生路径。
-    wsl_distro: str = os.getenv("WSL_DISTRO", "ai-coding-harness")
-    wsl_user: str = os.getenv("WSL_USER", "harness")
-    wsl_root: str = os.getenv("WSL_ROOT", "/home/harness/.ai-coding-harness/sessions")
-    # 持久工作区根目录。默认在 WSL_ROOT 同级的 projects，按 workspace_id 隔离。
-    wsl_projects_root: str = os.getenv("HARNESS_PROJECTS_DIR", "").strip()
-    wsl_bwrap: str = os.getenv("WSL_BWRAP", "/usr/bin/bwrap")
-    wsl_command_timeout_seconds: int = int(
-        os.getenv("WSL_COMMAND_TIMEOUT_SECONDS", "600")
-    )
-    #: 第一版先保留普通网络；后续网络 allowlist 代理接好后可切换。
-    wsl_allow_network: bool = (
-        os.getenv("WSL_ALLOW_NETWORK", "true").strip().lower()
-        in ("1", "true", "yes")
-    )
 
     # 主智能体图的最大超级步数（LangGraph recursion_limit）。
     # deepagents 给自己绑定的是 9999，但该绑定在 astream_events 路径下不生效，
@@ -874,85 +842,14 @@ class Settings(BaseSettings):
         return self.postgres_url.replace("postgresql://", "postgresql+psycopg://", 1)
 
     @property
-    def is_standalone(self) -> bool:
-        return self.deployment_mode == "standalone"
-
-    @property
-    def effective_sandbox_provider(self) -> str:
-        if self.sandbox_provider:
-            return self.sandbox_provider
-        return "wsl" if self.is_standalone else "opensandbox"
-
-    @property
-    def standalone_database_path(self) -> Path:
-        raw = self.sqlite_path
-        if not raw and self.database_url.startswith("sqlite"):
-            database = make_url(self.database_url).database
-            if database and database != ":memory:":
-                raw = database
-        if not raw:
-            raw = str(Path.home() / ".ai-coding-harness" / "harness.sqlite3")
-        return Path(raw).expanduser().resolve()
-
-    @property
-    def standalone_backup_path(self) -> Path:
-        if self.sqlite_backup_dir:
-            return Path(self.sqlite_backup_dir).expanduser().resolve()
-        return self.standalone_database_path.parent / "backups"
-
-    @property
     def resolved_database_url(self) -> str:
         """当前部署实际使用的 SQLAlchemy URL。"""
-        if self.database_url:
-            return self.database_url
-        if self.is_standalone:
-            return f"sqlite+aiosqlite:///{self.standalone_database_path.as_posix()}"
-        return self.postgres_async_url
+        return self.database_url or self.postgres_async_url
 
     def validate_deployment(self) -> None:
-        """启动前校验部署档位，避免多 worker 静默退回单进程语义。"""
-        if self.run_execution_mode not in {"inline", "distributed"}:
-            raise ValueError("RUN_EXECUTION_MODE 只能是 inline / distributed")
-        if self.app_role not in {"all", "gateway", "worker"}:
-            raise ValueError("APP_ROLE 只能是 all / gateway / worker")
-        if self.run_execution_mode == "distributed" and self.is_standalone:
-            raise ValueError("standalone 固定使用 RUN_EXECUTION_MODE=inline")
-        if self.app_role == "worker" and self.run_execution_mode != "distributed":
-            raise ValueError("Agent worker 必须配置 RUN_EXECUTION_MODE=distributed")
-        if self.app_role == "gateway" and self.run_execution_mode != "distributed":
-            raise ValueError("API gateway 只能配合 RUN_EXECUTION_MODE=distributed")
-        if self.deployment_mode not in DEPLOYMENT_MODES:
-            raise ValueError(
-                f"DEPLOYMENT_MODE 只能是 {' / '.join(DEPLOYMENT_MODES)}"
-            )
-        provider = self.effective_sandbox_provider
-        if provider not in SANDBOX_PROVIDERS:
-            raise ValueError(
-                f"SANDBOX_PROVIDER 只能是 {' / '.join(SANDBOX_PROVIDERS)}"
-            )
-        url = self.resolved_database_url
-        if self.is_standalone:
-            if not url.startswith("sqlite"):
-                raise ValueError("standalone 必须使用 SQLite DATABASE_URL")
-            if url.rstrip("/").endswith(":memory:"):
-                raise ValueError("standalone 必须使用单一 SQLite 文件，不能使用 :memory:")
-            if provider != "wsl":
-                raise ValueError("standalone 当前只支持 SANDBOX_PROVIDER=wsl")
-            if self.database_url and self.sqlite_path:
-                database_path = make_url(self.database_url).database
-                if database_path and Path(database_path).expanduser().resolve() != (
-                    self.standalone_database_path
-                ):
-                    raise ValueError(
-                        "DATABASE_URL 与 SQLITE_PATH 必须指向同一个 SQLite 文件"
-                    )
-            return
-        if not url.startswith("postgresql"):
-            raise ValueError("multi 必须使用 PostgreSQL DATABASE_URL")
-        if self.run_execution_mode == "distributed" and not self.redis_url:
-            raise ValueError("distributed 必须配置 REDIS_URL")
-        if provider != "opensandbox":
-            raise ValueError("multi 当前只支持 SANDBOX_PROVIDER=opensandbox")
+        if not self.resolved_database_url.startswith(("postgresql://", "postgresql+psycopg://")):
+            raise ValueError("Multi Worker 必须使用 PostgreSQL DATABASE_URL")
+
 
 @lru_cache
 def get_settings() -> Settings:

@@ -16,13 +16,11 @@ from pathlib import Path, PurePosixPath
 from tempfile import TemporaryDirectory
 from uuid import UUID, uuid4
 
-from minio.error import S3Error
-
 from ai_coding_harness.config import Settings
 from ai_coding_harness.constants.paths import SKILL_CREATOR_DIR
 from ai_coding_harness.server.archive_storage import (
-    LocalArchiveStore,
-    MinioArchiveStore,
+    ObjectStore,
+    build_object_store,
     discard_uncommitted_archive,
 )
 
@@ -161,11 +159,8 @@ class Artifact:
     sha256: str
 
 
-def artifact_store(settings: Settings) -> LocalArchiveStore | MinioArchiveStore:
-    return (
-        LocalArchiveStore(settings.standalone_database_path.parent / "artifacts")
-        if settings.is_standalone else MinioArchiveStore(settings)
-    )
+def artifact_store(settings: Settings) -> ObjectStore:
+    return build_object_store(settings, local_directory="artifacts")
 
 
 def artifact_key(session_id: str, artifact_id: str) -> str:
@@ -175,20 +170,13 @@ def artifact_key(session_id: str, artifact_id: str) -> str:
         raise ResourceError("交付物不存在。", 404) from exc
 
 
-def _save_object(store, key: str, path: Path, digest: str, media_type: str) -> None:
-    if isinstance(store, MinioArchiveStore):
-        store.save(key, path, digest, content_type=media_type)
-    else:
-        store.save(key, path, digest)
-
-
 def _store_artifact(settings: Settings, key: str, data: Path, metadata: Path, item: Artifact) -> None:
     store = artifact_store(settings)
     try:
-        _save_object(store, key + "/file", data, item.sha256, item.media_type)
-        _save_object(
-            store, key + "/metadata.json", metadata,
-            hashlib.sha256(metadata.read_bytes()).hexdigest(), "application/json",
+        store.save(key + "/file", data, item.sha256, content_type=item.media_type)
+        store.save(
+            key + "/metadata.json", metadata,
+            hashlib.sha256(metadata.read_bytes()).hexdigest(), content_type="application/json",
         )
     except Exception:
         discard_uncommitted_archive(store, key + "/metadata.json")
@@ -247,7 +235,7 @@ async def publish_artifact(settings: Settings, sandbox, session_id: str, path: s
     return artifact_id, item
 
 
-def read_artifact(settings: Settings, key: str) -> tuple[LocalArchiveStore | MinioArchiveStore, Artifact]:
+def read_artifact(settings: Settings, key: str) -> tuple[ObjectStore, Artifact]:
     store = artifact_store(settings)
     meta_key = key + "/metadata.json"
     try:
@@ -258,8 +246,4 @@ def read_artifact(settings: Settings, key: str) -> tuple[LocalArchiveStore | Min
             item = Artifact(**json.load(source))
     except FileNotFoundError as exc:
         raise ResourceError("交付物不存在。", 404) from exc
-    except S3Error as exc:
-        if exc.code in {"NoSuchKey", "NoSuchObject"}:
-            raise ResourceError("交付物不存在。", 404) from exc
-        raise
     return store, item
