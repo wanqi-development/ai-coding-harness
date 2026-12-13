@@ -6,6 +6,7 @@ from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ai_coding_harness.core.codeplatform import Platform
+from ai_coding_harness.db.dao.session_repositories import add_binding
 from ai_coding_harness.db.models import (
     AgentSession,
     Repository,
@@ -33,6 +34,10 @@ async def create_repository(
     )
     db.add(row)
     await db.flush()
+    await add_binding(
+        db, session_id=session_id, platform=row.platform, owner=owner, name=name,
+        url=f"https://{Platform.of(platform).host}/{owner}/{name}", alias="primary", is_primary=True,
+    )
     return row
 
 

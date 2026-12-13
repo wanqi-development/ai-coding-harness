@@ -202,6 +202,7 @@ class AgentPolicy:
     #: 缺依赖时允不允许装（装的位置由 ``check_command`` 限制在 /tmp）
     allow_install: bool = False
     read_roots: tuple[str, ...] = ()
+    execution_cwd: str | None = None
 
     def check_tool(self, tool_name: str, args: Mapping[str, Any]) -> str | None:
         """返回拒绝原因；``None`` 表示放行。"""
@@ -256,7 +257,7 @@ class AgentPolicy:
                     f"{self.name} 装依赖要落在 /tmp 的仓库副本里（先 `cd /tmp/…`）；"
                     f"不要写进 {self.project_root or paths.SANDBOX_PROJECT_DIR}"
                 )
-        return self._check_targets(command_write_targets(command))
+        return self._check_targets(command_write_targets(command, cwd=self.execution_cwd))
 
     def _check_targets(self, targets: list[str]) -> str | None:
         """写目标逐个判：平台资产谁都不许写，其余按各自的写根。"""
@@ -277,7 +278,7 @@ class AgentPolicy:
 
 def policy_for(
     name: str, settings: Settings | None = None, *, skill_draft_root: str | None = None,
-    skill_import_root: str | None = None,
+    skill_import_root: str | None = None, project_root_override: str | None = None,
 ) -> AgentPolicy:
     """取某个智能体的策略。
 
@@ -288,7 +289,7 @@ def policy_for(
     在工具返回里看到理由 —— 比默默拿到全目录写权限小得多。
     """
     entry = _ROOTS.get(name)
-    project_root = _root("project", settings)
+    project_root = project_root_override or _root("project", settings)
     if name == "skill-creator":
         return AgentPolicy(
             name=name, project_root=project_root,
@@ -298,13 +299,14 @@ def policy_for(
         )
     if entry is None:
         return AgentPolicy(name=name, project_root=project_root)
-    roots = tuple(_root(key, settings) for key in entry[0])
+    roots = tuple(project_root if key == "project" else _root(key, settings) for key in entry[0])
     return AgentPolicy(
         name=name,
         write_roots=roots,
         hidden_tools=entry[1],
         writes_project=project_root in roots,
         project_root=project_root,
+        execution_cwd=project_root_override,
         allow_install=name in _INSTALL_OK,
     )
 
@@ -575,14 +577,13 @@ def _resolve(target: str, cwd: str | None) -> str | None:
     return _norm(posixpath.join(cwd, target))
 
 
-def command_write_targets(command: str) -> list[str]:
+def command_write_targets(command: str, *, cwd: str | None = None) -> list[str]:
     """一条 shell 命令会写到的路径（绝对值）。
 
     只看得出**直接**写：写动词后面的参数、重定向目标。管道与间接执行看不出，见模块
     开头的已知缺口。
     """
     text = _strip_heredocs(command)
-    cwd: str | None = None
     found: list[str] = []
     for segment in _segments(text):
         tokens = segment.split()

@@ -79,7 +79,8 @@ async def missing_step_bodies(db: AsyncSession, plan_id: int) -> list[str]:
 async def step_index(db: AsyncSession, plan_id: int) -> list[dict]:
     rows = await db.execute(
         select(
-            PlanStep.step_id, PlanStep.goal, PlanStep.depends_on, PlanStep.write_scope, PlanStep.status
+            PlanStep.step_id, PlanStep.goal, PlanStep.depends_on, PlanStep.write_scope,
+            PlanStep.status, PlanStep.session_repo_id
         )
         .where(PlanStep.plan_id == plan_id)
         .order_by(PlanStep.position)

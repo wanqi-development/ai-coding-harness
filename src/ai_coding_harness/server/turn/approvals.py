@@ -172,6 +172,36 @@ class ApprovalFlow:
             yield {"type": "done"}
             return
         runtime = await self._manager.ensure_runtime(session)
+        continuation = TurnContinuation.from_details(turn)
+        execution = continuation.state.get("runtime_state") or {}
+        plan_id = execution.get("execution_plan_id")
+        binding_id = execution.get("execution_session_repo_id")
+        pr_number = execution.get("execution_pr_number")
+        if pr_number is not None:
+            try:
+                if type(pr_number) is not int or type(binding_id) is not int:
+                    raise ValueError("invalid PR approval target")
+                session, runtime = await self._manager.prepare_pull_execution(
+                    session, runtime, number=pr_number, binding_id=binding_id,
+                    requirement=message or "",
+                )
+            except ValueError:
+                yield {"type": "error", "error": "无法核对审批对应的 PR 工作区，未执行 Git 操作。"}
+                yield {"type": "done"}
+                return
+        elif plan_id is not None or binding_id is not None:
+            if type(plan_id) is not int or type(binding_id) is not int:
+                yield {"type": "error", "error": "审批缺少方案工作区绑定，未执行 Git 操作。"}
+                yield {"type": "done"}
+                return
+            try:
+                session, runtime = await self._manager.prepare_plan_execution(
+                    session, runtime, plan_id, expected_binding=binding_id, resume_approval=True,
+                )
+            except ValueError:
+                yield {"type": "error", "error": "无法核对审批对应的方案工作区，未执行 Git 操作。"}
+                yield {"type": "done"}
+                return
         profile = profile_for(intent)
         agent = self._manager.get_agent(runtime, session, profile)
         snapshot = await agent.aget_state({"configurable": {"thread_id": thread_id}})
@@ -204,7 +234,6 @@ class ApprovalFlow:
             )
             decision = row.choice if row is not None and row.status != "expired" else None
 
-        continuation = TurnContinuation.from_details(turn)
         state = continuation.restore_state(
             message=message,
             settings=self._settings,
@@ -217,7 +246,7 @@ class ApprovalFlow:
             allowed_intents=TASK_TYPES,
         )
         state.validation_backend = runtime.backend
-        state.validation_repo_dir = (
+        state.validation_repo_dir = getattr(runtime, "repo_dir", None) or (
             f"{self._settings.sandbox_project_dir.rstrip('/')}/{session.repo.repo}"
         )
         terms = secret_terms(

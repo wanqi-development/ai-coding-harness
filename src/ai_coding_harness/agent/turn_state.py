@@ -149,6 +149,10 @@ class TurnState:
         self.review_snapshot_dirs: set[str] = set()
         self.pr_review_lock = asyncio.Lock()
         #: 本轮绑定 / 新建的代码任务；coder 派发与创建 PR 都以它为准。
+        self.execution_session_repo_id: int | None = None
+        self.execution_plan_id: int | None = None
+        self.execution_pr_number: int | None = None
+        self.delivery_only = False
         self.work_task_id: int | None = None
         self.work_task_payload: dict[str, Any] | None = (
             dict(work_task_payload) if work_task_payload is not None else None

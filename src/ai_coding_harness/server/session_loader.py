@@ -7,6 +7,7 @@ import uuid
 
 from ai_coding_harness.config import Settings
 from ai_coding_harness.db import Database, dao
+from ai_coding_harness.db.dao.session_repositories import list_bindings
 from ai_coding_harness.session.manager import Session, SessionManager
 from ai_coding_harness.session.session_cache import SessionSnapshot, SessionSnapshotCache
 from ai_coding_harness.session.user_runtime import load_user_runtime_settings
@@ -67,6 +68,8 @@ async def load_worker_session(
             )
     if session.status != "active":
         return None
+    async with database.session() as db:
+        session.repositories = await list_bindings(db, session.db_id)
     session.runtime_settings = await load_user_runtime_settings(
         settings,
         database,

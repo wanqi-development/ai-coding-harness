@@ -36,8 +36,14 @@ def pull_refs(pull: dict[str, Any]) -> dict[str, str] | None:
     return {"base": base_ref, "head": head_ref} if base_ref and head_ref else None
 
 
-def sync_command(*, repo_url: str, repo_dir: str, head_ref: str, head_sha: str) -> str:
+def sync_command(
+    *, repo_url: str, repo_dir: str, head_ref: str, head_sha: str, verify_origin: bool = False,
+) -> str:
     """快进落后分支，保留已包含 PR head 的本地提交。"""
+    origin_check = '[ "$(git remote get-url origin)" = "$repo_url" ] || exit 41' if verify_origin else ""
+    dirty_branch_check = (
+        '&& [ "$(git symbolic-ref --quiet --short HEAD)" = "$head_ref" ]' if verify_origin else ""
+    )
     return f"""set -eu
 repo_url={shlex.quote(repo_url)}
 repo_dir={shlex.quote(repo_dir)}
@@ -48,9 +54,11 @@ if [ ! -d "$repo_dir/.git" ]; then
     echo "__HARNESS_REPO_NOT_GIT__"
     exit 41
   fi
+  mkdir -p "$(dirname "$repo_dir")"
   git clone "$repo_url" "$repo_dir"
 fi
 cd "$repo_dir"
+{origin_check}
 git fetch origin "$head_ref"
 remote_sha=$(git rev-parse FETCH_HEAD)
 if [ "$remote_sha" != "$head_sha" ]; then
@@ -60,7 +68,7 @@ fi
 worktree_status=$(git status --porcelain)
 current_sha=$(git rev-parse HEAD)
 if [ -n "$worktree_status" ]; then
-  if [ "$current_sha" = "$head_sha" ]; then
+  if [ "$current_sha" = "$head_sha" ] {dirty_branch_check}; then
     echo "__HARNESS_WORKTREE_PRESERVED__"
     echo "__HARNESS_SYNCED__ $current_sha"
     exit 0
@@ -119,6 +127,7 @@ async def sync_pull_workspace(
     repo_url: str,
     repo_dir: str,
     pull: dict[str, Any],
+    verify_origin: bool = False,
 ) -> PullSyncResult:
     number = int(str(pull.get("number") or 0))
     head_ref, head_sha = pull_head(pull)
@@ -133,6 +142,7 @@ async def sync_pull_workspace(
         repo_dir=repo_dir,
         head_ref=head_ref,
         head_sha=head_sha,
+        verify_origin=verify_origin,
     )
     try:
         result = await runtime.sandbox.run(

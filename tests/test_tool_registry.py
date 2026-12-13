@@ -105,6 +105,7 @@ def test_main_can_read_and_post_pr_comments():
         "comment_pr",
         "close_pr",
         "getPlanReference",
+        "getPlanDelivery",
         "get_unexecuted_plan",
         "updatePlanStatus",
         "planExists",
@@ -164,6 +165,7 @@ def test_planner_gets_no_pr_tools():
     assert set(names) == {
         "web_search_tool",
         "fetch_url_tool",
+        "listPlanRepositories",
         "createPlanDraft",
         "getPlanDraft",
         "revisePlan",

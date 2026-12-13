@@ -23,6 +23,7 @@ from ai_coding_harness.db import Database, dao
 from ai_coding_harness.db.dao import git_approvals
 from ai_coding_harness.db.dao import structured_plans as structured
 from ai_coding_harness.db.models import PlanStep
+from ai_coding_harness.server.plan_delivery import list_repository_stages
 from ai_coding_harness.tools.context import get_configurable
 from ai_coding_harness.tools.structured_plan import build_structured_plan_tools, format_manifest
 
@@ -263,6 +264,11 @@ def build_plan_tools(database: Database, ctx: PlanContext) -> list[BaseTool]:
                     )
                     if remaining is not None:
                         return f"还有步骤未验收（{remaining}），无法完成方案。"
+                    stages = await list_repository_stages(
+                        db, session_id=ctx.session_db_id, plan_id=plan_id,
+                    )
+                    if len(stages) > 1 and any(not stage.delivered for stage in stages):
+                        return "还有仓库未登记与最新提交匹配的 PR，不能完成整个多仓方案。"
                 if status == "failed":
                     running = await db.scalar(
                         select(PlanStep.step_id)

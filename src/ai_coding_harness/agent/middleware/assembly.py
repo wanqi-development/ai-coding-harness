@@ -68,6 +68,7 @@ class MiddlewareContext:
     skill_authoring_sandbox: Any | None = None
     prepare_skill_workspace: Callable[[], Awaitable[None]] | None = None
     user_id: int | None = None
+    project_root_override: str | None = None
 
 
 def get_middleware(
@@ -90,6 +91,7 @@ def get_middleware(
         settings,
         skill_draft_root=context.skill_draft_root,
         skill_import_root=context.skill_import_root,
+        project_root_override=context.project_root_override,
     )
     form = profile.form if is_main else None
 

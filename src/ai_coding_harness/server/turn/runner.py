@@ -261,10 +261,17 @@ class TurnExecutor:
 
         # v3 的 astream_events 返回的是协程，得先 await 出流（v2 直接就是流）
         try:
+            inherited = []
+            if resume is None and self._database is not None:
+                from ai_coding_harness.server.session_branch import inherited_checkpoint_messages
+
+                inherited = await inherited_checkpoint_messages(self._database, self._manager, session.db_id)
+                if inherited and (await agent.aget_state(config)).values.get("messages"):
+                    inherited = []
             stream = await agent.astream_events(
                 resume
                 if resume is not None
-                else {"messages": [{"role": "user", "content": message}]},
+                else {"messages": [*inherited, {"role": "user", "content": message}]},
                 config=config,
                 version="v3",
             )
@@ -395,7 +402,15 @@ class TurnExecutor:
         changes = await self._changes.for_round(session, refs) if refs else None
         if changes is not None:
             extra["changes"] = changes
-        await self._records.record(
+        if getattr(self._manager, "_checkpointer", None) is not None and hasattr(agent, "aget_state"):
+            try:
+                snapshot = await agent.aget_state(config)
+                checkpoint_id = (snapshot.config.get("configurable") or {}).get("checkpoint_id")
+                if not snapshot.next and isinstance(checkpoint_id, str):
+                    extra["completed_checkpoint_id"] = checkpoint_id
+            except Exception:
+                logger.warning("无法记录分支用 checkpoint，保留对话历史", exc_info=True)
+        record_id = await self._records.record(
             session,
             type="assistant",
             summary=text[:200],
@@ -410,4 +425,7 @@ class TurnExecutor:
             yield {"type": "changes", "changes": changes}
         # 最后把这一轮的账推给前端：**落在正文之后**，这样它贴在回复末尾（前端按顺序处理帧），
         # 也不必让用户刷新页面才看到本轮的消耗与上下文压力。落库那份与这一帧同源。
-        yield {"type": "usage", "usage": extra["usage"]}
+        yield {
+            "type": "usage", "usage": extra["usage"],
+            **({"record_id": record_id} if type(record_id) is int else {}),
+        }

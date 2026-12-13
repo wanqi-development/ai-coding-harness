@@ -7,7 +7,7 @@ import pytest
 from fastapi import FastAPI, Request
 from httpx import ASGITransport, AsyncClient
 
-from ai_coding_harness.api.routes import chat, sessions
+from ai_coding_harness.api.routes import chat, repo, sessions
 from ai_coding_harness.config import Settings
 from ai_coding_harness.db import dao
 from tests.sqlite_database import SQLiteTestDatabase
@@ -15,7 +15,7 @@ from ai_coding_harness.db.models import AgentSession, SessionRecord, User
 
 
 @pytest.mark.asyncio
-async def test_session_owner_and_read_only_admin_access(tmp_path):
+async def test_session_owner_and_read_only_admin_access(tmp_path, monkeypatch):
     settings = Settings(
         _env_file=None,
         database_url=f"sqlite+aiosqlite:///{(tmp_path / "harness.sqlite3").as_posix()}",
@@ -45,8 +45,17 @@ async def test_session_owner_and_read_only_admin_access(tmp_path):
         app = FastAPI()
         app.include_router(chat.router)
         app.include_router(sessions.router)
+        app.include_router(repo.router)
         app.state.database = db
-        app.state.manager = SimpleNamespace(session_from_row=SimpleNamespace)
+        app.state.settings = settings
+        app.state.manager = SimpleNamespace(
+            session_from_row=SimpleNamespace, settings_for=lambda _: settings,
+        )
+        settings.verify_repo_access = False
+        cached_status = AsyncMock(return_value=repo.RepoSyncResult(
+            cloned=False, cloned_now=False, default_branch="", branches=[], git="git",
+        ))
+        monkeypatch.setattr(repo, "_status", cached_status)
         app.state.runs = SimpleNamespace(is_running=AsyncMock(return_value=True), subscribe=subscribe)
 
         @app.middleware("http")
@@ -62,6 +71,23 @@ async def test_session_owner_and_read_only_admin_access(tmp_path):
         base = f"/sessions/{public_id}"
         stream = f"/chat/{public_id}/stream"
         async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            repository_url = f"{base}/repositories"
+            primary = (await client.get(repository_url, headers=owner)).json()
+            assert len(primary) == 1 and primary[0]["is_primary"]
+            binding = {"repo_url": "https://github.com/owner/frontend.git", "alias": "frontend"}
+            assert (await client.post(repository_url, headers=other, json=binding)).status_code == 404
+            added = await client.post(repository_url, headers=owner, json=binding)
+            assert added.status_code == 201, added.text
+            repositories = added.json()
+            assert repositories[0] == primary[0]
+            assert repositories[1]["alias"] == "frontend"
+            assert repositories[1]["checkout_subdir"] == f"repos/repo-{repositories[1]['id']}"
+            assert (await client.post(repository_url, headers=owner, json=binding)).status_code == 409
+            assert (await client.get(repository_url, headers=owner)).json() == repositories
+            assert (await client.get(f"{base}/repo?repo_id={repositories[1]['id']}", headers=owner)).status_code == 200
+            assert cached_status.await_args.args[1].repo == "frontend"
+            assert (await client.get(f"{base}/repo?repo_id=999999", headers=owner)).status_code == 404
+            assert (await client.get(f"{base}/repo?repo_id={repositories[1]['id']}", headers=other)).status_code == 404
             assert (await client.get("/sessions", headers=other)).json() == []
             assert (await client.get("/sessions?all_users=true", headers=other)).status_code == 403
             listing = (await client.get("/sessions?all_users=true", headers=admin)).json()

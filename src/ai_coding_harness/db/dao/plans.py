@@ -8,9 +8,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from ai_coding_harness.db.models import Plan
 
 from ._common import _now
-from .structured_plans import AWAITING_CONFIRMATION
 
-_CURRENT_PLAN_STATUSES = ("pending", "failed", AWAITING_CONFIRMATION)
 
 
 # ---------------------------------------------------------------------------
@@ -23,24 +21,6 @@ async def get_unexecuted_plan(db: AsyncSession, *, session_id: int) -> Plan | No
         .where(Plan.session_id == session_id, Plan.status == "pending")
         .order_by(Plan.created_at.desc())
         .limit(1)
-    )
-
-
-async def get_replaceable_plan(db: AsyncSession, *, session_id: int) -> Plan | None:
-    """取当前可由新方案替代的那一份（最新 pending / failed）。
-
-    一个会话的当前进度最多保留一份方案；``done`` 是已完成任务的历史，``executing``
-    正在执行，三者都不自动替代。
-    """
-    return await db.scalar(
-        select(Plan)
-        .where(
-            Plan.session_id == session_id,
-            Plan.status.in_(_CURRENT_PLAN_STATUSES),
-        )
-        .order_by(Plan.id.desc())
-        .limit(1)
-        .with_for_update()
     )
 
 

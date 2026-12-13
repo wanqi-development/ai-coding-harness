@@ -1,0 +1,82 @@
+from uuid import uuid4
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+
+import pytest
+from sqlalchemy import select
+from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
+
+from ai_coding_harness.config import Settings
+from ai_coding_harness.db import dao
+from ai_coding_harness.db.dao.session_repositories import add_binding, list_bindings
+from ai_coding_harness.db.models import AgentSession, SessionArchive
+from ai_coding_harness.server.session_archive import seal_session, unfinished_session_tasks
+from ai_coding_harness.server.session_branch import (
+    create_context_branch, inherited_checkpoint_messages, inherited_model_messages, live_conversation,
+)
+from tests.sqlite_database import SQLiteTestDatabase
+
+
+@pytest.mark.asyncio
+async def test_branch_prefix_and_archive_without_a_successor(tmp_path):
+    database = SQLiteTestDatabase(Settings(
+        _env_file=None, database_url=f"sqlite+aiosqlite:///{tmp_path / 'branch.sqlite3'}",
+    ))
+    await database.prepare()
+    try:
+        async with database.session() as db:
+            source = await dao.create_session(db, public_id=uuid4(), user_id=1)
+            repo = await dao.create_repository(
+                db, session_id=source.id, owner="team", name="backend", url="https://gitee.com/team/backend",
+            )
+            await add_binding(
+                db, session_id=source.id, platform="gitee", owner="team", name="frontend",
+                url="https://gitee.com/team/frontend", alias="web",
+            )
+            for role, content in (("user", "question"), ("assistant", "answer"), ("user", "later")):
+                record = await dao.add_record(
+                    db, session_id=source.id, type=role, content=content,
+                    extra={"completed_checkpoint_id": "reply-checkpoint"} if role == "assistant" else None,
+                )
+                if role == "assistant":
+                    cutoff = record.id
+            rows = await live_conversation(db, source.id, cutoff)
+            child = await create_context_branch(db, source, repo, rows, cutoff)
+            assert await inherited_model_messages(db, child.id) == [
+                {"role": "user", "content": "question"}, {"role": "assistant", "content": "answer"},
+            ]
+            assert (child.parent_session_id, child.fork_record_id, child.fork_checkpoint_id) == (
+                source.id, cutoff, "reply-checkpoint",
+            )
+            original = dao.WorkTaskScope(1, "gitee", "team", "backend", session_id=source.id)
+            branch_scope = dao.WorkTaskScope(1, "gitee", "team", "backend", session_id=child.id)
+            task = await dao.create_work_task(db, scope=original, title="source", requirement_summary="task")
+            assert [item.id for item in await unfinished_session_tasks(db, session_id=source.id, user_id=1)] == [task.id]
+            assert await unfinished_session_tasks(db, session_id=child.id, user_id=1) == []
+            assert await dao.active_work_task(db, scope=branch_scope) is None
+            assert child.workspace_id is None and child.sandbox_id is None
+            assert [item.alias for item in await list_bindings(db, child.id)] == ["primary", "web"]
+            await seal_session(db, session_id=source.id, key="archive", sha256="x", size=1, count=3)
+            assert (await db.get(SessionArchive, source.id)).successor_session_id is None
+            assert len((await db.scalars(select(AgentSession.id))).all()) == 2
+            assert source.status == "archived"
+        saver = SimpleNamespace(aget_tuple=AsyncMock(return_value=SimpleNamespace(checkpoint={
+            "channel_values": {"messages": [
+                HumanMessage(content="checkpoint question"),
+                AIMessage(content="", tool_calls=[{"name": "edit", "args": {}, "id": "call"}]),
+                ToolMessage(content="private tool state", tool_call_id="call"),
+                AIMessage(content="checkpoint answer"),
+            ]},
+        })))
+        assert await inherited_checkpoint_messages(
+            database, SimpleNamespace(_checkpointer=saver), child.id,
+        ) == [
+            {"role": "user", "content": "checkpoint question"},
+            {"role": "assistant", "content": "checkpoint answer"},
+        ]
+        saver.aget_tuple.assert_awaited_once_with({"configurable": {
+            "thread_id": str(source.public_id), "checkpoint_ns": "",
+            "checkpoint_id": "reply-checkpoint",
+        }})
+    finally:
+        await database.dispose()

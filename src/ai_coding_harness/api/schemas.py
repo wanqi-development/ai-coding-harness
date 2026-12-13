@@ -108,8 +108,15 @@ class UserRuntimeSettingsUpdate(BaseModel):
     github_username: str | None = None
 
 
+class BindRepositoryRequest(BaseModel):
+    repo_url: str = Field(max_length=2048)
+    alias: str = Field(pattern=r"^[a-z0-9][a-z0-9_-]{0,63}$")
+
+
 class CreateSessionRequest(BaseModel):
     repo_url: str
+    reuse_existing: bool = True
+    additional_repositories: list[BindRepositoryRequest] = Field(default_factory=list, max_length=20)
     # 平台由 repo_url 判定；令牌**不在这里传** —— 统一取设置页「代码平台」那两格
     # （2026-10-20 用户口径：取消 OAuth 登录，令牌改成配置项）
 
@@ -134,6 +141,8 @@ class SessionDetail(BaseModel):
     """
 
     session_id: str
+    parent_session_id: str | None = None
+    fork_record_id: int | None = None
     title: str | None = None
     owner: str | None = None
     repo: str | None = None
@@ -647,6 +656,7 @@ class PlanStepItem(BaseModel):
     index: int
     goal: str
     status: str = "pending"
+    session_repo_id: int | None = None
     files: Any | None = None
     done_criteria: str | None = None
 

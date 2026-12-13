@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import uuid
 from datetime import UTC, datetime
@@ -16,10 +17,14 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from ai_coding_harness.db import Database, dao
 from ai_coding_harness.db.models import (
     AgentSession,
+    ExecutionRun,
+    Plan,
+    PullRequest,
     Repository,
     SessionArchive,
     SessionRecord,
     SessionRecordDetail,
+    WorkTask,
 )
 from ai_coding_harness.server.archive_storage import (
     ObjectStore,
@@ -28,6 +33,40 @@ from ai_coding_harness.server.archive_storage import (
 )
 
 CHUNK_RECORDS = 100
+
+
+async def unfinished_session_tasks(
+    db: AsyncSession, *, session_id: int, user_id: int | None, lock: bool = False,
+) -> list[WorkTask]:
+    """Use recorded ownership, never infer it just from a shared repository."""
+    from sqlalchemy import and_, or_
+
+    known_plan = select(Plan.id).where(Plan.session_id == session_id)
+    audit_here = select(ExecutionRun.id).where(
+        ExecutionRun.task_id == WorkTask.id, ExecutionRun.session_id == session_id,
+    ).exists()
+    audit_elsewhere = select(ExecutionRun.id).where(
+        ExecutionRun.task_id == WorkTask.id, ExecutionRun.session_id != session_id,
+    ).exists()
+    query = select(WorkTask).where(
+        WorkTask.user_id == user_id, WorkTask.status.in_(("active", "pr_open")),
+        ~select(PullRequest.id).where(
+            PullRequest.id == WorkTask.pull_request_id, PullRequest.state.in_(("merged", "closed")),
+        ).exists(),
+        or_(
+            WorkTask.plan_id.in_(known_plan),
+            and_(WorkTask.plan_id.is_(None), or_(
+                WorkTask.session_id == session_id,
+                and_(WorkTask.session_id.is_(None), audit_here, ~audit_elsewhere),
+            )),
+        ),
+    ).order_by(WorkTask.id)
+    return list(await db.scalars(query.with_for_update() if lock else query))
+
+
+def archive_task_version(tasks: list[WorkTask]) -> str:
+    payload = [(task.id, task.status, task.updated_at.isoformat(), task.pull_request_id) for task in tasks]
+    return hashlib.sha256(json.dumps(payload).encode()).hexdigest()
 
 
 class ArchiveConflict(ValueError):
@@ -204,3 +243,22 @@ def read_archive_page(
                         page = list(reversed(records[:limit]))
                         return page, True, page[0]["id"]
     return list(reversed(records)), False, None
+
+async def seal_session(
+    db: AsyncSession, *, session_id: int, key: str, sha256: str, size: int, count: int,
+) -> None:
+    source = await db.get(AgentSession, session_id, with_for_update=True)
+    if source is None or source.status != "active":
+        raise ArchiveConflict("会话状态已改变，请刷新后重试")
+    actual_count = await db.scalar(
+        select(func.count()).select_from(SessionRecord).where(SessionRecord.session_id == session_id)
+    )
+    if actual_count != count:
+        raise ArchiveConflict("聊天记录在归档期间发生变化，请重试")
+    source.status = "archived"
+    source.session_version += 1
+    db.add(SessionArchive(
+        session_id=source.id, object_key=key, sha256=sha256,
+        size_bytes=size, record_count=count,
+    ))
+    await db.execute(delete(SessionRecord).where(SessionRecord.session_id == session_id))

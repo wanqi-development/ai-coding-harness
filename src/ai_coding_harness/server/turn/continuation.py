@@ -15,6 +15,10 @@ from .common import _redacted_parts
 
 _RUNTIME_FIELDS = (
     "work_task_id",
+    "execution_plan_id",
+    "execution_pr_number",
+    "delivery_only",
+    "execution_session_repo_id",
     "review_id",
     "review_payload",
     "awaiting_plan_confirmation_id",
