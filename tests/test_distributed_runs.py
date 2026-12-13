@@ -7,6 +7,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from ai_coding_harness.config import Settings
 from ai_coding_harness.server.agent_worker import AgentWorker
 from ai_coding_harness.server.distributed_runs import DistributedRunHub
 from ai_coding_harness.server.run_queue import AgentJob, RedisRunQueue
@@ -210,7 +211,7 @@ async def test_worker_starts_run_and_acks_completed_job() -> None:
         return SimpleNamespace(public_id="s1")
 
     worker = AgentWorker(
-        settings=SimpleNamespace(agent_worker_concurrency=1, run_poll_interval_seconds=0.01),
+        settings=Settings(_env_file=None, agent_worker_concurrency=1, run_poll_interval_seconds=0.01),
         runs=runs,  # type: ignore[arg-type]
         queue=queue,  # type: ignore[arg-type]
         session_loader=load_session,
@@ -225,3 +226,65 @@ async def test_worker_starts_run_and_acks_completed_job() -> None:
     await asyncio.wait_for(task, timeout=2)
 
     assert runs.started and runs.waited and queue.acked
+
+
+@pytest.mark.asyncio
+async def test_worker_redis_claim_retry_caps_resets_and_stops(caplog):
+    from redis.exceptions import ConnectionError, TimeoutError
+
+    stop = asyncio.Event()
+    results = iter((TimeoutError(), ConnectionError(), TimeoutError(), None, TimeoutError(), None))
+    calls = 0
+
+    async def claim(**kwargs):
+        nonlocal calls
+        calls += 1
+        result = next(results)
+        if calls == 6:
+            stop.set()
+        if isinstance(result, Exception):
+            raise result
+        return result
+
+    worker = AgentWorker(
+        settings=Settings(_env_file=None, worker_redis_retry_initial_seconds=0.005,
+                          worker_redis_retry_max_seconds=0.010),
+        queue=SimpleNamespace(claim=claim), runs=None, session_loader=None,
+    )
+    await asyncio.wait_for(worker.run(stop), timeout=1)
+    warnings = [record for record in caplog.records if "Redis 领取任务失败" in record.msg]
+    assert [record.args[0] for record in warnings] == [0.005, 0.01, 0.01, 0.005]
+    assert all(record.exc_info for record in warnings)
+    assert calls == 6
+
+
+@pytest.mark.asyncio
+async def test_worker_can_stop_during_redis_claim_retry():
+    from redis.exceptions import TimeoutError
+
+    stop = asyncio.Event()
+
+    async def claim(**kwargs):
+        asyncio.get_running_loop().call_soon(stop.set)
+        raise TimeoutError()
+
+    worker = AgentWorker(
+        settings=Settings(_env_file=None, worker_redis_retry_initial_seconds=30),
+        queue=SimpleNamespace(claim=claim), runs=None, session_loader=None,
+    )
+    await asyncio.wait_for(worker.run(stop), timeout=1)
+
+
+@pytest.mark.asyncio
+async def test_worker_does_not_retry_redis_authentication_errors():
+    from redis.exceptions import AuthenticationError
+
+    async def claim(**kwargs):
+        raise AuthenticationError("invalid credentials")
+
+    worker = AgentWorker(
+        settings=Settings(_env_file=None), queue=SimpleNamespace(claim=claim),
+        runs=None, session_loader=None,
+    )
+    with pytest.raises(AuthenticationError):
+        await asyncio.wait_for(worker.run(asyncio.Event()), timeout=1)
