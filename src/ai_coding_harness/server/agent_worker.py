@@ -7,6 +7,10 @@ import logging
 import os
 import socket
 
+from redis.exceptions import AuthenticationError, AuthorizationError
+from redis.exceptions import ConnectionError as RedisConnectionError
+from redis.exceptions import TimeoutError as RedisTimeoutError
+
 from ai_coding_harness.config import Settings
 from ai_coding_harness.observability.context import reset_session_id, set_session_id
 from ai_coding_harness.server.run_queue import AgentJob, RedisRunQueue
@@ -45,15 +49,35 @@ class AgentWorker:
         )
         slots = asyncio.Semaphore(self._settings.agent_worker_concurrency)
         tasks: set[asyncio.Task] = set()
+        maximum = self._settings.worker_redis_retry_max_seconds
+        initial = min(self._settings.worker_redis_retry_initial_seconds, maximum)
+        delay = initial
         while not stop.is_set():
             await slots.acquire()
             if stop.is_set():
                 slots.release()
                 break
-            job = await self._queue.claim(
-                consumer=self.consumer,
-                block_ms=int(self._settings.run_poll_interval_seconds * 1000),
-            )
+            try:
+                job = await self._queue.claim(
+                    consumer=self.consumer,
+                    block_ms=max(1, int(self._settings.run_poll_interval_seconds * 1000)),
+                )
+            except (AuthenticationError, AuthorizationError):
+                slots.release()
+                raise
+            except (RedisConnectionError, RedisTimeoutError):
+                slots.release()
+                logger.exception("Redis 领取任务失败，%.3f 秒后重试：consumer=%s", delay, self.consumer)
+                try:
+                    await asyncio.wait_for(stop.wait(), timeout=delay)
+                except TimeoutError:
+                    pass
+                delay = min(delay * 2, maximum)
+                continue
+            except BaseException:
+                slots.release()
+                raise
+            delay = initial
             if job is None:
                 slots.release()
                 continue

@@ -16,6 +16,7 @@ from sqlalchemy import select
 from ai_coding_harness.db import dao
 from ai_coding_harness.db.models import AgentSession
 from ai_coding_harness.observability.context import set_session_id
+from ai_coding_harness.db.dao.session_repositories import list_bindings
 from ai_coding_harness.session.manager import Session
 from ai_coding_harness.session.session_cache import SessionSnapshot
 from ai_coding_harness.session.user_runtime import load_user_runtime_settings
@@ -87,6 +88,9 @@ async def resolve_session(
                 owner_id,
             )
         session = copy(cached)
+        if cache is not None and hasattr(state, "database"):
+            async with state.database.session() as db:
+                session.repositories = await list_bindings(db, session.db_id)
         session.request_actor_id = user_id
         return session
 
@@ -133,6 +137,8 @@ async def resolve_session(
         credential_version=getattr(row, "credential_version", 0),
         session_version=getattr(row, "session_version", 0),
     )
+    async with db.session() as s:
+        session.repositories = await list_bindings(s, session.db_id)
     if cache is not None:
         await cache.put_if_absent(
             SessionSnapshot.from_parts(

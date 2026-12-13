@@ -147,6 +147,11 @@ class AgentSession(Base):
     status: Mapped[str] = mapped_column(
         Text, nullable=False, server_default="active", comment="状态：active / destroyed / expired"
     )
+    parent_session_id: Mapped[int | None] = mapped_column(
+        BigInteger, ForeignKey("sessions.id", ondelete="SET NULL"), index=True,
+    )
+    fork_record_id: Mapped[int | None] = mapped_column(BigInteger)
+    fork_checkpoint_id: Mapped[str | None] = mapped_column(Text)
     gitee_token: Mapped[str | None] = mapped_column(
         Text, nullable=True, comment="会话 git 令牌（Gitee / GitHub 通用）"
     )
@@ -488,6 +493,10 @@ class PlanStep(Base):
         BigInteger, ForeignKey("plans.id", ondelete="CASCADE"), primary_key=True
     )
     step_id: Mapped[str] = mapped_column(String(32), primary_key=True)
+    session_repo_id: Mapped[int | None] = mapped_column(
+        BigInteger, ForeignKey("session_repositories.id", deferrable=True, initially="DEFERRED"),
+        index=True,
+    )
     position: Mapped[int] = mapped_column(Integer, nullable=False)
     goal: Mapped[str] = mapped_column(Text, nullable=False)
     depends_on: Mapped[list[str]] = mapped_column(_JSON, nullable=False)
@@ -611,6 +620,7 @@ class WorkTask(Base):
             "status",
         ),
         Index("work_tasks_pr_idx", "pull_request_id"),
+        Index("work_tasks_plan_repo_idx", "plan_id", "git_platform", "owner", "repo"),
         {"comment": "代码任务：主控维护的累计需求、分支和交付状态"},
     )
 
@@ -623,6 +633,12 @@ class WorkTask(Base):
         comment="所属用户；没有归属的历史任务保留为 NULL",
     )
     git_platform: Mapped[str] = mapped_column(Text, nullable=False, comment="代码平台")
+    plan_id: Mapped[int | None] = mapped_column(
+        BigInteger, ForeignKey("plans.id", ondelete="RESTRICT"), nullable=True,
+    )
+    session_id: Mapped[int | None] = mapped_column(
+        BigInteger, ForeignKey("sessions.id", ondelete="SET NULL"), index=True,
+    )
     owner: Mapped[str] = mapped_column(Text, nullable=False, comment="仓库 owner")
     repo: Mapped[str] = mapped_column(Text, nullable=False, comment="仓库名")
     title: Mapped[str] = mapped_column(
@@ -898,8 +914,8 @@ class SessionArchive(Base):
     session_id: Mapped[int] = mapped_column(
         BigInteger, ForeignKey("sessions.id", ondelete="CASCADE"), primary_key=True
     )
-    successor_session_id: Mapped[int] = mapped_column(
-        BigInteger, ForeignKey("sessions.id"), nullable=False
+    successor_session_id: Mapped[int | None] = mapped_column(
+        BigInteger, ForeignKey("sessions.id"), nullable=True
     )
     object_key: Mapped[str] = mapped_column(Text, nullable=False)
     sha256: Mapped[str] = mapped_column(String(64), nullable=False)
@@ -1364,3 +1380,54 @@ class ExecutionEvent(Base):
     duration_ms: Mapped[int | None] = mapped_column(Integer)
     detail: Mapped[dict[str, Any]] = mapped_column(_JSON)
     full_content: Mapped[str | None] = mapped_column(Text, deferred=True)
+
+class RepositoryIdentity(Base):
+    """Canonical repository identity; contains no user credentials."""
+
+    __tablename__ = "repository_identities"
+    __table_args__ = (UniqueConstraint("platform", "owner_key", "name_key"),)
+
+    id: Mapped[int] = mapped_column(_AUTO_BIGINT, primary_key=True, autoincrement=True)
+    platform: Mapped[str] = mapped_column(Text, nullable=False)
+    owner_key: Mapped[str] = mapped_column(Text, nullable=False)
+    name_key: Mapped[str] = mapped_column(Text, nullable=False)
+
+
+class SessionRepository(Base):
+    """A session-specific repository binding and workspace identity."""
+
+    __tablename__ = "session_repositories"
+    __table_args__ = (
+        UniqueConstraint("session_id", "repository_id"),
+        UniqueConstraint("session_id", "alias"),
+        Index(
+            "session_repositories_primary_idx", "session_id", unique=True,
+            postgresql_where=text("is_primary"), sqlite_where=text("is_primary"),
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(_AUTO_BIGINT, primary_key=True, autoincrement=True)
+    session_id: Mapped[int] = mapped_column(
+        BigInteger, ForeignKey("sessions.id", ondelete="CASCADE"), nullable=False,
+    )
+    repository_id: Mapped[int] = mapped_column(
+        BigInteger, ForeignKey("repository_identities.id"), nullable=False, index=True,
+    )
+    alias: Mapped[str] = mapped_column(String(64), nullable=False)
+    url: Mapped[str] = mapped_column(Text, nullable=False)
+    is_primary: Mapped[bool] = mapped_column(Boolean, nullable=False)
+
+class PlanCheckout(Base):
+    """Pinned Git baseline for one plan and one session repository."""
+
+    __tablename__ = "plan_checkouts"
+
+    plan_id: Mapped[int] = mapped_column(
+        BigInteger, ForeignKey("plans.id", ondelete="CASCADE"), primary_key=True,
+    )
+    session_repo_id: Mapped[int] = mapped_column(
+        BigInteger, ForeignKey("session_repositories.id", deferrable=True, initially="DEFERRED"),
+        primary_key=True,
+    )
+    base_ref: Mapped[str] = mapped_column(Text, nullable=False)
+    base_commit: Mapped[str] = mapped_column(String(64), nullable=False)

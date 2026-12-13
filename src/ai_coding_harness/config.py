@@ -496,6 +496,8 @@ class Settings(BaseSettings):
     agent_worker_concurrency: int = max(
         1, int(os.getenv("AGENT_WORKER_CONCURRENCY", "1"))
     )
+    worker_redis_retry_initial_seconds: float = Field(default=1.0, gt=0, allow_inf_nan=False)
+    worker_redis_retry_max_seconds: float = Field(default=30.0, gt=0, allow_inf_nan=False)
 
     # 意图分类（每轮一次）：强口令直通，其余交 JEV / LLM；失败进入 qa 意图澄清。
     # 分类与主智能体的差别只在参数：分类必须关思考（vLLM 只认 chat_template_kwargs

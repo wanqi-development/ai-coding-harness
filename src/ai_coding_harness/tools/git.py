@@ -17,6 +17,7 @@ import httpx
 from langchain_core.tools import BaseTool, tool
 
 from ai_coding_harness.agent.turn_state import TurnState
+from ai_coding_harness.server.plan_delivery import list_repository_stages
 from ai_coding_harness.config import Settings
 from ai_coding_harness.core.codeplatform import (
     Platform,
@@ -167,9 +168,28 @@ def build_pr_tools(
                     scope=work_task_ctx.scope,
                     task_id=task_id,
                 )
+                if current is not None and work_task_ctx.scope.plan_id is not None:
+                    if not isinstance(state, TurnState) or (
+                        state.execution_plan_id != work_task_ctx.scope.plan_id
+                        or state.plan_id != work_task_ctx.scope.plan_id
+                        or session_id is None
+                    ):
+                        return "创建 PR 被拒绝：本轮没有匹配的方案执行上下文。"
+                    stages = await list_repository_stages(
+                        db, session_id=session_id, plan_id=state.execution_plan_id,
+                    )
+                    if len(stages) > 1 and not any(
+                        stage.binding.id == state.execution_session_repo_id and stage.verified
+                        for stage in stages
+                    ):
+                        return "创建 PR 被拒绝：当前仓库仍有步骤未验收。"
             if current is None:
                 return f"创建 PR 被拒绝：当前仓库没有任务 #{task_id}。"
             task, submissions = current
+            if work_task_ctx.branch is not None and (
+                task.branch, task.base_ref
+            ) != (work_task_ctx.branch, work_task_ctx.base_ref):
+                return "创建 PR 被拒绝：任务分支与当前方案工作区不一致。"
             if not submissions:
                 return "创建 PR 被拒绝：任务还没有 coder 提交记录。"
             if not task.latest_head_sha or not task.latest_commit_sha:
@@ -226,6 +246,13 @@ def build_pr_tools(
                     task_id=work_task_id,
                     pull_request_id=pull_id,
                 )
+                plan_id = work_task_ctx.scope.plan_id
+                if plan_id is not None and session_id is not None:
+                    stages = await list_repository_stages(db, session_id=session_id, plan_id=plan_id)
+                    if len(stages) > 1 and all(stage.delivered for stage in stages):
+                        plan = await dao.get_plan(db, session_id=session_id, plan_id=plan_id)
+                        if plan is not None and plan.status == "executing":
+                            await dao.set_plan_status(db, plan_id, "done", session_id=session_id)
         if existing is not None:
             return (
                 f"PR 已存在，直接复用：{data.get('html_url')}"

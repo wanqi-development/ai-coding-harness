@@ -293,6 +293,16 @@ async def test_concurrent_create_for_one_repo_keeps_one_session(
     assert first.session.public_id == second.session.public_id
 
 
+async def test_explicit_new_session_does_not_reuse_same_repo_for_same_user(store: FakeStore) -> None:
+    manager = make_manager(store)
+    first = await manager.create_session(REPO_URL, user_id=7)
+    second = await manager.create_session(REPO_URL, user_id=7, reuse_existing=False)
+
+    assert not first.reused and not second.reused
+    assert first.session.public_id != second.session.public_id
+    assert len(store.sessions) == 2
+
+
 async def test_same_repo_is_isolated_between_users(store: FakeStore) -> None:
     manager = make_manager(store)
 

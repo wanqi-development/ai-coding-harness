@@ -69,6 +69,7 @@ _FORM_TOOLS: dict[str, tuple[str, ...]] = {
         "comment_pr",
         "close_pr",
         "getPlanReference",
+        "getPlanDelivery",
         "get_unexecuted_plan",
         "updatePlanStatus",
         # 首先核对方案引用，用户确认后由主 Agent 读取执行清单并传给 coder。
@@ -121,6 +122,7 @@ def build_main_tools(
     user_id: int | None = None,
     handoff: HandoffContext | None = None,
     review_only: bool = False,
+    repo_dir_override: str | None = None,
     store: BaseStore | None = None,
     skill_context: SkillToolContext | None = None,
     assigned_skill_script: BaseTool | None = None,
@@ -153,15 +155,21 @@ def build_main_tools(
             platform=repo.platform.value,
             owner=repo.owner,
             repo=repo.repo,
-            repo_dir=f"{settings.sandbox_project_dir.rstrip('/')}/{repo.repo}",
+            repo_dir=(repo_dir_override or f"{settings.sandbox_project_dir.rstrip('/')}/{repo.repo}"),
             backend=backend,
             plan_id=None,
         )
         if database is not None and plan_ctx is not None
         else None
     )
+    execution_runtime = handoff.runtime if handoff is not None else None
     scope = (
-        dao.WorkTaskScope(user_id, repo.platform.value, repo.owner, repo.repo)
+        dao.WorkTaskScope(
+            user_id, repo.platform.value, repo.owner, repo.repo,
+            plan_id=getattr(execution_runtime, "plan_id", None),
+            pull_request_id=getattr(execution_runtime, "pull_request_id", None),
+            session_id=plan_ctx.session_db_id if plan_ctx is not None else None,
+        )
         if database is not None and user_id is not None
         else None
     )
@@ -178,6 +186,9 @@ def build_main_tools(
             database,
             scope,
             pulls=pulls,
+            branch=getattr(execution_runtime, "branch", None),
+            base_ref=getattr(execution_runtime, "base_ref", None),
+            session_id=plan_ctx.session_db_id if plan_ctx is not None else None,
         )
         if database is not None and scope is not None
         else None
@@ -219,7 +230,7 @@ def build_main_tools(
             {t.name: t for t in build_plan_tools(database, plan_ctx)}
         )
     if form == PLAN_FORM:
-        repo_dir = f"{settings.sandbox_project_dir.rstrip('/')}/{repo.repo}"
+        repo_dir = (repo_dir_override or f"{settings.sandbox_project_dir.rstrip('/')}/{repo.repo}")
         pool.update({t.name: t for t in build_environment_tools(backend, repo_dir)})
     if review_ctx is not None:
         pool.update({t.name: t for t in build_review_tools(review_ctx)})
@@ -244,7 +255,7 @@ def build_main_tools(
                     RepoSyncContext(
                         backend=backend,
                         repo_url=f"{repo.web_url}.git",
-                        repo_dir=f"{settings.sandbox_project_dir.rstrip('/')}/{repo.repo}",
+                        repo_dir=(repo_dir_override or f"{settings.sandbox_project_dir.rstrip('/')}/{repo.repo}"),
                     )
                 )
             }
@@ -269,6 +280,7 @@ def build_subagent_tools(
     backend: BackendProtocol | None = None,
     *,
     review_only: bool = False,
+    repo_dir_override: str | None = None,
     store: BaseStore | None = None,
     assigned_skill_script: BaseTool | None = None,
 ) -> list[BaseTool]:
@@ -299,7 +311,7 @@ def build_subagent_tools(
                 platform=repo.platform.value,
                 owner=repo.owner,
                 repo=repo.repo,
-                repo_dir=f"{settings.sandbox_project_dir.rstrip('/')}/{repo.repo}",
+                repo_dir=(repo_dir_override or f"{settings.sandbox_project_dir.rstrip('/')}/{repo.repo}"),
                 backend=backend,
                 plan_id=None,
                 pr_client=build_git_client(settings, repo) if review_only else None,
@@ -327,7 +339,7 @@ def build_subagent_tools(
     memory_reads = _by_name(memory_tools, "read_repo_memory")
     environment_tools = (
         build_environment_tools(
-            backend, f"{settings.sandbox_project_dir.rstrip('/')}/{repo.repo}"
+            backend, (repo_dir_override or f"{settings.sandbox_project_dir.rstrip('/')}/{repo.repo}")
         )
         if backend is not None
         else []

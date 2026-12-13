@@ -602,6 +602,7 @@ export interface ChatEvent {
    * 用户不必刷新页面就能看到本轮的消耗与上下文压力。
    */
   usage?: UsageDetail
+  record_id?: number
   /**
    * `changes` 帧：这一轮**建成 PR** 时下发的「改了哪些文件」（在本地那份代码缓存里算的）。
    * 与 `usage` 一样贴在回复末尾：一条消息的**属性**，不是一段内容。
@@ -617,11 +618,16 @@ export async function listSessions(allUsers = false): Promise<SessionItem[]> {
   return r.json()
 }
 
-/** 建会话。`reused` 为真表示该仓库已有活跃会话，返回的是既有的那个（没新建）。 */
+/** 用户明确新建会话，即使已有同仓会话也不复用。 */
 export async function createSession(
   repoUrl: string,
+  additionalRepositories: RepositoryBindingInput[] = [],
 ): Promise<{ sessionId: string; reused: boolean }> {
-  const body: Record<string, unknown> = { repo_url: repoUrl }
+  const body = {
+    repo_url: repoUrl,
+    reuse_existing: false,
+    ...(additionalRepositories.length ? { additional_repositories: additionalRepositories } : {}),
+  }
   const r = await fetch('/sessions', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
@@ -646,13 +652,36 @@ export async function renameSession(id: string, title: string): Promise<string> 
   return (await r.json()).title
 }
 
-export async function archiveAndContinue(id: string): Promise<string> {
-  const r = await fetch(`/sessions/${encodeURIComponent(id)}/archive-and-continue`, {
+export interface ArchivePreflight {
+  task_version: string
+  tasks: { task_id: number; title: string; summary: string; repository: string; branch: string; status: string }[]
+}
+
+export async function getArchivePreflight(id: string): Promise<ArchivePreflight> {
+  const r = await fetch(`/sessions/${encodeURIComponent(id)}/archive/preflight`)
+  if (!r.ok) throw new Error(await errorDetail(r, `归档预检失败：${r.status}`))
+  return r.json()
+}
+
+export async function archiveSessionOnly(id: string, taskVersion?: string): Promise<void> {
+  const r = await fetch(`/sessions/${encodeURIComponent(id)}/archive`, {
     method: 'POST',
+    ...(taskVersion ? {
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ abandon_tasks_version: taskVersion }),
+    } : {}),
   })
   if (!r.ok) throw new Error(await errorDetail(r, `归档失败：${r.status}`))
-  const data = await r.json()
-  return data.session_id
+}
+
+export async function branchSession(id: string, recordId?: number): Promise<string> {
+  const r = await fetch(`/sessions/${encodeURIComponent(id)}/branches`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ record_id: recordId }),
+  })
+  if (!r.ok) throw new Error(await errorDetail(r, `创建分支失败：${r.status}`))
+  return (await r.json()).session_id
 }
 
 export function archiveDownloadUrl(id: string): string {
@@ -1238,32 +1267,70 @@ export interface RepoFile {
   too_big: boolean
 }
 
+export interface RepositoryBindingInput {
+  repo_url: string
+  alias: string
+}
+
+export interface SessionRepository {
+  id: number
+  repository_id: number
+  alias: string
+  url: string
+  platform: string
+  is_primary: boolean
+}
+
+export async function getSessionRepositories(id: string): Promise<SessionRepository[]> {
+  const r = await fetch(`/sessions/${encodeURIComponent(id)}/repositories`)
+  if (!r.ok) throw new Error(await errorDetail(r, `仓库列表加载失败：${r.status}`))
+  return r.json()
+}
+
+export async function bindSessionRepository(
+  id: string, body: RepositoryBindingInput,
+): Promise<SessionRepository[]> {
+  const r = await fetch(`/sessions/${encodeURIComponent(id)}/repositories`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+  })
+  if (!r.ok) throw new Error(await errorDetail(r, `添加仓库失败：${r.status}`))
+  return r.json()
+}
+
+function repoQuery(repoId?: number, params: Record<string, string> = {}): string {
+  const query = new URLSearchParams(params)
+  if (repoId !== undefined) query.set('repo_id', String(repoId))
+  return query.size ? `?${query}` : ''
+}
+
 /** 缓存状态 + 分支（不联网）。 */
-export async function getRepoStatus(id: string): Promise<RepoStatus> {
-  const r = await fetch(`/sessions/${id}/repo`)
+export async function getRepoStatus(id: string, repoId?: number): Promise<RepoStatus> {
+  const r = await fetch(`/sessions/${id}/repo${repoQuery(repoId)}`)
   if (!r.ok) throw new Error(await errorDetail(r, `代码面板不可用：${r.status}`))
   return r.json()
 }
 
 /** 下载或更新这份缓存（幂等；首次会 clone，之后是 fetch）。 */
-export async function syncRepo(id: string): Promise<RepoStatus> {
-  const r = await fetch(`/sessions/${id}/repo/sync`, { method: 'POST' })
+export async function syncRepo(id: string, repoId?: number): Promise<RepoStatus> {
+  const r = await fetch(`/sessions/${id}/repo/sync${repoQuery(repoId)}`, { method: 'POST' })
   if (!r.ok) throw new Error(await errorDetail(r, `同步失败：${r.status}`))
   return r.json()
 }
 
 /** 列一层目录（`path` 留空是根目录）。 */
-export async function getRepoTree(id: string, ref: string, path: string): Promise<RepoTree> {
-  const q = new URLSearchParams({ ref, path })
-  const r = await fetch(`/sessions/${id}/repo/tree?${q}`)
+export async function getRepoTree(id: string, ref: string, path: string, repoId?: number): Promise<RepoTree> {
+  const q = repoQuery(repoId, { ref, path })
+  const r = await fetch(`/sessions/${id}/repo/tree${q}`)
   if (!r.ok) throw new Error(await errorDetail(r, `目录读取失败：${r.status}`))
   return r.json()
 }
 
 /** 读一个文件的正文（`ref` 留空用默认分支）。 */
-export async function getRepoFile(id: string, ref: string, path: string): Promise<RepoFile> {
-  const q = new URLSearchParams({ ref, path })
-  const r = await fetch(`/sessions/${id}/repo/file?${q}`)
+export async function getRepoFile(id: string, ref: string, path: string, repoId?: number): Promise<RepoFile> {
+  const q = repoQuery(repoId, { ref, path })
+  const r = await fetch(`/sessions/${id}/repo/file${q}`)
   if (!r.ok) throw new Error(await errorDetail(r, `文件读取失败：${r.status}`))
   return r.json()
 }

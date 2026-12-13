@@ -7,8 +7,11 @@ import re
 from collections.abc import Mapping
 from typing import Any
 
+from sqlalchemy import select
+
 from ai_coding_harness.db import Database, dao
 from ai_coding_harness.db.dao import structured_plans as structured
+from ai_coding_harness.db.models import Plan
 from ai_coding_harness.safety.redact import (
     redact,
 )
@@ -80,15 +83,17 @@ class TurnRecords:
         ref_id: int | None = None,
         content: str | None = None,
         extra: dict | list | None = None,
-    ) -> None:
+    ) -> int | None:
         try:
             async with self._db.session() as db:
-                await dao.add_record(
+                row = await dao.add_record(
                     db, session_id=session.db_id, type=type,
                     summary=summary, ref_id=ref_id, content=content, extra=extra,
                 )
+                return row.id
         except Exception:
             logger.exception("写会话记录失败（不影响主流程）")
+            return None
 
     async def record_plan_once(self, session: Session, plan: dict[str, Any]) -> None:
         """把「方案已生成」写进聊天流（``type='plan'``），**同一份方案只写一条**。
@@ -219,9 +224,28 @@ class TurnRecords:
         if match is None:
             return None
         requested = int(match["plan_id"]) if match["plan_id"] else None
+        return await self.confirm_plan_target(session, requested, resume=bool(match["resume"]))
+
+    async def confirm_plan_target(
+        self, session: Session, requested: int | None, *, resume: bool = False,
+    ) -> int | None:
+        """Validate a structured selection against this session and its plan state."""
         async with self._db.session() as db:
             if requested is None:
-                plan = await dao.get_latest_plan(db, session_id=session.db_id)
+                candidates = (await db.scalars(
+                    select(Plan)
+                    .where(
+                        Plan.session_id == session.db_id,
+                        Plan.status.in_(("pending", "executing", "failed", structured.AWAITING_CONFIRMATION)),
+                    )
+                    .order_by(Plan.id.desc())
+                    .limit(2)
+                )).all()
+                if len(candidates) > 1:
+                    ids = "、".join(f"#{candidate.id}" for candidate in candidates)
+                    command = "续跑方案" if resume else "确认实施"
+                    raise ValueError(f"本会话有多个未结束的方案（例如 {ids}），请回复「{command} #方案编号」。")
+                plan = candidates[0] if candidates else None
             else:
                 plan = await dao.get_plan(db, session_id=session.db_id, plan_id=requested)
             if plan is None:
@@ -233,7 +257,7 @@ class TurnRecords:
             # finish the existing attempt without discarding its work or evidence.
             if plan.status == "executing":
                 return plan.id
-            if match["resume"] and plan.status == structured.AWAITING_CONFIRMATION:
+            if resume and plan.status == structured.AWAITING_CONFIRMATION:
                 raise ValueError(f"方案 #{plan.id} 正在等待确认，请回复「确认实施 #{plan.id}」。")
             if getattr(plan, "format_version", 1) != structured.STRUCTURED_FORMAT:
                 if requested is None:
@@ -242,7 +266,7 @@ class TurnRecords:
                     return plan.id
                 raise ValueError(f"方案 #{plan.id} 当前不可实施，状态为 {plan.status}。")
             if plan.status == "failed":
-                if match["resume"]:
+                if resume:
                     raise ValueError(f"方案 #{plan.id} 已失败，请回复「确认实施 #{plan.id}」重置并重试。")
                 await structured.reset_failed_plan(
                     db, session_id=session.db_id, plan_id=plan.id, confirmed=True,

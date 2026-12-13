@@ -104,6 +104,11 @@ class OpenAICompatibleAdapter:
             "base_url": config.base_url,
             "stream_usage": options.stream_usage,
             "streaming": options.streaming,
+            "replay_deepseek_reasoning": (
+                (config.provider or "").strip().lower() == "deepseek"
+                and options.thinking == "enabled"
+                and not model_options.get("use_responses_api", False)
+            ),
             "timeout": options.timeout_seconds,
             "max_retries": (
                 config.max_retries if options.sdk_max_retries is None else options.sdk_max_retries

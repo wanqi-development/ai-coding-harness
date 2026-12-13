@@ -21,6 +21,9 @@ class WorkTaskScope:
     git_platform: str
     owner: str
     repo: str
+    plan_id: int | None = None
+    session_id: int | None = None
+    pull_request_id: int | None = None
 
     def predicates(self) -> tuple[ColumnElement[bool], ...]:
         return (
@@ -28,6 +31,11 @@ class WorkTaskScope:
             WorkTask.git_platform == self.git_platform,
             func.lower(WorkTask.owner) == self.owner.lower(),
             func.lower(WorkTask.repo) == self.repo.lower(),
+            WorkTask.plan_id == self.plan_id,
+            *((WorkTask.session_id == self.session_id,)
+              if self.session_id is not None and self.plan_id is None else ()),
+            *((WorkTask.pull_request_id == self.pull_request_id,)
+              if self.pull_request_id is not None else ()),
         )
 
 
@@ -38,9 +46,11 @@ def work_task_payload(
     return {
         "task_id": task.id,
         "user_id": task.user_id,
+        "session_id": task.session_id,
         "git_platform": task.git_platform,
         "owner": task.owner,
         "repo": task.repo,
+        "plan_id": task.plan_id,
         "title": task.title,
         "requirement_summary": task.requirement_summary,
         "current_summary": task.current_summary,
@@ -136,12 +146,15 @@ async def create_work_task(
     branch: str = "",
     pull_request_id: int | None = None,
     status: str = "active",
+    session_id: int | None = None,
 ) -> WorkTask:
     task = WorkTask(
         user_id=scope.user_id,
         git_platform=scope.git_platform,
         owner=scope.owner,
         repo=scope.repo,
+        plan_id=scope.plan_id,
+        session_id=session_id if session_id is not None else scope.session_id,
         title=title,
         requirement_summary=requirement_summary,
         current_summary=requirement_summary,

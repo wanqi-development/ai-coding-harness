@@ -4,7 +4,14 @@ import {
   cancelChat,
   consumeStream,
   createSession,
-  archiveAndContinue,
+  bindSessionRepository,
+  getSessionRepositories,
+  type RepositoryBindingInput,
+  type SessionRepository,
+  archiveSessionOnly,
+  getArchivePreflight,
+  type ArchivePreflight,
+  branchSession,
   archiveDownloadUrl,
   destroySession,
   ensureWorkspace,
@@ -878,6 +885,64 @@ const activity = ref('正在思考')
 // 新建对话：先输入仓库地址
 const pendingRepo = ref(false)
 const repoInput = ref('')
+const newRepositories = ref<RepositoryBindingInput[]>([])
+const sessionRepositories = ref<SessionRepository[]>([])
+const browseRepositoryId = ref<number>()
+const repositoryListError = ref('')
+let repositoryListRevision = 0
+const repositoryDialog = ref<{
+  sessionId: string
+  input: RepositoryBindingInput
+  saving: boolean
+  error: string
+} | null>(null)
+
+watch(currentId, async (id) => {
+  const revision = ++repositoryListRevision
+  sessionRepositories.value = []
+  browseRepositoryId.value = undefined
+  repositoryListError.value = ''
+  if (!id) return
+  try {
+    const result = await getSessionRepositories(id)
+    if (id === currentId.value && revision === repositoryListRevision) sessionRepositories.value = result
+  } catch (error) {
+    if (id === currentId.value && revision === repositoryListRevision) {
+      repositoryListError.value = (error as Error).message
+    }
+  }
+})
+
+function openRepositoryDialog(sessionId: string) {
+  repositoryDialog.value = { sessionId, input: { repo_url: '', alias: '' }, saving: false, error: '' }
+}
+
+function closeRepositoryDialog() {
+  if (!repositoryDialog.value?.saving) repositoryDialog.value = null
+}
+
+async function saveRepositoryBinding() {
+  const dialog = repositoryDialog.value
+  if (!dialog || dialog.saving) return
+  dialog.saving = true
+  dialog.error = ''
+  try {
+    const result = await bindSessionRepository(dialog.sessionId, {
+      repo_url: dialog.input.repo_url.trim(), alias: dialog.input.alias.trim(),
+    })
+    if (currentId.value === dialog.sessionId) {
+      repositoryListRevision += 1
+      sessionRepositories.value = result
+      repositoryListError.value = ''
+    }
+    repositoryDialog.value = null
+    setNotice('仓库已添加')
+  } catch (error) {
+    dialog.error = (error as Error).message
+  } finally {
+    dialog.saving = false
+  }
+}
 
 // 一次性提示（如「该仓库已有会话，已打开它」）：几秒后自己消失，不用点
 const notice = ref('')
@@ -1155,6 +1220,7 @@ function startNewChat() {
   writePref(LAST_SESSION_KEY, '')
   pendingRepo.value = true
   repoInput.value = ''
+  newRepositories.value = []
   messages.value = []
   currentId.value = ''
   // 会话号清空后旧流再也复位不了 loading，这里自己收：否则「开始」按钮会一直禁用
@@ -1172,34 +1238,33 @@ function resetWorkspace() {
 
 async function confirmNewChat() {
   const url = repoInput.value.trim()
-  if (!url) return
+  if (!url || loading.value) return
+  const additional = newRepositories.value.map((repo) => ({
+    repo_url: repo.repo_url.trim(), alias: repo.alias.trim(),
+  }))
+  if (additional.some((repo) => !repo.repo_url || !repo.alias)) {
+    createError.value = '请填写每个附加仓库的地址和别名，或移除空白仓库。'
+    return
+  }
   loading.value = true
-  // 复用时落到既有会话上，等 loading 复位（finally）之后再打开，免得被它清掉
-  let reusedId = ''
   try {
-    const created = await createSession(url)
+    const created = await createSession(url, additional)
     if (created.reused) {
-      reusedId = created.sessionId
-    } else {
-      writePref(LAST_SESSION_KEY, created.sessionId)
-      writePref(NEW_CHAT_KEY, '')
-      currentId.value = created.sessionId
-      pendingRepo.value = false
-      messages.value = []
-      resetPanels()
-      await reloadSessions()
-      // 不 await：接口已返回，剩下的准备进度交给状态条（await 会白占住整屏 loading）
-      void prepareWorkspace(created.sessionId)
+      throw new Error('服务端返回了已有会话，未创建新会话。请确认后端已更新。')
     }
+    writePref(LAST_SESSION_KEY, created.sessionId)
+    writePref(NEW_CHAT_KEY, '')
+    currentId.value = created.sessionId
+    pendingRepo.value = false
+    messages.value = []
+    resetPanels()
+    await reloadSessions()
+    // 不 await：接口已返回，剩下的准备进度交给状态条。
+    void prepareWorkspace(created.sessionId)
   } catch (e: any) {
     createError.value = e.message ?? '创建会话失败'
   } finally {
     loading.value = false
-  }
-  // 一个仓库只留一个会话：后端把「新建」并到了既有会话上，这里还原它的历史与工作区状态
-  if (reusedId) {
-    await openSession(reusedId)
-    setNotice('该仓库已有进行中的会话，已为你打开它')
   }
 }
 
@@ -1339,18 +1404,66 @@ async function openSession(id: string) {
   }
 }
 
-async function archiveSession(id: string) {
+const archiveDialog = ref<{ sessionId: string; preflight: ArchivePreflight; error: string } | null>(null)
+
+async function archiveSession(id: string, confirmedVersion?: string) {
   if (archivingId.value) return
   archivingId.value = id
   try {
-    const successorId = await archiveAndContinue(id)
+    if (!confirmedVersion) {
+      const preflight = await getArchivePreflight(id)
+      if (preflight.tasks.length) {
+        archiveDialog.value = { sessionId: id, preflight, error: '' }
+        return
+      }
+    }
+    await archiveSessionOnly(id, confirmedVersion)
+    archiveDialog.value = null
     await reloadSessions()
-    await openSession(successorId)
-    setNotice('已归档，已切换到新会话')
+    if (currentId.value === id) await openSession(id)
+    setNotice('已归档')
   } catch (err) {
-    setNotice(err instanceof Error ? err.message : String(err))
+    const error = err instanceof Error ? err.message : String(err)
+    if (archiveDialog.value?.sessionId === id) archiveDialog.value.error = error
+    else setNotice(error)
   } finally {
     archivingId.value = ''
+  }
+}
+
+function branchInsteadOfArchiving() {
+  const sessionId = archiveDialog.value?.sessionId
+  if (!sessionId || archivingId.value) return
+  archiveDialog.value = null
+  branchDialog.value = { sessionId, busy: false, error: '' }
+}
+
+const branchDialog = ref<{ sessionId: string; recordId?: number; busy: boolean; error: string } | null>(null)
+
+function openBranchDialog(recordId?: number) {
+  if (!currentId.value || viewingOtherUser.value) return
+  branchDialog.value = { sessionId: currentId.value, recordId, busy: false, error: '' }
+}
+
+function closeBranchDialog() {
+  if (!branchDialog.value?.busy) branchDialog.value = null
+}
+
+async function confirmBranchSession() {
+  const dialog = branchDialog.value
+  if (!dialog || dialog.busy) return
+  dialog.busy = true
+  dialog.error = ''
+  try {
+    const id = await branchSession(dialog.sessionId, dialog.recordId)
+    branchDialog.value = null
+    await reloadSessions()
+    await openSession(id)
+    setNotice('已创建分支会话')
+  } catch (error) {
+    dialog.error = (error as Error).message
+  } finally {
+    dialog.busy = false
   }
 }
 
@@ -1791,6 +1904,7 @@ function attachStream(msg: Message, isCurrent: () => boolean) {
       // 本轮的账：后端落在正文之后发，所以它天然贴在回复末尾。不参与「正文/待办」的块序列
       // —— 它是这条消息的**属性**，不是一段内容（渲染在时间那一行上面）。
       msg.usage = ev.usage ?? null
+      if (ev.record_id !== undefined) msg.recordId = ev.record_id
     } else if (ev.type === 'changes') {
       // 这一轮改了什么：同样贴在这条消息上（只有建成 PR 的轮次才发这一帧）
       msg.changes = ev.changes ?? null
@@ -2298,6 +2412,17 @@ onUnmounted(() => {
             </div>
             <span v-if="s.status === 'archived'" class="session-archive-label">已归档</span>
             <button
+              v-if="s.session_id === currentId && s.status === 'active' && !s.read_only && sessionRename?.sessionId !== s.session_id"
+              class="session-btn session-repository-btn"
+              type="button" title="添加仓库" aria-label="添加仓库"
+              @click.stop="openRepositoryDialog(s.session_id)"
+            >
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+                <path d="M11 20H6a2 2 0 0 1 0-4h5M6 16V5a2 2 0 0 1 2-2h9v8M17 14v8m-4-4h8"
+                  stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" />
+              </svg>
+            </button>
+            <button
               v-if="s.status === 'active' && !s.read_only && sessionRename?.sessionId !== s.session_id"
               class="session-btn session-rename-btn"
               type="button"
@@ -2416,6 +2541,9 @@ onUnmounted(() => {
     <main v-show="view === 'chat'" class="main">
       <div v-if="viewingArchive" class="workspace-bar session-archive-bar">
         <span>已归档 · 只读</span>
+        <button v-if="!viewingOtherUser" type="button" class="ws-retry" @click="openBranchDialog()">
+          创建分支会话
+        </button>
         <a class="ws-retry" :href="archiveDownloadUrl(currentId)">下载 ZIP</a>
       </div>
       <div v-else-if="viewingOtherUser" class="workspace-bar">管理员只读查看</div>
@@ -2429,6 +2557,16 @@ onUnmounted(() => {
           placeholder="https://gitee.com 或 https://github.com/<owner>/<repo>.git"
           @keyup.enter="confirmNewChat"
         />
+        <div v-for="(repository, index) in newRepositories" :key="index" class="new-repository-row">
+          <input v-model="repository.repo_url" class="repo-input" :aria-label="'附加仓库 ' + (index + 1) + ' 地址'"
+            placeholder="附加仓库地址" :disabled="loading" />
+          <input v-model="repository.alias" class="repo-input" :aria-label="'附加仓库 ' + (index + 1) + ' 别名'"
+            placeholder="别名，如 frontend" :disabled="loading" />
+          <button type="button" class="btn" :disabled="loading" :aria-label="'移除附加仓库 ' + (index + 1)"
+            @click="newRepositories.splice(index, 1)">移除</button>
+        </div>
+        <button type="button" class="btn" :disabled="loading || newRepositories.length >= 20"
+          @click="newRepositories.push({ repo_url: '', alias: '' })">＋ 添加仓库</button>
         <button class="primary" :disabled="loading || !repoInput.trim()" @click="confirmNewChat">
           开始
         </button>
@@ -2672,6 +2810,16 @@ onUnmounted(() => {
                   <rect x="5.5" y="5.5" width="8.5" height="8.5" rx="1.5" />
                   <path d="M10.5 5.5v-2A1.5 1.5 0 0 0 9 2H3.5A1.5 1.5 0 0 0 2 3.5V9a1.5 1.5 0 0 0 1.5 1.5h2" />
                 </template>
+              </svg>
+            </button>
+            <button v-if="m.recordId && canCopyReply(m) && !viewingOtherUser" type="button"
+              class="msg-copy" title="从此处创建分支会话" aria-label="从此处创建分支会话"
+              @click.stop="openBranchDialog(m.recordId)">
+              <svg viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor"
+                stroke-width="1.4" stroke-linecap="round" aria-hidden="true">
+                <path d="M4 5v6m0-2h4a3 3 0 0 0 3-3V5" />
+                <circle cx="4" cy="3.5" r="1.5" /><circle cx="4" cy="12.5" r="1.5" />
+                <circle cx="11" cy="3.5" r="1.5" />
               </svg>
             </button>
           </div>
@@ -2932,7 +3080,12 @@ onUnmounted(() => {
         <!-- 代码：本机那份只读缓存（与沙箱无关）。方案不再是标签 —— 它进了聊天流 -->
         <RepoPanel
           v-else-if="!activeResource && activeTab === 'code'"
+          :key="`${currentId}:${browseRepositoryId ?? 'primary'}`"
           :session-id="currentId"
+          :repositories="sessionRepositories"
+          :repository-id="browseRepositoryId"
+          :repository-error="repositoryListError"
+          @select-repository="browseRepositoryId = $event"
         />
         <!-- 记忆：StoreBackend 上那份仓库记忆（只读；正文由 coding / review 收尾写） -->
         <MemoryPanel v-else-if="!activeResource && activeTab === 'memory'" :session-id="currentId" />
@@ -2975,6 +3128,66 @@ onUnmounted(() => {
       @resolve="submitGitApproval"
       @close="gitApprovalOpen = false"
     />
+
+    <div v-if="archiveDialog" class="modal-mask" @click.self="!archivingId && (archiveDialog = null)"
+      @keydown.esc.stop="!archivingId && (archiveDialog = null)">
+      <section class="modal" role="dialog" aria-modal="true" aria-label="会话仍有未完成任务">
+        <header class="modal-head"><h2>这个会话还有 {{ archiveDialog.preflight.tasks.length }} 个未完成任务</h2></header>
+        <div class="modal-body">
+          <ul class="archive-task-list">
+            <li v-for="task in archiveDialog.preflight.tasks" :key="task.task_id">
+              <strong>#{{ task.task_id }} {{ task.title || '未命名任务' }}</strong>
+              <div>{{ task.repository }} · {{ task.branch || '未绑定分支' }} · {{ task.status === 'pr_open' ? '已有 PR' : '进行中' }}</div>
+              <p>{{ task.summary }}</p>
+            </li>
+          </ul>
+          <p>分支只继承仓库和对话，原会话暂不归档。停止任务并归档不会关闭远端 PR，也不会删除原工作区中的改动。</p>
+          <p v-if="archiveDialog.error" class="modal-error" role="alert">{{ archiveDialog.error }}</p>
+        </div>
+        <footer class="modal-foot">
+          <button type="button" class="btn" :disabled="Boolean(archivingId)" @click="archiveDialog = null">取消</button>
+          <button type="button" class="btn" :disabled="Boolean(archivingId)" @click="branchInsteadOfArchiving">创建分支会话</button>
+          <button type="button" class="primary" :disabled="Boolean(archivingId)"
+            @click="archiveSession(archiveDialog.sessionId, archiveDialog.preflight.task_version)">停止这些任务并归档</button>
+        </footer>
+      </section>
+    </div>
+
+    <div v-if="branchDialog" class="modal-mask" @click.self="closeBranchDialog"
+      @keydown.esc.stop="closeBranchDialog">
+      <form class="modal" role="dialog" aria-modal="true" aria-label="创建分支会话"
+        @submit.prevent="confirmBranchSession">
+        <header class="modal-head"><h2>创建分支会话</h2></header>
+        <div class="modal-body">
+          <p>{{ branchDialog.recordId ? '继承截至这条回复的对话' : '继承已有对话' }}和仓库绑定。</p>
+          <p>新会话使用独立工作区，不接管原方案或未提交改动。</p>
+          <p v-if="branchDialog.error" class="modal-error" role="alert">{{ branchDialog.error }}</p>
+        </div>
+        <footer class="modal-foot">
+          <button type="button" class="btn" :disabled="branchDialog.busy" @click="closeBranchDialog">取消</button>
+          <button type="submit" class="primary" :disabled="branchDialog.busy">创建分支</button>
+        </footer>
+      </form>
+    </div>
+    <div v-if="repositoryDialog" class="modal-mask" @click.self="closeRepositoryDialog"
+      @keydown.esc.stop="closeRepositoryDialog">
+      <form class="modal" role="dialog" aria-modal="true" aria-label="添加仓库" @submit.prevent="saveRepositoryBinding">
+        <header class="modal-head"><h2>添加仓库</h2></header>
+        <div class="modal-body repository-dialog-fields">
+          <label>仓库地址<input v-model="repositoryDialog.input.repo_url" required
+            :disabled="repositoryDialog.saving" placeholder="https://github.com/owner/repo" /></label>
+          <label>别名<input v-model="repositoryDialog.input.alias" required
+            pattern="[a-z0-9][a-z0-9_\-]{0,63}" :disabled="repositoryDialog.saving" placeholder="frontend" /></label>
+          <p v-if="repositoryDialog.error" class="modal-error" role="alert">{{ repositoryDialog.error }}</p>
+        </div>
+        <footer class="modal-foot">
+          <button type="button" class="btn" :disabled="repositoryDialog.saving" @click="closeRepositoryDialog">取消</button>
+          <button type="submit" class="primary" :disabled="repositoryDialog.saving">
+            {{ repositoryDialog.saving ? '添加中…' : '添加' }}
+          </button>
+        </footer>
+      </form>
+    </div>
 
     <div v-if="createError" class="modal-mask" @click.self="createError = ''">
       <section class="modal" role="dialog" aria-modal="true" aria-label="无法创建会话">

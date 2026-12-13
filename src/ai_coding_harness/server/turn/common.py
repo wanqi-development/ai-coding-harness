@@ -79,6 +79,7 @@ def plan_payload(plan: Any, structured_steps=None) -> dict[str, Any]:
                 "index": step.position,
                 "goal": f"{step.step_id} {step.goal}",
                 "status": step.status,
+                "session_repo_id": step.session_repo_id,
                 "files": step.write_scope,
                 "done_criteria": "\n".join(step.done_criteria),
             }

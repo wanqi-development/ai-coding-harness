@@ -408,3 +408,33 @@ async def test_same_relation_without_a_task_or_pr_is_rejected(
 
         assert "当前没有可续接的活跃任务" in message
         assert state.work_task_id is None
+
+
+@pytest.mark.asyncio
+async def test_plan_task_scope_separates_same_repo_and_direct_tasks(tmp_path):
+    from ai_coding_harness.db.models import Plan
+
+    async with _database(tmp_path) as (db, user_id):
+        async with db.session() as sql:
+            session = AgentSession(public_id=uuid4())
+            sql.add(session)
+            await sql.flush()
+            plans = [
+                Plan(session_id=session.id, owner="owner", repo="repo", content="separate")
+                for _ in range(2)
+            ]
+            sql.add_all(plans)
+            await sql.flush()
+            scopes = [
+                dao.WorkTaskScope(user_id, "gitee", "owner", "repo", plan.id)
+                for plan in plans
+            ] + [dao.WorkTaskScope(user_id, "gitee", "owner", "repo")]
+            tasks = [
+                await dao.create_work_task(sql, scope=scope, title="task", requirement_summary="req")
+                for scope in scopes
+            ]
+            for scope, task in zip(scopes, tasks, strict=True):
+                assert (await dao.active_work_task(sql, scope=scope))[0].id == task.id
+                for other in tasks:
+                    if other.id != task.id:
+                        assert await dao.get_work_task(sql, scope=scope, task_id=other.id) is None

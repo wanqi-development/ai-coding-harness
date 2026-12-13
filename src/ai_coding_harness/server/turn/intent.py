@@ -69,6 +69,28 @@ class TurnIntent:
         if decider is not None:
             await decider.aclose()
 
+    async def choose_task_target(self, session, message, dialogue, *, fallback_model):
+        from sqlalchemy import select
+
+        from ai_coding_harness.db.dao.session_repositories import list_bindings
+        from ai_coding_harness.db.models import Plan
+        from .task_target import select_task_target
+
+        async with self._db.session() as db:
+            plans = (await db.execute(
+                select(Plan.id, Plan.title, Plan.status).where(
+                    Plan.session_id == session.db_id,
+                    Plan.status.not_in(("draft", "closed", "superseded")),
+                ).order_by(Plan.id.desc()).limit(40)
+            )).all()
+            repositories = await list_bindings(db, session.db_id)
+        model = self._classifier_for(session.user_id) or fallback_model()
+        return await select_task_target(
+            model, message, dialogue,
+            plans=[dict(row._mapping) for row in plans],
+            repositories=[{"id": row.id, "alias": row.alias, "url": row.url} for row in repositories],
+        )
+
     def _classifier_for(self, user_id: int | None) -> BaseChatModel | None:
         """分类模型实例；未启用或构建失败时返回 None（退回纯关键字判定）。"""
         if not self._settings.intent_llm_enabled:

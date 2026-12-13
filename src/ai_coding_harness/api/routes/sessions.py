@@ -12,10 +12,12 @@ from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import FileResponse, RedirectResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
+from sqlalchemy.exc import IntegrityError
 
 from ai_coding_harness.agent.middleware.repo_memory_pack import document_entries
 from ai_coding_harness.api.schemas import (
+    BindRepositoryRequest,
     ClarificationInfo,
     CreateSessionRequest,
     GitApprovalInfo,
@@ -48,6 +50,7 @@ from ai_coding_harness.backends.composite import (
     read_memory_document,
 )
 from ai_coding_harness.db import dao
+from ai_coding_harness.db.dao.session_repositories import add_binding, list_bindings
 from ai_coding_harness.db.dao.structured_plans import STRUCTURED_FORMAT
 from ai_coding_harness.db.models import AgentSession, SessionArchive
 from ai_coding_harness.observability.run_log import account_key
@@ -59,20 +62,75 @@ from ai_coding_harness.server.runs import RunInProgress
 from ai_coding_harness.server.service import WORKSPACE_ERROR_MESSAGE
 from ai_coding_harness.server.session_archive import (
     ArchiveConflict,
+    archive_task_version,
     read_archive_page,
     store_archive,
-    switch_session,
+    unfinished_session_tasks,
+    seal_session,
+)
+from ai_coding_harness.server.session_branch import (
+    archived_conversation, create_context_branch, live_conversation,
 )
 from ai_coding_harness.server.turn.common import load_plan_payload
 from ai_coding_harness.session.manager import WORKSPACE_READY, Session, WorkspaceError
 from ai_coding_harness.session.session_cache import SessionSnapshot
 from ai_coding_harness.tools.git import build_git_client
 from ai_coding_harness.tools.pr_client import PULL_OPEN, PrLookupError, pull_summary
-from ai_coding_harness.tools.repo_access import RepoAccessError
+from ai_coding_harness.tools.repo_access import RepoAccessError, repository_spec, verify_repo_access
 
 logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/sessions", tags=["sessions"])
+
+
+class SessionRepositoryItem(BaseModel):
+    id: int
+    repository_id: int
+    alias: str
+    url: str
+    platform: str
+    is_primary: bool
+    checkout_subdir: str
+
+
+def _repository_items(bindings) -> list[SessionRepositoryItem]:
+    return [SessionRepositoryItem.model_validate(binding, from_attributes=True) for binding in bindings]
+
+
+@router.get("/{session_id}/repositories", response_model=list[SessionRepositoryItem])
+async def session_repositories(session_id: str, request: Request) -> list[SessionRepositoryItem]:
+    session = await resolve_session(request, session_id)
+    async with request.app.state.database.session() as db:
+        return _repository_items(await list_bindings(db, session.db_id))
+
+
+@router.post("/{session_id}/repositories", response_model=list[SessionRepositoryItem], status_code=201)
+async def bind_session_repository(
+    session_id: str, req: BindRepositoryRequest, request: Request,
+) -> list[SessionRepositoryItem]:
+    session = await resolve_session(request, session_id)
+    settings = request.app.state.manager.settings_for(session)
+    try:
+        spec = repository_spec(settings, req.repo_url)
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from None
+    if settings.verify_repo_access:
+        try:
+            await verify_repo_access(settings, spec)
+        except RepoAccessError as exc:
+            raise HTTPException(403, str(exc)) from None
+    try:
+        async with session_mutation(request, session_id) as db:
+            row = await db.get(AgentSession, session.db_id, with_for_update=True)
+            if row is None or row.status != "active" or row.user_id != session.user_id:
+                raise HTTPException(409, "会话已变更，请重新打开后再绑定仓库。")
+            await add_binding(
+                db, session_id=session.db_id, platform=spec.platform.value, owner=spec.owner,
+                name=spec.repo, url=spec.web_url, alias=req.alias,
+            )
+            return _repository_items(await list_bindings(db, session.db_id))
+    except IntegrityError:
+        raise HTTPException(409, "当前会话已绑定该仓库，或仓库别名已被占用。") from None
 
 
 @router.post("", response_model=SessionResponse)
@@ -81,9 +139,8 @@ async def create_session(
 ) -> SessionResponse:
     """创建一次会话（只落库，绑定 Gitee / GitHub 仓库）。
 
-    同一仓库已有活跃会话时**复用**它：不新建、也不踢工作区（它可能早就是 ready），回执里
-    的 ``reused`` 让前端直接落到既有会话上 —— 一个仓库同时只该有一份工作区，否则两个会话
-    各占一个沙箱，各改各的代码。
+    单仓请求默认复用已有活跃会话。带附加仓库时，在同一事务内创建独立会话及全部绑定，
+    避免把用户在新建页填写的仓库静默加到旧会话。
 
     平台由 ``repo_url`` 判定（gitee.com / github.com），令牌取该平台在设置页
     「代码平台」那一栏配的那份（``.env`` 的同名键只是初始值）。
@@ -96,9 +153,15 @@ async def create_session(
         created = await manager.create_session(
             req.repo_url,
             user_id=current_user_id(request),
+            **({} if req.reuse_existing else {"reuse_existing": False}),
+            **({"additional_repositories": tuple(
+                (item.repo_url, item.alias) for item in req.additional_repositories
+            )} if req.additional_repositories else {}),
         )
     except RepoAccessError as exc:
         raise HTTPException(status_code=403, detail=str(exc)) from None
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from None
     cache = getattr(request.app.state, "session_cache", None)
     if cache is not None:
         session = created.session
@@ -177,11 +240,20 @@ async def get_session_detail(session_id: str, request: Request) -> SessionDetail
     owner_id = getattr(row, "user_id", None)
     if not can_read_session(request, owner_id, allow_admin=True):
         raise HTTPException(status_code=404, detail="session not found")
+    parent_public_id = None
+    parent_id = getattr(row, "parent_session_id", None)
+    if parent_id is not None:
+        async with db.session() as s:
+            parent = await s.get(AgentSession, parent_id)
+            if parent is not None and parent.user_id == owner_id:
+                parent_public_id = str(parent.public_id)
     runs = request.app.state.runs
     latest = getattr(runs, "latest_run_id", None)
     canonical_id = str(row.public_id)
     return SessionDetail(
         session_id=str(row.public_id),
+        parent_session_id=parent_public_id,
+        fork_record_id=getattr(row, "fork_record_id", None),
         title=row.title,
         owner=(repo.owner if repo else None),
         repo=(repo.name if repo else None),
@@ -312,11 +384,34 @@ def _usage_detail(extra: Any) -> dict[str, Any] | None:
 
 class ArchiveInfo(BaseModel):
     session_id: str
-    successor_session_id: str
+    successor_session_id: str | None = None
     created_at: datetime
     record_count: int
     size_bytes: int
     sha256: str
+
+
+class BranchSessionRequest(BaseModel):
+    record_id: int | None = Field(default=None, gt=0)
+    plan_id: int | None = Field(default=None, gt=0)
+
+
+class ArchiveTaskItem(BaseModel):
+    task_id: int
+    title: str
+    summary: str
+    repository: str
+    branch: str
+    status: str
+
+
+class ArchivePreflight(BaseModel):
+    tasks: list[ArchiveTaskItem]
+    task_version: str
+
+
+class ArchiveRequest(BaseModel):
+    abandon_tasks_version: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
 
 
 async def _archive_source(request: Request, session_id: str, *, allow_admin: bool = False):
@@ -340,41 +435,49 @@ async def _archive_entry(request: Request, session_id: str):
         entry = await db.get(SessionArchive, session.id)
         if entry is None or session.status != "archived":
             raise HTTPException(status_code=404, detail="归档不存在")
-        successor = await db.get(AgentSession, entry.successor_session_id)
-        assert successor is not None  # Guaranteed by the foreign key.
+        successor = (
+            await db.get(AgentSession, entry.successor_session_id)
+            if entry.successor_session_id is not None else None
+        )
     return entry, successor
 
 
-@router.post("/{session_id}/archive-and-continue", response_model=SessionResponse)
-async def archive_and_continue(session_id: str, request: Request) -> SessionResponse:
+@router.get("/{session_id}/archive/preflight", response_model=ArchivePreflight)
+async def archive_preflight(session_id: str, request: Request) -> ArchivePreflight:
+    source, _ = await _archive_source(request, session_id)
+    async with request.app.state.database.session() as db:
+        tasks = await unfinished_session_tasks(db, session_id=source.id, user_id=source.user_id)
+        return ArchivePreflight(
+            task_version=archive_task_version(tasks),
+            tasks=[ArchiveTaskItem(
+                task_id=task.id, title=task.title, summary=task.current_summary or task.requirement_summary,
+                repository=f"{task.owner}/{task.repo}", branch=task.branch, status=task.status,
+            ) for task in tasks],
+        )
+
+
+@router.post("/{session_id}/archive", response_model=ArchiveInfo)
+async def archive_session(
+    session_id: str, request: Request, body: ArchiveRequest | None = None,
+) -> ArchiveInfo:
     state = request.app.state
     async with session_mutation(request, session_id) as locked_db:
         source, repo = await _archive_source(request, session_id)
         session_id = str(source.public_id)
         if source.status == "archived":
-            _, successor = await _archive_entry(request, session_id)
-            return SessionResponse(
-                session_id=str(successor.public_id),
-                workspace_status=successor.workspace_status,
-                reused=True,
-            )
+            return await get_archive(session_id, request)
         if source.status != "active" or repo is None:
             raise HTTPException(status_code=409, detail="只有活跃的仓库会话可以归档")
         transaction = nullcontext(locked_db) if locked_db else state.database.session()
         async with transaction as db:
             pending = await dao.resumable_approval(db, session_id=source.id)
+            tasks = await unfinished_session_tasks(
+                db, session_id=source.id, user_id=source.user_id, lock=True,
+            )
+            if tasks and (body is None or body.abandon_tasks_version != archive_task_version(tasks)):
+                raise HTTPException(409, "会话仍有未完成任务，或任务已变化；请重新确认归档。")
         if pending is not None or await state.runs.is_busy_for_archive(session_id):
             raise HTTPException(status_code=409, detail="请等当前轮次结束后再归档")
-        if source.workspace_status != WORKSPACE_READY:
-            raise HTTPException(status_code=409, detail="请等代码工作区就绪后再归档")
-        try:
-            state.manager.validate_workspace_handoff(
-                workspace_id=str(source.workspace_id or source.public_id),
-                volume_name=source.workspace_volume,
-                sandbox_id=source.sandbox_id,
-            )
-        except WorkspaceError as exc:
-            raise HTTPException(status_code=409, detail=str(exc)) from exc
         try:
             store = archive_store(state.settings)
             key, sha256, size, count = await store_archive(state.database, store, source, repo)
@@ -386,9 +489,12 @@ async def archive_and_continue(session_id: str, request: Request) -> SessionResp
             transaction = nullcontext(locked_db) if locked_db else state.database.session()
             async with transaction as db:
                 try:
-                    successor = await switch_session(
+                    await seal_session(
                         db, session_id=source.id, key=key, sha256=sha256, size=size, count=count
                     )
+                    for task in tasks:
+                        task.status = "cancelled"
+                        task.finished_at = datetime.now().astimezone()
                     await db.flush()
                 except Exception:
                     # The transaction has yet to commit. Keep the object on an
@@ -408,22 +514,53 @@ async def archive_and_continue(session_id: str, request: Request) -> SessionResp
             await cache.invalidate(session_id)
         except Exception:
             logger.exception("清理已归档会话的缓存失败：session=%s", session_id)
-    return SessionResponse(
-        session_id=str(successor.public_id), workspace_status=successor.workspace_status
-    )
-
+    return await get_archive(session_id, request)
 
 @router.get("/{session_id}/archive", response_model=ArchiveInfo)
 async def get_archive(session_id: str, request: Request) -> ArchiveInfo:
     entry, successor = await _archive_entry(request, session_id)
     return ArchiveInfo(
         session_id=str(uuid.UUID(session_id)),
-        successor_session_id=str(successor.public_id),
+        successor_session_id=str(successor.public_id) if successor is not None else None,
         created_at=entry.created_at,
         record_count=entry.record_count,
         size_bytes=entry.size_bytes,
         sha256=entry.sha256,
     )
+
+
+@router.post("/{session_id}/branches", response_model=SessionResponse, status_code=201)
+async def branch_session(
+    session_id: str, req: BranchSessionRequest, request: Request,
+) -> SessionResponse:
+    state = request.app.state
+    source, repo = await _archive_source(request, session_id)
+    if source.status not in {"active", "archived"} or repo is None:
+        raise HTTPException(409, "当前会话不能创建分支。")
+    if req.plan_id is not None:
+        raise HTTPException(409, "方案和工作区移交暂不可用，未创建分支。")
+    async with session_mutation(request, session_id) as db:
+        locked = await db.get(AgentSession, source.id, with_for_update=True)
+        if locked is None or locked.status != source.status or locked.user_id != source.user_id:
+            raise HTTPException(409, "会话状态已变化，请刷新后重试。")
+        if locked.status == "archived":
+            entry = await db.get(SessionArchive, locked.id)
+            if entry is None:
+                raise HTTPException(404, "找不到归档记录。")
+            try:
+                rows = await asyncio.to_thread(
+                    archived_conversation, archive_store(state.settings), entry, req.record_id,
+                )
+            except Exception as exc:
+                logger.exception("分支创建时读取归档失败：session=%s", session_id)
+                raise HTTPException(503, "无法读取归档记录，未创建分支。") from exc
+        else:
+            rows = await live_conversation(db, locked.id, req.record_id)
+        try:
+            branch = await create_context_branch(db, locked, repo, rows, req.record_id)
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
+    return SessionResponse(session_id=str(branch.public_id), workspace_status=branch.workspace_status)
 
 
 @router.get("/{session_id}/archive/records", response_model=RecordPage)

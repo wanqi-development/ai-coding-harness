@@ -375,6 +375,7 @@ async def test_revise_draft_preserves_saved_content_and_rejects_invalid_edits(pl
     assert [step["step_id"] for step in draft["steps"]] == ["S1", "S2", "S4"]
     assert draft["steps"][1] == {
         "step_id": "S2", "goal": "新目标", "depends_on": [], "write_scope": [], "status": "pending",
+        "session_repo_id": None,
     }
     async with database.session() as db:
         step = await db.get(PlanStep, (plan_id, "S2"))
@@ -739,3 +740,290 @@ async def test_completed_steps_are_compacted_only_in_model_requests():
     assert "S1 原始正文" not in result[0].content
     assert "S1 原始正文" in request.messages[0].content
     assert result[2] == active
+
+
+async def test_plan_conflict_counts_same_and_cross_session_without_details(plans):
+    from ai_coding_harness.db.dao.plan_conflicts import count_overlapping_plans
+    from ai_coding_harness.db.models import Plan
+
+    database, session_id, other_id = plans
+    async with database.session() as db:
+        for sid, owner in ((session_id, "team"), (other_id, "TEAM")):
+            await dao.create_repository(
+                db, session_id=sid, owner=owner, name="project",
+                url="https://gitee.com/team/project",
+            )
+
+    outline = {
+        "title": "private plan",
+        "content": "private details",
+        "steps": [{"step_id": "a", "goal": "change", "depends_on": [], "write_scope": ["src/api"]}],
+    }
+    other_tools = _tools(database, other_id)
+    own_tools = _tools(database, session_id)
+    await other_tools["createPlanDraft"].ainvoke(outline)
+    await own_tools["createPlanDraft"].ainvoke(outline)
+    response = await own_tools["createPlanDraft"].ainvoke(outline)
+    assert "2 个其他活动方案" in response
+    assert "private" not in response
+    plan_id = int(re.search(r"plan_id=(\d+)", response)[1])
+
+    async with database.session() as db:
+        assert await count_overlapping_plans(
+            db, session_id=session_id, plan_id=plan_id, paths=["src/api/routes.py"],
+        ) == 2
+        assert await count_overlapping_plans(
+            db, session_id=session_id, plan_id=plan_id, paths=["src/api_old/routes.py"],
+        ) == 0
+        plan = await db.get(Plan, plan_id)
+        plan.status = "pending"
+
+    payload = json.loads(await own_tools["readPlanStep"].ainvoke({"plan_id": plan_id, "step_id": "a"}))
+    assert "2 个其他活动方案" in payload["conflict_warning"]
+
+
+@pytest.mark.parametrize("previous_status", ["awaiting_confirmation", "executing"])
+async def test_publish_independent_plan_preserves_previous_and_requires_explicit_selection(
+    plans, previous_status,
+):
+    database, session_id, _ = plans
+    tools = await _published_revision_fixture(database, session_id)
+    async with database.session() as db:
+        await dao.set_plan_status(db, 1, previous_status, session_id=session_id)
+
+    await tools["createPlanDraft"].ainvoke({
+        "title": "独立需求", "content": "不替代旧方案",
+        "steps": [{"step_id": "B1", "goal": "修改独立模块"}],
+    })
+    await tools["savePlanSteps"].ainvoke({
+        "plan_id": 2, "steps": [{
+            "step_id": "B1", "content_md": "独立模块变更", "done_criteria": ["测试通过"],
+        }],
+    })
+    assert "方案 #2 已发布" in await tools["publishPlan"].ainvoke({"plan_id": 2})
+    async with database.session() as db:
+        previous = await dao.get_plan(db, session_id=session_id, plan_id=1)
+        current = await dao.get_plan(db, session_id=session_id, plan_id=2)
+        assert previous.status == previous_status
+        assert current.status == "awaiting_confirmation"
+        assert current.replaces_plan_id is None
+
+    records = TurnRecords(database=database)
+    session = SimpleNamespace(db_id=session_id)
+    for command in ("确认实施", "续跑方案"):
+        with pytest.raises(ValueError, match="多个未结束的方案"):
+            await records.confirm_requested_plan(session, command)
+    assert await records.confirm_requested_plan(session, "确认实施 #1") == 1
+    assert await records.confirm_requested_plan(session, "确认实施 #2") == 2
+
+
+async def test_step_repository_scope_uses_identity_not_alias_or_primary_repo(plans):
+    from ai_coding_harness.db.dao.session_repositories import add_binding, list_bindings
+
+    database, session_id, other_id = plans
+    async with database.session() as db:
+        for sid, name in ((session_id, "backend"), (other_id, "frontend")):
+            await dao.create_repository(
+                db, session_id=sid, owner="team", name=name,
+                url=f"https://gitee.com/team/{name}",
+            )
+        await add_binding(
+            db, session_id=session_id, platform="gitee", owner="TEAM", name="frontend",
+            url="https://gitee.com/TEAM/frontend", alias="web",
+        )
+        primary, frontend = await list_bindings(db, session_id)
+        other_primary, = await list_bindings(db, other_id)
+
+    tools = _tools(database, session_id)
+    others = _tools(database, other_id)
+    outline = {"title": "feature", "content": "scope"}
+    step = {"step_id": "S1", "goal": "change", "write_scope": ["src/api"]}
+    assert "草稿 plan_id=" in await others["createPlanDraft"].ainvoke({**outline, "steps": [step]})
+    assert "必须指定" in await tools["createPlanDraft"].ainvoke({**outline, "steps": [step]})
+    assert "不属于本会话" in await tools["createPlanDraft"].ainvoke({
+        **outline, "steps": [{**step, "session_repo_id": other_primary.id}],
+    })
+    unrelated = await tools["createPlanDraft"].ainvoke({
+        **outline, "steps": [{**step, "session_repo_id": primary.id}],
+    })
+    assert "可能重叠" not in unrelated
+    related = await tools["createPlanDraft"].ainvoke({
+        **outline, "steps": [{**step, "session_repo_id": frontend.id}],
+    })
+    assert "1 个其他活动方案" in related
+    plan_id = int(re.search(r"plan_id=(\d+)", related)[1])
+    manifest = json.loads(await tools["getPlanDraft"].ainvoke({"plan_id": plan_id}))
+    assert manifest["steps"][0]["session_repo_id"] == frontend.id
+    async with database.session() as db:
+        await dao.set_plan_status(db, plan_id, "executing", session_id=session_id)
+    assert "工作区不匹配" in await tools["recordPlanStep"].ainvoke({
+        "plan_id": plan_id, "step_id": "S1", "status": "running",
+    })
+    assert await TurnRecords(database=database).confirm_requested_plan(
+        SimpleNamespace(db_id=session_id), f"确认实施 #{plan_id}",
+    ) == plan_id
+
+
+async def test_prepare_plan_execution_reuses_sandbox_and_pins_repository_and_base(plans):
+    from unittest.mock import AsyncMock
+
+    from ai_coding_harness.db.dao.session_repositories import list_bindings
+    from ai_coding_harness.db.models import PlanCheckout
+
+    database, session_id, _ = plans
+    async with database.session() as db:
+        await dao.create_repository(
+            db, session_id=session_id, owner="team", name="project",
+            url="https://gitee.com/team/project",
+        )
+        binding, = await list_bindings(db, session_id)
+    tools = _tools(database, session_id)
+    for _ in range(2):
+        await tools["createPlanDraft"].ainvoke({
+            "title": "feature", "content": "scope", "steps": [{"step_id": "S1", "goal": "change"}],
+        })
+
+    session = Session(
+        public_id="session", db_id=session_id, repo=RepoSpec(owner="team", repo="project"),
+        repo_url="https://gitee.com/team/project",
+    )
+    sha = "a" * 40
+    sandbox = SimpleNamespace(run=AsyncMock(side_effect=[
+        SimpleNamespace(exit_code=0, stdout=f"main\n{sha}"),
+        SimpleNamespace(exit_code=0),
+        SimpleNamespace(exit_code=0, stdout=f"main\n{sha}"),
+        SimpleNamespace(exit_code=0),
+        SimpleNamespace(exit_code=0, stdout=f"main\n{'b' * 40}"),
+    ]))
+    manager = object.__new__(SessionManager)
+    manager._db = database
+    manager._settings = Settings(_env_file=None)
+    manager._safety = None
+    manager._store = None
+    shared = SessionRuntime(sandbox=sandbox, backend=object())
+    _, first = await manager.prepare_plan_execution(session, shared, 1)
+    _, second = await manager.prepare_plan_execution(session, shared, 2)
+    assert first.sandbox is second.sandbox is shared.sandbox
+    assert shared.repo_dir is None
+    assert first.repo_dir.endswith(f"/plans/plan-1/repo-{binding.id}")
+    assert second.repo_dir.endswith(f"/plans/plan-2/repo-{binding.id}")
+    assert first.branch != second.branch and first.base_ref == second.base_ref == "main"
+    assert first.session_repo_id == second.session_repo_id == binding.id
+    async with database.session() as db:
+        assert (await db.get(PlanCheckout, (1, binding.id))).base_commit == sha
+    with pytest.raises(ValueError, match="目标分支.*已变更"):
+        await manager.prepare_plan_execution(session, shared, 1, expected_binding=binding.id)
+    assert sandbox.run.await_count == 5
+
+
+async def test_multi_repository_delivery_runs_backend_first_and_finishes_after_two_prs(plans, monkeypatch):
+    from unittest.mock import AsyncMock
+
+    from ai_coding_harness.db.dao.session_repositories import add_binding, list_bindings
+    from ai_coding_harness.server.plan_delivery import list_repository_stages, next_repository_stage
+    from ai_coding_harness.tools import git
+    from ai_coding_harness.tools.work_task import WorkTaskContext
+
+    database, session_id, _ = plans
+    async with database.session() as db:
+        await dao.create_repository(
+            db, session_id=session_id, owner="team", name="backend",
+            url="https://gitee.com/team/backend",
+        )
+        await add_binding(
+            db, session_id=session_id, platform="gitee", owner="team", name="frontend",
+            url="https://gitee.com/team/frontend", alias="web",
+        )
+        backend, frontend = await list_bindings(db, session_id)
+    tools = _tools(database, session_id)
+    draft = await tools["createPlanDraft"].ainvoke({
+        "title": "前后端变更", "content": "后端契约先交付",
+        "steps": [
+            {"step_id": "UI", "goal": "界面", "session_repo_id": frontend.id, "depends_on": ["API"]},
+            {"step_id": "API", "goal": "接口", "session_repo_id": backend.id},
+        ],
+    })
+    assert "plan_id=1" in draft
+    async with database.session() as db:
+        await dao.set_plan_status(db, 1, "executing", session_id=session_id)
+
+    sha = "a" * 40
+    session = Session(
+        public_id="session", db_id=session_id, repo=RepoSpec(owner="team", repo="backend"),
+        repo_url="https://gitee.com/team/backend",
+    )
+    sandbox = SimpleNamespace(run=AsyncMock(side_effect=[
+        SimpleNamespace(exit_code=0, stdout=f"main\n{sha}"),
+        SimpleNamespace(exit_code=0),
+        SimpleNamespace(exit_code=0, stdout=f"main\n{sha}"),
+        SimpleNamespace(exit_code=0),
+    ]))
+    manager = object.__new__(SessionManager)
+    manager._db = database
+    manager._settings = Settings(_env_file=None)
+    manager._store = manager._safety = None
+    runtime = SessionRuntime(sandbox=sandbox, backend=object())
+    first_session, first_runtime = await manager.prepare_plan_execution(session, runtime, 1)
+    assert (first_session.repo.repo, first_runtime.session_repo_id) == ("backend", backend.id)
+
+    async def deliver(binding, repo_name, step_id):
+        scope = dao.WorkTaskScope(1, "gitee", "team", repo_name, plan_id=1)
+        branch = f"harness/plan-1-repo-{binding.id}"
+        async with database.session() as db:
+            task = await dao.create_work_task(
+                db, scope=scope, title=repo_name, requirement_summary="change",
+                branch=branch, base_ref="main",
+            )
+            await dao.append_task_submission(
+                db, scope=scope, task_id=task.id, commit_sha=sha, head_sha=sha,
+                branch=branch, base_ref="main", summary="change", merged_summary="change",
+                changed_files=["src/change.py"], verification=["tests passed"],
+            )
+        repo = RepoSpec(owner="team", repo=repo_name)
+        remote = {
+            "number": 7, "state": "open", "html_url": f"{repo.web_url}/pulls/7",
+            "head": {"ref": branch, "sha": sha}, "base": {"ref": "main"}, "title": "change",
+        }
+        client = SimpleNamespace(
+            find_open_pull=AsyncMock(return_value=None), create_pr=AsyncMock(return_value=remote),
+        )
+        monkeypatch.setattr(git, "build_git_client", lambda *_: client)
+        pr = next(tool for tool in git.build_pr_tools(
+            Settings(_env_file=None), repo, database=database, session_id=session_id,
+            work_task_ctx=WorkTaskContext(database, scope, branch=branch, base_ref="main"),
+        ) if tool.name == "create_pr")
+        state = TurnState(plan_id=1, confirmed_plan_id=1)
+        state.execution_plan_id, state.execution_session_repo_id = 1, binding.id
+        args = {"task_id": task.id, "title": "change", "body": "tests passed"}
+        config = {"configurable": {"turn_state": state}}
+        assert "仍有步骤未验收" in await pr.ainvoke(args, config=config)
+        client.create_pr.assert_not_awaited()
+        async with database.session() as db:
+            step = await db.get(PlanStep, (1, step_id))
+            step.status = "done"
+            stages = await list_repository_stages(db, session_id=session_id, plan_id=1)
+            assert next_repository_stage(stages).binding == binding
+        assert "PR 已创建" in await pr.ainvoke(args, config=config)
+        client.create_pr.assert_awaited_once()
+
+    await deliver(backend, "backend", "API")
+    first = json.loads(await tools["getPlanDelivery"].ainvoke({"plan_id": 1}))
+    assert first["repositories"][0]["pr"]["number"] == 7
+    assert first["next_session_repo_id"] == frontend.id
+    assert "还有步骤未验收" in await tools["updatePlanStatus"].ainvoke({"plan_id": 1, "status": "done"})
+    async with database.session() as db:
+        (await db.get(PlanStep, (1, "UI"))).status = "failed"
+    blocked = json.loads(await tools["getPlanDelivery"].ainvoke({"plan_id": 1}))
+    assert [repo["status"] for repo in blocked["repositories"]] == ["delivered", "blocked"]
+    assert blocked["next_session_repo_id"] == frontend.id
+    resumed_session, resumed_runtime = await manager.prepare_plan_execution(session, runtime, 1)
+    assert (resumed_session.repo.repo, resumed_runtime.session_repo_id) == ("frontend", frontend.id)
+    assert resumed_runtime.sandbox is first_runtime.sandbox
+
+    await deliver(frontend, "frontend", "UI")
+    final = json.loads(await tools["getPlanDelivery"].ainvoke({"plan_id": 1}))
+    assert final["next_session_repo_id"] is None
+    assert [repo["status"] for repo in final["repositories"]] == ["delivered", "delivered"]
+    assert len({repo["pr"]["url"] for repo in final["repositories"]}) == 2
+    async with database.session() as db:
+        assert await dao.plan_status(db, session_id=session_id, plan_id=1) == "done"
