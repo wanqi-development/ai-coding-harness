@@ -3497,6 +3497,11 @@ body.resizing .changes-tree-grip::before {
   gap: var(--s-5);
 }
 
+.branch-dialog-description {
+  margin: 0;
+  line-height: 1.5;
+}
+
 .group {
   display: flex;
   flex-direction: column;
