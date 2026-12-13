@@ -34,7 +34,7 @@ from langchain_core.messages import content as types
 from langchain_core.outputs import ChatGenerationChunk, ChatResult
 from langchain_openai import ChatOpenAI
 
-from ai_coding_harness.agent.reasoning_history import strip_reasoning_history
+from ai_coding_harness.agent.reasoning_history import DEEPSEEK_REASONING_SOURCE, strip_reasoning_history
 
 
 def _reasoning_text(message: AIMessage | AIMessageChunk) -> str | None:
@@ -98,8 +98,10 @@ class ReasoningContentChatOpenAI(ChatOpenAI):
     """保留第三方 ``reasoning_content`` 供当轮展示的 ChatOpenAI。
 
     流式钩子先让上游照常解析 text / tool_calls，再把第三方的思考文本补进
-    ``additional_kwargs``。请求钩子只做反向清理，不把历史思考交给下一次调用。
+    ``additional_kwargs``。只有 DeepSeek 带工具的 Chat Completions 请求回传自有历史推理。
     """
+
+    replay_deepseek_reasoning: bool = False
 
     def _convert_chunk_to_generation_chunk(
         self,
@@ -132,6 +134,8 @@ class ReasoningContentChatOpenAI(ChatOpenAI):
             message.additional_kwargs["reasoning_content"] = (
                 message.additional_kwargs.get("reasoning_content", "") + reasoning
             )
+            if self.replay_deepseek_reasoning:
+                message.response_metadata[DEEPSEEK_REASONING_SOURCE] = True
 
         # 每一段都换成子类：第一段决定整条流的 ``left.__class__``，聚合后才不会掉类型。
         return ChatGenerationChunk(
@@ -153,7 +157,7 @@ class ReasoningContentChatOpenAI(ChatOpenAI):
         copy and never mutates checkpoint messages.
         """
         messages = self._convert_input(input_).to_messages()
-        cleaned = strip_reasoning_history(messages)
+        cleaned = strip_reasoning_history(messages, keep_deepseek=self.replay_deepseek_reasoning)
         if cleaned is not None:
             messages = cleaned
         payload = super()._get_request_payload(messages, stop=stop, **kwargs)
@@ -187,6 +191,14 @@ class ReasoningContentChatOpenAI(ChatOpenAI):
                     "thinking",
                 }:
                     wire_message.pop(key, None)
+        if self.replay_deepseek_reasoning and payload.get("tools") and len(wire_messages) == len(messages):
+            for message, wire_message in zip(messages, wire_messages, strict=True):
+                if (
+                    isinstance(message, AIMessage)
+                    and message.response_metadata.get(DEEPSEEK_REASONING_SOURCE) is True
+                    and wire_message.get("role") == "assistant"
+                ):
+                    wire_message["reasoning_content"] = message.additional_kwargs["reasoning_content"]
         return payload
 
     def _create_chat_result(
@@ -215,5 +227,7 @@ class ReasoningContentChatOpenAI(ChatOpenAI):
                 **message.additional_kwargs,
                 "reasoning_content": reasoning,
             }
+            if self.replay_deepseek_reasoning:
+                dumped["response_metadata"][DEEPSEEK_REASONING_SOURCE] = True
             generation.message = ReasoningAIMessage(**dumped)
         return result

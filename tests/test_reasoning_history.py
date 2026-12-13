@@ -184,3 +184,68 @@ async def test_new_checkpoint_excludes_reasoning_but_keeps_assistant_answer() ->
     assert stored.additional_kwargs == {}
     assert stored.response_metadata == {"provider": "fixture"}
     assert "ephemeral" not in repr(snapshot.values)
+
+
+async def test_deepseek_tool_payload_replays_only_deepseek_history() -> None:
+    from langchain.agents.middleware import ModelResponse
+
+    from ai_coding_harness.agent.model_adapters import ModelBuildOptions, build_chat_model
+    from ai_coding_harness.config import ModelConfig
+
+    def build(provider, thinking="enabled"):
+        return build_chat_model(
+            ModelConfig(model="flash", provider=provider, api_key="test", base_url="https://test.invalid"),
+            ModelBuildOptions(thinking=thinking),
+        )
+
+    deepseek = build("deepseek")
+    compatible = build("custom")
+    tools = [{"type": "function", "function": {"name": "hello", "parameters": {"type": "object"}}}]
+    produced = deepseek._create_chat_result({
+        "model": "flash",
+        "choices": [{"message": {"role": "assistant", "content": "answer", "reasoning_content": "DS"}}],
+    }).generations[0].message
+    unrelated = AIMessage(content="other", additional_kwargs={"reasoning_content": "OTHER"})
+    messages = [HumanMessage(content="first"), produced, unrelated, HumanMessage(content="next")]
+
+    async def handler(request):
+        payload = request.model._get_request_payload(request.messages, tools=tools)
+        assistants = [item for item in payload["messages"] if item["role"] == "assistant"]
+        assert [item.get("reasoning_content") for item in assistants] == ["DS", None]
+        return ModelResponse(result=[produced])
+
+    result = await ReasoningHistoryMiddleware().awrap_model_call(
+        ModelRequest(model=deepseek, messages=messages), handler,
+    )
+    assert result.result[0].additional_kwargs["reasoning_content"] == "DS"
+
+    for model, options in ((deepseek, {}), (compatible, {"tools": tools}),
+                           (build("deepseek", "disabled"), {"tools": tools})):
+        payload = model._get_request_payload(messages, **options)
+        assert all("reasoning_content" not in item for item in payload["messages"])
+    assert produced.additional_kwargs["reasoning_content"] == "DS"
+
+
+def test_deepseek_streamed_reasoning_survives_chunk_merge_and_wire_serialization() -> None:
+    from langchain_core.messages import AIMessageChunk, message_chunk_to_message
+
+    from ai_coding_harness.agent.chat_model import ReasoningContentChatOpenAI
+
+    model = ReasoningContentChatOpenAI(
+        model="flash", api_key="test", base_url="https://test.invalid",
+        replay_deepseek_reasoning=True,
+    )
+    parts = [
+        model._convert_chunk_to_generation_chunk(
+            {"choices": [{"delta": delta}]}, AIMessageChunk, None,
+        ).message
+        for delta in (
+            {"role": "assistant", "reasoning_content": "first"},
+            {"reasoning_content": " second"}, {"content": "answer"},
+        )
+    ]
+    assistant = message_chunk_to_message(parts[0] + parts[1] + parts[2])
+    payload = model._get_request_payload(
+        [assistant], tools=[{"type": "function", "function": {"name": "hello"}}],
+    )
+    assert payload["messages"][0]["reasoning_content"] == "first second"
