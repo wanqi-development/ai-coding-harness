@@ -8,16 +8,19 @@ from collections.abc import Mapping
 from typing import Any
 
 from sqlalchemy import select
+from sqlalchemy.dialects.postgresql import insert as pg_insert
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 
 from ai_coding_harness.db import Database, dao
 from ai_coding_harness.db.dao import structured_plans as structured
-from ai_coding_harness.db.models import Plan
+from ai_coding_harness.db.models import Plan, SessionRecord, SessionRecordDetail
 from ai_coding_harness.safety.redact import (
     redact,
 )
 from ai_coding_harness.server.repo_memory_sync import (
     PrMemorySummary,
 )
+from ai_coding_harness.server.output_run_context import current_output_run
 from ai_coding_harness.session.manager import (
     Session,
 )
@@ -84,6 +87,12 @@ class TurnRecords:
         content: str | None = None,
         extra: dict | list | None = None,
     ) -> int | None:
+        run_id = current_output_run.get()
+        if type == "assistant" and run_id:
+            return await self.save_output_snapshot(
+                session, run_id, content or "", extra if isinstance(extra, dict) else {},
+                status="final",
+            )
         try:
             async with self._db.session() as db:
                 row = await dao.add_record(
@@ -94,6 +103,50 @@ class TurnRecords:
         except Exception:
             logger.exception("写会话记录失败（不影响主流程）")
             return None
+
+    async def save_output_snapshot(
+        self, session: Session, run_id: str, content: str, extra: dict, *, status: str,
+    ) -> int | None:
+        try:
+            async with self._db.session() as db:
+                insert = sqlite_insert if db.get_bind().dialect.name == "sqlite" else pg_insert
+                await db.execute(insert(SessionRecord).values(
+                    session_id=session.db_id, run_id=run_id, type="assistant",
+                ).on_conflict_do_nothing(index_elements=["session_id", "run_id"]))
+                row = await db.scalar(select(SessionRecord).where(
+                    SessionRecord.session_id == session.db_id, SessionRecord.run_id == run_id,
+                ).with_for_update())
+                assert row is not None
+                detail = await db.get(SessionRecordDetail, row.id)
+                if detail is None:
+                    detail = SessionRecordDetail(record_id=row.id)
+                    db.add(detail)
+                previous = detail.extra if isinstance(detail.extra, dict) else {}
+                if status == "partial" and previous.get("output_snapshot_status") == "final":
+                    return row.id
+                row.summary = content[:200]
+                detail.content = content
+                detail.extra = {**extra, "run_id": run_id, "output_snapshot_status": status}
+                return row.id
+        except Exception:
+            logger.exception("写入本轮累计快照失败：run_id=%s", run_id)
+            return None
+
+    async def is_output_interrupted(self, session: Session, run_id: str) -> bool:
+        async with self._db.session() as db:
+            return await db.scalar(
+                select(SessionRecord.id)
+                .join(SessionRecordDetail, SessionRecordDetail.record_id == SessionRecord.id)
+                .where(
+                    SessionRecord.session_id == session.db_id,
+                    SessionRecordDetail.extra["run_id"].as_string() == run_id,
+                    (
+                        (SessionRecordDetail.extra["reason"].as_string() == "output_unavailable")
+                        | (SessionRecordDetail.extra["output_snapshot_status"].as_string() == "final")
+                    ),
+                )
+                .limit(1)
+            ) is not None
 
     async def record_plan_once(self, session: Session, plan: dict[str, Any]) -> None:
         """把「方案已生成」写进聊天流（``type='plan'``），**同一份方案只写一条**。

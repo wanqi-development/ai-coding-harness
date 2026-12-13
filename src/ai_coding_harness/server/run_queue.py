@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 
 logger = logging.getLogger(__name__)
@@ -21,6 +21,7 @@ class AgentJob:
     run_id: str | None = None
     approval: tuple[str, str] | None = None
     actor_id: int | None = None
+    reclaimed: bool = False
 
 
 class RedisRunQueue:
@@ -161,7 +162,7 @@ class RedisRunQueue:
                 messages = []
             elif decoded is not None:
                 await self.activate(decoded.session_id, consumer=consumer)
-                return decoded
+                return replace(decoded, reclaimed=True)
             else:
                 return None
         if not messages:

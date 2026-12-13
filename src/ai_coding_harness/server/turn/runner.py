@@ -1,6 +1,7 @@
 """Execute a prepared turn, shared by new requests and approval resume."""
 
 import asyncio
+import json
 import logging
 import time
 from collections.abc import AsyncIterator
@@ -34,6 +35,7 @@ from ai_coding_harness.observability.execution_audit import (
 )
 from ai_coding_harness.observability.logging import MAIN_AGENT
 from ai_coding_harness.safety.redact import redact
+from ai_coding_harness.server.output_run_context import current_output_run
 from ai_coding_harness.session.manager import (
     Session,
     SessionManager,
@@ -259,6 +261,40 @@ class TurnExecutor:
             )
             return changes
 
+        output_run_id = current_output_run.get()
+        last_checkpoint: str | None = None
+
+        async def save_partial() -> None:
+            nonlocal last_checkpoint
+            if output_run_id is None:
+                return
+            result = collector.snapshot(include_draft=True)
+            usage = self._usage.snapshot(
+                session, intent, run_log, accounting=state.accounting,
+                commit_context=False, model_role=profile.form,
+            )
+            extra = {
+                "intent": intent, "usage": usage,
+                "parts": result.record_parts(result.text, terms),
+            }
+            fingerprint = json.dumps([result.text, extra], ensure_ascii=False, sort_keys=True)
+            if fingerprint != last_checkpoint:
+                saved = await self._records.save_output_snapshot(
+                    session, output_run_id, result.text, extra, status="partial",
+                )
+                if saved is not None:
+                    last_checkpoint = fingerprint
+
+        async def checkpoint_loop() -> None:
+            while True:
+                await asyncio.sleep(self._settings.run_output_checkpoint_interval_seconds)
+                try:
+                    await save_partial()
+                except Exception:
+                    logger.exception("输出快照任务失败：run_id=%s", output_run_id)
+
+        checkpoint = asyncio.create_task(checkpoint_loop()) if output_run_id else None
+
         # v3 的 astream_events 返回的是协程，得先 await 出流（v2 直接就是流）
         try:
             inherited = []
@@ -328,6 +364,10 @@ class TurnExecutor:
                     )
                     yield {"type": "approval", "approval": redact_run_payload(approval, terms)}
                 if interrupts:
+                    if checkpoint is not None:
+                        checkpoint.cancel()
+                        await asyncio.gather(checkpoint, return_exceptions=True)
+                        await save_partial()
                     yield {"type": "done", "paused": True}
                     return
         except asyncio.CancelledError:
@@ -342,6 +382,10 @@ class TurnExecutor:
             collector.close_draft()
             await record_interrupted(exc=exc, include_changes=True)
             raise
+        finally:
+            if checkpoint is not None:
+                checkpoint.cancel()
+                await asyncio.gather(checkpoint, return_exceptions=True)
 
         result = collector.snapshot()
         if state.aborted is not None:

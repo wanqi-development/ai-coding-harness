@@ -28,6 +28,10 @@ class RunBuffer(Protocol):
     async def cancel_requested(self, key: str) -> bool: ...
 
 
+class RunOutputUnavailable(RuntimeError):
+    """A run frame could not be delivered within the Redis retry budget."""
+
+
 class RunCursorExpired(ValueError):
     """The requested run or some of its unread frames expired."""
 

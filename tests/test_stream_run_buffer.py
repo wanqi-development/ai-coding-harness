@@ -101,3 +101,83 @@ async def test_trimmed_cursor_reports_expiration(redis_namespace):
     with pytest.raises(RunCursorExpired):
         await buffer.read(key, 1)
     assert [seq for seq, _ in await buffer.read(key, 2)] == [3, 4]
+
+
+async def test_retry_reuses_append_id_after_redis_commits_and_reply_is_lost(monkeypatch):
+    from redis.exceptions import ConnectionError
+    from ai_coding_harness.server import stream_run_buffer
+
+    class LostReply:
+        def __init__(self):
+            self.dedup = {}
+            self.frames = []
+            self.calls = []
+
+        async def eval(self, script, numkeys, state, frames, latest, operation, limit, payload, ttl, run, dedup_ttl):
+            assert numkeys == 4 and all("{session}" in key for key in (state, frames, latest, operation))
+            self.calls.append(operation)
+            if operation in self.dedup:
+                return self.dedup[operation]
+            self.frames.append(payload)
+            self.dedup[operation] = len(self.frames)
+            if len(self.frames) == 1:
+                raise ConnectionError("reply was lost after commit")
+            return len(self.frames)
+
+    monkeypatch.setattr(stream_run_buffer, "_APPEND_RETRY_DELAYS", (0,))
+    redis = LostReply()
+    output = RedisStreamRunBuffer(redis, prefix="test:", ttl_seconds=30, max_frames=100)
+    key = run_buffer_key("session", "run")
+    frame = {"type": "ai", "content": "same"}
+    assert await output.append(key, frame) == 1
+    assert await output.append(key, frame) == 2
+    assert len(redis.frames) == 2 and redis.frames[0] == redis.frames[1]
+    assert redis.calls[0] == redis.calls[1] != redis.calls[2]
+
+
+async def test_actual_lua_deduplicates_after_reply_loss_even_if_run_closed(redis_namespace, monkeypatch):
+    from redis.exceptions import TimeoutError
+    from ai_coding_harness.server import stream_run_buffer
+
+    redis, prefix = redis_namespace
+    original = RedisStreamRunBuffer(redis, prefix=prefix, ttl_seconds=30, max_frames=10)
+    key = run_buffer_key("session", await original.open("session"))
+
+    class LostReply:
+        first = True
+
+        async def eval(self, *args):
+            result = await redis.eval(*args)
+            if self.first:
+                self.first = False
+                await original.finish(key)
+                raise TimeoutError("reply lost")
+            return result
+
+    monkeypatch.setattr(stream_run_buffer, "_APPEND_RETRY_DELAYS", (0,))
+    wrapped = RedisStreamRunBuffer(LostReply(), prefix=prefix, ttl_seconds=30, max_frames=10)
+    frame = {"type": "ai", "content": "once"}
+    assert await wrapped.append(key, frame) == 1
+    assert await original.read(key, 0) == [(1, frame)]
+    with pytest.raises(RunCursorExpired):
+        await wrapped.append(key, frame)
+
+
+async def test_append_retry_is_bounded_and_does_not_retry_authentication(monkeypatch):
+    from unittest.mock import AsyncMock
+    from redis.exceptions import AuthenticationError, TimeoutError
+    from ai_coding_harness.server import stream_run_buffer
+    from ai_coding_harness.server.run_store import RunOutputUnavailable
+
+    monkeypatch.setattr(stream_run_buffer, "_APPEND_RETRY_DELAYS", (0, 0, 0))
+    redis = SimpleNamespace(eval=AsyncMock(side_effect=TimeoutError("network")))
+    output = RedisStreamRunBuffer(redis, prefix="test:", ttl_seconds=30, max_frames=10)
+    key = run_buffer_key("session", "run")
+    with pytest.raises(RunOutputUnavailable):
+        await output.append(key, {"type": "done"})
+    assert redis.eval.await_count == 4
+    redis.eval.reset_mock()
+    redis.eval.side_effect = AuthenticationError("rejected")
+    with pytest.raises(AuthenticationError):
+        await output.append(key, {"type": "done"})
+    redis.eval.assert_awaited_once()

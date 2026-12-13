@@ -288,3 +288,27 @@ async def test_worker_does_not_retry_redis_authentication_errors():
     )
     with pytest.raises(AuthenticationError):
         await asyncio.wait_for(worker.run(asyncio.Event()), timeout=1)
+
+
+@pytest.mark.asyncio
+async def test_reclaimed_job_with_durable_output_interruption_is_not_executed_again():
+    from unittest.mock import AsyncMock
+
+    session = SimpleNamespace(public_id="session")
+    runs = SimpleNamespace(
+        is_run_finished=AsyncMock(return_value=False),
+        is_output_interrupted=AsyncMock(return_value=True),
+        start=AsyncMock(),
+    )
+    queue = SimpleNamespace(ack=AsyncMock())
+    worker = AgentWorker(
+        settings=Settings(_env_file=None), queue=queue, runs=runs,
+        session_loader=AsyncMock(return_value=session),
+    )
+    await worker._execute(
+        AgentJob("1-0", "session", "request", run_id="run", reclaimed=True),
+        asyncio.Semaphore(0),
+    )
+    runs.is_output_interrupted.assert_awaited_once_with(session, "run")
+    runs.start.assert_not_awaited()
+    queue.ack.assert_awaited_once_with(session_id="session", message_id="1-0")

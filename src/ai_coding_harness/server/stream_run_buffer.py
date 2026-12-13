@@ -2,20 +2,34 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
+import logging
 import uuid
 from typing import Any
 
-from ai_coding_harness.server.run_store import RunCursorExpired, run_buffer_key
+from redis.exceptions import AuthenticationError, AuthorizationError
+from redis.exceptions import ConnectionError as RedisConnectionError
+from redis.exceptions import TimeoutError as RedisTimeoutError
+
+from ai_coding_harness.server.run_store import RunCursorExpired, RunOutputUnavailable, run_buffer_key
+
+logger = logging.getLogger(__name__)
+_APPEND_RETRY_DELAYS = (0.2, 0.4, 0.8)
+_APPEND_TIMEOUT = 5.0
+_APPEND_DEDUP_TTL = 15
 
 # Allocate the sequence and publish within one atomic broker operation. Explicit
 # IDs keep the application cursor contiguous, including after stream trimming.
 _APPEND = """
+local recorded = redis.call('GET', KEYS[4])
+if recorded then return tonumber(recorded) end
 if redis.call('GET', KEYS[1]) ~= 'open' then return false end
 local tail = redis.call('XREVRANGE', KEYS[2], '+', '-', 'COUNT', 1)
 local seq = 1
 if #tail > 0 then seq = tonumber(string.match(tail[1][1], '^%d+')) + 1 end
 redis.call('XADD', KEYS[2], 'MAXLEN', ARGV[1], seq .. '-0', 'frame', ARGV[2])
+redis.call('SET', KEYS[4], seq, 'EX', ARGV[5])
 redis.call('EXPIRE', KEYS[1], ARGV[3])
 redis.call('EXPIRE', KEYS[2], ARGV[3])
 if redis.call('GET', KEYS[3]) == ARGV[4] then
@@ -62,11 +76,27 @@ class RedisStreamRunBuffer:
         if resolved is None:
             raise RunCursorExpired(key)
         session_id, run_id = resolved.split(":", 1)
-        seq = await self._redis.eval(
-            _APPEND, 3, self._key(resolved, "state"), self._key(resolved, "frames"),
-            self._key(session_id, "latest"), self._max,
-            json.dumps(frame, ensure_ascii=False), self._ttl, run_id,
+        # A lost reply is ambiguous: repeat the exact same operation ID.
+        args = (
+            _APPEND, 4, self._key(resolved, "state"), self._key(resolved, "frames"),
+            self._key(session_id, "latest"), self._key(resolved, f"append:{uuid.uuid4().hex}"),
+            self._max, json.dumps(frame, ensure_ascii=False), self._ttl, run_id, _APPEND_DEDUP_TTL,
         )
+        try:
+            async with asyncio.timeout(_APPEND_TIMEOUT):
+                for delay in (*_APPEND_RETRY_DELAYS, None):
+                    try:
+                        seq = await self._redis.eval(*args)
+                        break
+                    except (AuthenticationError, AuthorizationError):
+                        raise
+                    except (RedisConnectionError, RedisTimeoutError) as exc:
+                        if delay is None:
+                            raise RunOutputUnavailable(resolved) from exc
+                        logger.warning("Redis 写入输出帧失败，%.1f 秒后重试：run=%s", delay, resolved)
+                        await asyncio.sleep(delay)
+        except TimeoutError as exc:
+            raise RunOutputUnavailable(resolved) from exc
         if not seq:
             raise RunCursorExpired(resolved)
         return int(seq)

@@ -113,6 +113,9 @@ class AgentWorker:
                     message_id=job.message_id,
                 )
                 return
+            if job.reclaimed and job.run_id and await self._runs.is_output_interrupted(session, job.run_id):
+                await self._queue.ack(session_id=job.session_id, message_id=job.message_id)
+                return
             try:
                 if getattr(job, "actor_id", None) is not None:
                     from copy import copy
