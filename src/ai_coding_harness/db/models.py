@@ -935,6 +935,7 @@ class SessionRecord(Base):
     __tablename__ = "session_records"
     __table_args__ = (
         Index("session_records_session_time_idx", "session_id", "created_at"),
+        UniqueConstraint("session_id", "run_id", name="session_records_session_run_uq"),
         {"comment": "会话记录（基本信息）：页面展示用的事件时间线"},
     )
 
@@ -952,6 +953,7 @@ class SessionRecord(Base):
         nullable=False,
         comment="记录类型：user / assistant / plan / review / pr / system",
     )
+    run_id: Mapped[str | None] = mapped_column(String(64))
     summary: Mapped[str | None] = mapped_column(
         Text, nullable=True, comment="摘要（列表展示用，短）"
     )

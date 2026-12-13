@@ -386,3 +386,113 @@ async def test_the_cancel_route_reports_whether_it_stopped_a_round() -> None:
         await svc.advance(1)
         assert (await client.post("/sessions/s/cancel")).json() == {"cancelled": True}
         assert (await client.post("/sessions/s/cancel")).json() == {"cancelled": False}
+
+
+async def test_persistent_redis_write_failure_does_not_stop_or_replay_tool(tmp_path):
+    from uuid import uuid4
+
+    from sqlalchemy import select
+
+    from ai_coding_harness.agent.middleware import TurnState
+    from ai_coding_harness.db import dao
+    from ai_coding_harness.db.models import SessionRecord, SessionRecordDetail
+    from ai_coding_harness.server.run_store import RunOutputUnavailable
+    from ai_coding_harness.server.service import HarnessService
+    from tests.memory_run_store import MemoryRunBuffer
+    from tests.sqlite_database import SQLiteTestDatabase
+    from tests.test_plan_events import FAKE_SETTINGS, _FakeManager
+    from tests.v3_events import text, tool_finish, tool_start
+
+    writing = asyncio.Event()
+    fail_write = asyncio.Event()
+    write_failed = asyncio.Event()
+    saved_final = asyncio.Event()
+    tool_calls = 0
+
+    class FaultyBuffer(MemoryRunBuffer):
+        async def append(self, key, frame):
+            writing.set()
+            await fail_write.wait()
+            write_failed.set()
+            raise RunOutputUnavailable(key)
+
+    checkpoint_saved = asyncio.Event()
+
+    class Agent:
+        async def astream_events(self, *args, **kwargs):
+            return self.stream()
+
+        async def stream(self):
+            nonlocal tool_calls
+            yield tool_start("test")
+            await writing.wait()
+            tool_calls += 1
+            yield tool_finish()
+            yield text("partial reply")
+            await checkpoint_saved.wait()
+            await write_failed.wait()
+            yield text(" complete")
+
+    class Manager(_FakeManager):
+        def get_agent(self, *args):
+            return Agent()
+
+    settings = FAKE_SETTINGS.model_copy(update={
+        "database_url": f"sqlite+aiosqlite:///{tmp_path / 'output.sqlite3'}",
+        "run_output_checkpoint_interval_seconds": 0.01,
+    })
+    database = SQLiteTestDatabase(settings)
+    await database.prepare()
+    harness = HarnessService(settings=settings, manager=Manager([]), database=database)
+    records = harness._records
+    save_snapshot = records.save_output_snapshot
+    snapshot_ids = {}
+
+    async def observe_snapshot(session, run_id, content, extra, *, status):
+        row_id = await save_snapshot(session, run_id, content, extra, status=status)
+        if status == "partial" and content == "partial reply" and row_id is not None:
+            snapshot_ids["partial"] = row_id
+            checkpoint_saved.set()
+        if status == "final":
+            snapshot_ids["final"] = row_id
+        return row_id
+
+    records.save_output_snapshot = observe_snapshot
+
+    class Service:
+        is_output_interrupted = harness.is_output_interrupted
+
+        async def chat(self, session, message):
+            runtime = SimpleNamespace(sandbox=None, backend=None, agents={})
+            async for frame in harness._executor.execute(
+                session, runtime, message, "coding", (), state=TurnState(message=message),
+            ):
+                yield frame
+            saved_final.set()
+            yield {"type": "done"}
+
+    async with database.session() as db:
+        row = await dao.create_session(db, public_id=uuid4(), user_id=1)
+        session = SimpleNamespace(public_id=str(row.public_id), db_id=row.id)
+    hub = build_test_run_hub(Service(), buffer=FaultyBuffer())
+    try:
+        run_id = await hub.start(session.public_id, session, "request")
+        await asyncio.wait_for(checkpoint_saved.wait(), 5)
+        assert not saved_final.is_set()
+        fail_write.set()
+        await asyncio.wait_for(saved_final.wait(), 5)
+        await asyncio.wait_for(hub.wait(session.public_id), 5)
+        assert await hub.is_output_interrupted(session, run_id)
+        assert tool_calls == 1
+        assert snapshot_ids["partial"] == snapshot_ids["final"]
+        await save_snapshot(session, run_id, "stale", {}, status="partial")
+        async with database.session() as db:
+            record = (await db.scalars(select(SessionRecord))).one()
+            detail = await db.get(SessionRecordDetail, record.id)
+            assert record.run_id == run_id
+            assert detail.content == "partial reply complete"
+            assert detail.extra["output_snapshot_status"] == "final"
+    finally:
+        fail_write.set()
+        await hub.shutdown()
+        await database.dispose()

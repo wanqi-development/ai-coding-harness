@@ -476,6 +476,7 @@ class Settings(BaseSettings):
     )
     # 运行缓冲的存活时间与容量上限（超出上限从最老的帧开始丢）
     run_buffer_ttl_seconds: int = int(os.getenv("RUN_BUFFER_TTL_SECONDS", "3600"))
+    run_output_checkpoint_interval_seconds: float = Field(default=10.0, gt=0, allow_inf_nan=False)
     run_buffer_max_frames: int = int(os.getenv("RUN_BUFFER_MAX_FRAMES", "2000"))
     # 前端正文流聚合：连续 ai 文本达到字符数或等待时间后只写一条 SSE。
     # 1 = 关闭字符聚合；0 = 关闭定时刷新。工具、思考、Todo、审批等帧始终立即刷新。

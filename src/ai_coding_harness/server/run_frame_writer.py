@@ -3,10 +3,14 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 from typing import Any
 
 from .run_store import RunBuffer
 from .text_batch import TextFrameBatcher
+
+
+logger = logging.getLogger(__name__)
 
 
 class RunFrameWriter:
@@ -25,6 +29,7 @@ class RunFrameWriter:
         self._batcher = TextFrameBatcher(max_chars=max_chars, flush_seconds=flush_seconds)
         self._lock = asyncio.Lock()
         self._timer: asyncio.Task[None] | None = None
+        self._timer_error: Exception | None = None
 
     async def _append(self, frames: list[dict[str, Any]]) -> None:
         for frame in frames:
@@ -33,7 +38,15 @@ class RunFrameWriter:
     async def _flush_after(self, delay: float) -> None:
         await asyncio.sleep(delay)
         async with self._lock:
-            await self._append(self._batcher.flush())
+            try:
+                await self._append(self._batcher.flush())
+            except Exception as exc:
+                # Propagate the timer failure on the producer's next push/flush.
+                self._timer_error = exc
+
+    def _check_timer(self) -> None:
+        if self._timer_error is not None:
+            raise self._timer_error
 
     def _cancel_timer(self) -> None:
         if self._timer is not None and not self._timer.done():
@@ -41,6 +54,7 @@ class RunFrameWriter:
 
     async def push(self, frame: dict[str, Any]) -> None:
         async with self._lock:
+            self._check_timer()
             await self._append(self._batcher.push(frame))
             delay = self._batcher.flush_delay()
             if delay is None:
@@ -53,6 +67,7 @@ class RunFrameWriter:
 
     async def flush(self) -> None:
         async with self._lock:
+            self._check_timer()
             self._cancel_timer()
             await self._append(self._batcher.flush())
 
@@ -63,3 +78,48 @@ class RunFrameWriter:
             await asyncio.gather(self._timer, return_exceptions=True)
             self._timer = None
         self._batcher.flush()
+
+
+class QueuedRunOutput:
+    """Best-effort live delivery: never backpressure the Agent on Redis I/O."""
+
+    def __init__(self, writer: RunFrameWriter, *, capacity: int = 256) -> None:
+        self._writer = writer
+        self._queue: asyncio.Queue[dict[str, Any] | None] = asyncio.Queue(maxsize=capacity)
+        self._task = asyncio.create_task(self._consume())
+
+    def offer(self, frame: dict[str, Any]) -> None:
+        if self._task.done() or self._task.cancelling():
+            return
+        try:
+            self._queue.put_nowait(frame)
+        except asyncio.QueueFull:
+            # A gap cannot be represented as a successful contiguous SSE stream.
+            logger.warning("输出队列已满，停止本轮直播；会话继续执行并落库")
+            self._task.cancel()
+
+    async def _consume(self) -> None:
+        try:
+            while (frame := await self._queue.get()) is not None:
+                await self._writer.push(frame)
+            await self._writer.flush()
+        except Exception:
+            logger.exception("直播输出写入失败；会话继续执行并落库")
+        finally:
+            await self._writer.close()
+
+    async def finish(self) -> None:
+        """Drain only after execution has returned, and never wait indefinitely."""
+        if not self._task.done() and not self._task.cancelling():
+            try:
+                async with asyncio.timeout(6):
+                    await self._queue.put(None)
+                    await asyncio.shield(self._task)
+            except TimeoutError:
+                logger.warning("直播输出收尾超时，保留数据库中的本轮回复")
+                self._task.cancel()
+        await asyncio.gather(self._task, return_exceptions=True)
+
+    async def abort(self) -> None:
+        self._task.cancel()
+        await asyncio.gather(self._task, return_exceptions=True)

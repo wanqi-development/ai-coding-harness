@@ -9,11 +9,13 @@ from __future__ import annotations
 import asyncio
 import logging
 from collections.abc import AsyncIterator
+from contextlib import aclosing
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 
-from ai_coding_harness.server.run_frame_writer import RunFrameWriter
+from ai_coding_harness.server.output_run_context import current_output_run
+from ai_coding_harness.server.run_frame_writer import QueuedRunOutput, RunFrameWriter
 from ai_coding_harness.server.run_store import (
     RunBuffer,
     RunCursorExpired,
@@ -340,6 +342,8 @@ class RunHub(RunAccess):
             flush_seconds=self._text_batch_flush_seconds,
         )
 
+        output = QueuedRunOutput(writer)
+        token = current_output_run.set(run.run_id)
         run.started = True
         pending = None
         try:
@@ -359,26 +363,24 @@ class RunHub(RunAccess):
                 if approval is not None
                 else self._service.chat(session, message, **extra)
             )
-            async for frame in frames:
-                if frame.get("type") == "approval":
-                    pending = frame["approval"]
-                await writer.push(frame)
-            await writer.flush()
+            async with aclosing(frames):
+                async for frame in frames:
+                    if frame.get("type") == "approval":
+                        pending = frame["approval"]
+                    output.offer(frame)
         except asyncio.CancelledError:
-            # Cancellation discards pending text, as before. Stop the timer before done.
-            await writer.close()
-            await self._buffer.append(output_key, {"type": "done", "cancelled": True})
-            raise  # 用户终止：不是故障，别吞（收尾在 finally）
+            await output.abort()
+            try:
+                await self._buffer.append(output_key, {"type": "done", "cancelled": True})
+            except Exception:
+                logger.warning("发送取消标识失败：run_id=%s", run.run_id, exc_info=True)
+            raise
         except Exception:
-            # service.chat 自己接得住的地方（含图执行）都会发 error 帧；走到这里说明
-            # 它在更早处就炸了（意图分类、写用户记录）。原始文本不出口。
-            await writer.flush()
             logger.exception("本轮运行异常：public_id=%s", session_id)
-            await self._buffer.append(
-                output_key, {"type": "error", "error": RUN_ERROR_MESSAGE}
-            )
+            output.offer({"type": "error", "error": RUN_ERROR_MESSAGE})
         finally:
-            await writer.close()
+            current_output_run.reset(token)
+            await output.finish()
             # 收尾不能再抛：这里已经是无主的异步任务，抛出去只会变成一条
             # 「Task exception was never retrieved」的噪音（缓冲/锁自己会降级，不会上抛）
             try:
@@ -439,6 +441,16 @@ class RunHub(RunAccess):
         if local is not None and not local.done:
             return True
         return await super().is_running(session_id)
+
+    async def is_output_interrupted(self, session: Session, run_id: str) -> bool:
+        check = getattr(self._service, "is_output_interrupted", None)
+        if check is None or not await check(session, run_id):
+            return False
+        try:
+            await self._buffer.finish(run_buffer_key(str(session.public_id), run_id))
+        except Exception:
+            logger.warning("无法收尾已中断的输出流：run_id=%s", run_id, exc_info=True)
+        return True
 
     async def wait(self, session_id: str) -> None:
         """Wait for a locally started worker run to finish."""

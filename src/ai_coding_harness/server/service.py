@@ -63,6 +63,7 @@ class HarnessService:
         self._clarifications = TurnClarifications(database=database)
         self._approval_store = ApprovalStore(settings=settings, database=database, manager=manager)
         records = TurnRecords(database=database)
+        self._records = records
         self._executor = TurnExecutor(
             settings=settings,
             manager=manager,
@@ -119,6 +120,9 @@ class HarnessService:
 
     async def pending_git_approval(self, session: Session) -> dict[str, Any] | None:
         return await self._approval_store.pending(session)
+
+    async def is_output_interrupted(self, session: Session, run_id: str) -> bool:
+        return await self._records.is_output_interrupted(session, run_id)
 
     async def pending_clarification(self, session: Session) -> dict[str, Any] | None:
         return await self._clarifications.pending_clarification(session)

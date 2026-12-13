@@ -3159,8 +3159,7 @@ onUnmounted(() => {
         @submit.prevent="confirmBranchSession">
         <header class="modal-head"><h2>创建分支会话</h2></header>
         <div class="modal-body">
-          <p>{{ branchDialog.recordId ? '继承截至这条回复的对话' : '继承已有对话' }}和仓库绑定。</p>
-          <p>新会话使用独立工作区，不接管原方案或未提交改动。</p>
+          <p class="branch-dialog-description">新会话会沿用已有对话和仓库，并使用独立的工作区。原会话的方案、任务和未提交改动都会留在原会话。</p>
           <p v-if="branchDialog.error" class="modal-error" role="alert">{{ branchDialog.error }}</p>
         </div>
         <footer class="modal-foot">

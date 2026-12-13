@@ -212,9 +212,9 @@ class TurnStreamCollector:
         self._draft.clear()
         self._text = redact(self._text, self._terms)
 
-    def snapshot(self) -> TurnStreamResult:
+    def snapshot(self, *, include_draft: bool = False) -> TurnStreamResult:
         return TurnStreamResult(
-            self._text,
+            self._text or (redact("".join(self._draft), self._terms) if include_draft else ""),
             list(self._progress),
             self._translator.parts.data,
             list(self._run_events),
