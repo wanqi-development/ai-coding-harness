@@ -144,14 +144,14 @@ class TestCoding:
     def test_confirmed_failed_plan_restarts_without_a_second_confirmation(self) -> None:
         duties = CODING_PROMPT.split("## 你的职责\n", 1)[1].split("\n## ", 1)[0]
         implementation = duties.split("- **处理实施阻塞**", 1)[0]
-        assert "`resetPlanStatus(plan_id)`" in implementation
-        assert "服务入口会执行同一重置逻辑" in implementation
-        assert "沿用原编号继续" in implementation
+        assert "`openWorkTask`" in implementation
+        assert '`operation="execute"`' in implementation
+        assert "重置失败步骤，沿用原编号" in implementation
 
     def test_coding_resumes_revised_plan_without_confirmation(self) -> None:
         duties = CODING_PROMPT.split("## 你的职责\n", 1)[1].split("\n## ", 1)[0]
         _, blockers = duties.split("- **处理实施阻塞**", 1)
-        blockers = blockers.split("- **管理代码任务**", 1)[0]
+        blockers = blockers.split("- **绑定本轮任务和工作区**", 1)[0]
         assert "confirmRevisedPlan" not in duties
         assert "直接对原方案调用 `revisePlan`" in blockers
         assert "按原编号调用 `get_unexecuted_plan(plan_id)`" in blockers

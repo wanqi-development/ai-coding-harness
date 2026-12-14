@@ -192,6 +192,7 @@ def build_main_tools(
             base_ref=getattr(execution_runtime, "base_ref", None),
             session_id=plan_ctx.session_db_id if plan_ctx is not None else None,
             temporary_credentials=temporary_credentials,
+            bind_worktree=handoff is not None and form == ORCHESTRATE_FORM and not review_only,
         )
         if database is not None and scope is not None
         else None

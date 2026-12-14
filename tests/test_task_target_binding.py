@@ -1,11 +1,15 @@
 """Regressions for model-selected plan delivery and explicit PR continuation."""
 
-from functools import partial
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 from uuid import uuid4
 
 import pytest
+from langchain_core.messages import AIMessage
+from langchain_core.runnables import RunnableConfig
+from langgraph.checkpoint.memory import InMemorySaver
+from langgraph.graph import START, MessagesState, StateGraph
+from langgraph.prebuilt import ToolNode
 
 from ai_coding_harness.config import Settings
 from ai_coding_harness.core.codeplatform import RepoSpec
@@ -14,15 +18,18 @@ from ai_coding_harness.db.dao.session_repositories import add_binding, list_bind
 from ai_coding_harness.db.models import Plan, PlanCheckout, PlanStep, WorkTask
 from ai_coding_harness.server.intent import SOURCE_LLM, IntentDecision
 from ai_coding_harness.server.turn.chat import ChatTurn
-from ai_coding_harness.server.turn.intent import TurnContext, TurnIntent
+from ai_coding_harness.server.turn.intent import TurnContext
 from ai_coding_harness.server.turn.records import TurnRecords
+from ai_coding_harness.server.turn.runner import TurnExecutor
+from ai_coding_harness.server.turn.usage import TurnUsage
 from ai_coding_harness.session.manager import Session, SessionManager, SessionRuntime
+from ai_coding_harness.tools.work_task import WorkTaskContext, build_work_task_tools
 from tests.sqlite_database import SQLiteTestDatabase
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("delivery", [True, False], ids=["natural-language-plan-81", "new-session-pr-39"])
-async def test_target_is_bound_before_executor_ignoring_old_task_9(tmp_path, monkeypatch, delivery):
+@pytest.mark.parametrize("delivery", [True, False], ids=["short-reply-plan-79", "new-session-pr-39"])
+async def test_target_is_bound_inside_executor_ignoring_old_task_9(tmp_path, monkeypatch, delivery):
     settings = Settings(
         _env_file=None, database_url=f"sqlite+aiosqlite:///{tmp_path / 'target.sqlite3'}",
     )
@@ -49,20 +56,20 @@ async def test_target_is_bound_before_executor_ignoring_old_task_9(tmp_path, mon
                     url="https://gitee.com/team/frontend", alias="web",
                 )
                 binding = (await list_bindings(db, source.id))[1]
-                db.add(Plan(id=81, session_id=source.id, owner="team", repo="frontend",
+                db.add(Plan(id=79, session_id=source.id, owner="team", repo="frontend",
                             content="frontend", format_version=2, status="failed"))
                 await db.flush()
                 db.add(PlanStep(
-                    plan_id=81, step_id="UI", position=1, goal="UI", status="done",
+                    plan_id=79, step_id="UI", position=1, goal="UI", status="done",
                     depends_on=[], write_scope=[], done_criteria=[], session_repo_id=binding.id,
                 ))
                 db.add(PlanCheckout(
-                    plan_id=81, session_repo_id=binding.id, base_ref="master", base_commit=sha,
+                    plan_id=79, session_repo_id=binding.id, base_ref="master", base_commit=sha,
                 ))
-                scope = dao.WorkTaskScope(1, "gitee", "team", "frontend", plan_id=81, session_id=source.id)
+                scope = dao.WorkTaskScope(1, "gitee", "team", "frontend", plan_id=79, session_id=source.id)
                 task = await dao.create_work_task(
                     db, scope=scope, title="frontend", requirement_summary="existing",
-                    base_ref="master", branch=f"harness/plan-81-repo-{binding.id}",
+                    base_ref="master", branch=f"harness/plan-79-repo-{binding.id}",
                 )
                 expected_task_id = task.id
             else:
@@ -87,48 +94,80 @@ async def test_target_is_bound_before_executor_ignoring_old_task_9(tmp_path, mon
             "head": {"ref": "feature/approval", "sha": sha}, "base": {"ref": "master"},
         }))
         monkeypatch.setattr("ai_coding_harness.tools.git.build_git_client", lambda *_: client)
-        model = SimpleNamespace(ainvoke=AsyncMock(return_value=SimpleNamespace(
-            text='{"action":"deliver_plan","plan_id":81}' if delivery
-            else '{"action":"resume_pr","pr_number":39}',
-        )))
+        previous = "方案 #79 已完成，A：继续验收，B：先暂停。" if delivery else "PR #39 待续接"
+        message = "选 A" if delivery else "继续处理 39 号 PR 上的合并冲突"
         intents = SimpleNamespace(
-            _db=database, _classifier_for=lambda _: model,
-            load_context=AsyncMock(return_value=TurnContext()),
+            load_context=AsyncMock(return_value=TurnContext(
+                history=[previous], previous_reply=previous,
+                dialogue=[{"role": "assistant", "content": previous}],
+            )),
             detect=AsyncMock(return_value=IntentDecision("coding", SOURCE_LLM, "coding")),
             rejudge=AsyncMock(),
+            choose_task_target=AsyncMock(side_effect=AssertionError("extra model call")),
         )
-        intents.choose_task_target = partial(TurnIntent.choose_task_target, intents)
+        saver = InMemorySaver()
+        assemblies = []
 
-        async def execute(scoped_session, runtime, _message, _intent, _terms, *, state, **kwargs):
-            assert state.work_task_id != 9
-            assert (state.work_task_payload["branch"], state.work_task_payload["base_ref"]) == (
-                runtime.branch, runtime.base_ref,
+        def get_agent(runtime, scoped_session, _profile):
+            assemblies.append((runtime, scoped_session))
+            scope = dao.WorkTaskScope(
+                1, scoped_session.repo.platform.value, scoped_session.repo.owner, scoped_session.repo.repo,
+                plan_id=runtime.plan_id, session_id=scoped_session.db_id, pull_request_id=runtime.pull_request_id,
             )
-            if delivery:
-                assert state.delivery_only
-                assert scoped_session.repo.repo == "frontend"
-                assert runtime.repo_dir.endswith(f"/plans/plan-81/repo-{binding.id}")
-                assert state.work_task_id == expected_task_id
-            else:
-                assert scoped_session.repo.repo == "backend"
-                assert runtime.repo_dir.endswith(f"/pulls/repo-{binding.id}/pr-39")
-                assert state.execution_pr_number == 39
-                assert state.work_task_payload["session_id"] == child.id
-            yield {"type": "ai", "content": "bound"}
+            tools = build_work_task_tools(WorkTaskContext(database, scope, bind_worktree=True))
 
-        turn = ChatTurn(
-            settings=settings, database=database, manager=manager, intents=intents,
-            clarifications=SimpleNamespace(clear=AsyncMock()), records=TurnRecords(database=database),
-            executor=SimpleNamespace(execute=execute),
+            def select_tool(state, config: RunnableConfig):
+                assert state["messages"][-1].content == message
+                assert previous in config["configurable"]["turn_state"].history
+                args = {"requirement_summary": "continue", "relation": "same", "session_repo_id": binding.id}
+                args.update({"plan_id": 79, "operation": "verify"} if delivery else {"pr_number": 39})
+                return {"messages": [AIMessage(content="", tool_calls=[{
+                    "id": "chosen-target", "name": "openWorkTask", "args": args,
+                }])]}
+
+            def report(state, config: RunnableConfig):
+                turn = config["configurable"]["turn_state"]
+                assert turn.work_task_id not in (None, 9)
+                assert turn.validation_backend is runtime.backend
+                assert turn.work_task_payload["branch"] == runtime.branch
+                assert turn.work_task_payload["base_ref"] == runtime.base_ref
+                if delivery:
+                    assert scoped_session.repo.repo == "frontend"
+                    assert runtime.repo_dir.endswith(f"/plans/plan-79/repo-{binding.id}")
+                    assert turn.work_task_id == expected_task_id
+                else:
+                    assert runtime.repo_dir.endswith(f"/pulls/repo-{binding.id}/pr-39")
+                    assert turn.execution_pr_number == 39
+                    assert turn.work_task_payload["session_id"] == child.id
+                assert '"task_id"' in state["messages"][-1].content
+                assert runtime.repo_dir in state["messages"][-1].content
+                return {"messages": [AIMessage(content="bound")]}
+
+            return (
+                StateGraph(MessagesState).add_node("select", select_tool)
+                .add_node("tools", ToolNode(tools)).add_node("report", report)
+                .add_edge(START, "select").add_edge("select", "tools").add_edge("tools", "report")
+                .compile(checkpointer=saver)
+            )
+
+        manager.get_agent = get_agent
+        records = TurnRecords(database=database)
+        clarifications = SimpleNamespace(clear=AsyncMock())
+        executor = TurnExecutor(
+            settings=settings, manager=manager, approvals=None,
+            changes=SimpleNamespace(for_round=AsyncMock(return_value=None)),
+            clarifications=clarifications, records=records, usage=TurnUsage(settings=settings), database=database,
         )
-        message = ("把第 81 号方案已经做好的前端提交推送，然后建个 PR"
-                   if delivery else "继续处理 39 号 PR 上的合并冲突")
+        turn = ChatTurn(settings=settings, database=database, manager=manager, intents=intents,
+                        clarifications=clarifications, records=records, executor=executor)
         frames = [frame async for frame in turn.chat(session, message)]
-        assert frames == [{"type": "ai", "content": "bound"}, {"type": "done"}]
-        assert message in model.ainvoke.await_args.args[0][1]["content"]
+        assert any(frame["type"] == "ai" and frame["content"] == "bound" for frame in frames), frames
+        assert frames[-1] == {"type": "done"}
+        assert [runtime.session_repo_id for runtime, _ in assemblies] == [None, binding.id]
+        intents.choose_task_target.assert_not_awaited()
         async with database.session() as db:
             assert (await db.get(WorkTask, 9)).status == "active"
             if delivery:
-                assert (await db.get(Plan, 81)).status == "failed"
+                assert (await db.get(Plan, 79)).status == "failed"
     finally:
         await database.dispose()

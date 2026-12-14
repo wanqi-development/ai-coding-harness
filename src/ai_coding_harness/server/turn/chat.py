@@ -16,7 +16,6 @@ from ai_coding_harness.safety.redact import (
 )
 from ai_coding_harness.server.intent import (
     SOURCE_CLARIFY_CHOICE,
-    SOURCE_LLM,
     TASK_TYPES,
     IntentDecision,
     clarification_decision,
@@ -138,8 +137,6 @@ class ChatTurn:
             except Exception:
                 logger.exception("读取当前代码任务失败（本轮仍继续）")
         accounting = TurnAccounting()
-        confirmed_plan_id = None
-        target = None
         if chosen is not None:
             message, chosen_intent, chosen_label = chosen
             decision = IntentDecision(
@@ -158,29 +155,6 @@ class ChatTurn:
                 user_id=user_id,
                 accounting=accounting,
             )
-        chooser = getattr(self._intents, "choose_task_target", None)
-        if decision.intent in {"coding", "plan"} and chooser is not None:
-            try:
-                target = await chooser(
-                    session, message, dialogue,
-                    fallback_model=lambda: self._manager._model_for("orchestrate", user_id),
-                )
-                if target.action == "clarify":
-                    raise ValueError("请明确本轮要处理的方案编号，或仓库和 PR 编号。")
-                if target.action in {"execute_plan", "resume_plan"}:
-                    confirmed_plan_id = await self._records.confirm_plan_target(
-                        session, target.plan_id, resume=target.action == "resume_plan",
-                    )
-                elif target.action == "deliver_plan":
-                    confirmed_plan_id = target.plan_id
-                if target.action != "none":
-                    decision = IntentDecision("coding", SOURCE_LLM, "模型选定本轮方案或 PR")
-            except Exception as exc:
-                logger.warning("未能绑定本轮工作目标", exc_info=True)
-                safe = str(exc) if isinstance(exc, ValueError) and not hasattr(exc, "errors") else ""
-                yield {"type": "error", "error": redact(safe, terms) or "无法确认本轮工作目标，未装配写入工具。"}
-                yield {"type": "done"}
-                return
         # 低置信度：先转 qa 向用户确认，避免拿一个猜出来的形态直接干活。
         clarification: dict[str, Any] | None = None
         if (
@@ -230,9 +204,7 @@ class ChatTurn:
             tool_call_limit=self._settings.turn_tool_call_limit,
             tool_call_warning=self._settings.turn_tool_call_warning,
             allowed_intents=TASK_TYPES,
-            plan_id=confirmed_plan_id,
-            confirmed_plan_id=confirmed_plan_id,
-            work_task_payload=active_work if target is None or target.action == "none" else None,
+            work_task_payload=active_work,
             accounting=accounting,
             # 回调契约是 (message, history)：把 session 与「助手上一轮末尾」先绑进去，
             # 让重判也能看到「用户在回答哪个问题」（不绑的话它只看得到用户那几句）。
@@ -258,53 +230,6 @@ class ChatTurn:
             yield {"type": "error", "error": WORKSPACE_ERROR_MESSAGE}
             yield {"type": "done"}
             return
-        if intent == "coding" and target is not None and target.action != "none":
-            try:
-                if target.action == "resume_pr":
-                    session, runtime = await self._manager.prepare_pull_execution(
-                        session, runtime, number=target.pr_number, binding_id=target.session_repo_id,
-                        requirement=message,
-                    )
-                    state.execution_pr_number = target.pr_number
-                else:
-                    state.delivery_only = target.action == "deliver_plan"
-                    session, runtime = await self._manager.prepare_plan_execution(
-                        session, runtime, confirmed_plan_id,
-                        expected_binding=target.session_repo_id,
-                        delivery_only=state.delivery_only,
-                    )
-                    state.execution_plan_id = confirmed_plan_id
-                state.execution_session_repo_id = runtime.session_repo_id
-                if user_id is None:
-                    raise ValueError("工作目标缺少所属用户，不能绑定任务。")
-                scope = dao.WorkTaskScope(
-                    user_id, session.repo.platform.value, session.repo.owner, session.repo.repo,
-                    plan_id=runtime.plan_id, session_id=session.db_id,
-                    pull_request_id=runtime.pull_request_id,
-                )
-                async with self._db.session() as db:
-                    task = await dao.active_work_task(db, scope=scope)
-                    if task is None and target.action in {"execute_plan", "resume_plan"}:
-                        created = await dao.create_work_task(
-                            db, scope=scope, title=f"方案 #{confirmed_plan_id}",
-                            requirement_summary=message, branch=runtime.branch, base_ref=runtime.base_ref,
-                        )
-                        task = (created, [])
-                    if task is None:
-                        raise ValueError("找不到与当前工作区匹配的任务，未执行交付。")
-                    if (task[0].branch, task[0].base_ref) != (runtime.branch, runtime.base_ref):
-                        raise ValueError("任务分支与当前工作区不匹配。")
-                    state.work_task_id = task[0].id
-                    state.work_task_payload = dao.work_task_payload(*task)
-                    if runtime.pull_request_id is not None:
-                        state.pr_refs = {"head": runtime.branch, "base": runtime.base_ref}
-            except Exception as exc:
-                logger.warning("绑定任务工作区失败", exc_info=True)
-                yield {"type": "error", "error": (
-                    redact(str(exc), terms) if isinstance(exc, ValueError) else "无法安全准备目标工作区。"
-                )}
-                yield {"type": "done"}
-                return
         state.validation_backend = getattr(runtime, "backend", None)
         state.validation_repo_dir = getattr(runtime, "repo_dir", None) or (
             f"{self._settings.sandbox_project_dir.rstrip('/')}/{session.repo.repo}"
@@ -334,7 +259,7 @@ class ChatTurn:
         finally:
             if not paused and state.review_snapshot_dirs:
                 try:
-                    await cleanup_pr_review_snapshots(runtime.backend, state)
+                    await cleanup_pr_review_snapshots(state.validation_backend, state)
                 except Exception:
                     logger.exception("回收 PR 审查快照失败")
         yield {"type": "done"}

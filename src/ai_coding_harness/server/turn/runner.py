@@ -42,6 +42,7 @@ from ai_coding_harness.session.manager import (
     SessionRuntime,
 )
 from ai_coding_harness.tools.review import SAVE_REVIEW_TOOL
+from ai_coding_harness.tools.work_task import WORK_TARGET_INTERRUPT
 
 logger = logging.getLogger(__name__)
 
@@ -54,6 +55,7 @@ from .common import (
 )
 from .continuation import TurnContinuation
 from .records import TurnRecords
+from .task_target import WorkTarget, bind_work_target
 from .usage import TurnUsage
 
 
@@ -304,49 +306,72 @@ class TurnExecutor:
                 inherited = await inherited_checkpoint_messages(self._database, self._manager, session.db_id)
                 if inherited and (await agent.aget_state(config)).values.get("messages"):
                     inherited = []
-            stream = await agent.astream_events(
-                resume
-                if resume is not None
-                else {"messages": [*inherited, {"role": "user", "content": message}]},
-                config=config,
-                version="v3",
-            )
-            async for event in stream:
-                for item in collector.feed(event):
-                    if item is StreamSignal.USAGE_CHANGED:
-                        live = self._usage.live(
-                            session,
-                            intent,
-                            run_log,
-                            accounting=state.accounting,
-                            model_role=profile.form,
-                        )
-                        if live is not None:
-                            yield {"type": "usage", "usage": live}
-                    elif isinstance(item, ToolFinished):
-                        if item.name == SAVE_REVIEW_TOOL and state.review_payload:
-                            yield {"type": "review", "review": state.review_payload}
-                        if item.name in _PLAN_TOOLS:
-                            latest = await self._records.plan_snapshot(session)
-                            if latest != last_plan:
-                                last_plan = latest
-                                if latest is not None:
-                                    await self._records.record_plan_once(session, latest)
-                                yield {"type": "plan", "plan": latest}
-                            while state.closed_plan_ids:
-                                yield {
-                                    "type": "plan_closed",
-                                    "plan_id": state.closed_plan_ids.pop(0),
-                                }
-                    else:
-                        yield item
+            graph_input = resume if resume is not None else {"messages": [*inherited, {"role": "user", "content": message}]}
+            while True:
+                stream = await agent.astream_events(
+                    graph_input,
+                    config=config,
+                    version="v3",
+                )
+                async for event in stream:
+                    for item in collector.feed(event):
+                        if item is StreamSignal.USAGE_CHANGED:
+                            live = self._usage.live(
+                                session,
+                                intent,
+                                run_log,
+                                accounting=state.accounting,
+                                model_role=profile.form,
+                            )
+                            if live is not None:
+                                yield {"type": "usage", "usage": live}
+                        elif isinstance(item, ToolFinished):
+                            if item.name == SAVE_REVIEW_TOOL and state.review_payload:
+                                yield {"type": "review", "review": state.review_payload}
+                            if item.name in _PLAN_TOOLS:
+                                latest = await self._records.plan_snapshot(session)
+                                if latest != last_plan:
+                                    last_plan = latest
+                                    if latest is not None:
+                                        await self._records.record_plan_once(session, latest)
+                                    yield {"type": "plan", "plan": latest}
+                                while state.closed_plan_ids:
+                                    yield {
+                                        "type": "plan_closed",
+                                        "plan_id": state.closed_plan_ids.pop(0),
+                                    }
+                        else:
+                            yield item
+                interrupts = await stream.interrupts() if callable(getattr(stream, "interrupts", None)) else ()
+                internal = [item for item in interrupts if isinstance(item.value, dict)
+                            and item.value.get("kind") == WORK_TARGET_INTERRUPT]
+                if not internal:
+                    break
+                if len(interrupts) != 1:
+                    raise RuntimeError("A workspace binding must be the only interrupt in its tool batch")
+                item = internal[0]
+                try:
+                    target = WorkTarget.model_validate(item.value)
+                    session, runtime = await bind_work_target(
+                        self._manager, self._database, self._records, session, runtime, state, target,
+                    )
+                except ValueError as exc:
+                    result = "绑定工作区失败：" + redact(str(exc), terms)
+                except Exception:
+                    logger.exception("绑定任务工作区失败")
+                    result = "无法安全准备目标工作区。"
+                else:
+                    config["configurable"]["project_id"] = session.repo.full_name
+                    agent = self._manager.get_agent(runtime, session, profile)
+                    result = {**state.work_task_payload, "worktree": runtime.repo_dir}
+                state.work_target_binding_failed = isinstance(result, str)
+                graph_input = Command(resume={item.id: result})
             get_output = getattr(stream, "output", None)
             if callable(get_output):
                 collector.finish(await get_output())
             else:
                 collector.finish(None, events_only=True)
-            if callable(getattr(stream, "interrupts", None)):
-                interrupts = await stream.interrupts()
+            if interrupts:
                 for item in interrupts:
                     payload = item.value
                     if not isinstance(payload, dict) or payload.get("kind") not in {
@@ -364,13 +389,12 @@ class TurnExecutor:
                         **TurnContinuation.capture(state, collector, terms).to_details(),
                     )
                     yield {"type": "approval", "approval": redact_run_payload(approval, terms)}
-                if interrupts:
-                    if checkpoint is not None:
-                        checkpoint.cancel()
-                        await asyncio.gather(checkpoint, return_exceptions=True)
-                        await save_partial()
-                    yield {"type": "done", "paused": True}
-                    return
+                if checkpoint is not None:
+                    checkpoint.cancel()
+                    await asyncio.gather(checkpoint, return_exceptions=True)
+                    await save_partial()
+                yield {"type": "done", "paused": True}
+                return
         except asyncio.CancelledError:
             collector.close_draft()
             await record_interrupted()

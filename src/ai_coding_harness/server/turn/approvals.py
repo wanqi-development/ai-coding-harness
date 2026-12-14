@@ -289,7 +289,7 @@ class ApprovalFlow:
                 return
         finally:
             if not paused and state.review_snapshot_dirs:
-                await cleanup_pr_review_snapshots(runtime.backend, state)
+                await cleanup_pr_review_snapshots(state.validation_backend, state)
         yield {"type": "done"}
 
     async def _run_paused_plan_close(

@@ -21,7 +21,7 @@ from typing import Any
 
 import pytest
 from langchain.agents.middleware import ModelRequest
-from langchain_core.messages import ToolMessage
+from langchain_core.messages import AIMessage, ToolMessage
 from langchain_core.tools import tool as make_tool
 from langgraph.prebuilt.tool_node import ToolCallRequest
 
@@ -491,6 +491,24 @@ class TestHideTools:
             original, handler
         )
         assert seen[0] is original
+
+
+async def test_workspace_binding_blocks_parallel_execution():
+    binding = {"name": "openWorkTask", "args": {"plan_id": 79}, "id": "bind"}
+    command = {"name": "execute", "args": {"command": "git status"}, "id": "verify"}
+    request = ToolCallRequest(
+        tool_call=command,
+        tool=None,
+        state={"messages": [AIMessage(content="", tool_calls=[binding, command])]},
+        runtime=None,
+    )
+
+    async def handler(_request):
+        pytest.fail("verification must wait for workspace binding")
+
+    outcome = await BoundaryMiddleware(policy_for("coder")).awrap_tool_call(request, handler)
+    assert outcome.status == "error"
+    assert "openWorkTask" in outcome.content
 
 
 class TestBlockCalls:

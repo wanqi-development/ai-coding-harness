@@ -1,52 +1,84 @@
-"""Model-selected repository targets. Selection has no tools or side effects."""
+"""Bind model-supplied identifiers to the current turn's execution resources."""
 
-from __future__ import annotations
-
-import json
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, Field, model_validator
+
+from ai_coding_harness.db import dao
 
 
-class TaskTarget(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-    action: Literal["none", "clarify", "execute_plan", "resume_plan", "deliver_plan", "resume_pr"]
+class WorkTarget(BaseModel):
     plan_id: int | None = Field(default=None, gt=0)
     pr_number: int | None = Field(default=None, gt=0)
     session_repo_id: int | None = Field(default=None, gt=0)
+    operation: Literal["execute", "resume", "verify", "deliver"] = "verify"
+    requirement: str
 
     @model_validator(mode="after")
     def validate_target(self):
-        if self.action.endswith("_plan"):
-            if self.plan_id is None or self.pr_number is not None:
-                raise ValueError("plan target requires exactly one plan ID")
-        elif self.action == "resume_pr":
-            if self.pr_number is None or self.plan_id is not None:
-                raise ValueError("PR target requires exactly one PR number")
-        elif any(value is not None for value in (self.plan_id, self.pr_number, self.session_repo_id)):
-            raise ValueError("no target can be specified for this action")
+        if (self.plan_id is None) == (self.pr_number is None):
+            raise ValueError("请选择一个方案或 PR。")
         return self
 
 
-async def select_task_target(model, message: str, dialogue, *, plans, repositories) -> TaskTarget:
-    result = await model.ainvoke([
-        {"role": "system", "content": (
-            "只输出一个 JSON 对象，字段 action、plan_id、pr_number、session_repo_id。"
-            "依据本轮用户要求选目标，不执行工具，不扩大授权。仅查阅、讨论、规划或直接编码选 none。"
-            "用户明确开始实施已确认范围时选 execute_plan；明确续跑选 resume_plan；"
-            "仅要求给已有方案提交、推送或建 PR 选 deliver_plan，不推断重新实施。"
-            "明确修改或续接现有 PR 选 resume_pr；多个目标或仓库不明确选 clarify。"
-            "方案 ID 取本会话候选；仓库 ID 取本会话绑定 ID；不要凭空填 ID。"
-            "只在用户明确指定或上下文唯一明确时选择目标，无值的字段省略。"
-        )},
-        {"role": "user", "content": json.dumps({
-            "current_message": message,
-            "recent_dialogue": list(dialogue)[-8:],
-            "plans": plans,
-            "repositories": repositories,
-        }, ensure_ascii=False)},
-    ])
-    raw = result.text.strip()
-    if raw.startswith("```json") and raw.endswith("```"):
-        raw = raw[7:-3].strip()
-    return TaskTarget.model_validate_json(raw)
+async def bind_work_target(manager, database, records, session, runtime, state, target: WorkTarget):
+    """Prepare a worktree before rebuilding its dependent tools."""
+    if session.user_id is None:
+        raise ValueError("工作目标缺少所属用户，不能绑定任务。")
+    if runtime.repo_dir is not None:
+        if (
+            target.plan_id != state.execution_plan_id
+            or target.pr_number != state.execution_pr_number
+            or target.session_repo_id not in (None, runtime.session_repo_id)
+        ):
+            raise ValueError("本轮已绑定其他工作区，请沿用当前目标。")
+        return session, runtime
+
+    plan_id = target.plan_id
+    existing_plan_workspace = plan_id is not None and target.operation in {"verify", "deliver"}
+    if plan_id is None:
+        scoped, prepared = await manager.prepare_pull_execution(
+            session, runtime, number=target.pr_number, binding_id=target.session_repo_id,
+            requirement=target.requirement,
+        )
+    else:
+        if not existing_plan_workspace:
+            await records.confirm_plan_target(session, plan_id, resume=target.operation == "resume")
+        scoped, prepared = await manager.prepare_plan_execution(
+            session, runtime, plan_id, expected_binding=target.session_repo_id,
+            delivery_only=existing_plan_workspace,
+        )
+
+    scope = dao.WorkTaskScope(
+        session.user_id, scoped.repo.platform.value, scoped.repo.owner, scoped.repo.repo,
+        plan_id=prepared.plan_id, session_id=session.db_id, pull_request_id=prepared.pull_request_id,
+    )
+    async with database.session() as db:
+        task = await dao.active_work_task(db, scope=scope)
+        if task is None and plan_id is not None and not existing_plan_workspace:
+            created = await dao.create_work_task(
+                db, scope=scope, title=f"方案 #{plan_id}", requirement_summary=target.requirement,
+                branch=prepared.branch, base_ref=prepared.base_ref,
+            )
+            task = (created, [])
+        if task is None:
+            raise ValueError("找不到与目标工作区匹配的任务。")
+        if (task[0].branch, task[0].base_ref) != (prepared.branch, prepared.base_ref):
+            raise ValueError("任务分支与目标工作区不匹配。")
+        payload = dao.work_task_payload(*task)
+
+    state.execution_plan_id = plan_id
+    state.execution_pr_number = target.pr_number
+    state.execution_session_repo_id = prepared.session_repo_id
+    state.delivery_only = existing_plan_workspace
+    if plan_id is not None:
+        state.plan_id = plan_id
+        if not existing_plan_workspace:
+            state.confirmed_plan_id = plan_id
+    state.work_task_id = payload["task_id"]
+    state.work_task_payload = payload
+    state.validation_backend = prepared.backend
+    state.validation_repo_dir = prepared.repo_dir
+    if prepared.pull_request_id is not None:
+        state.pr_refs = {"head": prepared.branch, "base": prepared.base_ref}
+    return scoped, prepared

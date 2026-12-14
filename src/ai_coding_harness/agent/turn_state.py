@@ -125,6 +125,7 @@ class TurnState:
         self.replaying_tool_attempts: set[str] = set()
         self.replaying_repeat_calls: set[str] = set()
         self.tool_budget_notified: set[str] = set()
+        self.work_target_binding_failed = False
         self.validation_repo_dir = ""
         self.validation_backend: BackendProtocol | None = None
         self.validation_version = ""
