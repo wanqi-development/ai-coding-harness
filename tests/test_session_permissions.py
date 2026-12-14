@@ -7,7 +7,7 @@ import pytest
 from fastapi import FastAPI, Request
 from httpx import ASGITransport, AsyncClient
 
-from ai_coding_harness.api.routes import chat, repo, sessions
+from ai_coding_harness.api.routes import chat, repo, repository_catalog, sessions
 from ai_coding_harness.config import Settings
 from ai_coding_harness.db import dao
 from tests.sqlite_database import SQLiteTestDatabase
@@ -45,6 +45,7 @@ async def test_session_owner_and_read_only_admin_access(tmp_path, monkeypatch):
         app = FastAPI()
         app.include_router(chat.router)
         app.include_router(sessions.router)
+        app.include_router(repository_catalog.router)
         app.include_router(repo.router)
         app.state.database = db
         app.state.settings = settings
@@ -74,7 +75,11 @@ async def test_session_owner_and_read_only_admin_access(tmp_path, monkeypatch):
             repository_url = f"{base}/repositories"
             primary = (await client.get(repository_url, headers=owner)).json()
             assert len(primary) == 1 and primary[0]["is_primary"]
-            binding = {"repo_url": "https://github.com/owner/frontend.git", "alias": "frontend"}
+            registered = await client.post("/me/repositories", headers=owner, json={
+                "url": "https://github.com/owner/frontend.git",
+            })
+            assert registered.status_code == 201
+            binding = {"repository_id": registered.json()["repository_id"], "alias": "frontend"}
             assert (await client.post(repository_url, headers=other, json=binding)).status_code == 404
             added = await client.post(repository_url, headers=owner, json=binding)
             assert added.status_code == 201, added.text

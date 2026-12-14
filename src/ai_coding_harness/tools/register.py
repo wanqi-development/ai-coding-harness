@@ -19,6 +19,7 @@ from ai_coding_harness.agent.profiles import (
 )
 from ai_coding_harness.config import Settings
 from ai_coding_harness.db import Database, dao
+from ai_coding_harness.infra.temporary_credentials import TemporaryCredentials
 from ai_coding_harness.server.pull_tracking import PullTracker
 from ai_coding_harness.tools.environment import build_environment_tools
 from ai_coding_harness.tools.execution_audit import build_execution_audit_tools
@@ -128,6 +129,7 @@ def build_main_tools(
     assigned_skill_script: BaseTool | None = None,
     audit_thread_id: str | None = None,
     audit_checkpointer: BaseCheckpointSaver | None = None,
+    temporary_credentials: TemporaryCredentials | None = None,
 ) -> list[BaseTool | Callable[[Callable[..., Any] | Runnable[Any, Any]], BaseTool]]:
     """主智能体工具：联网 + 该形态该有的那几个（表见 ``_FORM_TOOLS``）。
 
@@ -189,6 +191,7 @@ def build_main_tools(
             branch=getattr(execution_runtime, "branch", None),
             base_ref=getattr(execution_runtime, "base_ref", None),
             session_id=plan_ctx.session_db_id if plan_ctx is not None else None,
+            temporary_credentials=temporary_credentials,
         )
         if database is not None and scope is not None
         else None

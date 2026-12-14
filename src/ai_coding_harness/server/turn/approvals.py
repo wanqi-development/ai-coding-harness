@@ -18,6 +18,7 @@ from ai_coding_harness.db.dao import git_approvals
 from ai_coding_harness.db.models import GitApproval
 from ai_coding_harness.safety.redact import redact, secret_terms
 from ai_coding_harness.server.intent import TASK_TYPES
+from ai_coding_harness.server.output_run_context import current_output_run
 from ai_coding_harness.session.manager import Session, SessionManager
 from ai_coding_harness.tools.review import cleanup_pr_review_snapshots
 
@@ -82,6 +83,8 @@ class ApprovalStore:
             if row is None or not row.details.get("_interrupt_id"):
                 return None
             payload = await self._approval_payload(db, row)
+            if row.action == git_approvals.COMMAND_ENV_ACTION and (run_id := row.details.get("_credential_run_id")):
+                payload["run_id"] = run_id
         terms = secret_terms(
             session.repo.token,
             *self._settings.code_platform_secret_values(),
@@ -230,9 +233,18 @@ class ApprovalFlow:
                 return
         async with self._db.session() as db:
             row = await dao.resolve_approval(
-                db, session_id=session.db_id, approval_id=approval_id, choice=choice
+                db, session_id=session.db_id, approval_id=approval_id, choice=choice,
+                **({"run_id": current_output_run.get()} if action == git_approvals.COMMAND_ENV_ACTION else {}),
             )
-            decision = row.choice if row is not None and row.status != "expired" else None
+            expired = row is not None and row.status == "expired"
+            decision = row.choice if row is not None and not expired else None
+
+        resume_payload = {"approval_id": approval_id, "choice": decision}
+        if action == git_approvals.COMMAND_ENV_ACTION and decision == f"provide:{approval_id}":
+            resume_payload = {"approval_id": approval_id, "choice": "provide", "credential_ref": approval_id}
+
+        if action == git_approvals.COMMAND_ENV_ACTION and expired:
+            resume_payload["choice"] = "expired"
 
         state = continuation.restore_state(
             message=message,
@@ -267,7 +279,7 @@ class ApprovalFlow:
                 initial_pr_refs=continuation.pr_refs,
                 continuation=continuation,
                 resume=Command(
-                    resume={interrupt_id: {"approval_id": approval_id, "choice": decision}}
+                    resume={interrupt_id: resume_payload}
                 ),
             ):
                 paused |= event["type"] == "approval"
@@ -341,7 +353,8 @@ class ApprovalFlow:
                 row = await dao.resolve_approval(
                     db, session_id=session.db_id, approval_id=approval_id, choice=choice
                 )
-                decision = row.choice if row is not None and row.status != "expired" else None
+                expired = row is not None and row.status == "expired"
+            decision = row.choice if row is not None and not expired else None
             graph_input = Command(
                 resume={interrupt_id: {"approval_id": approval_id, "choice": decision}}
             )

@@ -6,6 +6,8 @@ import {
   createSession,
   bindSessionRepository,
   getSessionRepositories,
+  listRegisteredRepositories,
+  type RegisteredRepository,
   type RepositoryBindingInput,
   type SessionRepository,
   archiveSessionOnly,
@@ -19,6 +21,9 @@ import {
   getClarification,
   getGitApproval,
   resolveGitApproval,
+  submitCommandCredentials,
+  CredentialRequestExpiredError,
+  type CredentialMode,
   getSession,
   getAuthConfig,
   getAuthMe,
@@ -50,12 +55,15 @@ import { renderMarkdown } from './lib/markdown'
 import MarkdownContent from './components/MarkdownContent.vue'
 import MemoryPanel from './components/panels/MemoryPanel.vue'
 import PrPanel from './components/panels/PrPanel.vue'
+import SessionEnvironmentPanel from './components/SessionEnvironmentPanel.vue'
 import UsagePanel from './components/panels/UsagePanel.vue'
+import RepositoryPicker from './components/RepositoryPicker.vue'
 import RepoPanel from './components/panels/RepoPanel.vue'
 import ChangesPanel from './components/panels/ChangesPanel.vue'
 import ReviewCard from './components/ReviewCard.vue'
 import SettingsPage from './components/settings/SettingsPage.vue'
 import ClarificationDialog from './components/ClarificationDialog.vue'
+import CredentialRequestDialog from './components/CredentialRequestDialog.vue'
 import GitApprovalDialog from './components/GitApprovalDialog.vue'
 import HandoffRun from './components/HandoffRun.vue'
 import ResourcePanel from './components/panels/ResourcePanel.vue'
@@ -777,6 +785,62 @@ const clarificationBusy = ref(false)
 const gitApproval = ref<GitApprovalInfo | null>(null)
 const gitApprovalBusy = ref(false)
 const gitApprovalOpen = ref(false)
+const expiredCredential = ref<string | null>(null)
+
+watch([currentId, gitApproval, expiredCredential], ([id, approval, expiredId], _, onCleanup) => {
+  if (!id || approval?.kind !== 'command_environment') return
+  const deadline = Date.parse(approval.expires_at)
+  const approvalId = approval.approval_id
+  const remaining = deadline - Date.now()
+  if (!Number.isFinite(remaining)) return
+  let stopped = false
+  let timer: ReturnType<typeof setTimeout>
+  onCleanup(() => {
+    stopped = true
+    clearTimeout(timer)
+  })
+
+  async function sync() {
+    const delay = deadline - Date.now()
+    if (expiredId !== approvalId && delay > 0) {
+      timer = setTimeout(sync, Math.min(delay, 2147483647))
+      return
+    }
+    // Do not interrupt a concurrent submit. Its response may already carry the run ID.
+    if (!gitApprovalBusy.value) {
+      gitApprovalOpen.value = false
+      if (expiredId !== approvalId) {
+        expiredCredential.value = approvalId
+        return
+      }
+      try {
+        const [pending, detail] = await Promise.all([getGitApproval(id), getSession(id)])
+        if (stopped || currentId.value !== id || gitApproval.value !== approval) return
+        if (!pending) {
+          await openSession(id)
+          return
+        }
+        if (pending.approval_id !== approvalId) {
+          gitApproval.value = pending
+          gitApprovalOpen.value = true
+          return
+        }
+        if (detail.running && pending.run_id && pending.run_id === detail.run_id) {
+          gitApproval.value = null
+          abortCurrentStream()
+          await attachRunning(id, pending.run_id, true)
+          return
+        }
+      } catch {
+        if (stopped) return
+      }
+    }
+    if (!stopped) timer = setTimeout(sync, 2000)
+  }
+
+  timer = setTimeout(sync, expiredId === approvalId ? 0 : Math.max(0, Math.min(remaining, 2147483647)))
+})
+
 // 输入框上方那条快捷动作：默认收起（见模板处的说明）
 const quickOpen = ref(false)
 // 这一轮流是「用户自己喊停」的吗：本地据此补终止标记，并抑制 abort 带出来的那行「错误」
@@ -861,7 +925,8 @@ const {
 })
 
 // 右侧栏：代码 / 记忆 / PR / Token。初始固定为代码，之后可自由切换。
-const rightTab = ref<'code' | 'memory' | 'pulls' | 'usage'>('code')
+type PanelTab = 'code' | 'memory' | 'pulls' | 'usage' | 'environment'
+const rightTab = ref<PanelTab>('code')
 // 方案链接里展开的步骤（按 index 记）：随会话切换重置
 const expandedSteps = ref<number[]>([])
 // 右侧栏「全屏」（面板盖满整个窗口）：临时状态，不持久化
@@ -882,9 +947,13 @@ watch([view, settingsPanel], () => writeView(view.value, settingsPanel.value))
 // 流式进行中的活动提示：请求跑完前一直转，用户据此判断「还在跑 / 已经跑完」
 const activity = ref('正在思考')
 
-// 新建对话：先输入仓库地址
+// 新建对话：从当前用户的仓库目录选择
 const pendingRepo = ref(false)
-const repoInput = ref('')
+const primaryRepositoryId = ref(0)
+const registeredRepositories = ref<RegisteredRepository[]>([])
+const catalogLoading = ref(false)
+const catalogError = ref('')
+let catalogRevision = 0
 const newRepositories = ref<RepositoryBindingInput[]>([])
 const sessionRepositories = ref<SessionRepository[]>([])
 const browseRepositoryId = ref<number>()
@@ -914,7 +983,7 @@ watch(currentId, async (id) => {
 })
 
 function openRepositoryDialog(sessionId: string) {
-  repositoryDialog.value = { sessionId, input: { repo_url: '', alias: '' }, saving: false, error: '' }
+  repositoryDialog.value = { sessionId, input: { repository_id: 0, alias: '' }, saving: false, error: '' }
 }
 
 function closeRepositoryDialog() {
@@ -923,12 +992,12 @@ function closeRepositoryDialog() {
 
 async function saveRepositoryBinding() {
   const dialog = repositoryDialog.value
-  if (!dialog || dialog.saving) return
+  if (!dialog || dialog.saving || !dialog.input.repository_id || catalogLoading.value || catalogError.value) return
   dialog.saving = true
   dialog.error = ''
   try {
     const result = await bindSessionRepository(dialog.sessionId, {
-      repo_url: dialog.input.repo_url.trim(), alias: dialog.input.alias.trim(),
+      repository_id: dialog.input.repository_id, alias: dialog.input.alias.trim(),
     })
     if (currentId.value === dialog.sessionId) {
       repositoryListRevision += 1
@@ -968,6 +1037,32 @@ const SHOW_USAGE_KEY = 'ui.showMessageUsage'
 // 认证门禁：authReady 前不启动会话加载；authUser 为空时只渲染登录页。
 const authReady = ref(false)
 const authUser = ref<AuthUser | null>(null)
+watch([() => authUser.value?.id, view, pendingRepo, () => repositoryDialog.value?.sessionId],
+  async ([userId, currentView, creating, binding], [previousUser]) => {
+    const revision = ++catalogRevision
+    if (userId !== previousUser) registeredRepositories.value = []
+    if (!userId || currentView !== 'chat' || (!creating && !binding)) {
+      catalogLoading.value = false
+      return
+    }
+    catalogLoading.value = true
+    catalogError.value = ''
+    try {
+      const result = await listRegisteredRepositories()
+      if (revision === catalogRevision) registeredRepositories.value = result
+    } catch (error) {
+      if (revision === catalogRevision) catalogError.value = (error as Error).message
+    } finally {
+      if (revision === catalogRevision) catalogLoading.value = false
+    }
+  },
+)
+
+function openRepositorySettings() {
+  closeRepositoryDialog()
+  settingsPanel.value = 'repositories'
+  view.value = 'settings'
+}
 const accountOpen = ref(false)
 const accountProfile = ref<MyProfile | null>(null)
 const accountLoading = ref(false)
@@ -1219,7 +1314,7 @@ function startNewChat() {
   writePref(NEW_CHAT_KEY, '1')
   writePref(LAST_SESSION_KEY, '')
   pendingRepo.value = true
-  repoInput.value = ''
+  primaryRepositoryId.value = 0
   newRepositories.value = []
   messages.value = []
   currentId.value = ''
@@ -1237,18 +1332,18 @@ function resetWorkspace() {
 }
 
 async function confirmNewChat() {
-  const url = repoInput.value.trim()
-  if (!url || loading.value) return
+  const repositoryId = primaryRepositoryId.value
+  if (!repositoryId || loading.value || catalogLoading.value || catalogError.value) return
   const additional = newRepositories.value.map((repo) => ({
-    repo_url: repo.repo_url.trim(), alias: repo.alias.trim(),
+    repository_id: repo.repository_id, alias: repo.alias.trim(),
   }))
-  if (additional.some((repo) => !repo.repo_url || !repo.alias)) {
-    createError.value = '请填写每个附加仓库的地址和别名，或移除空白仓库。'
+  if (additional.some((repo) => !repo.repository_id || !repo.alias)) {
+    createError.value = '请选择每个附加仓库并填写别名，或移除空白项。'
     return
   }
   loading.value = true
   try {
-    const created = await createSession(url, additional)
+    const created = await createSession(repositoryId, additional)
     if (created.reused) {
       throw new Error('服务端返回了已有会话，未创建新会话。请确认后端已更新。')
     }
@@ -1600,7 +1695,7 @@ function toggleStep(index: number) {
     : [...expandedSteps.value, index]
 }
 
-const activeTab = computed<'code' | 'memory' | 'pulls' | 'usage'>(
+const activeTab = computed<PanelTab>(
   () => rightTab.value,
 )
 
@@ -1613,19 +1708,20 @@ const activeTab = computed<'code' | 'memory' | 'pulls' | 'usage'>(
  * 是「仓库记忆 / PR」，最后加的是「Token」（本会话消耗，只读聚合）。
  */
 const panelTabs = computed<
-  { key: 'code' | 'memory' | 'pulls' | 'usage'; label: string; dot?: string }[]
+  { key: PanelTab; label: string; dot?: string }[]
 >(() => [
   { key: 'code', label: '代码' },
   { key: 'memory', label: '记忆' },
   { key: 'pulls', label: 'PR' },
   { key: 'usage', label: 'Token' },
+  { key: 'environment', label: '环境变量' },
 ])
 
 /**
  * 点竖标签：切过去并展开；**再点当前标签＝收起**（2026-10-21 用户口径）。
  * 「本轮改动」内嵌页开着时，点任意标签先关掉那一页、再切过去。
  */
-function selectTab(tab: 'code' | 'memory' | 'pulls' | 'usage') {
+function selectTab(tab: PanelTab) {
   if (changesPage.value || activeResource.value) {
     changesPage.value = null
     activeResource.value = null
@@ -1915,7 +2011,8 @@ function attachStream(msg: Message, isCurrent: () => boolean) {
       gitApproval.value = ev.approval
       gitApprovalOpen.value = true
       activity.value = ev.approval.kind === 'plan_delete' ? '等待关闭方案确认'
-        : ev.approval.kind === 'skill_publish' ? '等待绑定并发布 Skill' : '等待 Git 操作确认'
+        : ev.approval.kind === 'skill_publish' ? '等待绑定并发布 Skill'
+        : ev.approval.kind === 'command_environment' ? '等待补充命令凭证' : '等待 Git 操作确认'
       flush()
     } else if (ev.type === 'error') {
       append(`\n[错误] ${ev.error}`)
@@ -2146,19 +2243,33 @@ async function send() {
 }
 
 async function submitGitApproval(choice: string) {
+  await resolveCurrentApproval((id, approvalId) => resolveGitApproval(id, approvalId, choice))
+}
+
+async function submitCredentialRequest(mode: CredentialMode, values: Record<string, string>) {
+  await resolveCurrentApproval((id, approvalId) => submitCommandCredentials(id, approvalId, mode, values))
+}
+
+async function resolveCurrentApproval(submit: (id: string, approvalId: string) => Promise<GitApprovalInfo>) {
   const info = gitApproval.value
   if (!info || gitApprovalBusy.value || !currentId.value) return
   gitApprovalBusy.value = true
   try {
     const id = currentId.value
-    const resumed = await resolveGitApproval(id, info.approval_id, choice)
+    const resumed = await submit(id, info.approval_id)
     if (currentId.value !== id) return
     gitApproval.value = null
     gitApprovalOpen.value = false
     abortCurrentStream()
     await attachRunning(id, resumed.run_id, true)
   } catch (e: any) {
-    setNotice(`提交确认失败：${e?.message ?? e}`)
+    if (e instanceof CredentialRequestExpiredError && gitApproval.value === info) {
+      expiredCredential.value = info.approval_id
+      gitApprovalOpen.value = false
+      setNotice(e.message)
+    } else {
+      setNotice(`提交确认失败：${e?.message ?? e}`)
+    }
   } finally {
     gitApprovalBusy.value = false
   }
@@ -2547,27 +2658,29 @@ onUnmounted(() => {
         <a class="ws-retry" :href="archiveDownloadUrl(currentId)">下载 ZIP</a>
       </div>
       <div v-else-if="viewingOtherUser" class="workspace-bar">管理员只读查看</div>
-      <!-- 新建对话：输入仓库地址 -->
+      <!-- 新建对话：选择已登记仓库 -->
       <div v-if="pendingRepo" class="repo-setup">
         <h2>新建对话</h2>
-        <p class="hint">请输入目标仓库地址（Gitee / GitHub）</p>
-        <input
-          v-model="repoInput"
-          class="repo-input"
-          placeholder="https://gitee.com 或 https://github.com/<owner>/<repo>.git"
-          @keyup.enter="confirmNewChat"
-        />
+        <p v-if="catalogLoading" class="hint">正在加载仓库…</p>
+        <p v-else-if="catalogError" class="hint" role="alert">{{ catalogError }}</p>
+        <button v-else-if="!registeredRepositories.length" type="button" class="btn"
+          @click="openRepositorySettings">前往设置添加仓库</button>
+        <RepositoryPicker v-else v-model="primaryRepositoryId" label="主仓库"
+          :repositories="registeredRepositories" :disabled="loading"
+          :used-ids="newRepositories.map((repo) => repo.repository_id)" />
         <div v-for="(repository, index) in newRepositories" :key="index" class="new-repository-row">
-          <input v-model="repository.repo_url" class="repo-input" :aria-label="'附加仓库 ' + (index + 1) + ' 地址'"
-            placeholder="附加仓库地址" :disabled="loading" />
+          <RepositoryPicker v-model="repository.repository_id" :label="'附加仓库 ' + (index + 1)"
+            :repositories="registeredRepositories" :disabled="loading || catalogLoading || !!catalogError"
+            :used-ids="[primaryRepositoryId, ...newRepositories.filter((_, i) => i !== index).map((repo) => repo.repository_id)]" />
           <input v-model="repository.alias" class="repo-input" :aria-label="'附加仓库 ' + (index + 1) + ' 别名'"
             placeholder="别名，如 frontend" :disabled="loading" />
           <button type="button" class="btn" :disabled="loading" :aria-label="'移除附加仓库 ' + (index + 1)"
             @click="newRepositories.splice(index, 1)">移除</button>
         </div>
-        <button type="button" class="btn" :disabled="loading || newRepositories.length >= 20"
-          @click="newRepositories.push({ repo_url: '', alias: '' })">＋ 添加仓库</button>
-        <button class="primary" :disabled="loading || !repoInput.trim()" @click="confirmNewChat">
+        <button type="button" class="btn" :disabled="loading || catalogLoading || !!catalogError || newRepositories.length >= 20 ||
+            newRepositories.length + 1 >= registeredRepositories.length"
+          @click="newRepositories.push({ repository_id: 0, alias: '' })">＋ 添加仓库</button>
+        <button class="primary" :disabled="loading || catalogLoading || !!catalogError || !primaryRepositoryId" @click="confirmNewChat">
           开始
         </button>
       </div>
@@ -2902,10 +3015,14 @@ onUnmounted(() => {
           v-if="gitApproval && !gitApprovalOpen"
           class="git-approval-reopen"
           type="button"
+          :disabled="gitApproval.kind === 'command_environment' && expiredCredential === gitApproval.approval_id"
           @click="gitApprovalOpen = true"
         >
           {{ gitApproval.kind === 'plan_delete' ? '方案待关闭 · 打开确认'
-            : gitApproval.kind === 'skill_publish' ? 'Skill 待发布 · 选择角色' : '有待确认的 Git 操作 · 打开审批' }}
+            : gitApproval.kind === 'skill_publish' ? 'Skill 待发布 · 选择角色'
+            : gitApproval.kind === 'command_environment'
+              ? (expiredCredential === gitApproval.approval_id ? '凭证申请已过期，正在同步本轮状态…' : '命令凭证待填写 · 打开表单')
+              : '有待确认的 Git 操作 · 打开审批' }}
         </button>
         <textarea
           v-model="input"
@@ -3092,8 +3209,11 @@ onUnmounted(() => {
         <!-- PR：本仓库的 PR 列表（查不到会显示成错误，不是空列表） -->
         <PrPanel v-else-if="!activeResource && activeTab === 'pulls'" :session-id="currentId" />
         <!-- Token：本会话消耗（只读聚合；缺数据的轮次会如实说出来，不显示成 0） -->
+        <SessionEnvironmentPanel v-else-if="!activeResource && activeTab === 'environment'"
+          :key="currentId" :session-id="currentId" :repositories="sessionRepositories"
+          :repository-error="repositoryListError" />
         <UsagePanel
-          v-else-if="!activeResource"
+          v-else-if="!activeResource && activeTab === 'usage'"
           v-model:show-usage="showUsage"
           :session-id="currentId"
         />
@@ -3121,8 +3241,13 @@ onUnmounted(() => {
       @close="clarification = null"
     />
 
+    <CredentialRequestDialog
+      v-if="gitApproval?.kind === 'command_environment' && gitApprovalOpen && !readOnlyChat"
+      :key="gitApproval.approval_id" :info="gitApproval" :busy="gitApprovalBusy"
+      @submit="submitCredentialRequest" @cancel="submitGitApproval('deny')" @close="gitApprovalOpen = false"
+    />
     <GitApprovalDialog
-      v-if="gitApproval && gitApprovalOpen && !readOnlyChat"
+      v-else-if="gitApproval && gitApprovalOpen && !readOnlyChat"
       :info="gitApproval"
       :busy="gitApprovalBusy"
       @resolve="submitGitApproval"
@@ -3173,15 +3298,21 @@ onUnmounted(() => {
       <form class="modal" role="dialog" aria-modal="true" aria-label="添加仓库" @submit.prevent="saveRepositoryBinding">
         <header class="modal-head"><h2>添加仓库</h2></header>
         <div class="modal-body repository-dialog-fields">
-          <label>仓库地址<input v-model="repositoryDialog.input.repo_url" required
-            :disabled="repositoryDialog.saving" placeholder="https://github.com/owner/repo" /></label>
+          <p v-if="catalogLoading" class="hint">正在加载仓库…</p>
+          <p v-else-if="catalogError" class="hint" role="alert">{{ catalogError }}</p>
+          <button v-else-if="!registeredRepositories.length" type="button" class="btn"
+            @click="openRepositorySettings">前往设置添加仓库</button>
+          <RepositoryPicker v-else v-model="repositoryDialog.input.repository_id" label="仓库"
+            :repositories="registeredRepositories" :disabled="repositoryDialog.saving"
+            :used-ids="sessionRepositories.map((repo) => repo.repository_id)" />
           <label>别名<input v-model="repositoryDialog.input.alias" required
             pattern="[a-z0-9][a-z0-9_\-]{0,63}" :disabled="repositoryDialog.saving" placeholder="frontend" /></label>
           <p v-if="repositoryDialog.error" class="modal-error" role="alert">{{ repositoryDialog.error }}</p>
         </div>
         <footer class="modal-foot">
           <button type="button" class="btn" :disabled="repositoryDialog.saving" @click="closeRepositoryDialog">取消</button>
-          <button type="submit" class="primary" :disabled="repositoryDialog.saving">
+          <button type="submit" class="primary"
+            :disabled="repositoryDialog.saving || catalogLoading || !!catalogError || !repositoryDialog.input.repository_id">
             {{ repositoryDialog.saving ? '添加中…' : '添加' }}
           </button>
         </footer>

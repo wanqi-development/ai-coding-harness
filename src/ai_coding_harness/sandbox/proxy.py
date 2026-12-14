@@ -3,6 +3,7 @@
 沙箱会被 OpenSandbox 侧回收（空闲、超时、节点故障），而进程内的会话仍持有旧句柄，
 于是后续工具调用抛出 `SandboxConnectionException`。本代理把「探活 + 恢复」收拢在一处：
 所有沙箱调用经它转发，探活失败或调用抛传输层异常时自动恢复，调用方无感。
+调用方可通过 allow_replay=False 禁止请求发出后的自动重发，探活恢复仍在首次调用前进行。
 
 恢复分两级，代价差很多：
 
@@ -69,6 +70,10 @@ def _is_recoverable(exc: BaseException) -> bool:
 T = TypeVar("T")
 
 
+class CommandOutcomeUnknown(RuntimeError):
+    """The sandbox may have accepted a command before the connection failed."""
+
+
 class OpenSandboxProxy:
     """代理一个会话的沙箱：探活、恢复、重建，对外保持 ``SandboxClient`` 同形接口。"""
 
@@ -112,9 +117,11 @@ class OpenSandboxProxy:
         cwd: str | None = None,
         timeout: timedelta | None = None,
         envs: dict[str, str] | None = None,
+        allow_replay: bool = True,
     ) -> CommandResult:
         return await self._call(
-            lambda c: c.run(command, cwd=cwd, timeout=timeout, envs=envs)
+            lambda c: c.run(command, cwd=cwd, timeout=timeout, envs=envs),
+            allow_replay=allow_replay,
         )
 
     async def write_file(self, path: str, content: str | bytes, *, mode: int | None = None) -> None:
@@ -162,7 +169,7 @@ class OpenSandboxProxy:
 
     # -- 内部：探活与恢复 --------------------------------------------------
 
-    async def _call(self, op: Callable[[SandboxClient], Awaitable[T]]) -> T:
+    async def _call(self, op: Callable[[SandboxClient], Awaitable[T]], *, allow_replay: bool = True) -> T:
         await self._ensure_alive()
         generation = self._generation
         try:
@@ -173,6 +180,9 @@ class OpenSandboxProxy:
         except Exception as exc:
             if not _is_recoverable(exc):
                 raise
+            if not allow_replay:
+                self._checked_at = 0.0
+                raise CommandOutcomeUnknown("沙箱连接中断，命令可能已执行，请核对结果后再重试。") from exc
             logger.warning(
                 "沙箱调用失败，触发恢复：public_id=%s sandbox=%s err=%s",
                 self._public_id,

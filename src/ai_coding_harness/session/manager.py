@@ -34,7 +34,7 @@ from langgraph.store.base import BaseStore
 from ai_coding_harness.agent.graph import build_agent
 from ai_coding_harness.agent.middleware.assembly import MiddlewareContext, get_middleware
 from ai_coding_harness.agent.middleware.role_skills import TurnSkills
-from ai_coding_harness.agent.profiles import PLAN_FORM, QA_FORM, SKILL_CREATOR_FORM, AgentProfile
+from ai_coding_harness.agent.profiles import ORCHESTRATE_FORM, PLAN_FORM, QA_FORM, SKILL_CREATOR_FORM, AgentProfile
 from ai_coding_harness.agent.prompts import build_main_prompt
 from ai_coding_harness.agent.subagents import build_subagents
 from ai_coding_harness.backends.composite import build_composite_backend
@@ -63,6 +63,8 @@ from ai_coding_harness.tools.artifacts import build_artifact_tool
 from ai_coding_harness.tools.fetch_url import build_fetch_url_tool
 from ai_coding_harness.tools.handoff import HandoffContext
 from ai_coding_harness.tools.plan import PlanContext, build_plan_tools
+from ai_coding_harness.infra.temporary_credentials import TemporaryCredentials
+from ai_coding_harness.tools.command_execute import build_execute_tool
 from ai_coding_harness.tools.register import build_main_tools, build_subagent_tools
 from ai_coding_harness.tools.repo_access import repository_spec, verify_repo_access
 from ai_coding_harness.db.dao.session_repositories import RepositoryBinding, add_binding, list_bindings
@@ -209,6 +211,7 @@ class SessionManager:
         database: Database,
         circuit_store: CircuitStore | None = None,
         skill_model_for: Callable[[str, int | None], BaseChatModel] | None = None,
+        temporary_credentials: TemporaryCredentials | None = None,
     ) -> None:
         self._settings = settings
         self._model_for = _model_factory(model_for)
@@ -220,6 +223,7 @@ class SessionManager:
         self._checkpointer = checkpointer
         self._db = database
         self._circuit_store = circuit_store
+        self._temporary_credentials = temporary_credentials
         self._provider = build_sandbox_provider(settings)
         self._safety = CommandSafety()
         self._runtimes: dict[str, SessionRuntime] = {}
@@ -786,6 +790,7 @@ echo "__HARNESS_RECOVERY_SAVED__ $recovery_dir/$stamp"
             plan_ctx=plan_ctx,
             audit_thread_id=SessionManager.thread_id(session),
             audit_checkpointer=self._checkpointer,
+            temporary_credentials=getattr(self, "_temporary_credentials", None),
             user_id=user_id,
             store=self._store,
             # 规划阶段由工具注册表排除交接出口。
@@ -811,6 +816,23 @@ echo "__HARNESS_RECOVERY_SAVED__ $recovery_dir/$stamp"
         # 主控的模型只建一次：压缩中间件要用**同一个实例** —— 触发线是按它 profile 上
         # 那个窗口算的（``agent/llm.py::_model_from`` 写进去的那一格）
         main_model = self._model_for(profile.form, user_id)
+        sandbox_backend = getattr(runtime.backend, "default", None)
+        main_uses_credentials = profile.form in (QA_FORM, ORCHESTRATE_FORM) and not profile.review_only
+        coder_uses_credentials = "coder" in profile.subagents and not profile.review_only
+        credential_tools = []
+        if (
+            (main_uses_credentials or coder_uses_credentials)
+            and user_id is not None
+            and getattr(session, "request_actor_id", None) in (None, user_id)
+            and isinstance(sandbox_backend, OpenSandboxBackend)
+        ):
+            credential_tools.append(build_execute_tool(
+                backend=runtime.backend, sandbox_backend=sandbox_backend,
+                database=self._db, settings=settings, session_id=session.db_id, user_id=user_id,
+                session_repo_id=getattr(runtime, "session_repo_id", None),
+                temporary_credentials=getattr(self, "_temporary_credentials", None),
+                cwd=plan_repo_dir or f"{settings.sandbox_project_dir.rstrip('/')}/{session.repo.repo}",
+            ))
         subagents = build_subagents(
             tools_by_role={
                 role: build_subagent_tools(
@@ -822,6 +844,7 @@ echo "__HARNESS_RECOVERY_SAVED__ $recovery_dir/$stamp"
                     assigned_skill_script=assigned_script_tool(role),
                 ) + preference_tools
                 + (artifact_tools if role in {"coder", "reviewer"} else [])
+                + (credential_tools if role == "coder" and coder_uses_credentials else [])
                 for role in profile.subagents
             },
             model_for=lambda role: self._model_for(role, user_id),
@@ -831,7 +854,7 @@ echo "__HARNESS_RECOVERY_SAVED__ $recovery_dir/$stamp"
         agent = build_agent(
             model=main_model,
             backend=runtime.backend,
-            tools=main_tools + preference_tools,
+            tools=main_tools + preference_tools + (credential_tools if main_uses_credentials else []),
             store=self._store,
             checkpointer=self._checkpointer,
             system_prompt=build_main_prompt(

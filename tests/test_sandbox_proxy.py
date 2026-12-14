@@ -144,6 +144,27 @@ def make_proxy(
     )
 
 
+async def test_credential_command_does_not_replay_after_losing_sandbox_response(clock):
+    from ai_coding_harness.backends.opensandbox_backend import OpenSandboxBackend
+
+    class AcceptedThenDisconnected(FakeSandbox):
+        async def run(self, command, *, cwd=None, timeout=None, envs=None):
+            self.run_calls.append(command)
+            raise SandboxConnectionException("response was lost")
+
+    client = AcceptedThenDisconnected("old")
+    replacement = FakeSandbox("new")
+    provider = FakeProvider(reconnect_result=replacement)
+    backend = OpenSandboxBackend(make_proxy(client, provider))
+
+    with pytest.raises(RuntimeError, match="命令可能已执行"):
+        await backend.aexecute("pytest", envs={"TEST_TOKEN": "synthetic-credential"})
+
+    assert client.run_calls == ["pytest"]
+    assert replacement.run_calls == []
+    assert provider.reconnect_calls == []
+
+
 def collect(sink: list[str]):
     """返回一个把新 sandbox_id 记进 ``sink`` 的 on_rebuild 回调。"""
 

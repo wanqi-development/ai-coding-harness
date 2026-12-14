@@ -13,8 +13,10 @@ from sqlalchemy import text
 from ai_coding_harness.agent.turn_state import TurnState
 from ai_coding_harness.db import Database, dao
 from ai_coding_harness.db.models import Plan, PullRequest, TaskSubmission, WorkTask
+from ai_coding_harness.infra.temporary_credentials import TemporaryCredentials
 from ai_coding_harness.server.pr_workspace import pull_head, pull_refs
 from ai_coding_harness.server.pull_tracking import PullTracker
+from ai_coding_harness.tools.command_credentials import discard_task_credentials
 from ai_coding_harness.tools.context import get_configurable
 from ai_coding_harness.tools.pr_client import PrLookupError
 
@@ -32,6 +34,7 @@ class WorkTaskContext:
     branch: str | None = None
     base_ref: str | None = None
     session_id: int | None = None
+    temporary_credentials: TemporaryCredentials | None = None
 
 
 def _state() -> TurnState | None:
@@ -433,6 +436,8 @@ def build_work_task_tools(ctx: WorkTaskContext) -> list[BaseTool]:
             payload = dao.work_task_payload(
                 task, await dao.submissions_for(db, task.id)
             )
+        if status in {"merged", "closed", "cancelled"} and ctx.temporary_credentials is not None:
+            await discard_task_credentials(ctx.temporary_credentials, ctx.database, task)
         state = _state()
         if state is not None:
             state.work_task_id = task.id

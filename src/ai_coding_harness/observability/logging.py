@@ -12,10 +12,12 @@ import logging
 import logging.handlers
 import os
 import sys
+import traceback
 from pathlib import Path
 
 from ai_coding_harness.config import Settings
 from ai_coding_harness.observability.context import get_session_id, get_trace_id
+from ai_coding_harness.safety.command_redaction import command_redaction_active, redact_command_text
 
 #: 三格上下文：trace_id（一次请求）、session_id（一个会话）、agent（执行主角）。
 #: session_id 是 2026-10-11 加的 —— 右栏「日志」标签按它筛「这个会话自己的日志」；
@@ -75,6 +77,16 @@ class _TraceIdFilter(logging.Filter):
     """
 
     def filter(self, record: logging.LogRecord) -> bool:
+        if command_redaction_active():
+            record.msg = redact_command_text(record.getMessage())
+            record.args = ()
+            if record.exc_info:
+                record.exc_text = redact_command_text("".join(traceback.format_exception(*record.exc_info)))
+                record.exc_info = None
+            elif record.exc_text:
+                record.exc_text = redact_command_text(record.exc_text)
+            if record.stack_info:
+                record.stack_info = redact_command_text(record.stack_info)
         record.trace_id = get_trace_id()
         record.session_id = get_session_id()
         if not hasattr(record, "agent"):

@@ -650,6 +650,9 @@ body.resizing {
   gap: 12px;
   padding: 0 24px;
 }
+.repo-setup > .repository-picker {
+  width: min(520px, 100%);
+}
 .repo-setup h2 {
   margin: 0;
   font-size: 20px;

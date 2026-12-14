@@ -210,3 +210,39 @@ def test_all_roles_receive_tools_only_for_identified_sessions(monkeypatch):
     assembly = manager.get_agent(runtime, session, profile_for("coding"))
     for agent in [assembly, *assembly["subagents"]]:
         assert _TOOL_NAMES.isdisjoint({tool.name for tool in agent["tools"] if tool is not None})
+
+def test_credential_execute_is_registered_for_qa_coder_and_coding_main(monkeypatch):
+    from ai_coding_harness.backends.opensandbox_backend import OpenSandboxBackend
+
+    monkeypatch.setattr(manager_module, "build_agent", lambda **kwargs: kwargs)
+    manager = manager_module.SessionManager(
+        settings=Settings(_env_file=None, context_summary_enabled=False),
+        model_for=lambda _role: None,
+        fallback_for=lambda _role: None,
+        web_search_tool=None,
+        store=InMemoryStore(),
+        checkpointer=None,
+        database=None,
+    )
+    runtime = SimpleNamespace(backend=SimpleNamespace(default=OpenSandboxBackend(None)), sandbox=None)
+    session = SimpleNamespace(
+        db_id=1, public_id="session-1", user_id=1, request_actor_id=1,
+        repo=RepoSpec(owner="o", repo="r", platform=Platform.GITHUB),
+        repo_url="https://github.com/o/r.git",
+    )
+
+    def credential_tool(agent):
+        return next((tool for tool in agent["tools"] if getattr(tool, "name", None) == "execute"), None)
+
+    for intent in ("qa", "coding", "plan", "review"):
+        assembly = manager.get_agent(runtime, session, profile_for(intent))
+        main_tool = credential_tool(assembly)
+        assert (main_tool is not None) == (intent in {"qa", "coding"})
+        if main_tool is not None:
+            assert "required_env" in main_tool.args
+        assert {agent["name"] for agent in assembly["subagents"] if credential_tool(agent)} == (
+            {"coder"} if intent == "coding" else set()
+        )
+
+    session.request_actor_id = 2
+    assert credential_tool(manager.get_agent(runtime, session, profile_for("qa"))) is None

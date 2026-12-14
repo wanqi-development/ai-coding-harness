@@ -14,6 +14,7 @@ from ai_coding_harness.auth.user_service import UserAdminService
 from ai_coding_harness.config import Settings
 from ai_coding_harness.db import Database, dao
 from ai_coding_harness.infra.circuit import CircuitStore
+from ai_coding_harness.infra.temporary_credentials import TemporaryCredentials
 from ai_coding_harness.observability.logging import setup_logging
 from ai_coding_harness.observability.tracing import setup_tracing
 from ai_coding_harness.server.model_settings import (
@@ -110,6 +111,7 @@ async def open_runtime(
             checkpointer=checkpointer,
             database=database,
             circuit_store=circuit_store,
+            temporary_credentials=TemporaryCredentials(redis, settings) if redis is not None else None,
         )
         stack.push_async_callback(manager.close_local_runtimes)
         service = HarnessService(

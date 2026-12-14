@@ -15,6 +15,7 @@ from .common import _redacted_parts
 
 _RUNTIME_FIELDS = (
     "work_task_id",
+    "expired_credential_names",
     "execution_plan_id",
     "execution_pr_number",
     "delivery_only",

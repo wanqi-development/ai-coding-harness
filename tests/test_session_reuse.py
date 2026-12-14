@@ -357,19 +357,24 @@ def make_created(*, reused: bool, workspace_status: str) -> CreatedSession:
     )
 
 
-async def _post(app: FastAPI) -> httpx.Response:
+async def _post(app: FastAPI, monkeypatch) -> httpx.Response:
+    async def registered_urls(request, repository_ids):
+        assert repository_ids == [1]
+        return [REPO_URL]
+
+    monkeypatch.setattr(sessions_route, "registered_urls", registered_urls)
     transport = httpx.ASGITransport(app=app)
     async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
-        return await client.post("/sessions", json={"repo_url": REPO_URL})
+        return await client.post("/sessions", json={"repository_id": 1})
 
 
-async def test_route_reports_reuse_and_skips_provisioning() -> None:
+async def test_route_reports_reuse_and_skips_provisioning(monkeypatch) -> None:
     """复用时路由不能踢工作区（它可能早就是 ready），且要把既有会话登记进内存。"""
     created = make_created(reused=True, workspace_status=WORKSPACE_READY)
     manager = FakeManager(created)
     app = make_app(manager)
 
-    response = await _post(app)
+    response = await _post(app, monkeypatch)
 
     assert response.status_code == 200
     assert response.json() == {
@@ -381,11 +386,11 @@ async def test_route_reports_reuse_and_skips_provisioning() -> None:
     assert app.state.sessions == {created.session.public_id: created.session}
 
 
-async def test_route_provisions_a_new_session() -> None:
+async def test_route_provisions_a_new_session(monkeypatch) -> None:
     created = make_created(reused=False, workspace_status=WORKSPACE_PROVISIONING)
     manager = FakeManager(created)
 
-    response = await _post(make_app(manager))
+    response = await _post(make_app(manager), monkeypatch)
 
     assert response.json()["reused"] is False
     assert manager.provisioned == [created.session.public_id]

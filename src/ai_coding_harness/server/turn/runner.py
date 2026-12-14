@@ -353,6 +353,7 @@ class TurnExecutor:
                         "git_approval",
                         "plan_delete",
                         "skill_publish",
+                        "command_environment",
                     }:
                         raise RuntimeError("Unsupported graph interrupt")
                     approval = await self._approvals.bind_interrupt(

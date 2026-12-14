@@ -17,6 +17,7 @@ from sqlalchemy import (
     CheckConstraint,
     DateTime,
     ForeignKey,
+    ForeignKeyConstraint,
     Index,
     Integer,
     LargeBinary,
@@ -1395,11 +1396,66 @@ class RepositoryIdentity(Base):
     name_key: Mapped[str] = mapped_column(Text, nullable=False)
 
 
+class RegisteredRepository(Base):
+    """A repository available to a user for new session bindings."""
+
+    __tablename__ = "registered_repositories"
+
+    user_id: Mapped[int] = mapped_column(
+        BigInteger, ForeignKey("users.id", ondelete="CASCADE"), primary_key=True,
+    )
+    repository_id: Mapped[int] = mapped_column(
+        BigInteger, ForeignKey("repository_identities.id"), primary_key=True,
+    )
+    url: Mapped[str] = mapped_column(Text, nullable=False)
+    display_name: Mapped[str] = mapped_column(String(120), nullable=False)
+
+
+class CommandEnvironmentVariable(Base):
+    """Encrypted environment configuration owned by a session or a repository registrant."""
+
+    __tablename__ = "command_environment_variables"
+    __table_args__ = (
+        CheckConstraint(
+            "(session_id IS NULL) <> (repository_id IS NULL)",
+            name="command_env_one_scope",
+        ),
+        ForeignKeyConstraint(
+            ["user_id", "repository_id"],
+            ["registered_repositories.user_id", "registered_repositories.repository_id"],
+            ondelete="CASCADE",
+        ),
+        CheckConstraint("session_repository_id IS NULL OR session_id IS NOT NULL", name="command_env_bound_session_ck"),
+        ForeignKeyConstraint(
+            ["session_id", "session_repository_id"], ["session_repositories.session_id", "session_repositories.id"],
+            name="command_env_session_binding_fk", ondelete="CASCADE",
+        ),
+        Index(
+            "command_env_session_name_uq", "session_id", "name", unique=True,
+            postgresql_where=text("session_repository_id IS NULL"),
+            sqlite_where=text("session_repository_id IS NULL"),
+        ),
+        UniqueConstraint("session_repository_id", "name", name="command_env_binding_name_uq"),
+        UniqueConstraint("user_id", "repository_id", "name", name="command_env_repository_name_uq"),
+    )
+
+    id: Mapped[int] = mapped_column(_AUTO_BIGINT, primary_key=True, autoincrement=True)
+    user_id: Mapped[int] = mapped_column(BigInteger, ForeignKey("users.id", ondelete="CASCADE"))
+    session_id: Mapped[int | None] = mapped_column(BigInteger, ForeignKey("sessions.id", ondelete="CASCADE"))
+    repository_id: Mapped[int | None] = mapped_column(BigInteger)
+    session_repository_id: Mapped[int | None] = mapped_column(BigInteger)
+    name: Mapped[str] = mapped_column(String(128))
+    description: Mapped[str] = mapped_column(String(500))
+    ciphertext: Mapped[bytes] = mapped_column(LargeBinary, deferred=True)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
 class SessionRepository(Base):
     """A session-specific repository binding and workspace identity."""
 
     __tablename__ = "session_repositories"
     __table_args__ = (
+        UniqueConstraint("session_id", "id", name="session_repository_session_binding_uq"),
         UniqueConstraint("session_id", "repository_id"),
         UniqueConstraint("session_id", "alias"),
         Index(

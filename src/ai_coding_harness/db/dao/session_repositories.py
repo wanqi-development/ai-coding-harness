@@ -24,10 +24,9 @@ class RepositoryBinding:
         return f"repos/repo-{self.id}"
 
 
-async def add_binding(
-    db: AsyncSession, *, session_id: int, platform: str, owner: str, name: str,
-    url: str, alias: str, is_primary: bool = False,
-) -> None:
+async def ensure_repository_identity(
+    db: AsyncSession, *, platform: str, owner: str, name: str,
+) -> int:
     identity = {"platform": platform.lower(), "owner_key": owner.lower(), "name_key": name.lower()}
     insert = sqlite_insert if db.get_bind().dialect.name == "sqlite" else pg_insert
     await db.execute(insert(RepositoryIdentity).values(**identity).on_conflict_do_nothing(
@@ -35,6 +34,14 @@ async def add_binding(
     ))
     repository_id = await db.scalar(select(RepositoryIdentity.id).filter_by(**identity))
     assert repository_id is not None
+    return repository_id
+
+
+async def add_binding(
+    db: AsyncSession, *, session_id: int, platform: str, owner: str, name: str,
+    url: str, alias: str, is_primary: bool = False,
+) -> None:
+    repository_id = await ensure_repository_identity(db, platform=platform, owner=owner, name=name)
     db.add(SessionRepository(
         session_id=session_id, repository_id=repository_id, alias=alias,
         url=url, is_primary=is_primary,

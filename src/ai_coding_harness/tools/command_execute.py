@@ -1,0 +1,141 @@
+"""Sandbox execute tool with per-command opt-in to configured variables."""
+
+import logging
+from typing import Annotated
+
+from cryptography.exceptions import InvalidTag
+from deepagents.backends.protocol import ExecuteResponse, SandboxBackendProtocol
+from langchain_core.messages import ToolMessage
+from langchain_core.tools import BaseTool, tool
+from langgraph.prebuilt import ToolRuntime
+from pydantic import BaseModel, Field, StringConstraints
+
+from ai_coding_harness.backends.opensandbox_backend import OpenSandboxBackend
+from ai_coding_harness.config import Settings
+from ai_coding_harness.db import Database
+from ai_coding_harness.db.dao.command_environment import (
+    EnvironmentKeyUnavailable, command_variables, environment_cipher,
+)
+
+from ai_coding_harness.infra.temporary_credentials import TemporaryCredentials
+from ai_coding_harness.safety.redact import redact
+from ai_coding_harness.tools.command_credentials import CredentialInputError, request_command_variables
+from ai_coding_harness.tools.context import get_redact_terms
+
+logger = logging.getLogger(__name__)
+
+
+EnvironmentName = Annotated[str, StringConstraints(pattern=r"^[A-Za-z_][A-Za-z0-9_]{0,127}$")]
+
+
+class EnvironmentHint(BaseModel):
+    description: str = Field(default="", max_length=240, description="说明命令如何使用该变量。")
+    example: str = Field(default="", max_length=240, description="虚构的格式示例，严禁填写真实凭证。")
+
+
+class ExecuteInput(BaseModel):
+    command: str = Field(description="在当前工作区的沙箱中运行的 Shell 命令。")
+    timeout: int | None = Field(default=None, ge=0, le=3600, description="超时秒数，省略时使用沙箱默认值。")
+    required_env: list[EnvironmentName] = Field(
+        default_factory=list, max_length=32,
+        description="仅填写当前命令确实需要的已配置环境变量名，不填写变量值。省略时不注入。",
+    )
+    env_hints: dict[EnvironmentName, EnvironmentHint] | None = Field(
+        default=None, max_length=32,
+        description="按 required_env 中的变量名提供 description（用途）和 example（虚构的格式示例），用于提示用户填写缺失变量。",
+    )
+
+
+def build_execute_tool(
+    *,
+    backend: SandboxBackendProtocol,
+    sandbox_backend: OpenSandboxBackend,
+    database: Database,
+    settings: Settings,
+    session_id: int,
+    user_id: int,
+    session_repo_id: int | None,
+    cwd: str,
+    temporary_credentials: TemporaryCredentials | None = None,
+) -> BaseTool:
+    @tool("execute", args_schema=ExecuteInput)
+    async def execute(
+        command: str, runtime: ToolRuntime, timeout: int | None = None, required_env: list[str] | None = None,
+        env_hints: dict[str, EnvironmentHint] | None = None,
+    ) -> ToolMessage:
+        """在当前仓库工作区执行命令。需要测试凭证时，通过 required_env 声明变量名。"""
+
+        def error(message: str) -> ToolMessage:
+            return ToolMessage(content=message, name="execute", tool_call_id=runtime.tool_call_id, status="error")
+
+        if not required_env:
+            result = await backend.aexecute(command, **({"timeout": timeout} if timeout is not None else {}))
+            return _reply(result, runtime.tool_call_id)
+
+        names = tuple(dict.fromkeys(required_env))
+        async with database.session() as db:
+            target = await command_variables(
+                db, user_id=user_id, session_id=session_id, session_repo_id=session_repo_id, names=names,
+            )
+        if target is None:
+            return error("无法核验本轮命令的仓库工作区或会话权限，命令未执行。")
+        repository_id, stored = target
+        temporary = {}
+        submission_key = None
+        if temporary_credentials is not None:
+            terms = get_redact_terms()
+            hints = {
+                name: {field: redact(value.strip(), terms) for field, value in hint.model_dump().items() if value.strip()}
+                for name, hint in (env_hints or {}).items() if name in names
+            }
+            try:
+                temporary, submission_key = await request_command_variables(
+                    database=database, settings=settings, store=temporary_credentials, runtime=runtime,
+                    session_id=session_id, user_id=user_id, repository_id=repository_id,
+                    names=names, configured_names=set(stored), env_hints=hints,
+                )
+            except CredentialInputError as exc:
+                return error(str(exc))
+        try:
+            missing = [name for name in names if name not in stored and name not in temporary]
+            if missing:
+                return error(f"缺少环境变量：{'、'.join(missing)}。请先在仓库或会话设置中配置，命令未执行。")
+            return await run_with_variables(command, timeout, runtime.tool_call_id, repository_id, stored, temporary)
+        finally:
+            if submission_key is not None and temporary_credentials is not None:
+                await temporary_credentials.discard(submission_key)
+
+    async def run_with_variables(command, timeout, tool_call_id, repository_id, stored, temporary) -> ToolMessage:
+        try:
+            cipher = environment_cipher(settings)
+            envs = {
+                name: cipher.decrypt(value[:12], value[12:], scope.associated_data(name)).decode()
+                for name, (scope, value) in stored.items() if name not in temporary
+            }
+            envs.update(temporary)
+        except (EnvironmentKeyUnavailable, InvalidTag, ValueError):
+            logger.error("无法解密命令环境配置 session_id=%s repository_id=%s", session_id, repository_id)
+            return ToolMessage(
+                content="无法解密命令环境变量，请检查加密密钥或重新保存配置。命令未执行。",
+                name="execute", tool_call_id=tool_call_id, status="error",
+            )
+
+        logger.info("使用命令环境配置 user_id=%s session_id=%s repository_id=%s variables=%s",
+                    user_id, session_id, repository_id,
+                    {name: "temporary" if name in temporary else
+                     "session_repository" if stored[name][0].session_repository_id is not None else
+                     "repository" if stored[name][0].repository_id is not None else "session" for name in envs})
+        result = await sandbox_backend.aexecute(command, timeout=timeout, envs=envs, cwd=cwd)
+        return _reply(result, tool_call_id)
+
+    return execute
+
+
+def _reply(result: ExecuteResponse, tool_call_id: str) -> ToolMessage:
+    parts = [result.output]
+    if result.exit_code is not None:
+        status = "succeeded" if result.exit_code == 0 else "failed"
+        parts.append(f"\n[Command {status} with exit code {result.exit_code}]")
+    if result.truncated:
+        parts.append("\n[Output was truncated due to size limits]")
+    return ToolMessage(content="".join(parts), name="execute", tool_call_id=tool_call_id)

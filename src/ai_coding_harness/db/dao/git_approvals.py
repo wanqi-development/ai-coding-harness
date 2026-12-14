@@ -6,7 +6,7 @@ from datetime import UTC, datetime
 from typing import Any
 from uuid import uuid4
 
-from sqlalchemy import case, select, update
+from sqlalchemy import case, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ai_coding_harness.db.models import AgentSession, GitApproval
@@ -23,6 +23,7 @@ def _utc(value: datetime) -> datetime:
 
 
 SKILL_PUBLISH_ACTION = "skill_publish"
+COMMAND_ENV_ACTION = "command_environment"
 _SKILL_ROLES = {"qa", "planner", "coder", "reviewer", "orchestrate"}
 
 
@@ -46,7 +47,8 @@ def approval_payload(row: GitApproval) -> dict[str, Any]:
     return {
         "approval_id": row.id,
         "kind": (
-            "skill_publish" if row.action == SKILL_PUBLISH_ACTION
+            COMMAND_ENV_ACTION if row.action == COMMAND_ENV_ACTION
+            else "skill_publish" if row.action == SKILL_PUBLISH_ACTION
             else "plan_delete" if row.action == PLAN_DELETE_ACTION else "git_approval"
         ),
         "request_hash": row.request_hash,
@@ -55,7 +57,7 @@ def approval_payload(row: GitApproval) -> dict[str, Any]:
         "action": row.action,
         "risk": row.risk,
         "status": row.status,
-        "choice": row.choice,
+        "choice": "provide" if row.action == COMMAND_ENV_ACTION and row.choice and row.choice.startswith("provide:") else row.choice,
         "options": row.options if isinstance(row.options, list) else [],
         "details": {key: value for key, value in details.items() if not key.startswith("_")},
         "created_at": _utc(row.created_at).isoformat(),
@@ -113,14 +115,13 @@ async def get_approval_by_hash(
 
 
 async def get_approval(
-    db: AsyncSession, *, session_id: int, approval_id: str
+    db: AsyncSession, *, session_id: int, approval_id: str, lock: bool = False,
 ) -> GitApproval | None:
-    return await db.scalar(
-        select(GitApproval).where(
-            GitApproval.id == approval_id,
-            GitApproval.session_id == session_id,
-        )
+    query = select(GitApproval).where(
+        GitApproval.id == approval_id,
+        GitApproval.session_id == session_id,
     )
+    return await db.scalar(query.with_for_update() if lock else query)
 
 
 async def pending_approval(
@@ -167,7 +168,7 @@ async def resumable_approval(db: AsyncSession, *, session_id: int) -> GitApprova
 def paused_git_plan_id(row: GitApproval) -> int | None:
     details = row.details
     if (
-        row.action in {PLAN_DELETE_ACTION, SKILL_PUBLISH_ACTION} or row.status != PENDING
+        row.action in {PLAN_DELETE_ACTION, SKILL_PUBLISH_ACTION, COMMAND_ENV_ACTION} or row.status != PENDING
         or not details.get("_interrupt_id") or details.get("_resume_finished")
     ):
         return None
@@ -210,15 +211,19 @@ async def resolve_approval(
     session_id: int,
     approval_id: str,
     choice: str,
+    run_id: str | None = None,
 ) -> GitApproval | None:
-    row = await get_approval(db, session_id=session_id, approval_id=approval_id)
+    row = await get_approval(db, session_id=session_id, approval_id=approval_id, lock=True)
     if row is None:
         return None
     if row.status != PENDING:
         return row
-    if not approval_choice_valid(row.action, choice, row.options):
+    provided = row.action == COMMAND_ENV_ACTION and choice == f"provide:{row.id}"
+    if not provided and not approval_choice_valid(row.action, choice, row.options):
         raise ValueError(f"无效审批选项：{choice}")
-    if _utc(row.expires_at) <= datetime.now(UTC):
+    if row.action == COMMAND_ENV_ACTION and run_id:
+        row.details = {**row.details, "_credential_run_id": row.details.get("_credential_run_id") or run_id}
+    if not provided and _utc(row.expires_at) <= datetime.now(UTC):
         row.status = "expired"
     else:
         row.choice = choice
@@ -226,7 +231,7 @@ async def resolve_approval(
             "allow": "approved",
             "deny": "denied",
             "terminate": "terminated",
-        }["allow" if row.action == SKILL_PUBLISH_ACTION and choice.startswith("allow:") else choice]
+        }["allow" if provided or (row.action == SKILL_PUBLISH_ACTION and choice.startswith("allow:")) else choice]
     row.resolved_at = datetime.now(UTC)
     await db.flush()
     return row
@@ -244,7 +249,7 @@ async def consume_approval(
             GitApproval.id == approval_id,
             GitApproval.session_id == session_id,
             GitApproval.status == "approved",
-            GitApproval.expires_at > datetime.now(UTC),
+            or_(GitApproval.action == COMMAND_ENV_ACTION, GitApproval.expires_at > datetime.now(UTC)),
         )
         .values(status="consumed")
         .execution_options(synchronize_session="fetch")
