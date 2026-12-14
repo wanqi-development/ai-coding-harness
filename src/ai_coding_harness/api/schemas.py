@@ -110,11 +110,11 @@ class UserRuntimeSettingsUpdate(BaseModel):
 
 class BindRepositoryRequest(BaseModel):
     repository_id: int = Field(gt=0)
-    alias: str = Field(pattern=r"^[a-z0-9][a-z0-9_-]{0,63}$")
 
 
 class CreateSessionRequest(BaseModel):
-    repository_id: int = Field(gt=0)
+    repositories: list[BindRepositoryRequest] = Field(default_factory=list, max_length=21)
+    repository_id: int | None = Field(default=None, gt=0)
     reuse_existing: bool = True
     additional_repositories: list[BindRepositoryRequest] = Field(default_factory=list, max_length=20)
 

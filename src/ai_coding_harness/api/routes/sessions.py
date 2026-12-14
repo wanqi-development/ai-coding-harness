@@ -89,10 +89,9 @@ router = APIRouter(prefix="/sessions", tags=["sessions"])
 class SessionRepositoryItem(BaseModel):
     id: int
     repository_id: int
-    alias: str
     url: str
     platform: str
-    is_primary: bool
+    full_name: str
     checkout_subdir: str
 
 
@@ -130,11 +129,11 @@ async def bind_session_repository(
                 raise HTTPException(409, "会话已变更，请重新打开后再绑定仓库。")
             await add_binding(
                 db, session_id=session.db_id, platform=spec.platform.value, owner=spec.owner,
-                name=spec.repo, url=spec.web_url, alias=req.alias,
+                name=spec.repo, url=spec.web_url,
             )
             return _repository_items(await list_bindings(db, session.db_id))
     except IntegrityError:
-        raise HTTPException(409, "当前会话已绑定该仓库，或仓库别名已被占用。") from None
+        raise HTTPException(409, "当前会话已绑定该仓库。") from None
 
 
 @router.post("", response_model=SessionResponse)
@@ -152,18 +151,21 @@ async def create_session(
     代码工作区在后台建（~10s），接口立即返回，前端按 ``workspace_status`` 显示进度，
     打开会话时再 ``POST /sessions/{id}/workspace`` 等它就绪。
     """
-    urls = await registered_urls(
-        request, [req.repository_id, *(item.repository_id for item in req.additional_repositories)],
-    )
+    if req.repositories and (req.repository_id is not None or req.additional_repositories):
+        raise HTTPException(422, "请选择一种仓库传参方式。")
+    repository_ids = [item.repository_id for item in req.repositories]
+    if req.repository_id is not None:
+        repository_ids = [req.repository_id, *(item.repository_id for item in req.additional_repositories)]
+    if not repository_ids:
+        raise HTTPException(422, "至少选择一个仓库。")
+    urls = await registered_urls(request, repository_ids)
     manager = request.app.state.manager
     try:
         created = await manager.create_session(
             urls[0],
             user_id=current_user_id(request),
             **({} if req.reuse_existing else {"reuse_existing": False}),
-            **({"additional_repositories": tuple(
-                (url, item.alias) for url, item in zip(urls[1:], req.additional_repositories, strict=True)
-            )} if req.additional_repositories else {}),
+            **({"additional_repositories": tuple(urls[1:])} if len(urls) > 1 else {}),
         )
     except RepoAccessError as exc:
         raise HTTPException(status_code=403, detail=str(exc)) from None

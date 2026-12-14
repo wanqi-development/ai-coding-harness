@@ -86,7 +86,7 @@ class TurnState:
     每轮新建一个，经 ``configurable["turn_state"]`` 注入。工具可以写入本轮产生的事实：
 
     - ``create_pr`` 成功 / 复用时写 ``pr``；
-    - ``publishPlan`` 与 ``get_unexecuted_plan`` 写 ``plan_id``。
+    - ``updatePlanStatus`` 与 ``get_plan`` 写 ``plan_id``。
 
     这些字段只活一轮，用于后续中间件判断“本轮是否已经建 PR / 正在执行哪份方案”。
     """

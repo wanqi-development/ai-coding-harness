@@ -71,10 +71,9 @@ _FORM_TOOLS: dict[str, tuple[str, ...]] = {
         "close_pr",
         "getPlanReference",
         "getPlanDelivery",
-        "get_unexecuted_plan",
+        "get_plan",
         "updatePlanStatus",
         # 首先核对方案引用，用户确认后由主 Agent 读取执行清单并传给 coder。
-        "planExists",
         "save_repo_memory",
         "read_repo_memory",
         "getActiveWorkTask",
@@ -88,13 +87,10 @@ _PLAN_MAIN_TOOLS = (
     "get_pr_info",
     "list_pr_comments",
     "getPlanReference",
-    "planExists",
     "read_repo_memory",
     "save_repo_memory",
     *DRAFT_TOOLS,
-    "getPlan",
     "deletePlan",
-    "resetPlanStatus",
     "getExecutionEnvironment",
 )
 _REVIEWING_TOOLS = (
@@ -130,6 +126,8 @@ def build_main_tools(
     audit_thread_id: str | None = None,
     audit_checkpointer: BaseCheckpointSaver | None = None,
     temporary_credentials: TemporaryCredentials | None = None,
+    needs_repository: bool = False,
+    multi_repository: bool = False,
 ) -> list[BaseTool | Callable[[Callable[..., Any] | Runnable[Any, Any]], BaseTool]]:
     """主智能体工具：联网 + 该形态该有的那几个（表见 ``_FORM_TOOLS``）。
 
@@ -150,6 +148,8 @@ def build_main_tools(
         wanted = _PLAN_MAIN_TOOLS
     else:
         wanted = _FORM_TOOLS[form]
+    if multi_repository and "openWorkTask" not in wanted:
+        wanted = (*wanted, "openWorkTask")
     review_ctx = (
         ReviewContext(
             database=database,
@@ -192,7 +192,9 @@ def build_main_tools(
             base_ref=getattr(execution_runtime, "base_ref", None),
             session_id=plan_ctx.session_db_id if plan_ctx is not None else None,
             temporary_credentials=temporary_credentials,
-            bind_worktree=handoff is not None and form == ORCHESTRATE_FORM and not review_only,
+            bind_worktree=multi_repository or (handoff is not None and form == ORCHESTRATE_FORM and not review_only),
+            needs_repository=needs_repository,
+            repository_only=form != ORCHESTRATE_FORM or review_only,
         )
         if database is not None and scope is not None
         else None
@@ -231,7 +233,7 @@ def build_main_tools(
     pool.update({tool.name: tool for tool in memory_tools})
     if form in (ORCHESTRATE_FORM, PLAN_FORM):
         pool.update(
-            {t.name: t for t in build_plan_tools(database, plan_ctx)}
+            {t.name: t for t in build_plan_tools(database, plan_ctx, reader="planner" if form == PLAN_FORM else "coding")}
         )
     if form == PLAN_FORM:
         repo_dir = (repo_dir_override or f"{settings.sandbox_project_dir.rstrip('/')}/{repo.repo}")
@@ -291,7 +293,7 @@ def build_subagent_tools(
     """子智能体工具：
 
     - planner: 方案草稿、查询与维护工具，以及有证据的仓库记忆读写
-    - coder: readPlanStep + recordPlanStep + list_pr_comments
+    - coder: get_plan + recordPlanStep + list_pr_comments
       （**只读**评论；写代码、commit、push 归 coder，建 PR 归主控）
     - reviewer: list_pr_comments + get_pr_info + 本地审查记录工具
     """
@@ -306,7 +308,8 @@ def build_subagent_tools(
         session_id=plan_ctx.session_db_id if plan_ctx is not None else None,
         pull_tracker=pulls,
     )
-    plan_tools = build_plan_tools(database, plan_ctx) if (database and plan_ctx) else []
+    plan_tools = (build_plan_tools(database, plan_ctx, reader="coder" if role == "coder" else "planner")
+                  if database and plan_ctx else [])
     review_tools = (
         build_review_tools(
             ReviewContext(
@@ -362,7 +365,7 @@ def build_subagent_tools(
     if role == "coder":
         return (
             environment_tools
-            + _by_name(plan_tools, "readPlanStep")
+            + _by_name(plan_tools, "get_plan")
             + _by_name(plan_tools, "recordPlanStep")
             + _by_name(pr_tools, "list_pr_comments")
             + memory_reads

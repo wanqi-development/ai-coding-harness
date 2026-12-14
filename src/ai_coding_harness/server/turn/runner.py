@@ -363,7 +363,8 @@ class TurnExecutor:
                 else:
                     config["configurable"]["project_id"] = session.repo.full_name
                     agent = self._manager.get_agent(runtime, session, profile)
-                    result = {**state.work_task_payload, "worktree": runtime.repo_dir}
+                    result = {**(state.work_task_payload or {}), "worktree": runtime.repo_dir,
+                              "session_repo_id": runtime.session_repo_id}
                 state.work_target_binding_failed = isinstance(result, str)
                 graph_input = Command(resume={item.id: result})
             get_output = getattr(stream, "output", None)

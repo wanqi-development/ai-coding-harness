@@ -53,15 +53,15 @@ async def test_coder_execute_resolves_bound_repository_and_redacts_sdk_output(tm
             await db.flush()
             session = await dao.create_session(db, public_id=uuid4(), user_id=1)
             separate = await dao.create_session(db, public_id=uuid4(), user_id=1)
-            for session_id, name, is_primary in (
+            for session_id, name, _ in (
                 (session.id, "backend", True), (session.id, "web", False), (separate.id, "other", True),
             ):
                 await add_binding(db, session_id=session_id, platform="github", owner="team", name=name,
-                                  url=f"https://github.com/team/{name}", alias=name, is_primary=is_primary)
+                                  url=f"https://github.com/team/{name}")
             primary, web = await list_bindings(db, session.id)
             foreign, = await list_bindings(db, separate.id)
             db.add_all([RegisteredRepository(user_id=1, repository_id=b.repository_id, url=b.url,
-                                             display_name=b.alias) for b in (primary, web)])
+                                             display_name=b.full_name) for b in (primary, web)])
             await db.flush()
             cipher = environment_cipher(settings)
             session_scope = EnvironmentScope(user_id=1, session_id=session.id)
@@ -136,11 +136,14 @@ async def test_coder_execute_resolves_bound_repository_and_redacts_sdk_output(tm
 
         await invoke(tools, "pytest")
         assert calls[-1] == ("pytest", "/worktree/web", None)
-        await invoke(node(None), "pytest", required_env=["TEST_TOKEN"])
+        unbound = await invoke(node(None), "pytest", required_env=["TEST_TOKEN"])
+        assert unbound.status == "error"
+        assert len(calls) == 2
+        await invoke(node(primary.id), "pytest", required_env=["TEST_TOKEN"])
         assert calls[-1][2] == {"TEST_TOKEN": session_secret}
         await invoke(tools, "pytest", required_env=["SETTINGS_ONLY"])
         assert calls[-1][2] == {"SETTINGS_ONLY": repo_secret}
-        other_missing = await invoke(node(None), "pytest", required_env=["SETTINGS_ONLY"])
+        other_missing = await invoke(node(primary.id), "pytest", required_env=["SETTINGS_ONLY"])
         assert other_missing.status == "error"
 
         log_filter = _TraceIdFilter()
@@ -175,11 +178,11 @@ async def test_invalidate_task_env_is_scoped_idempotent_and_preserves_ttl(tmp_pa
             await db.flush()
             session = await dao.create_session(db, public_id=uuid4(), user_id=1)
             other_session = await dao.create_session(db, public_id=uuid4(), user_id=1)
-            for session_id, name, is_primary in (
+            for session_id, name, _ in (
                 (session.id, "api", True), (session.id, "web", False), (other_session.id, "web", True),
             ):
                 await add_binding(db, session_id=session_id, platform="github", owner="team", name=name,
-                                  url=f"https://github.com/team/{name}", alias=name, is_primary=is_primary)
+                                  url=f"https://github.com/team/{name}")
             primary, web = await list_bindings(db, session.id)
             other_web, = await list_bindings(db, other_session.id)
             scope = dao.WorkTaskScope(1, "github", "team", "web", session_id=session.id)

@@ -192,7 +192,7 @@ class ApprovalFlow:
                 yield {"type": "error", "error": "无法核对审批对应的 PR 工作区，未执行 Git 操作。"}
                 yield {"type": "done"}
                 return
-        elif plan_id is not None or binding_id is not None:
+        elif plan_id is not None:
             if type(plan_id) is not int or type(binding_id) is not int:
                 yield {"type": "error", "error": "审批缺少方案工作区绑定，未执行 Git 操作。"}
                 yield {"type": "done"}
@@ -203,6 +203,17 @@ class ApprovalFlow:
                 )
             except ValueError:
                 yield {"type": "error", "error": "无法核对审批对应的方案工作区，未执行 Git 操作。"}
+                yield {"type": "done"}
+                return
+        elif binding_id is not None:
+            try:
+                if type(binding_id) is not int:
+                    raise ValueError("invalid repository approval target")
+                session, runtime = await self._manager.prepare_repository_execution(
+                    session, runtime, binding_id=binding_id,
+                )
+            except ValueError:
+                yield {"type": "error", "error": "无法核对审批对应的仓库工作区。"}
                 yield {"type": "done"}
                 return
         profile = profile_for(intent)

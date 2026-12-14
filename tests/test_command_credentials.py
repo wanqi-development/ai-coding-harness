@@ -143,13 +143,13 @@ async def test_credentials_are_submitted_once_and_restored_by_replacement_worker
             assert created.status_code == 200
             public_id = created.json()["session_id"]
             bound = await client.post(f"/sessions/{public_id}/repositories", json={
-                "repository_id": web_repo_id, "alias": "web",
+                "repository_id": web_repo_id,
             })
-            assert bound.status_code == 201 and {item["alias"] for item in bound.json()} == {"primary", "web"}
+            assert bound.status_code == 201 and {item["repository_id"] for item in bound.json()} == {api.json()["repository_id"], web_repo_id}
             for name, value in (("CONFIG_TOKEN", ignored_session_secret), ("SHARED_FLAG", shared_secret)):
                 saved = await client.put(f"/sessions/{public_id}/environment/{name}", json={"value": value})
                 assert saved.status_code == 200 and value not in saved.text
-            web_binding_id = next(item["id"] for item in bound.json() if item["alias"] == "web")
+            web_binding_id = next(item["id"] for item in bound.json() if item["repository_id"] == web_repo_id)
             params = {"session_repository_id": web_binding_id}
             env_path = f"/sessions/{public_id}/environment"
             saved = await client.put(f"{env_path}/CONFIG_TOKEN", params=params, json={"value": scoped_secret})

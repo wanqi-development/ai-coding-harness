@@ -1457,11 +1457,6 @@ class SessionRepository(Base):
     __table_args__ = (
         UniqueConstraint("session_id", "id", name="session_repository_session_binding_uq"),
         UniqueConstraint("session_id", "repository_id"),
-        UniqueConstraint("session_id", "alias"),
-        Index(
-            "session_repositories_primary_idx", "session_id", unique=True,
-            postgresql_where=text("is_primary"), sqlite_where=text("is_primary"),
-        ),
     )
 
     id: Mapped[int] = mapped_column(_AUTO_BIGINT, primary_key=True, autoincrement=True)
@@ -1471,9 +1466,24 @@ class SessionRepository(Base):
     repository_id: Mapped[int] = mapped_column(
         BigInteger, ForeignKey("repository_identities.id"), nullable=False, index=True,
     )
-    alias: Mapped[str] = mapped_column(String(64), nullable=False)
     url: Mapped[str] = mapped_column(Text, nullable=False)
-    is_primary: Mapped[bool] = mapped_column(Boolean, nullable=False)
+
+
+class PlanRepository(Base):
+    """A repository participating in a plan, in delivery order."""
+
+    __tablename__ = "plan_repositories"
+    __table_args__ = (UniqueConstraint("plan_id", "position"),)
+
+    plan_id: Mapped[int] = mapped_column(
+        BigInteger, ForeignKey("plans.id", ondelete="CASCADE"), primary_key=True,
+    )
+    session_repo_id: Mapped[int] = mapped_column(
+        BigInteger, ForeignKey("session_repositories.id", ondelete="CASCADE"),
+        primary_key=True, index=True,
+    )
+    position: Mapped[int] = mapped_column(Integer, nullable=False)
+
 
 class PlanCheckout(Base):
     """Pinned Git baseline for one plan and one session repository."""

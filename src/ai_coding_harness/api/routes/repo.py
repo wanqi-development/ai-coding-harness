@@ -66,12 +66,15 @@ async def _spec(request: Request, session_id: str, repo_id: int | None = None):
         if manager is not None
         else request.app.state.settings
     )
-    if repo_id is None:
+    if repo_id is None and not session.repositories:
         return settings, RepoSpec.from_session(session)
-    binding = next((item for item in session.repositories if item.id == repo_id), None)
+    binding = (session.repositories[0] if repo_id is None else
+               next((item for item in session.repositories if item.id == repo_id), None))
     if binding is None:
         raise HTTPException(status_code=404, detail="没有找到该会话的仓库。")
-    if binding.is_primary:
+    if (binding.platform, binding.owner, binding.name) == (
+        session.repo.platform.value, session.repo.owner.lower(), session.repo.repo.lower(),
+    ):
         return settings, RepoSpec.from_session(session)
     repo = repository_spec(settings, binding.url)
     return settings, RepoSpec(

@@ -438,3 +438,34 @@ async def test_plan_task_scope_separates_same_repo_and_direct_tasks(tmp_path):
                 for other in tasks:
                     if other.id != task.id:
                         assert await dao.get_work_task(sql, scope=scope, task_id=other.id) is None
+
+
+@pytest.mark.asyncio
+async def test_same_repository_tasks_require_a_unique_or_explicit_target(tmp_path):
+    async with _database(tmp_path) as (db, user_id):
+        async with db.session() as sql:
+            session = await dao.create_session(sql, public_id=uuid4(), user_id=user_id)
+            scope = dao.WorkTaskScope(user_id, "gitee", "owner", "repo", session_id=session.id)
+            earlier = await dao.create_work_task(
+                sql, scope=scope, title="修复付款失败", requirement_summary="修付款", branch="fix/payment",
+            )
+            later = await dao.create_work_task(
+                sql, scope=scope, title="优化列表", requirement_summary="改列表", branch="feature/list",
+            )
+
+        tools = {item.name: item for item in build_work_task_tools(WorkTaskContext(db, scope))}
+        state = TurnState()
+        config = {"configurable": {"turn_state": state}}
+        candidates = json.loads(await tools["getActiveWorkTask"].ainvoke({}, config=config))
+        assert {task["task_id"] for task in candidates["tasks"]} == {earlier.id, later.id}
+        args = {"requirement_summary": "继续修复付款失败", "relation": "same"}
+        ambiguous = json.loads(await tools["openWorkTask"].ainvoke(args, config=config))
+        assert ambiguous["tasks"] == candidates["tasks"]
+        assert state.work_task_id is None and state.work_task_payload is None
+
+        selected = json.loads(await tools["openWorkTask"].ainvoke({**args, "task_id": earlier.id}, config=config))
+        assert selected["task_id"] == state.work_task_id == earlier.id
+        assert selected["branch"] == "fix/payment"
+        assert "本轮已绑定其他任务" in await tools["openWorkTask"].ainvoke(
+            {**args, "task_id": later.id}, config=config,
+        )

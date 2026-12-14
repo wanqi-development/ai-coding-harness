@@ -31,7 +31,7 @@ async def test_branch_prefix_and_archive_without_a_successor(tmp_path):
             )
             await add_binding(
                 db, session_id=source.id, platform="gitee", owner="team", name="frontend",
-                url="https://gitee.com/team/frontend", alias="web",
+                url="https://gitee.com/team/frontend",
             )
             for role, content in (("user", "question"), ("assistant", "answer"), ("user", "later")):
                 record = await dao.add_record(
@@ -55,7 +55,7 @@ async def test_branch_prefix_and_archive_without_a_successor(tmp_path):
             assert await unfinished_session_tasks(db, session_id=child.id, user_id=1) == []
             assert await dao.active_work_task(db, scope=branch_scope) is None
             assert child.workspace_id is None and child.sandbox_id is None
-            assert [item.alias for item in await list_bindings(db, child.id)] == ["primary", "web"]
+            assert [item.name for item in await list_bindings(db, child.id)] == ["backend", "frontend"]
             await seal_session(db, session_id=source.id, key="archive", sha256="x", size=1, count=3)
             assert (await db.get(SessionArchive, source.id)).successor_session_id is None
             assert len((await db.scalars(select(AgentSession.id))).all()) == 2

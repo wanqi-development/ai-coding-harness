@@ -46,7 +46,7 @@ from ai_coding_harness.core.codeplatform import Platform, RepoSpec, parse_repo_u
 from ai_coding_harness.db import Database, dao
 from ai_coding_harness.db.models import PlanCheckout
 from ai_coding_harness.server.plan_delivery import list_repository_stages, next_repository_stage
-from ai_coding_harness.server.plan_worktree import PlanWorktree, repository_command
+from ai_coding_harness.server.plan_worktree import PlanWorktree, repository_checkout_command, repository_command
 from ai_coding_harness.infra.circuit import CircuitStore
 from ai_coding_harness.observability.logging import MAIN_AGENT
 from ai_coding_harness.safety.git_approval import GitApprovalContext
@@ -248,11 +248,11 @@ class SessionManager:
         *,
         user_id: int | None = None,
         reuse_existing: bool = True,
-        additional_repositories: tuple[tuple[str, str], ...] = (),
+        additional_repositories: tuple[str, ...] = (),
     ) -> CreatedSession:
         """创建会话：只写库（拿 id + 关联仓库），工作区交给 ``ensure_runtime``。
 
-        默认复用该用户现有的活跃会话；显式关闭复用可为同一主仓新建独立会话。
+        默认复用该用户现有的活跃会话；显式关闭复用可为同一仓库新建独立会话。
 
         **平台由仓库地址判定**（gitee.com / github.com），令牌取该平台在设置页
         「代码平台」那一栏配的那份（``Settings.token_for``，``.env`` 只是初始值）。
@@ -276,18 +276,16 @@ class SessionManager:
             await verify_repo_access(user_settings, repo_spec)
 
         extra = []
-        aliases = {"primary"}
         identities = {(platform.value, owner.lower(), repo.lower())}
-        for url, alias in additional_repositories:
+        for url in additional_repositories:
             spec = repository_spec(user_settings, url)
             identity = (spec.platform.value, spec.owner.lower(), spec.repo.lower())
-            if alias in aliases or identity in identities:
-                raise ValueError("同一个会话不能重复绑定仓库或使用重复别名。")
+            if identity in identities:
+                raise ValueError("同一个会话不能重复绑定仓库。")
             if self._settings.verify_repo_access:
                 await verify_repo_access(user_settings, spec)
-            aliases.add(alias)
             identities.add(identity)
-            extra.append((spec, alias))
+            extra.append(spec)
 
         async with self._db.session() as db:
             # 先拿锁再查：两个并发请求（双击、两个标签页）否则会双双查空、各建一个会话
@@ -350,10 +348,10 @@ class SessionManager:
                 platform=platform.value,
             )
             db_id = row.id
-            for spec, alias in extra:
+            for spec in extra:
                 await add_binding(
                     db, session_id=db_id, platform=spec.platform.value, owner=spec.owner,
-                    name=spec.repo, url=spec.web_url, alias=alias,
+                    name=spec.repo, url=spec.web_url,
                 )
         logger.info("会话已落库：public_id=%s db_id=%s", public_id, db_id)
         return CreatedSession(
@@ -559,7 +557,7 @@ echo "__HARNESS_RECOVERY_SAVED__ $recovery_dir/$stamp"
                 # Compatibility for an older approval without structured steps.
                 if binding is None and not stages:
                     bindings = await list_bindings(db, session.db_id)
-                    binding = next((b for b in bindings if b.id == expected_binding and b.is_primary), None)
+                    binding = next((b for b in bindings if b.id == expected_binding), None)
             elif stages:
                 stage = next_repository_stage(stages)
                 if stage is None:
@@ -567,7 +565,7 @@ echo "__HARNESS_RECOVERY_SAVED__ $recovery_dir/$stamp"
                 binding = stage.binding
             else:
                 bindings = await list_bindings(db, session.db_id)
-                binding = next((item for item in bindings if item.is_primary), None)
+                binding = bindings[0] if len(bindings) == 1 else None
             if binding is None:
                 raise ValueError("方案目标仓库不存在或已变化，拒绝使用其他工作区。")
             pinned = await db.get(PlanCheckout, (plan_id, binding.id))
@@ -598,7 +596,7 @@ echo "__HARNESS_RECOVERY_SAVED__ $recovery_dir/$stamp"
                 ))
         checked = await runtime.sandbox.run(command, timeout=timedelta(seconds=120))
         if checked.exit_code != 0:
-            raise ValueError("无法创建或验证方案 worktree，未回退到会话主仓。")
+            raise ValueError("无法创建或验证方案 worktree。")
         repo_dir = worktree.checkout.as_posix()
         backend = build_composite_backend(
             OpenSandboxBackend(runtime.sandbox, safety=self._safety, cwd=repo_dir),
@@ -607,6 +605,39 @@ echo "__HARNESS_RECOVERY_SAVED__ $recovery_dir/$stamp"
         return replace(session, repo=repo, repo_url=binding.url), replace(
             runtime, backend=backend, repo_dir=repo_dir, plan_id=plan_id,
             session_repo_id=binding.id, branch=worktree.branch, base_ref=base_ref,
+        )
+
+    async def prepare_repository_execution(
+        self, session: Session, runtime: SessionRuntime, *, binding_id: int,
+    ) -> tuple[Session, SessionRuntime]:
+        async with self._db.session() as db:
+            bindings = await list_bindings(db, session.db_id)
+        binding = next((item for item in bindings if item.id == binding_id), None)
+        if binding is None:
+            raise ValueError("目标仓库未绑定到本会话。")
+        platform, owner, name = parse_repo_url(binding.url)
+        if platform != session.repo.platform:
+            raise ValueError("当前工作区不支持切换 Git 平台凭据。")
+        repo = replace(session.repo, owner=owner, repo=name)
+        root = PurePosixPath(self._settings.sandbox_project_dir)
+        if repo.full_name.casefold() == session.repo.full_name.casefold():
+            repo_dir = (root / session.repo.repo).as_posix()
+            backend = runtime.backend
+        else:
+            directory = root / "repos" / f"repo-{binding.id}"
+            result = await runtime.sandbox.run(
+                repository_checkout_command(directory, repo.web_url),
+                timeout=timedelta(seconds=180),
+            )
+            if result.exit_code != 0:
+                raise ValueError("无法准备目标仓库，请检查仓库权限及工作区。")
+            repo_dir = directory.as_posix()
+            backend = build_composite_backend(
+                OpenSandboxBackend(runtime.sandbox, safety=self._safety, cwd=repo_dir),
+                self._store, self._settings.memories_prefix,
+            )
+        return replace(session, repo=repo, repo_url=binding.url), replace(
+            runtime, repo_dir=repo_dir, backend=backend, session_repo_id=binding.id,
         )
 
     async def prepare_pull_execution(
@@ -657,14 +688,16 @@ echo "__HARNESS_RECOVERY_SAVED__ $recovery_dir/$stamp"
             pull_request_id=pull.id,
         )
         async with self._db.session() as db:
-            current = await dao.active_work_task(db, scope=scope)
-            if current is None:
+            candidates = await dao.active_work_tasks(db, scope=scope)
+            if len(candidates) > 1:
+                raise ValueError(f"PR #{number} 关联了多个活跃任务，请先核对任务。")
+            if not candidates:
                 await dao.create_work_task(
                     db, scope=scope, title=pull.title or f"PR #{number}",
                     requirement_summary=requirement, base_ref=refs["base"], branch=refs["head"],
                     pull_request_id=pull.id, status="pr_open",
                 )
-            elif (current[0].branch, current[0].base_ref) != (refs["head"], refs["base"]):
+            elif (candidates[0].branch, candidates[0].base_ref) != (refs["head"], refs["base"]):
                 raise ValueError("PR 分支已发生变化，请核对后重试。")
         backend = build_composite_backend(
             OpenSandboxBackend(runtime.sandbox, safety=self._safety, cwd=directory),
@@ -729,7 +762,10 @@ echo "__HARNESS_RECOVERY_SAVED__ $recovery_dir/$stamp"
                 published_root=settings.sandbox_skills_dir,
             )
 
+        multi_repository = not is_skill_creator and len(getattr(session, "repositories", ())) > 1
+        needs_repository = multi_repository and getattr(runtime, "session_repo_id", None) is None
         middleware_context = MiddlewareContext(
+            needs_repository=needs_repository,
             settings=settings,
             repo=None if is_skill_creator else session.repo,
             backend=runtime.backend,
@@ -791,6 +827,8 @@ echo "__HARNESS_RECOVERY_SAVED__ $recovery_dir/$stamp"
             audit_thread_id=SessionManager.thread_id(session),
             audit_checkpointer=self._checkpointer,
             temporary_credentials=getattr(self, "_temporary_credentials", None),
+            needs_repository=needs_repository,
+            multi_repository=multi_repository,
             user_id=user_id,
             store=self._store,
             # 规划阶段由工具注册表排除交接出口。
@@ -865,13 +903,16 @@ echo "__HARNESS_RECOVERY_SAVED__ $recovery_dir/$stamp"
             store=self._store,
             checkpointer=self._checkpointer,
             system_prompt=build_main_prompt(
-                session.repo_url, form=profile.form, settings=settings,
+                session.repo_url if not needs_repository else "本轮未指定",
+                form=profile.form, settings=settings,
                 review_only=profile.review_only,
                 session_id=session.public_id,
             ) + (
                 f"\n本轮唯一可写 Git 工作区：{plan_repo_dir}。"
-                "不要切换到其他目录、仓库或分支；Git 任务与 PR 必须使用当前方案工作区。"
-                if plan_repo_dir else ""
+                "不要切换到其他目录、仓库或分支；Git 任务与 PR 必须使用本轮绑定的工作区。"
+                if plan_repo_dir else
+                "\n本会话有多个仓库。本轮尚未选定仓库。规划时可列出仓库并给步骤指定归属；"
+                "需要操作仓库时，先明确目标并用 openWorkTask 绑定；仅查看仓库时只传仓库 ID，不传方案或 PR。" if needs_repository else ""
             ),
             middleware=middleware_for(MAIN_AGENT, main_model),
             subagents=subagents,

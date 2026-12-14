@@ -340,6 +340,7 @@ export interface FileChange {
  * 与沙箱是否还在无关，所以沙箱被回收之后这些 diff 照样点得开。
  */
 export interface ChangesInfo {
+  session_repo_id?: number
   base: string
   head: string
   files: FileChange[]
@@ -623,14 +624,9 @@ export async function listSessions(allUsers = false): Promise<SessionItem[]> {
 
 /** 用户明确新建会话，即使已有同仓会话也不复用。 */
 export async function createSession(
-  repositoryId: number,
-  additionalRepositories: RepositoryBindingInput[] = [],
+  repositories: RepositoryBindingInput[],
 ): Promise<{ sessionId: string; reused: boolean }> {
-  const body = {
-    repository_id: repositoryId,
-    reuse_existing: false,
-    ...(additionalRepositories.length ? { additional_repositories: additionalRepositories } : {}),
-  }
+  const body = { repositories, reuse_existing: false }
   const r = await fetch('/sessions', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
@@ -1166,8 +1162,10 @@ export async function getRepoDiff(
   base: string,
   head: string,
   path: string,
+  repoId?: number,
 ): Promise<{ path: string; text: string; truncated: boolean }> {
   const query = new URLSearchParams({ base, head, path })
+  if (repoId !== undefined) query.set('repo_id', String(repoId))
   const r = await fetch(`/sessions/${encodeURIComponent(sessionId)}/repo/diff?${query}`)
   if (!r.ok) throw new Error(await errorDetail(r, `读取改动失败：${r.status}`))
   return r.json()
@@ -1289,7 +1287,6 @@ export interface RepoFile {
 
 export interface RepositoryBindingInput {
   repository_id: number
-  alias: string
 }
 
 export interface RegisteredRepository {
@@ -1363,10 +1360,9 @@ export async function saveRegisteredRepository(
 export interface SessionRepository {
   id: number
   repository_id: number
-  alias: string
+  full_name: string
   url: string
   platform: string
-  is_primary: boolean
 }
 
 export async function getSessionRepositories(id: string): Promise<SessionRepository[]> {

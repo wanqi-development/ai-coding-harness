@@ -36,7 +36,7 @@ async def create_repository(
     await db.flush()
     await add_binding(
         db, session_id=session_id, platform=row.platform, owner=owner, name=name,
-        url=f"https://{Platform.of(platform).host}/{owner}/{name}", alias="primary", is_primary=True,
+        url=f"https://{Platform.of(platform).host}/{owner}/{name}",
     )
     return row
 

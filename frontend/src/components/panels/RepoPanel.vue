@@ -32,15 +32,15 @@ const props = defineProps<{
   target?: { ref: string; path: string; at: number } | null
 }>()
 
-const emit = defineEmits<{ 'select-repository': [id: number | undefined] }>()
+const emit = defineEmits<{ 'select-repository': [id: number] }>()
 const selectedRepository = computed(() =>
-  props.repositoryId ?? props.repositories?.find((repo) => repo.is_primary)?.id ?? '',
+  props.repositoryId ?? props.repositories?.[0]?.id,
 )
 
 function selectRepository(event: Event) {
   const id = Number((event.target as HTMLSelectElement).value)
   const repo = props.repositories?.find((candidate) => candidate.id === id)
-  if (repo) emit('select-repository', repo.is_primary ? undefined : repo.id)
+  if (repo) emit('select-repository', repo.id)
 }
 
 const status = ref<RepoStatus | null>(null)
@@ -96,7 +96,7 @@ const fileHtml = computed(() => {
 async function loadTree(path: string): Promise<void> {
   loading.value = true
   try {
-    tree.value = await getRepoTree(props.sessionId, currentRef.value, path, props.repositoryId)
+    tree.value = await getRepoTree(props.sessionId, currentRef.value, path, selectedRepository.value)
   } finally {
     loading.value = false
   }
@@ -105,7 +105,7 @@ async function loadTree(path: string): Promise<void> {
 async function openFile(path: string): Promise<void> {
   loading.value = true
   try {
-    file.value = await getRepoFile(props.sessionId, currentRef.value, path, props.repositoryId)
+    file.value = await getRepoFile(props.sessionId, currentRef.value, path, selectedRepository.value)
   } finally {
     loading.value = false
   }
@@ -119,7 +119,7 @@ async function bootstrap(): Promise<void> {
   tree.value = null
   let loaded: RepoStatus
   try {
-    loaded = await getRepoStatus(props.sessionId, props.repositoryId)
+    loaded = await getRepoStatus(props.sessionId, selectedRepository.value)
   } catch (e) {
     status.value = null
     error.value = (e as Error).message
@@ -140,7 +140,7 @@ async function runSync(): Promise<void> {
   error.value = ''
   notice.value = ''
   try {
-    const result = await syncRepo(props.sessionId, props.repositoryId)
+    const result = await syncRepo(props.sessionId, selectedRepository.value)
     status.value = result
     branch.value = result.default_branch || result.branches[0]?.name || ''
     notice.value = result.cloned_now ? '仓库已下载到本机' : '已更新到最新'
@@ -218,7 +218,7 @@ watch(notice, (value) => {
       <select v-if="(repositories?.length ?? 0) > 1" :value="selectedRepository"
         class="repo-branch" aria-label="仓库" @change="selectRepository">
         <option v-for="repository in repositories" :key="repository.id" :value="repository.id">
-          {{ repository.is_primary ? '主仓' : repository.alias }}
+          {{ repository.full_name }} · {{ repository.platform === 'github' ? 'GitHub' : 'Gitee' }}
         </option>
       </select>
       <template v-if="status || error">

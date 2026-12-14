@@ -106,9 +106,8 @@ def test_main_can_read_and_post_pr_comments():
         "close_pr",
         "getPlanReference",
         "getPlanDelivery",
-        "get_unexecuted_plan",
+        "get_plan",
         "updatePlanStatus",
-        "planExists",
         "save_repo_memory",
         "read_repo_memory",
     ]
@@ -166,51 +165,30 @@ def test_planner_gets_no_pr_tools():
         "web_search_tool",
         "fetch_url_tool",
         "listPlanRepositories",
-        "createPlanDraft",
-        "getPlanDraft",
-        "revisePlan",
-        "savePlanSteps",
-        "publishPlan",
-        "getPlan",
+        "create_plan",
+        "get_plan",
         "deletePlan",
         "getExecutionEnvironment",
         "updatePlanStatus",
-        "resetPlanStatus",
         "read_repo_memory",
         "save_repo_memory",
     }
 
 
-def test_plan_exists_is_the_cheap_lookup():
-    """``planExists`` 是只回布尔的轻量查询：两个形态都该拿到它（2026-10-13 用户口径）。
-
-    plan 形态用它代替「为了判存在性把一万字正文读回来」，coding 形态用它做「派 coder 之前
-    确认那份方案还能实施」—— 正文让 coder 自己用 ``get_unexecuted_plan`` 取。
-    """
-    assert "planExists" in _main_with_handoff(PLAN_FORM)
-    assert "planExists" in _main_with_handoff(ORCHESTRATE_FORM)
+def test_reference_is_the_cheap_lookup():
+    for form in (PLAN_FORM, ORCHESTRATE_FORM):
+        names = _main_with_handoff(form)
+        assert "getPlanReference" in names and "planExists" not in names
 
 
 @pytest.mark.parametrize("form", [ORCHESTRATE_FORM, QA_FORM])
-def test_other_forms_have_no_plan_crud_tools(form):
-    """别的形态不该拿到改方案的工具：qa 不碰方案，orchestrate 只管编排。"""
-    names = set(_main_with_handoff(form))
-
-    assert not names & {
-        "createPlanDraft", "revisePlan", "savePlanSteps", "publishPlan", "getPlan", "deletePlan",
-    }, form
+def test_other_forms_cannot_edit_plan_contents(form):
+    assert not set(_main_with_handoff(form)) & {"create_plan", "deletePlan"}
 
 
-def test_orchestrate_can_look_up_an_unexecuted_plan_but_not_edit_one():
+def test_orchestrate_can_read_plan_contents_and_change_status():
     names = set(_main_with_handoff(ORCHESTRATE_FORM))
-
-    assert {"getPlanReference", "get_unexecuted_plan"} <= names
-    assert not (
-        names & {
-            "createPlanDraft", "revisePlan", "savePlanSteps", "publishPlan",
-            "getPlan", "deletePlan",
-        }
-    )
+    assert {"getPlanReference", "get_plan", "updatePlanStatus"} <= names
 
 
 @pytest.mark.parametrize(

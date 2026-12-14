@@ -12,18 +12,19 @@ import hashlib
 import json
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from typing import Literal
 
 from langchain.tools import ToolRuntime
 from langchain_core.tools import BaseTool, tool
 from langgraph.types import interrupt
-from sqlalchemy import select
+from pydantic import BaseModel, Field
 
 from ai_coding_harness.agent.turn_state import TurnState
 from ai_coding_harness.db import Database, dao
 from ai_coding_harness.db.dao import git_approvals
 from ai_coding_harness.db.dao import structured_plans as structured
+from ai_coding_harness.db.dao.plan_conflicts import count_overlapping_plans
 from ai_coding_harness.db.models import PlanStep
-from ai_coding_harness.server.plan_delivery import list_repository_stages
 from ai_coding_harness.tools.context import get_configurable
 from ai_coding_harness.tools.structured_plan import build_structured_plan_tools, format_manifest
 
@@ -48,56 +49,74 @@ class PlanCloseError(ValueError):
     """The plan or its suspended execution no longer matches the confirmation."""
 
 
-def _format_plan(plan) -> str:
-    lines = [f"# 方案（plan_id={plan.id}，状态={plan.status}）"]
-    if plan.title:
-        lines.append(f"标题：{plan.title}")
-    lines.append("")
-    lines.append(plan.content or "(无正文)")
-    if plan.steps:
-        lines.append("")
-        lines.append("## 步骤")
-        for i, step in enumerate(plan.steps, 1):
-            if isinstance(step, dict):
-                goal = step.get("goal", "")
-                files = step.get("files")
-                done = step.get("done_criteria", "")
-                status = step.get("status", "pending")
-                lines.append(f"{i}. [{status}] {goal}")
-                if files:
-                    lines.append(f"   - 涉及文件：{files}")
-                if done:
-                    lines.append(f"   - 完成标准：{done}")
-            else:
-                lines.append(f"{i}. {step}")
-    return "\n".join(lines)
+class GetPlanArgs(BaseModel):
+    plan_id: int | None = Field(default=None, gt=0, description="查询的方案编号。省略时读取本会话最新方案。")
+    key: Literal["content", "steps"] = Field(default="content", description="content 读取全局正文和状态；steps 读取步骤清单或指定步骤。")
+    step_id: str | None = Field(default=None, description="仅 key=steps 可填。省略时读取步骤清单和可执行项。")
 
 
-def build_plan_tools(database: Database, ctx: PlanContext) -> list[BaseTool]:
-    """构建方案工具（绑定给定会话上下文）。"""
+def build_plan_tools(
+    database: Database, ctx: PlanContext, *,
+    reader: Literal["planner", "coding", "coder"] = "planner",
+) -> list[BaseTool]:
+    """构建绑定会话和读取权限的方案工具。"""
 
-    @tool
-    async def getPlan(plan_id: int | None = None) -> str:
-        """查看方案：给 plan_id 取那一条，不给则取本会话最新的一份（含已删除的）。
+    @tool(args_schema=GetPlanArgs)
+    async def get_plan(
+        plan_id: int | None = None, key: Literal["content", "steps"] = "content", step_id: str | None = None,
+    ) -> str:
+        """查看方案正文，或在有权限时查看步骤清单与单步详情。"""
+        if key == "steps" and reader == "coding":
+            return "Coding 主控只能查询方案全局正文，步骤由 Coder 或 Planner 读取。"
+        if step_id is not None and key != "steps":
+            return "只有 key=steps 时才能指定 step_id。"
 
-        Args:
-            plan_id: 方案 ID（发布方案时返回的编号）。不传就取最新。
-        """
+        state = get_configurable("turn_state")
+        execution_plan_id = getattr(state, "execution_plan_id", None)
+        if reader == "coder" and execution_plan_id is not None:
+            if plan_id not in (None, execution_plan_id):
+                return "只能查询本轮绑定方案的步骤。"
+            plan_id = execution_plan_id
         async with database.session() as db:
-            if plan_id is None:
-                plan = await dao.get_latest_plan(db, session_id=ctx.session_db_id)
-            else:
-                plan = await dao.get_plan(
-                    db, session_id=ctx.session_db_id, plan_id=plan_id
-                )
-            if getattr(plan, "format_version", 1) == structured.STRUCTURED_FORMAT:
-                rows = await structured.list_plan_steps(db, plan.id)
-                return structured.plan_document(plan, rows)
-        if plan is None:
-            if plan_id is None:
-                return "本会话还没有方案。"
-            return f"未找到方案 {plan_id}（或它不属于本会话）。"
-        return _format_plan(plan)
+            plan = (await dao.get_latest_plan(db, session_id=ctx.session_db_id, include_drafts=reader == "planner")
+                    if plan_id is None else
+                    await dao.get_plan(db, session_id=ctx.session_db_id, plan_id=plan_id))
+            if plan is None:
+                return "未找到本会话的方案。"
+            if key == "content":
+                if isinstance(state, TurnState) and reader == "coding":
+                    state.plan_id = plan.id
+                return json.dumps({
+                    "plan_id": plan.id, "title": plan.title, "status": plan.status,
+                    "content": plan.content, "parallel_execution": getattr(plan, "parallel_execution", False),
+                }, ensure_ascii=False)
+            if getattr(plan, "format_version", 1) != structured.STRUCTURED_FORMAT:
+                return json.dumps({"plan_id": plan.id, "steps": plan.steps or []}, ensure_ascii=False)
+            if reader == "coder" and plan.status not in {"pending", "executing", "done", "failed"}:
+                return "未找到本会话已确认且可执行的分步方案。"
+            if step_id is None:
+                return await format_manifest(db, plan, max_step_retries=ctx.max_step_retries)
+            step = await db.get(PlanStep, (plan.id, step_id))
+            if step is None:
+                return "未找到指定步骤。"
+            binding = getattr(state, "execution_session_repo_id", None)
+            if reader == "coder" and binding is not None and step.session_repo_id not in (None, binding):
+                return "该步骤不属于本轮绑定的仓库。"
+            upstream = await structured.upstream_results(db, plan.id, step.depends_on)
+            if reader == "coder" and (missing := sorted(set(step.depends_on) - upstream.keys())):
+                return f"前置步骤尚未验收：{', '.join(missing)}。"
+            overlap = await count_overlapping_plans(
+                db, plan_id=plan.id, session_id=ctx.session_db_id, paths=step.write_scope,
+                session_repo_id=step.session_repo_id,
+            )
+            return json.dumps({
+                "plan_id": plan.id, "step_id": step_id, "goal": step.goal, "depends_on": step.depends_on,
+                "status": step.status, "write_scope": step.write_scope, "session_repo_id": step.session_repo_id,
+                "content_md": step.content_md, "done_criteria": step.done_criteria,
+                "upstream": upstream, "evidence": step.evidence or {},
+                **({"conflict_warning": f"同仓库有 {overlap} 个其他活动方案可能重叠，请复核写入范围。"}
+                   if overlap else {}),
+            }, ensure_ascii=False)
 
     @tool
     async def getPlanReference(plan_id: int | None = None) -> str:
@@ -113,26 +132,6 @@ def build_plan_tools(database: Database, ctx: PlanContext) -> list[BaseTool]:
         ):
             state.awaiting_plan_confirmation_id = int(reference["plan_id"])
         return json.dumps(reference, ensure_ascii=False)
-
-    @tool
-    async def planExists(plan_id: int) -> bool:
-        """按 id 判定这份方案**还能不能拿去实施**：存在、且状态是 pending → ``True``。
-
-        方案正文是大对象（实测一份一万字），而主控在派 coder 之前要确认的只有一件事：
-        这份方案还在、还没被执行过。所以这个工具**只回一个布尔、不拉正文** ——
-        主 Agent 读取权威执行清单并传给 coder，coder 再按步骤编号读取详细正文。
-
-        ``False`` 的四种情形：方案不存在 / 不属于本会话、已软删（closed）、
-        已被新方案替代（superseded）、已执行完（done）。
-
-        Args:
-            plan_id: 方案 ID（要核对的方案编号）。
-        """
-        async with database.session() as db:
-            status = await dao.plan_status(
-                db, session_id=ctx.session_db_id, plan_id=plan_id
-            )
-        return status == "pending"
 
     @tool
     async def deletePlan(plan_id: int, runtime: ToolRuntime = None) -> str:  # type: ignore[assignment]
@@ -210,85 +209,7 @@ def build_plan_tools(database: Database, ctx: PlanContext) -> list[BaseTool]:
             state.closed_plan_ids.append(plan_id)
         return f"方案 {plan_id} 已删除（状态改为 closed）。"
 
-    @tool
-    async def get_unexecuted_plan(plan_id: int | None = None) -> str:
-        """由主 Agent 按用户确认的 plan_id 读取全局约束和步骤依赖清单。"""
-        async with database.session() as db:
-            if plan_id is None:
-                plan = await dao.get_unexecuted_plan(db, session_id=ctx.session_db_id)
-            else:
-                plan = await dao.get_plan(db, session_id=ctx.session_db_id, plan_id=plan_id)
-            is_structured = getattr(plan, "format_version", 1) == structured.STRUCTURED_FORMAT
-            if plan is None or not (
-                plan.status == "pending"
-                or (plan_id is not None and plan.status == "executing")
-                or (plan_id is not None and is_structured and plan.status == "failed")
-            ):
-                return "没有未执行的方案。"
-            state = get_configurable("turn_state")
-            if isinstance(state, TurnState):
-                state.plan_id = plan.id
-            if is_structured:
-                return await format_manifest(
-                    db, plan, max_step_retries=ctx.max_step_retries,
-                )
-            return _format_plan(plan)
-
-    @tool
-    async def updatePlanStatus(plan_id: int, status: str) -> str:
-        """更新方案整体状态，由主 Agent 在派发 coder 前和收集结果后调用。
-
-        Args:
-            plan_id: 方案 ID（get_unexecuted_plan 返回结果里带）。
-            status: 新状态，取值 executing / done / failed。
-        """
-        if status not in ("executing", "done", "failed"):
-            return f"非法状态：{status}（应为 executing / done / failed）"
-        async with database.session() as db:
-            plan = await dao.get_plan(db, session_id=ctx.session_db_id, plan_id=plan_id)
-            if plan is None:
-                return "未找到本会话的方案。"
-            if getattr(plan, "format_version", 1) == structured.STRUCTURED_FORMAT:
-                if plan.status == status:
-                    return f"方案 {plan_id} 已处于 {status} 状态。"
-                expected = ("pending",) if status == "executing" else ("executing",)
-                if not await structured.lock_structured_plan(
-                    db, session_id=ctx.session_db_id, plan_id=plan_id, statuses=expected
-                ):
-                    return "当前方案状态不允许此操作，请先确认方案或核对执行状态。"
-                if status == "done":
-                    remaining = await db.scalar(
-                        select(PlanStep.step_id)
-                        .where(PlanStep.plan_id == plan_id, PlanStep.status != "done")
-                        .limit(1)
-                    )
-                    if remaining is not None:
-                        return f"还有步骤未验收（{remaining}），无法完成方案。"
-                    stages = await list_repository_stages(
-                        db, session_id=ctx.session_db_id, plan_id=plan_id,
-                    )
-                    if len(stages) > 1 and any(not stage.delivered for stage in stages):
-                        return "还有仓库未登记与最新提交匹配的 PR，不能完成整个多仓方案。"
-                if status == "failed":
-                    running = await db.scalar(
-                        select(PlanStep.step_id)
-                        .where(PlanStep.plan_id == plan_id, PlanStep.status == "running")
-                        .limit(1)
-                    )
-                    if running is not None:
-                        return f"请先记录正在执行的步骤 {running} 的结果和失败原因。"
-            await dao.set_plan_status(db, plan_id, status, session_id=ctx.session_db_id)
-        state = get_configurable("turn_state")
-        if isinstance(state, TurnState):
-            state.plan_id = plan_id
-        return f"方案 {plan_id} 状态已更新为 {status}。"
-
     return [
-        getPlan,
-        getPlanReference,
-        planExists,
-        deletePlan,
-        get_unexecuted_plan,
-        updatePlanStatus,
-        *build_structured_plan_tools(database, ctx),
+        get_plan, getPlanReference, deletePlan,
+        *build_structured_plan_tools(database, ctx, can_publish=reader == "planner"),
     ]

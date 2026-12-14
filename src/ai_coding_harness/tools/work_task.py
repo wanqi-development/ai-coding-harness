@@ -39,6 +39,8 @@ class WorkTaskContext:
     session_id: int | None = None
     temporary_credentials: TemporaryCredentials | None = None
     bind_worktree: bool = False
+    needs_repository: bool = False
+    repository_only: bool = False
 
 
 def _state() -> TurnState | None:
@@ -50,9 +52,26 @@ def _json(payload: Any) -> str:
     return json.dumps(payload, ensure_ascii=False, indent=2)
 
 
-async def _current(ctx: WorkTaskContext) -> _CurrentTask | None:
+async def _candidates(ctx: WorkTaskContext, *, pr_number: int | None = None) -> list[WorkTask]:
     async with ctx.database.session() as db:
-        return await dao.active_work_task(db, scope=ctx.scope)
+        tasks = await dao.active_work_tasks(db, scope=ctx.scope)
+        if pr_number is None:
+            return tasks
+        matches = []
+        for task in tasks:
+            pull = await db.get(PullRequest, task.pull_request_id) if task.pull_request_id is not None else None
+            if pull is not None and pull.number == pr_number:
+                matches.append(task)
+        return matches
+
+
+async def _with_submissions(ctx: WorkTaskContext, task: WorkTask) -> _CurrentTask:
+    async with ctx.database.session() as db:
+        return task, await dao.submissions_for(db, task.id)
+
+
+def _task_choices(tasks: list[WorkTask]) -> str:
+    return _json({"message": "有多个活跃任务，请明确指定 task_id。", "tasks": dao.work_task_candidates(tasks)})
 
 
 def _task_payload(current: _CurrentTask) -> dict[str, Any]:
@@ -169,7 +188,7 @@ async def _resume_current_task(
     target = await _lookup_linked_pull(ctx, task.pull_request_id, pr_number=pr_number)
     raw, pull = target
     if pull.state in _TERMINAL_PULL_STATES:
-        await _current(ctx)  # Reconcile the task status from the refreshed local PR mirror.
+        await _candidates(ctx)  # Reconcile the task status from the refreshed local PR mirror.
         return f"PR #{pull.number} 已合并或关闭，无法继续修改这份 PR。"
     branch, destination = _pull_branches(raw)
     if ctx.branch is not None and (branch, destination) != (ctx.branch, ctx.base_ref):
@@ -180,15 +199,15 @@ async def _resume_current_task(
 
 
 async def _refresh_current_task_for_new(
-    ctx: WorkTaskContext, current: _CurrentTask,
-) -> _CurrentTask | None:
-    pull_id = current[0].pull_request_id
+    ctx: WorkTaskContext, current: WorkTask,
+) -> list[WorkTask]:
+    pull_id = current.pull_request_id
     if pull_id is None or ctx.pulls is None:
-        return current
+        return [current]
     _, pull = await _lookup_linked_pull(ctx, pull_id)
     if pull.state in _TERMINAL_PULL_STATES:
-        return await _current(ctx)
-    return current
+        return await _candidates(ctx)
+    return [current]
 
 
 async def _create_and_bind_task(
@@ -220,8 +239,10 @@ async def _create_and_bind_task(
                 owner=ctx.scope.owner,
                 name=ctx.scope.repo,
             )
-        existing = await dao.active_work_task(db, scope=ctx.scope)
-        if existing is not None:
+        existing = await dao.active_work_tasks(db, scope=ctx.scope)
+        if len(existing) > 1:
+            return _task_choices(existing)
+        if existing:
             return (
                 f"当前仓库已有进行中的任务 #{existing[0].id}。"
                 "请重新确认这次需求与该任务的关系。"
@@ -258,17 +279,22 @@ async def _resume_pull_without_task(
 def build_work_task_tools(ctx: WorkTaskContext) -> list[BaseTool]:
     @tool
     async def getActiveWorkTask() -> str:
-        """Read the current non-terminal code task and all coder submissions."""
-        current = await _current(ctx)
-        if current is None:
+        """Read the active task or list candidates when the current repository has several."""
+        tasks = await _candidates(ctx)
+        if not tasks:
             return "当前没有进行中的代码任务。"
-        return _json(_task_payload(current))
+        if len(tasks) > 1:
+            return _task_choices(tasks)
+        return _json(_task_payload(await _with_submissions(ctx, tasks[0])))
 
     @tool
     async def openWorkTask(
         requirement_summary: str = Field(description="本轮需求摘要，说明要做的工作、范围和授权边界。"),
         relation: TASK_RELATION = Field(  # noqa: B008 - LangChain reads this as tool schema metadata.
             description="same 续接当前任务或指定 PR，new 开始新任务。有活跃任务且关系不明时用 unclear。",
+        ),
+        task_id: int | None = Field(
+            default=None, gt=0, description="续接普通任务时选择的活跃任务 ID，使用 relation=same。",
         ),
         title: str = Field(default="", description="新建任务的简短标题，可省略。续接已有任务时沿用原标题。"),
         base_ref: str = Field(
@@ -301,13 +327,27 @@ def build_work_task_tools(ctx: WorkTaskContext) -> list[BaseTool]:
         requirement = requirement_summary.strip()
         if not requirement:
             return "创建/绑定任务失败：requirement_summary 不能为空。"
-        if ctx.bind_worktree and (plan_id is not None or pr_number is not None):
+        state = _state()
+        if task_id is not None and (relation != "same" or plan_id is not None or pr_number is not None):
+            return '指定 task_id 时请使用 relation="same"，并省略方案和 PR 编号。'
+        if task_id is not None and state is not None and state.work_task_id not in (None, task_id):
+            return "本轮已绑定其他任务，请沿用当前任务。"
+        if ctx.repository_only and (session_repo_id is None or any(
+            value is not None for value in (plan_id, pr_number, task_id)
+        )):
+            return "请只指定本轮要查看的会话仓库 ID。"
+        if ctx.needs_repository and all(value is None for value in (plan_id, pr_number, session_repo_id)):
+            return "请明确指定本轮的方案、PR 或会话仓库 ID。"
+        already_scoped = state is not None and session_repo_id == state.execution_session_repo_id
+        if ctx.bind_worktree and (plan_id is not None or pr_number is not None or (
+            session_repo_id is not None and (not already_scoped or ctx.repository_only)
+        )):
             if plan_id is not None and (plan_id <= 0 or pr_number is not None):
                 return "请指定一个正整数方案编号，不要同时指定方案和 PR。"
             if pr_number is not None and (pr_number <= 0 or relation != "same"):
                 return "续接指定 PR 时，请传入正整数编号并使用 relation=\"same\"。"
             result = interrupt({
-                "kind": WORK_TARGET_INTERRUPT, "plan_id": plan_id, "pr_number": pr_number,
+                "kind": WORK_TARGET_INTERRUPT, "plan_id": plan_id, "pr_number": pr_number, "task_id": task_id,
                 "session_repo_id": session_repo_id, "operation": operation, "requirement": requirement,
             })
             return result if isinstance(result, str) else _json(result)
@@ -316,8 +356,17 @@ def build_work_task_tools(ctx: WorkTaskContext) -> list[BaseTool]:
                 return "请指定一个正整数方案编号，不要同时指定方案和 PR。"
             if plan_id != ctx.scope.plan_id:
                 return "该方案未绑定到本轮工作区，不能在当前目录执行或交付。"
-        current = await _current(ctx)
-        state = _state()
+        tasks = await _candidates(ctx, pr_number=pr_number)
+        selected_id = task_id if task_id is not None else (
+            state.work_task_id if state is not None and relation == "same" else None
+        )
+        if selected_id is not None:
+            tasks = [task for task in tasks if task.id == selected_id]
+            if not tasks:
+                return f"当前工作区没有匹配的活跃任务 #{selected_id}。"
+        if len(tasks) > 1:
+            return _task_choices(tasks)
+        current = await _with_submissions(ctx, tasks[0]) if tasks else None
         if state is not None and state.confirmed_plan_id is not None and ctx.scope.plan_id is None:
             return "本轮尚未绑定方案工作区，请按方案编号重新进入执行。"
         if ctx.branch is not None:
@@ -331,6 +380,8 @@ def build_work_task_tools(ctx: WorkTaskContext) -> list[BaseTool]:
             return "续接指定 PR 时，请传入正整数编号并使用 relation=\"same\"。"
         try:
             if current is not None:
+                if relation == "same" and ctx.bind_worktree and ctx.branch is None and current[0].pull_request_id is not None:
+                    return "该任务已关联 PR，请使用 pr_number 绑定对应的 PR 工作区。"
                 if ctx.branch is not None and state is not None and state.work_task_id == current[0].id:
                     # The router has already bound the exact target before agent construction.
                     return await _resume_current_task(
@@ -345,8 +396,10 @@ def build_work_task_tools(ctx: WorkTaskContext) -> list[BaseTool]:
                         f"当前已有任务 #{current[0].id}。先确认这次需求是继续当前任务，"
                         "还是一个需要等当前任务合并后再开始的新任务。"
                     )
-                remaining = await _refresh_current_task_for_new(ctx, current)
-                if remaining is not None:
+                remaining = await _refresh_current_task_for_new(ctx, current[0])
+                if len(remaining) > 1:
+                    return _task_choices(remaining)
+                if remaining:
                     task = remaining[0]
                     return (
                         f"当前任务 #{task.id} 尚未结束"

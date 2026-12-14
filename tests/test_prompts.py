@@ -62,7 +62,7 @@ class TestQa:
 class TestPlan:
     def test_plan_owns_discussion_design_and_plan_crud(self) -> None:
         assert "你是独立的方案智能体 Plan，直接与用户对话" in PLAN_AGENT_PROMPT
-        for tool in ("getPlanReference", "getPlan", "getPlanDraft", "getExecutionEnvironment"):
+        for tool in ("getPlanReference", "get_plan", "create_plan", "getExecutionEnvironment"):
             assert tool in PLAN_AGENT_PROMPT
         assert "`deletePlan(plan_id)`，根据确认弹窗的实际结果汇报" in PLAN_AGENT_PROMPT
         assert "确认实施 #编号" in PLAN_AGENT_PROMPT
@@ -76,7 +76,7 @@ class TestPlan:
             assert re.search(r"\b(?:coding|coder|reviewer)\b|主控|子智能体", prompt, re.IGNORECASE) is None
         assert "最终回复直接写简短摘要" in PLANNER_PROMPT
         assert "本轮仓库只读" in PLAN_AGENT_PROMPT
-        assert "用户只要求重置失败方案" in PLAN_AGENT_PROMPT
+        assert "保存草稿或修正失败方案" in PLAN_AGENT_PROMPT
 
     def test_planner_and_plan_share_the_method(self) -> None:
         for prompt in (PLAN_AGENT_PROMPT, PLANNER_PROMPT):
@@ -84,8 +84,8 @@ class TestPlan:
             assert "禁止通读仓库" in prompt
             assert "每个步骤交付一个可验收的成果" in prompt
             assert "直接依赖 depends_on" in prompt
-            assert "`savePlanSteps`" in prompt
-            assert "`publishPlan`" in prompt
+            assert "`create_plan`" in prompt
+            assert '`updatePlanStatus(plan_id, action="publish")`' in prompt
             assert "本地审查与交付准备" not in prompt
             assert "提交 PR」步骤" not in prompt
             assert "默认方案在本地审查后结束" not in prompt
@@ -98,9 +98,9 @@ class TestPlan:
         ):
             before, body = prompt.split(f"## {heading}\n", 1)
             section, after = body.split("\n## ", 1)
-            assert "`revisePlan`" in section
-            assert "`revisePlan(plan_id, steps=[...])`" in section
-            assert "revisePlan" not in before + after
+            assert "`create_plan(plan_id, ...)`" in section
+            assert "失败步骤回到 pending" in section
+            assert "revisePlan" not in before + section + after
 
     def test_first_plan_saves_verified_repo_memory_before_design(self) -> None:
         for prompt in (PLAN_AGENT_PROMPT, PLANNER_PROMPT):
@@ -147,15 +147,19 @@ class TestCoding:
         assert "`openWorkTask`" in implementation
         assert '`operation="execute"`' in implementation
         assert "重置失败步骤，沿用原编号" in implementation
+    def test_coding_passes_the_plan_reference_and_reads_only_content(self) -> None:
+        assert '`get_plan(plan_id, key="content")`' in CODING_PROMPT
+        assert "由 Coder 读取步骤" in CODING_PROMPT
 
     def test_coding_resumes_revised_plan_without_confirmation(self) -> None:
         duties = CODING_PROMPT.split("## 你的职责\n", 1)[1].split("\n## ", 1)[0]
         _, blockers = duties.split("- **处理实施阻塞**", 1)
         blockers = blockers.split("- **绑定本轮任务和工作区**", 1)[0]
         assert "confirmRevisedPlan" not in duties
-        assert "直接对原方案调用 `revisePlan`" in blockers
-        assert "按原编号调用 `get_unexecuted_plan(plan_id)`" in blockers
-        assert "直接派 coder 续跑，无需用户再次确认" in blockers
+        assert "用 `create_plan` 修正原失败方案" in blockers
+        assert "修正回到 pending 后" in blockers
+        assert "沿用原编号和已有授权" in blockers
+        assert "从实施入口绑定原工作区" in blockers
         assert "resetPlanStatus" not in blockers
         assert "**环境前置条件缺失**" in blockers and "等用户选择" in blockers
 
@@ -206,7 +210,7 @@ class TestCoder:
 
     def test_pure_docs_have_a_direct_workflow(self) -> None:
         assert "工作流程 C：纯文档直做" in CODER_PROMPT
-        assert "不调用 `get_unexecuted_plan`" in CODER_PROMPT
+        assert "不调用 `get_plan`" in CODER_PROMPT
         assert "不得修改源码、测试、配置、依赖或构建文件" in CODER_PROMPT
         assert "`docs/<主题>` 分支" in CODER_PROMPT
 
@@ -221,9 +225,9 @@ class TestCoder:
         assert "A：实施已确认的技术方案" in CODER_PROMPT
         assert "B：修复已有 PR 中指定的审查问题" in CODER_PROMPT
         assert "C：执行纯文档修改" in CODER_PROMPT
-        assert "`get_unexecuted_plan(plan_id)`" in MAIN_AGENT_PROMPT
-        assert "收到哪个 `plan_id` 就只实施该方案" in CODER_PROMPT
-        assert "`readPlanStep(plan_id, step_id)`" in CODER_PROMPT
+        assert '`get_plan(plan_id, key="content")`' in MAIN_AGENT_PROMPT
+        assert '`get_plan(plan_id, key="steps")`' in CODER_PROMPT
+        assert '`get_plan(plan_id, key="steps", step_id=step_id)`' in CODER_PROMPT
         assert "用 `recordPlanStep` 标记 running" in CODER_PROMPT
         assert "方案整体状态与交付动作由主 Agent" in CODER_PROMPT
         assert "不跳步、不合并、不擅自改序" not in CODER_PROMPT

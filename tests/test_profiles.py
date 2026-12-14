@@ -195,9 +195,9 @@ class TestMainTools:
     def test_independent_plan_has_planning_but_no_execution_tools(self) -> None:
         assert set(_main_tools(PLAN_FORM)) == {
             "web_search_tool", "fetch_url_tool", "get_pr_info", "list_pr_comments",
-            "getPlanReference", "planExists", "read_repo_memory", "save_repo_memory",
-            "createPlanDraft", "getPlanDraft", "revisePlan", "savePlanSteps", "publishPlan", "getPlan",
-            "deletePlan", "resetPlanStatus", "getExecutionEnvironment",
+            "getPlanReference", "read_repo_memory", "save_repo_memory",
+            "create_plan", "get_plan",
+            "deletePlan", "updatePlanStatus", "getExecutionEnvironment", "listPlanRepositories",
         }
 
     def test_orchestrate_has_the_full_crew_tools(self) -> None:
@@ -208,7 +208,7 @@ class TestMainTools:
         assert "close_pr" in names
         assert "create_pr" in names
         assert "getPlanReference" in names
-        assert "planExists" in names
+        assert "planExists" not in names
         for name in (
             "getActiveWorkTask",
             "openWorkTask",

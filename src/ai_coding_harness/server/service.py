@@ -76,7 +76,6 @@ class HarnessService:
         )
         self._chat_turn = ChatTurn(
             settings=settings,
-            database=database,
             manager=manager,
             intents=self._intents,
             clarifications=self._clarifications,

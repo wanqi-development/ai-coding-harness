@@ -3,10 +3,10 @@
 from collections import defaultdict
 from collections.abc import Iterable
 
-from sqlalchemy import and_, or_, select
+from sqlalchemy import and_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from ai_coding_harness.db.models import Plan, PlanStep, SessionRepository
+from ai_coding_harness.db.models import Plan, PlanRepository, PlanStep, SessionRepository
 
 _ACTIVE_PLAN_STATUSES = ("draft", "awaiting_confirmation", "pending", "executing", "failed")
 
@@ -30,26 +30,24 @@ async def count_plan_overlaps(
         select(SessionRepository).where(SessionRepository.session_id == session_id)
     )).all()
     identities = {binding.id: binding.repository_id for binding in bindings}
-    primary = next((binding.repository_id for binding in bindings if binding.is_primary), None)
+    sole_repository = bindings[0].repository_id if len(bindings) == 1 else None
     scopes = defaultdict(list)
     for binding_id, paths in targets:
-        identity = primary if binding_id is None else identities.get(binding_id)
+        identity = sole_repository if binding_id is None else identities.get(binding_id)
         if identity is not None:
             scopes[identity].append(tuple(paths))
     if not scopes:
         return 0
     rows = await db.execute(
         select(Plan.id, SessionRepository.repository_id, PlanStep.write_scope)
-        .outerjoin(PlanStep, PlanStep.plan_id == Plan.id)
-        .join(SessionRepository, and_(
-            SessionRepository.session_id == Plan.session_id,
-            or_(
-                SessionRepository.id == PlanStep.session_repo_id,
-                and_(PlanStep.session_repo_id.is_(None), SessionRepository.is_primary),
-            ),
+        .join(PlanRepository, PlanRepository.plan_id == Plan.id)
+        .join(SessionRepository, SessionRepository.id == PlanRepository.session_repo_id)
+        .outerjoin(PlanStep, and_(
+            PlanStep.plan_id == Plan.id, PlanStep.session_repo_id == PlanRepository.session_repo_id,
         ))
         .where(
             Plan.id != plan_id,
+            SessionRepository.session_id == Plan.session_id,
             Plan.status.in_(_ACTIVE_PLAN_STATUSES),
             SessionRepository.repository_id.in_(scopes),
         )

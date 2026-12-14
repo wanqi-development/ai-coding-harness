@@ -15,7 +15,7 @@ from ai_coding_harness.config import Settings
 from ai_coding_harness.core.codeplatform import RepoSpec
 from ai_coding_harness.db import dao
 from ai_coding_harness.db.dao.session_repositories import add_binding, list_bindings
-from ai_coding_harness.db.models import Plan, PlanCheckout, PlanStep, WorkTask
+from ai_coding_harness.db.models import Plan, PlanCheckout, PlanRepository, PlanStep, WorkTask
 from ai_coding_harness.server.intent import SOURCE_LLM, IntentDecision
 from ai_coding_harness.server.turn.chat import ChatTurn
 from ai_coding_harness.server.turn.intent import TurnContext
@@ -53,7 +53,7 @@ async def test_target_is_bound_inside_executor_ignoring_old_task_9(tmp_path, mon
             if delivery:
                 await add_binding(
                     db, session_id=source.id, platform="gitee", owner="team", name="frontend",
-                    url="https://gitee.com/team/frontend", alias="web",
+                    url="https://gitee.com/team/frontend",
                 )
                 binding = (await list_bindings(db, source.id))[1]
                 db.add(Plan(id=79, session_id=source.id, owner="team", repo="frontend",
@@ -63,6 +63,7 @@ async def test_target_is_bound_inside_executor_ignoring_old_task_9(tmp_path, mon
                     plan_id=79, step_id="UI", position=1, goal="UI", status="done",
                     depends_on=[], write_scope=[], done_criteria=[], session_repo_id=binding.id,
                 ))
+                db.add(PlanRepository(plan_id=79, session_repo_id=binding.id, position=1))
                 db.add(PlanCheckout(
                     plan_id=79, session_repo_id=binding.id, base_ref="master", base_commit=sha,
                 ))
@@ -74,6 +75,10 @@ async def test_target_is_bound_inside_executor_ignoring_old_task_9(tmp_path, mon
                 expected_task_id = task.id
             else:
                 binding, = await list_bindings(db, source.id)
+                db.add(WorkTask(
+                    id=10, user_id=1, session_id=source.id, git_platform="gitee", owner="team",
+                    repo="backend", requirement_summary="different task in the current session", status="active",
+                ))
                 expected_task_id = None
 
         session = Session(
@@ -117,6 +122,8 @@ async def test_target_is_bound_inside_executor_ignoring_old_task_9(tmp_path, mon
             tools = build_work_task_tools(WorkTaskContext(database, scope, bind_worktree=True))
 
             def select_tool(state, config: RunnableConfig):
+                assert config["configurable"]["turn_state"].work_task_id is None
+                assert config["configurable"]["turn_state"].work_task_payload is None
                 assert state["messages"][-1].content == message
                 assert previous in config["configurable"]["turn_state"].history
                 args = {"requirement_summary": "continue", "relation": "same", "session_repo_id": binding.id}
@@ -136,6 +143,7 @@ async def test_target_is_bound_inside_executor_ignoring_old_task_9(tmp_path, mon
                     assert runtime.repo_dir.endswith(f"/plans/plan-79/repo-{binding.id}")
                     assert turn.work_task_id == expected_task_id
                 else:
+                    assert turn.work_task_id != 10
                     assert runtime.repo_dir.endswith(f"/pulls/repo-{binding.id}/pr-39")
                     assert turn.execution_pr_number == 39
                     assert turn.work_task_payload["session_id"] == child.id
@@ -158,7 +166,7 @@ async def test_target_is_bound_inside_executor_ignoring_old_task_9(tmp_path, mon
             changes=SimpleNamespace(for_round=AsyncMock(return_value=None)),
             clarifications=clarifications, records=records, usage=TurnUsage(settings=settings), database=database,
         )
-        turn = ChatTurn(settings=settings, database=database, manager=manager, intents=intents,
+        turn = ChatTurn(settings=settings, manager=manager, intents=intents,
                         clarifications=clarifications, records=records, executor=executor)
         frames = [frame async for frame in turn.chat(session, message)]
         assert any(frame["type"] == "ai" and frame["content"] == "bound" for frame in frames), frames
@@ -169,5 +177,57 @@ async def test_target_is_bound_inside_executor_ignoring_old_task_9(tmp_path, mon
             assert (await db.get(WorkTask, 9)).status == "active"
             if delivery:
                 assert (await db.get(Plan, 79)).status == "failed"
+    finally:
+        await database.dispose()
+
+
+@pytest.mark.asyncio
+async def test_direct_repository_target_scopes_runtime_without_mutating_session(tmp_path):
+    from ai_coding_harness.server.turn.task_target import WorkTarget
+
+    database = SQLiteTestDatabase(Settings(
+        _env_file=None, database_url=f"sqlite+aiosqlite:///{tmp_path / 'repo-target.sqlite3'}",
+    ))
+    await database.prepare()
+    try:
+        async with database.session() as db:
+            row = await dao.create_session(db, public_id=uuid4())
+            await dao.create_repository(
+                db, session_id=row.id, owner="team", name="backend",
+                url="https://gitee.com/team/backend",
+            )
+            await add_binding(
+                db, session_id=row.id, platform="gitee", owner="team", name="frontend",
+                url="https://gitee.com/team/frontend",
+            )
+            backend, frontend = await list_bindings(db, row.id)
+        session = Session(
+            public_id=str(row.public_id), db_id=row.id, repo=RepoSpec(owner="team", repo="backend"),
+            repo_url=backend.url, repositories=(backend, frontend),
+        )
+        sandbox = SimpleNamespace(run=AsyncMock(return_value=SimpleNamespace(exit_code=0)))
+        runtime = SessionRuntime(sandbox=sandbox, backend=object())
+        manager = object.__new__(SessionManager)
+        manager._db = database
+        manager._settings = Settings(_env_file=None)
+        manager._store = manager._safety = None
+        with pytest.raises(ValueError, match="请选择"):
+            WorkTarget(requirement="检查")
+        with pytest.raises(ValueError, match="未绑定"):
+            await manager.prepare_repository_execution(session, runtime, binding_id=frontend.id + 1)
+        sandbox.run.assert_not_awaited()
+
+        target = WorkTarget(requirement="检查", session_repo_id=frontend.id)
+        selected_session, selected_runtime = await manager.prepare_repository_execution(
+            session, runtime, binding_id=target.session_repo_id,
+        )
+        assert selected_session.repo.repo == "frontend"
+        assert selected_runtime.session_repo_id == frontend.id
+        assert selected_runtime.repo_dir.endswith(f"/repos/repo-{frontend.id}")
+        assert selected_runtime.sandbox is runtime.sandbox
+        assert selected_runtime.backend is not runtime.backend
+        assert frontend.url in sandbox.run.await_args.args[0]
+        assert session.repo.repo == "backend"
+        assert runtime.session_repo_id is None
     finally:
         await database.dispose()

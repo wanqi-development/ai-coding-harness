@@ -90,14 +90,15 @@ async def command_variables(
 ) -> tuple[int, dict[str, tuple[EnvironmentScope, bytes]]] | None:
     """Validate the workspace binding and fetch only requested, winning values."""
     binding = SessionRepository
-    target = binding.id == session_repo_id if session_repo_id is not None else binding.is_primary.is_(True)
     result = await db.execute(
         select(binding.id, binding.repository_id).join(AgentSession, AgentSession.id == binding.session_id).where(
-            binding.session_id == session_id, target,
+            binding.session_id == session_id,
             AgentSession.user_id == user_id, AgentSession.status == "active",
-        )
+            *((binding.id == session_repo_id,) if session_repo_id is not None else ()),
+        ).limit(2)
     )
-    bound = result.one_or_none()
+    rows = result.all()
+    bound = rows[0] if len(rows) == 1 else None
     if bound is None:
         return None
     binding_id, repository_id = bound

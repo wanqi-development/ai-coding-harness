@@ -109,31 +109,38 @@ async def get_work_task(
     return task, await submissions_for(db, task.id)
 
 
-async def active_work_task(
-    db: AsyncSession,
-    *,
-    scope: WorkTaskScope,
-) -> tuple[WorkTask, list[TaskSubmission]] | None:
-    """Return the newest live task, refreshing stale PR-backed states."""
-    tasks = list(
-        await db.scalars(
-            select(WorkTask)
-            .where(
-                *scope.predicates(),
-                WorkTask.status.in_(ACTIVE_TASK_STATUSES),
-            )
-            .order_by(WorkTask.id.desc())
-        )
+async def active_work_tasks(db: AsyncSession, *, scope: WorkTaskScope) -> list[WorkTask]:
+    """List live tasks, reconciling terminal states from the local PR mirror."""
+    tasks = await db.scalars(
+        select(WorkTask).where(
+            *scope.predicates(), WorkTask.status.in_(ACTIVE_TASK_STATUSES),
+        ).order_by(WorkTask.id.desc())
     )
+    live = []
     for task in tasks:
-        if task.pull_request_id is None:
-            return task, await submissions_for(db, task.id)
-        pull = await db.get(PullRequest, task.pull_request_id)
+        pull = await db.get(PullRequest, task.pull_request_id) if task.pull_request_id is not None else None
         if pull is None or pull.state not in {"merged", "closed"}:
-            return task, await submissions_for(db, task.id)
-        task.status = "merged" if pull.state == "merged" else "closed"
-        task.finished_at = datetime.now(UTC)
-    return None
+            live.append(task)
+        else:
+            task.status = "merged" if pull.state == "merged" else "closed"
+            task.finished_at = datetime.now(UTC)
+    return live
+
+
+async def active_work_task(
+    db: AsyncSession, *, scope: WorkTaskScope,
+) -> tuple[WorkTask, list[TaskSubmission]] | None:
+    """Return the unique live task in the requested scope."""
+    tasks = await active_work_tasks(db, scope=scope)
+    if len(tasks) > 1:
+        raise ValueError("查询范围内有多个活跃任务，请明确绑定目标。")
+    if not tasks:
+        return None
+    return tasks[0], await submissions_for(db, tasks[0].id)
+
+
+def work_task_candidates(tasks: list[WorkTask]) -> list[dict[str, Any]]:
+    return [{"task_id": task.id, "title": task.title, "branch": task.branch} for task in tasks]
 
 
 async def create_work_task(

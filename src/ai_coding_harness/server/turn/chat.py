@@ -8,7 +8,6 @@ from typing import Any
 
 from ai_coding_harness.agent.turn_state import TurnAccounting, TurnState
 from ai_coding_harness.config import Settings
-from ai_coding_harness.db import Database, dao
 from ai_coding_harness.safety.redact import (
     detect_credential,
     redact,
@@ -46,7 +45,6 @@ class ChatTurn:
         self,
         *,
         settings: Settings,
-        database: Database,
         manager: SessionManager,
         intents: TurnIntent,
         clarifications: TurnClarifications,
@@ -54,7 +52,6 @@ class ChatTurn:
         executor: TurnExecutor,
     ) -> None:
         self._settings = settings
-        self._db = database
         self._manager = manager
         self._intents = intents
         self._clarifications = clarifications
@@ -120,22 +117,6 @@ class ChatTurn:
         previous_reply = context.previous_reply
         previous_intent = context.previous_intent
         dialogue = context.dialogue
-        active_work: dict[str, Any] | None = None
-        if user_id is not None:
-            scope = dao.WorkTaskScope(
-                user_id=user_id,
-                git_platform=session.repo.platform.value,
-                owner=session.repo.owner,
-                repo=session.repo.repo,
-                session_id=session.db_id,
-            )
-            try:
-                async with self._db.session() as db:
-                    current_task = await dao.active_work_task(db, scope=scope)
-                    if current_task is not None:
-                        active_work = dao.work_task_payload(*current_task)
-            except Exception:
-                logger.exception("读取当前代码任务失败（本轮仍继续）")
         accounting = TurnAccounting()
         if chosen is not None:
             message, chosen_intent, chosen_label = chosen
@@ -204,7 +185,6 @@ class ChatTurn:
             tool_call_limit=self._settings.turn_tool_call_limit,
             tool_call_warning=self._settings.turn_tool_call_warning,
             allowed_intents=TASK_TYPES,
-            work_task_payload=active_work,
             accounting=accounting,
             # 回调契约是 (message, history)：把 session 与「助手上一轮末尾」先绑进去，
             # 让重判也能看到「用户在回答哪个问题」（不绑的话它只看得到用户那几句）。

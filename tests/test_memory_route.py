@@ -106,7 +106,12 @@ def _patch_session(monkeypatch: pytest.MonkeyPatch, repo: Any) -> None:
         )
         return row, repo
 
+    async def list_bindings(db: Any, session_id: int) -> tuple:
+        assert session_id == 1
+        return ()
+
     monkeypatch.setattr(dao, "get_session_with_repo", get_session_with_repo)
+    monkeypatch.setattr("ai_coding_harness.api.session_lookup.list_bindings", list_bindings)
 
 
 def _repo_row() -> Any:

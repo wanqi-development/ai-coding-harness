@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 from deepagents.backends.protocol import BackendProtocol
 from langchain.agents.middleware import (
@@ -69,6 +69,7 @@ class MiddlewareContext:
     prepare_skill_workspace: Callable[[], Awaitable[None]] | None = None
     user_id: int | None = None
     project_root_override: str | None = None
+    needs_repository: bool = False
 
 
 def get_middleware(
@@ -93,6 +94,13 @@ def get_middleware(
         skill_import_root=context.skill_import_root,
         project_root_override=context.project_root_override,
     )
+    if context.needs_repository:
+        policy = replace(policy, writes_project=False, write_roots=(), hidden_tools=policy.hidden_tools | {
+            "execute", "ls", "read_file", "glob", "grep", "edit_file", "write_file",
+            "sync_repo_code", "getExecutionEnvironment", "read_repo_memory", "save_repo_memory",
+            "getActiveWorkTask", "recordTaskSubmission", "updateWorkTask",
+            "get_pr_info", "list_pr_comments", "create_pr", "comment_pr", "close_pr",
+        })
     form = profile.form if is_main else None
 
     # The shared budget counts requests before the boundary can reject them.
@@ -102,7 +110,7 @@ def get_middleware(
         ToolBudgetMiddleware(agent=role),
         BoundaryMiddleware(policy, context.safety, context.git_approval),
     ]
-    if context.repo is not None and context.backend is not None:
+    if not context.needs_repository and context.repo is not None and context.backend is not None:
         middleware.append(
             build_memory_middleware(
                 settings,

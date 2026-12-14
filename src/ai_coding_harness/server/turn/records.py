@@ -5,6 +5,7 @@ import json
 import logging
 import re
 from collections.abc import Mapping
+from datetime import UTC, datetime
 from typing import Any
 
 from sqlalchemy import select
@@ -320,10 +321,17 @@ class TurnRecords:
                 raise ValueError(f"方案 #{plan.id} 当前不可实施，状态为 {plan.status}。")
             if plan.status == "failed":
                 if resume:
-                    raise ValueError(f"方案 #{plan.id} 已失败，请回复「确认实施 #{plan.id}」重置并重试。")
-                await structured.reset_failed_plan(
-                    db, session_id=session.db_id, plan_id=plan.id, confirmed=True,
-                )
+                    raise ValueError(f"方案 #{plan.id} 已失败，请先用 create_plan 修正，或明确确认重试。")
+                if not await structured.lock_structured_plan(
+                    db, session_id=session.db_id, plan_id=plan.id, statuses=("failed",),
+                ):
+                    raise ValueError(f"方案 #{plan.id} 状态已变化，请重新核对。")
+                now = datetime.now(UTC).isoformat()
+                for step in await structured.list_plan_steps(db, plan.id):
+                    if step.status == "failed":
+                        structured.reset_failed_step(step, reset_at=now)
+                plan.status = "pending"
+                plan.started_at = plan.finished_at = plan.parallel_validation = None
                 return plan.id
             if plan.status == "pending":
                 return plan.id

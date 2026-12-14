@@ -30,14 +30,12 @@ _TITLE_MAX = 30
 WORKSPACE_ERROR_MESSAGE = "代码工作区创建异常，请重试"
 
 # 会改动方案的那几个：跑完就重读一份快照推给前端（幂等，同一状态只推一帧）。
-# ``getPlan`` 不在里面 —— 它只读，读了不该动面板。
+# ``get_plan`` 不在里面 —— 它只读，读了不该动面板。
 _PLAN_TOOLS = frozenset(
     {
         "deletePlan",
-        "resetPlanStatus",
-        "revisePlan",
+        "create_plan",
         "updatePlanStatus",
-        "publishPlan",
         "recordPlanStep",
     }
 )
