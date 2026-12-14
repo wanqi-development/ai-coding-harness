@@ -14,6 +14,9 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 
+from redis.exceptions import ConnectionError as RedisConnectionError
+from redis.exceptions import TimeoutError as RedisTimeoutError
+
 from ai_coding_harness.server.output_run_context import current_output_run
 from ai_coding_harness.server.run_frame_writer import QueuedRunOutput, RunFrameWriter
 from ai_coding_harness.server.run_store import (
@@ -123,21 +126,29 @@ class RunAccess:
 
     def _schedule_approval_expiry(self, session: Session, pending: dict[str, Any]) -> None:
         approval_id = pending["approval_id"]
-        if approval_id in self._approval_timers:
+        credential = pending.get("kind") == "command_environment"
+        if approval_id in self._approval_timers or (credential and pending.get("run_id")):
             return
 
         async def expire() -> None:
             try:
                 deadline = datetime.fromisoformat(pending["expires_at"])
                 await asyncio.sleep(max(0, (deadline - datetime.now(UTC)).total_seconds()))
-                for _ in range(5):
+                attempts = 0
+                while True:
                     try:
                         await self._approval_expiry_dispatch(
                             session, approval_id=approval_id, choice="deny"
                         )
                         return
-                    except RunInProgress:
-                        await asyncio.sleep(1)
+                    except (RunInProgress, RedisConnectionError, RedisTimeoutError) as exc:
+                        attempts += 1
+                        if not credential:
+                            if not isinstance(exc, RunInProgress):
+                                raise
+                            if attempts >= 5:
+                                return
+                        await asyncio.sleep(min(attempts, 30) if credential else 1)
             except Exception:
                 logger.exception("Git approval expiry failed: %s", approval_id)
             finally:

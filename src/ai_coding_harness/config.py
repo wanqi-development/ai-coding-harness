@@ -10,7 +10,7 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
-from pydantic import Field
+from pydantic import Field, SecretStr
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from ai_coding_harness.constants import paths
@@ -462,6 +462,10 @@ class Settings(BaseSettings):
     redis_session_cache_ttl_seconds: int = int(
         os.getenv("REDIS_SESSION_CACHE_TTL_SECONDS", "300")
     )
+    command_credential_request_seconds: int = Field(default=86_400, gt=0)
+    command_credential_ttl_seconds: int = Field(default=900, gt=0)
+    task_credential_ttl_seconds: int = Field(default=3600, gt=0)
+    command_env_encryption_key: SecretStr = SecretStr("")
     session_cache_encryption_key: str = os.getenv("SESSION_CACHE_ENCRYPTION_KEY", "")
     session_cache_key_version: int = int(os.getenv("SESSION_CACHE_KEY_VERSION", "1"))
     verify_repo_access: bool = os.getenv("VERIFY_REPO_ACCESS", "true").strip().lower() in (

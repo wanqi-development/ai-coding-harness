@@ -33,6 +33,7 @@ import {
 import ModelConfigDialog from './ModelConfigDialog.vue'
 import ModelEntry from './ModelEntry.vue'
 import ProvidersPanel from './ProvidersPanel.vue'
+import RepositoriesPanel from './RepositoriesPanel.vue'
 import UserAdminPanel from './UserAdminPanel.vue'
 import { formatWindow, parseWindow } from '../../lib/modelWindow'
 import {
@@ -55,6 +56,7 @@ const emit = defineEmits<{ close: []; 'reset-layout': []; panel: [SettingsPanel]
 const ALL_PANELS: { key: SettingsPanel; label: string; admin?: boolean }[] = [
   { key: 'basic', label: '基本设置' },
   { key: 'look', label: '外观' },
+  { key: 'repositories', label: '仓库' },
   { key: 'users', label: '用户管理', admin: true },
   { key: 'models', label: '模型配置' },
   { key: 'providers', label: '提供商', admin: true },
@@ -904,6 +906,7 @@ onUnmounted(() => window.removeEventListener('keydown', onKeydown))
           </template>
 
           <!-- 外观：主题 / 代码字号 / 对话列宽，都是立刻生效 -->
+          <RepositoriesPanel v-else-if="panel === 'repositories'" />
           <template v-else-if="panel === 'look'">
             <section class="section">
               <h3>外观</h3>

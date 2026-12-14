@@ -11,10 +11,12 @@ from ai_coding_harness.api.middleware import ApiLogMiddleware
 from ai_coding_harness.api.routes import (
     auth,
     chat,
+    command_environment,
     health,
     me,
     model_config,
     repo,
+    repository_catalog,
     resources,
     sessions,
     users,
@@ -40,6 +42,8 @@ def create_app(settings: Settings, runtime_factory: RuntimeFactory) -> FastAPI:
     app.include_router(health.router)
     app.include_router(auth.router)
     app.include_router(users.router)
+    app.include_router(repository_catalog.router)
+    app.include_router(command_environment.router)
     app.include_router(me.router)
     app.include_router(sessions.router)
     app.include_router(chat.router)

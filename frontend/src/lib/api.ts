@@ -529,7 +529,7 @@ export interface GitApprovalOption {
 export interface GitApprovalInfo {
   run_id?: string | null
   approval_id: string
-  kind?: 'git_approval' | 'plan_delete' | 'skill_publish'
+  kind?: 'git_approval' | 'plan_delete' | 'skill_publish' | 'command_environment'
   request_hash: string
   tool_call_id: string
   command: string
@@ -539,6 +539,9 @@ export interface GitApprovalInfo {
   choice?: string | null
   options: GitApprovalOption[]
   details: {
+    missing_env?: string[]
+    env_hints?: Record<string, { description?: string; example?: string; optional?: boolean }>
+    task_available?: boolean
     skill_name?: string
     revision?: number
     roles?: string[]
@@ -620,11 +623,11 @@ export async function listSessions(allUsers = false): Promise<SessionItem[]> {
 
 /** 用户明确新建会话，即使已有同仓会话也不复用。 */
 export async function createSession(
-  repoUrl: string,
+  repositoryId: number,
   additionalRepositories: RepositoryBindingInput[] = [],
 ): Promise<{ sessionId: string; reused: boolean }> {
   const body = {
-    repo_url: repoUrl,
+    repository_id: repositoryId,
     reuse_existing: false,
     ...(additionalRepositories.length ? { additional_repositories: additionalRepositories } : {}),
   }
@@ -756,6 +759,23 @@ export async function getClarification(id: string): Promise<ClarificationInfo | 
 export async function getGitApproval(id: string): Promise<GitApprovalInfo | null> {
   const r = await fetch(`/sessions/${id}/git-approval`)
   if (!r.ok) throw new Error(`审批状态加载失败：${r.status}`)
+  return r.json()
+}
+
+export type CredentialMode = 'task' | 'command'
+
+export class CredentialRequestExpiredError extends Error {}
+
+export async function submitCommandCredentials(
+  id: string, approvalId: string, mode: CredentialMode, values: Record<string, string>,
+): Promise<GitApprovalInfo> {
+  const r = await fetch(`/sessions/${encodeURIComponent(id)}/environment-requests/${encodeURIComponent(approvalId)}`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ mode, values }),
+  })
+  if (r.status === 410) throw new CredentialRequestExpiredError(await errorDetail(r, '凭证申请已过期'))
+  if (!r.ok) throw new Error(await errorDetail(r, `凭证提交失败：${r.status}`))
   return r.json()
 }
 
@@ -1268,8 +1288,76 @@ export interface RepoFile {
 }
 
 export interface RepositoryBindingInput {
-  repo_url: string
+  repository_id: number
   alias: string
+}
+
+export interface RegisteredRepository {
+  repository_id: number
+  url: string
+  display_name: string
+  environment_count: number
+}
+
+export interface EnvironmentVariableDraft {
+  name: string
+  value: string
+  description: string
+}
+
+export interface EnvironmentVariableItem {
+  name: string
+  description: string
+  updated_at: string
+}
+
+export type EnvironmentTarget =
+  | { kind: 'repository'; id: number }
+  | { kind: 'session'; id: string; sessionRepositoryId?: number }
+
+function environmentUrl(target: EnvironmentTarget, name?: string) {
+  const prefix = target.kind === 'repository' ? '/me/repositories' : '/sessions'
+  const binding = target.kind === 'session' ? target.sessionRepositoryId : undefined
+  const query = binding === undefined ? '' : `?session_repository_id=${binding}`
+  return `${prefix}/${encodeURIComponent(target.id)}/environment${name ? `/${encodeURIComponent(name)}` : ''}${query}`
+}
+
+export async function listEnvironmentVariables(target: EnvironmentTarget): Promise<EnvironmentVariableItem[]> {
+  const response = await fetch(environmentUrl(target))
+  if (!response.ok) throw new Error(await errorDetail(response, '环境变量读取失败'))
+  return response.json()
+}
+
+export async function saveEnvironmentVariable(target: EnvironmentTarget, draft: EnvironmentVariableDraft) {
+  const response = await fetch(environmentUrl(target, draft.name), {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ value: draft.value, description: draft.description }),
+  })
+  if (!response.ok) throw new Error(await errorDetail(response, '环境变量保存失败'))
+}
+
+export async function deleteEnvironmentVariable(target: EnvironmentTarget, name: string) {
+  const response = await fetch(environmentUrl(target, name), { method: 'DELETE' })
+  if (!response.ok) throw new Error(await errorDetail(response, '环境变量删除失败'))
+}
+
+export async function listRegisteredRepositories(): Promise<RegisteredRepository[]> {
+  const r = await fetch('/me/repositories')
+  if (!r.ok) throw new Error(await errorDetail(r, '仓库目录加载失败'))
+  return r.json()
+}
+
+export async function saveRegisteredRepository(
+  body: { display_name: string; url?: string; environment?: EnvironmentVariableDraft[] }, id?: number,
+): Promise<RegisteredRepository> {
+  const r = await fetch(id === undefined ? '/me/repositories' : `/me/repositories/${id}`, {
+    method: id === undefined ? 'POST' : 'PATCH',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+  })
+  if (!r.ok) throw new Error(await errorDetail(r, '仓库保存失败'))
+  return r.json()
 }
 
 export interface SessionRepository {

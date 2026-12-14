@@ -125,6 +125,7 @@ class TurnState:
         self.replaying_tool_attempts: set[str] = set()
         self.replaying_repeat_calls: set[str] = set()
         self.tool_budget_notified: set[str] = set()
+        self.work_target_binding_failed = False
         self.validation_repo_dir = ""
         self.validation_backend: BackendProtocol | None = None
         self.validation_version = ""
@@ -154,6 +155,7 @@ class TurnState:
         self.execution_pr_number: int | None = None
         self.delivery_only = False
         self.work_task_id: int | None = None
+        self.expired_credential_names: dict[str, list[str]] = {}
         self.work_task_payload: dict[str, Any] | None = (
             dict(work_task_payload) if work_task_payload is not None else None
         )

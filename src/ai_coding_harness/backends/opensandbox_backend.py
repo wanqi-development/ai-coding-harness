@@ -21,7 +21,14 @@ from deepagents.backends.protocol import (
 )
 from deepagents.backends.sandbox import BaseSandbox
 
+from ai_coding_harness.safety.command_redaction import redact_command_text, redact_command_values
 from ai_coding_harness.safety.permissions import CommandSafety
+from ai_coding_harness.sandbox.proxy import OpenSandboxProxy
+from ai_coding_harness.sandbox.types import CommandResult
+
+
+def _combined_output(result: CommandResult) -> str:
+    return "\n".join(part for part in (result.stdout, result.stderr) if part)
 
 
 class OpenSandboxBackend(BaseSandbox):
@@ -49,20 +56,34 @@ class OpenSandboxBackend(BaseSandbox):
         command: str,
         *,
         timeout: int | None = None,
+        envs: dict[str, str] | None = None,
+        cwd: str | None = None,
     ) -> ExecuteResponse:
         if self._safety is not None:
             reason = self._safety.check(command)
             if reason is not None:
                 return ExecuteResponse(output=reason, exit_code=1)
-        result = await self._sandbox.run(
-            command,
-            timeout=timedelta(seconds=timeout) if timeout is not None else None,
-            **({"cwd": self._cwd} if self._cwd is not None else {}),
-        )
-        output = result.stdout
-        if result.stderr:
-            output = f"{output}\n{result.stderr}" if output else result.stderr
-        return ExecuteResponse(output=output, exit_code=result.exit_code)
+        cwd = self._cwd if cwd is None else cwd
+        options: dict[str, Any] = {"timeout": timedelta(seconds=timeout) if timeout is not None else None}
+        if cwd is not None:
+            options["cwd"] = cwd
+        if not envs:
+            result = await self._sandbox.run(command, **options)
+            return ExecuteResponse(output=_combined_output(result), exit_code=result.exit_code)
+
+        with redact_command_values(envs.values()):
+            if isinstance(self._sandbox, OpenSandboxProxy):
+                options["allow_replay"] = False
+            try:
+                result = await self._sandbox.run(command, envs=envs, **options)
+            except Exception as exc:
+                # Keep the SDK exception and request out of the tool/graph state.
+                error = redact_command_text(f"沙箱命令执行失败（{type(exc).__name__}）：{exc}")
+            else:
+                return ExecuteResponse(
+                    output=redact_command_text(_combined_output(result)), exit_code=result.exit_code,
+                )
+            raise RuntimeError(error) from None
 
     async def aupload_files(
         self,

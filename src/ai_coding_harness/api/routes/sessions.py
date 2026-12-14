@@ -37,6 +37,7 @@ from ai_coding_harness.api.schemas import (
     UsageActor,
     UsageSnapshot,
 )
+from ai_coding_harness.api.routes.repository_catalog import registered_urls
 from ai_coding_harness.api.session_guard import guard_session_mutation, session_mutation
 from ai_coding_harness.api.session_lookup import (
     can_read_session,
@@ -53,6 +54,8 @@ from ai_coding_harness.db import dao
 from ai_coding_harness.db.dao.session_repositories import add_binding, list_bindings
 from ai_coding_harness.db.dao.structured_plans import STRUCTURED_FORMAT
 from ai_coding_harness.db.models import AgentSession, SessionArchive
+from ai_coding_harness.infra.temporary_credentials import TemporaryCredentials
+from ai_coding_harness.tools.command_credentials import discard_task_credentials
 from ai_coding_harness.observability.run_log import account_key
 from ai_coding_harness.server.archive_storage import (
     archive_store,
@@ -109,9 +112,10 @@ async def bind_session_repository(
     session_id: str, req: BindRepositoryRequest, request: Request,
 ) -> list[SessionRepositoryItem]:
     session = await resolve_session(request, session_id)
+    (url,) = await registered_urls(request, [req.repository_id])
     settings = request.app.state.manager.settings_for(session)
     try:
-        spec = repository_spec(settings, req.repo_url)
+        spec = repository_spec(settings, url)
     except ValueError as exc:
         raise HTTPException(422, str(exc)) from None
     if settings.verify_repo_access:
@@ -142,20 +146,23 @@ async def create_session(
     单仓请求默认复用已有活跃会话。带附加仓库时，在同一事务内创建独立会话及全部绑定，
     避免把用户在新建页填写的仓库静默加到旧会话。
 
-    平台由 ``repo_url`` 判定（gitee.com / github.com），令牌取该平台在设置页
+    平台由目录中登记的仓库地址判定（gitee.com / github.com），令牌取该平台在设置页
     「代码平台」那一栏配的那份（``.env`` 的同名键只是初始值）。
 
     代码工作区在后台建（~10s），接口立即返回，前端按 ``workspace_status`` 显示进度，
     打开会话时再 ``POST /sessions/{id}/workspace`` 等它就绪。
     """
+    urls = await registered_urls(
+        request, [req.repository_id, *(item.repository_id for item in req.additional_repositories)],
+    )
     manager = request.app.state.manager
     try:
         created = await manager.create_session(
-            req.repo_url,
+            urls[0],
             user_id=current_user_id(request),
             **({} if req.reuse_existing else {"reuse_existing": False}),
             **({"additional_repositories": tuple(
-                (item.repo_url, item.alias) for item in req.additional_repositories
+                (url, item.alias) for url, item in zip(urls[1:], req.additional_repositories, strict=True)
             )} if req.additional_repositories else {}),
         )
     except RepoAccessError as exc:
@@ -504,6 +511,10 @@ async def archive_session(
         except ArchiveConflict as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
 
+    if tasks and getattr(state, "redis", None) is not None:
+        temporary = TemporaryCredentials(state.redis, state.settings)
+        for task in tasks:
+            await discard_task_credentials(temporary, state.database, task)
     state.manager.forget_archived_runtime(session_id)
     legacy = getattr(state, "sessions", None)
     if isinstance(legacy, dict):

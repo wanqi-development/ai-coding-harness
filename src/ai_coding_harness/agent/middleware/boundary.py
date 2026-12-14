@@ -29,7 +29,7 @@ from langchain.agents.middleware import (
     ModelResponse,
     ToolCallRequest,
 )
-from langchain_core.messages import ToolMessage
+from langchain_core.messages import AIMessage, ToolMessage
 from langgraph.types import Command, interrupt
 
 from ai_coding_harness.agent.turn_state import TurnStop
@@ -96,6 +96,22 @@ class BoundaryMiddleware(AgentMiddleware):
         name = str(call.get("name") or "")
         args = call.get("args")
         args = args if isinstance(args, Mapping) else {}
+        messages = (request.state or {}).get("messages") or ()
+        batch = next((message.tool_calls for message in reversed(messages)
+                      if isinstance(message, AIMessage)
+                      and any(item.get("id") == call.get("id") for item in message.tool_calls)), ())
+        bindings = [
+            item for item in batch if item["name"] == "openWorkTask"
+            and (item["args"].get("plan_id") is not None or item["args"].get("pr_number") is not None)
+        ]
+        if bindings and (len(bindings) != 1 or bindings[0].get("id") != call.get("id")):
+            return self._tool_error(request, "请先单独调用 openWorkTask 绑定工作区，再执行其他工具。")
+        turn = get_configurable("turn_state")
+        if getattr(turn, "work_target_binding_failed", False) and name in {
+            "task", "execute", "write_file", "edit_file", "create_pr", "comment_pr",
+            "close_pr", "recordTaskSubmission", "updateWorkTask", "invalidateTaskEnv",
+        }:
+            return self._tool_error(request, "目标工作区绑定失败，请先用 openWorkTask 重新绑定。")
         reason = self._policy.check_tool(name, args)
         if reason is None:
             command = args.get("command") if name == "execute" else None

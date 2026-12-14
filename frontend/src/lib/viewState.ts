@@ -14,9 +14,9 @@
  */
 
 export type AppView = 'chat' | 'settings'
-export type SettingsPanel = 'basic' | 'look' | 'users' | 'models' | 'providers'
+export type SettingsPanel = 'basic' | 'look' | 'users' | 'models' | 'providers' | 'repositories'
 
-const PANELS: SettingsPanel[] = ['basic', 'look', 'users', 'models', 'providers']
+const PANELS: SettingsPanel[] = ['basic', 'look', 'users', 'models', 'providers', 'repositories']
 
 /** 认不出的 hash 一律当聊天页（手改错地址不该白屏）。 */
 export function readView(): { view: AppView; panel: SettingsPanel } {

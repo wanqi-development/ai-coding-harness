@@ -109,16 +109,14 @@ class UserRuntimeSettingsUpdate(BaseModel):
 
 
 class BindRepositoryRequest(BaseModel):
-    repo_url: str = Field(max_length=2048)
+    repository_id: int = Field(gt=0)
     alias: str = Field(pattern=r"^[a-z0-9][a-z0-9_-]{0,63}$")
 
 
 class CreateSessionRequest(BaseModel):
-    repo_url: str
+    repository_id: int = Field(gt=0)
     reuse_existing: bool = True
     additional_repositories: list[BindRepositoryRequest] = Field(default_factory=list, max_length=20)
-    # 平台由 repo_url 判定；令牌**不在这里传** —— 统一取设置页「代码平台」那两格
-    # （2026-10-20 用户口径：取消 OAuth 登录，令牌改成配置项）
 
 
 class SessionResponse(BaseModel):
@@ -630,7 +628,7 @@ class GitApprovalInfo(BaseModel):
 
     run_id: str | None = None
     approval_id: str
-    kind: Literal["git_approval", "plan_delete", "skill_publish"] = "git_approval"
+    kind: Literal["git_approval", "plan_delete", "skill_publish", "command_environment"] = "git_approval"
     request_hash: str
     tool_call_id: str = ""
     command: str

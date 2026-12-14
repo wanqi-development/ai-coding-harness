@@ -7,16 +7,21 @@ from dataclasses import dataclass
 from typing import Any, Literal
 
 from langchain_core.tools import BaseTool, tool
+from langgraph.types import interrupt
 from pydantic import Field
 from sqlalchemy import text
 
 from ai_coding_harness.agent.turn_state import TurnState
 from ai_coding_harness.db import Database, dao
 from ai_coding_harness.db.models import Plan, PullRequest, TaskSubmission, WorkTask
+from ai_coding_harness.infra.temporary_credentials import TemporaryCredentials
 from ai_coding_harness.server.pr_workspace import pull_head, pull_refs
 from ai_coding_harness.server.pull_tracking import PullTracker
+from ai_coding_harness.tools.command_credentials import discard_task_credentials
 from ai_coding_harness.tools.context import get_configurable
 from ai_coding_harness.tools.pr_client import PrLookupError
+
+WORK_TARGET_INTERRUPT = "bind_work_target"
 
 TASK_RELATION = Literal["same", "new", "unclear"]
 _CurrentTask = tuple[WorkTask, list[TaskSubmission]]
@@ -32,6 +37,8 @@ class WorkTaskContext:
     branch: str | None = None
     base_ref: str | None = None
     session_id: int | None = None
+    temporary_credentials: TemporaryCredentials | None = None
+    bind_worktree: bool = False
 
 
 def _state() -> TurnState | None:
@@ -276,7 +283,11 @@ def build_work_task_tools(ctx: WorkTaskContext) -> list[BaseTool]:
         ),
         plan_id: int | None = Field(
             default=None,
-            description="用户本轮明确要执行或交付的方案编号；不能与指定 PR 同时传。",
+            description="本轮要实施、续跑、验收或交付的方案编号；与 PR 二选一。",
+        ),
+        session_repo_id: int | None = Field(default=None, description="多仓时选择目标会话仓库绑定 ID。"),
+        operation: Literal["execute", "resume", "verify", "deliver"] = Field(
+            default="verify", description="方案操作。实施或续跑时分别指定 execute 或 resume，验收或交付沿用现有工作区。",
         ),
     ) -> str:
         """Bind this turn to a code task before dispatching coder.
@@ -290,6 +301,16 @@ def build_work_task_tools(ctx: WorkTaskContext) -> list[BaseTool]:
         requirement = requirement_summary.strip()
         if not requirement:
             return "创建/绑定任务失败：requirement_summary 不能为空。"
+        if ctx.bind_worktree and (plan_id is not None or pr_number is not None):
+            if plan_id is not None and (plan_id <= 0 or pr_number is not None):
+                return "请指定一个正整数方案编号，不要同时指定方案和 PR。"
+            if pr_number is not None and (pr_number <= 0 or relation != "same"):
+                return "续接指定 PR 时，请传入正整数编号并使用 relation=\"same\"。"
+            result = interrupt({
+                "kind": WORK_TARGET_INTERRUPT, "plan_id": plan_id, "pr_number": pr_number,
+                "session_repo_id": session_repo_id, "operation": operation, "requirement": requirement,
+            })
+            return result if isinstance(result, str) else _json(result)
         if plan_id is not None:
             if plan_id <= 0 or pr_number is not None:
                 return "请指定一个正整数方案编号，不要同时指定方案和 PR。"
@@ -433,6 +454,8 @@ def build_work_task_tools(ctx: WorkTaskContext) -> list[BaseTool]:
             payload = dao.work_task_payload(
                 task, await dao.submissions_for(db, task.id)
             )
+        if status in {"merged", "closed", "cancelled"} and ctx.temporary_credentials is not None:
+            await discard_task_credentials(ctx.temporary_credentials, ctx.database, task)
         state = _state()
         if state is not None:
             state.work_task_id = task.id
