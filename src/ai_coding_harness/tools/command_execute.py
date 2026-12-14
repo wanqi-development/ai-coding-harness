@@ -14,12 +14,16 @@ from ai_coding_harness.backends.opensandbox_backend import OpenSandboxBackend
 from ai_coding_harness.config import Settings
 from ai_coding_harness.db import Database
 from ai_coding_harness.db.dao.command_environment import (
-    EnvironmentKeyUnavailable, command_variables, environment_cipher,
+    EnvironmentKeyUnavailable,
+    command_variables,
+    environment_cipher,
 )
-
 from ai_coding_harness.infra.temporary_credentials import TemporaryCredentials
 from ai_coding_harness.safety.redact import redact
-from ai_coding_harness.tools.command_credentials import CredentialInputError, request_command_variables
+from ai_coding_harness.tools.command_credentials import (
+    CredentialInputError,
+    request_command_variables,
+)
 from ai_coding_harness.tools.context import get_redact_terms
 
 logger = logging.getLogger(__name__)
@@ -29,6 +33,7 @@ EnvironmentName = Annotated[str, StringConstraints(pattern=r"^[A-Za-z_][A-Za-z0-
 
 
 class EnvironmentHint(BaseModel):
+    optional: bool = Field(default=False, description="缺少此变量时，用户是否可以留空并继续执行。仅命令可在缺少此变量时运行才设为 true。")
     description: str = Field(default="", max_length=240, description="说明命令如何使用该变量。")
     example: str = Field(default="", max_length=240, description="虚构的格式示例，严禁填写真实凭证。")
 
@@ -42,7 +47,7 @@ class ExecuteInput(BaseModel):
     )
     env_hints: dict[EnvironmentName, EnvironmentHint] | None = Field(
         default=None, max_length=32,
-        description="按 required_env 中的变量名提供 description（用途）和 example（虚构的格式示例），用于提示用户填写缺失变量。",
+        description="按 required_env 中的变量名提供 description（用途）、example（虚构格式示例）和 optional（是否允许跳过，默认必填）。",
     )
 
 
@@ -80,12 +85,17 @@ def build_execute_tool(
         if target is None:
             return error("无法核验本轮命令的仓库工作区或会话权限，命令未执行。")
         repository_id, stored = target
+        optional_names = {name for name, hint in (env_hints or {}).items() if hint.optional}
         temporary = {}
         submission_key = None
         if temporary_credentials is not None:
             terms = get_redact_terms()
             hints = {
-                name: {field: redact(value.strip(), terms) for field, value in hint.model_dump().items() if value.strip()}
+                name: {
+                    **{field: redact(value.strip(), terms) for field, value in
+                       (("description", hint.description), ("example", hint.example)) if value.strip()},
+                    **({"optional": True} if hint.optional else {}),
+                }
                 for name, hint in (env_hints or {}).items() if name in names
             }
             try:
@@ -97,7 +107,9 @@ def build_execute_tool(
             except CredentialInputError as exc:
                 return error(str(exc))
         try:
-            missing = [name for name in names if name not in stored and name not in temporary]
+            missing = [
+                name for name in names if name not in optional_names and name not in stored and name not in temporary
+            ]
             if missing:
                 return error(f"缺少环境变量：{'、'.join(missing)}。请先在仓库或会话设置中配置，命令未执行。")
             return await run_with_variables(command, timeout, runtime.tool_call_id, repository_id, stored, temporary)
@@ -107,10 +119,10 @@ def build_execute_tool(
 
     async def run_with_variables(command, timeout, tool_call_id, repository_id, stored, temporary) -> ToolMessage:
         try:
-            cipher = environment_cipher(settings)
+            cipher = environment_cipher(settings) if stored else None
             envs = {
                 name: cipher.decrypt(value[:12], value[12:], scope.associated_data(name)).decode()
-                for name, (scope, value) in stored.items() if name not in temporary
+                for name, (scope, value) in stored.items() if cipher is not None and name not in temporary
             }
             envs.update(temporary)
         except (EnvironmentKeyUnavailable, InvalidTag, ValueError):

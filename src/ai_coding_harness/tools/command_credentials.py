@@ -23,6 +23,13 @@ class CredentialInputError(ValueError):
     """A safe, user-facing reason the command did not start."""
 
 
+def credential_submission_matches(details: dict, names: set[str]) -> bool:
+    requested = set(details["missing_env"])
+    hints = details.get("env_hints", {})
+    required = {name for name in requested if hints.get(name, {}).get("optional") is not True}
+    return required <= names <= requested
+
+
 async def active_credential_task(db, *, user_id: int, session_id: int, repository_id: int, task_id: int) -> bool:
     task = WorkTask
     repo = RepositoryIdentity
@@ -40,7 +47,7 @@ async def active_credential_task(db, *, user_id: int, session_id: int, repositor
 async def request_command_variables(
     *, database: Database, settings: Settings, store: TemporaryCredentials, runtime: ToolRuntime,
     session_id: int, user_id: int, repository_id: int, names: tuple[str, ...], configured_names: set[str],
-    env_hints: dict[str, dict[str, str]],
+    env_hints: dict[str, dict[str, str | bool]],
 ) -> tuple[dict[str, str], str | None]:
     """Return requested temporary values and a submission key for post-command cleanup."""
     turn = get_configurable("turn_state")
@@ -124,9 +131,13 @@ async def request_command_variables(
             attempt = approval_id
             continue
         values = submitted["values"]
-        if set(values) != set(approval.details["missing_env"]):
+        if not credential_submission_matches(approval.details, set(values)):
             raise CredentialInputError("凭证引用与当前申请不匹配，命令未执行。")
-        if any(name not in available and name not in configured_names and name not in values for name in names):
+        if any(
+            name not in available and name not in configured_names and name not in values
+            and env_hints.get(name, {}).get("optional") is not True
+            for name in names
+        ):
             # Another value originally resolved for this command may have expired
             # during the pause. Open a fresh request for the now-missing names.
             await store.discard(submission_key)
@@ -136,7 +147,8 @@ async def request_command_variables(
             if task_key is None or approval.details.get("_task_id") != task_id:
                 raise CredentialInputError("原任务已变更，任务凭证未使用，命令未执行。")
             try:
-                await store.update_task(task_key, values)
+                if values:
+                    await store.update_task(task_key, values)
             except Exception:
                 raise CredentialInputError("暂时无法保存任务凭证，命令未执行。") from None
         async with database.session() as db:

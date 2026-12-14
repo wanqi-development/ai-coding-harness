@@ -540,7 +540,7 @@ export interface GitApprovalInfo {
   options: GitApprovalOption[]
   details: {
     missing_env?: string[]
-    env_hints?: Record<string, { description?: string; example?: string }>
+    env_hints?: Record<string, { description?: string; example?: string; optional?: boolean }>
     task_available?: boolean
     skill_name?: string
     revision?: number

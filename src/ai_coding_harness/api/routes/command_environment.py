@@ -28,7 +28,10 @@ from ai_coding_harness.db.dao.command_environment import (
 from ai_coding_harness.db.models import AgentSession, RegisteredRepository, SessionRepository
 from ai_coding_harness.infra.temporary_credentials import TemporaryCredentials
 from ai_coding_harness.server.runs import RunInProgress
-from ai_coding_harness.tools.command_credentials import active_credential_task
+from ai_coding_harness.tools.command_credentials import (
+    active_credential_task,
+    credential_submission_matches,
+)
 
 logger = logging.getLogger(__name__)
 NAME_PATTERN = r"^[A-Za-z_][A-Za-z0-9_]{0,127}$"
@@ -196,7 +199,7 @@ async def delete_session_variable(
 
 class CredentialSubmission(BaseModel):
     mode: Literal["task", "command"]
-    values: dict[str, SecretStr] = Field(min_length=1, max_length=32)
+    values: dict[str, SecretStr] = Field(max_length=32)
 
     @field_validator("values")
     @classmethod
@@ -228,8 +231,8 @@ async def submit_credentials(
         if (row.status != git_approvals.PENDING or not row.details.get("_interrupt_id")
                 or row.details.get("_resume_finished") or expires_at <= datetime.now(UTC)):
             raise HTTPException(410, "凭证申请已结束或超时。")
-        if set(body.values) != set(row.details["missing_env"]):
-            raise HTTPException(422, "请提供本次申请所列的全部变量。")
+        if not credential_submission_matches(row.details, set(body.values)):
+            raise HTTPException(422, "请填写本次申请的必填变量，选填项可以留空。")
         if body.mode == "task":
             task_id = row.details.get("_task_id")
             if type(task_id) is not int or not await active_credential_task(

@@ -64,7 +64,10 @@ class SharedRedis(FakeRedis):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("mode", ["command", "task", "expired", "task-expired-while-paused", "consumed-before-restart", "request-timeout"])
+@pytest.mark.parametrize("mode", [
+    "command", "task", "expired", "task-expired-while-paused", "consumed-before-restart", "request-timeout",
+    "all-optional-omitted", "mixed-optional-omitted", "required-omitted",
+])
 async def test_credentials_are_submitted_once_and_restored_by_replacement_worker(tmp_path, caplog, mode):
     settings = Settings(
         _env_file=None, command_env_encryption_key="ab" * 32, verify_repo_access=False,
@@ -86,10 +89,13 @@ async def test_credentials_are_submitted_once_and_restored_by_replacement_worker
     shared_secret = "synthetic-session-fallback-credential"
     ignored_session_secret = "synthetic-session-value-overridden-by-repository"
     credentials = (secret, replacement_secret, repo_secret, primary_secret, scoped_secret, shared_secret, ignored_session_secret)
+    all_optional = mode == "all-optional-omitted"
+    mixed = mode in {"mixed-optional-omitted", "required-omitted"}
+    submitted = {} if all_optional else {"TEST_TOKEN": secret}
 
     async def run(command, *, timeout, cwd, envs):
         logging.getLogger("opensandbox.adapters.command_adapter").warning("sandbox diagnostic: %r", envs)
-        return CommandResult(0, envs["TEST_TOKEN"], envs["CONFIG_TOKEN"] + envs["SHARED_FLAG"], "")
+        return CommandResult(0, envs.get("TEST_TOKEN", ""), envs["CONFIG_TOKEN"] + envs["SHARED_FLAG"], "")
 
     sandbox = SimpleNamespace(run=AsyncMock(side_effect=run))
     opening_cwd = "/worktree/web"
@@ -198,10 +204,14 @@ async def test_credentials_are_submitted_once_and_restored_by_replacement_worker
             await redis.expire(task_key, 15)
 
         hint = {"description": "集成测试令牌", "example": "example-test-token"}
+        requested_hints = {"TEST_TOKEN": {**hint, "optional": True} if all_optional else hint}
+        if mixed:
+            names.append("OPTIONAL_REGION")
+            requested_hints["OPTIONAL_REGION"] = {"optional": True}
         request = AIMessage(content="", tool_calls=[{
             "name": "execute", "id": "call-1", "args": {
                 "command": "pytest", "required_env": names,
-                "env_hints": {"TEST_TOKEN": hint, "CONFIG_TOKEN": hint, "UNDECLARED": hint},
+                "env_hints": {**requested_hints, "CONFIG_TOKEN": hint, "UNDECLARED": hint},
             },
         }])
         original_graph = graph()
@@ -231,7 +241,7 @@ async def test_credentials_are_submitted_once_and_restored_by_replacement_worker
             session, approval_id, pending.id, message="run tests", intent="coding", state=continuation,
         )
         assert payload["details"] == {
-            "missing_env": ["TEST_TOKEN"], "task_available": True, "env_hints": {"TEST_TOKEN": hint},
+            "missing_env": list(requested_hints), "task_available": True, "env_hints": requested_hints,
         }
         del original_graph
         await checkpoints.aclose()
@@ -252,7 +262,13 @@ async def test_credentials_are_submitted_once_and_restored_by_replacement_worker
             rejected = await client.post(url, headers={"x-test-user": "2"},
                                          json={"mode": submission_mode, "values": {"TEST_TOKEN": secret}})
             assert rejected.status_code == 404 and secret not in rejected.text
-            initial = await client.post(url, json={"mode": submission_mode, "values": {"TEST_TOKEN": secret}})
+            if mode == "required-omitted":
+                for omitted in ({}, {"OPTIONAL_REGION": "fictional-region"}):
+                    rejected = await client.post(url, json={"mode": submission_mode, "values": omitted})
+                    assert rejected.status_code == 422 and "必填" in rejected.json()["detail"]
+                assert await redis.get(input_key) is None and redis.streams.stream == []
+                sandbox.run.assert_not_awaited()
+            initial = await client.post(url, json={"mode": submission_mode, "values": submitted})
             if not timed_out:
                 duplicate = await client.post(url, json={"mode": submission_mode, "values": {"TEST_TOKEN": replacement_secret}})
                 assert initial.status_code == duplicate.status_code == 200
@@ -355,7 +371,7 @@ async def test_credentials_are_submitted_once_and_restored_by_replacement_worker
         sandbox.run.assert_awaited_once()
         assert sandbox.run.await_args.kwargs["cwd"] == opening_cwd
         assert sandbox.run.await_args.kwargs["envs"] == {
-            "TEST_TOKEN": secret, "CONFIG_TOKEN": scoped_secret, "SHARED_FLAG": shared_secret,
+            **submitted, "CONFIG_TOKEN": scoped_secret, "SHARED_FLAG": shared_secret,
         }
         assert await redis.get(input_key) is None
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:

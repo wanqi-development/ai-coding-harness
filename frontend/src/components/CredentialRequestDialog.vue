@@ -14,6 +14,16 @@ const hints = computed(() => props.info.details.env_hints)
 const values = ref<Record<string, string>>(Object.create(null))
 const hiddenNames = ref(new Set<string>())
 const mode = ref<CredentialMode>('command')
+const allOptional = computed(() => names.value.length > 0 && names.value.every(isOptional))
+const hasValues = computed(() => names.value.some((name) => !!values.value[name]))
+
+function isOptional(name: string) {
+  return hints.value?.[name]?.optional === true
+}
+
+function skipOptional() {
+  if (!props.busy && allOptional.value) emit('submit', 'command', {})
+}
 
 function toggleVisibility(name: string) {
   if (hiddenNames.value.has(name)) hiddenNames.value.delete(name)
@@ -21,8 +31,10 @@ function toggleVisibility(name: string) {
 }
 
 function submit() {
-  if (props.busy || !names.value.length || names.value.some((name) => !values.value[name])) return
-  emit('submit', mode.value, Object.fromEntries(names.value.map((name) => [name, values.value[name]!])))
+  if (props.busy || !names.value.length || names.value.some((name) => !isOptional(name) && !values.value[name])) return
+  const filled = names.value.filter((name) => !!values.value[name])
+  if (!filled.length) return skipOptional()
+  emit('submit', mode.value, Object.fromEntries(filled.map((name) => [name, values.value[name]!])))
 }
 </script>
 
@@ -31,19 +43,19 @@ function submit() {
     <form class="modal" role="dialog" aria-modal="true" aria-label="补充命令凭证" @submit.prevent="submit">
       <header class="modal-head"><h2>补充命令凭证</h2></header>
       <div class="modal-body credential-request-fields">
-        <p class="hint">命令已暂停。填写下列变量后继续执行。</p>
+        <p class="hint">命令已暂停。{{ allOptional ? '以下变量均可跳过。' : '填齐必填项后即可继续。' }}</p>
         <div v-for="name in names" :key="name" class="credential-value">
           <label>
-            {{ name }}
+            <span>{{ name }} <span v-if="isOptional(name)" class="hint">（选填）</span></span>
             <input v-model="values[name]" :type="hiddenNames.has(name) ? 'password' : 'text'"
-              required maxlength="8192" autocomplete="new-password" spellcheck="false"
+              :required="!isOptional(name)" maxlength="8192" autocomplete="new-password" spellcheck="false"
               autocapitalize="off" :disabled="busy"
-              :aria-describedby="hints?.[name] ? `credential-hint-${name}` : undefined" />
+              :aria-describedby="hints?.[name]?.description || hints?.[name]?.example ? `credential-hint-${name}` : undefined" />
           </label>
           <EnvironmentEyeButton :shown="!hiddenNames.has(name)"
             :label="hiddenNames.has(name) ? `显示 ${name}` : `隐藏 ${name}`"
             @toggle="toggleVisibility(name)" />
-          <div v-if="hints?.[name]" :id="`credential-hint-${name}`" class="credential-hint hint">
+          <div v-if="hints?.[name]?.description || hints?.[name]?.example" :id="`credential-hint-${name}`" class="credential-hint hint">
             <div v-if="hints[name]?.description">用途：{{ hints[name]?.description }}</div>
             <div v-if="hints[name]?.example">示例：<code>{{ hints[name]?.example }}</code></div>
           </div>
@@ -57,8 +69,11 @@ function submit() {
       </div>
       <footer class="modal-foot">
         <button class="btn" type="button" :disabled="busy" @click="emit('close')">稍后填写</button>
-        <button class="btn" type="button" :disabled="busy" @click="emit('cancel')">跳过本次命令</button>
-        <button class="primary" type="submit" :disabled="busy">继续执行</button>
+        <button class="btn" type="button" :disabled="busy" @click="emit('cancel')">取消本次命令</button>
+        <button v-if="allOptional" class="btn" type="button" :disabled="busy" @click="skipOptional">跳过并继续</button>
+        <button class="primary" type="submit" :disabled="busy || (allOptional && !hasValues)">
+          {{ allOptional ? '填写后继续' : '继续执行' }}
+        </button>
       </footer>
     </form>
   </div>
