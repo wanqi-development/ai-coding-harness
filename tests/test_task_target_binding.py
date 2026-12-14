@@ -103,7 +103,6 @@ async def test_target_is_bound_inside_executor_ignoring_old_task_9(tmp_path, mon
         message = "选 A" if delivery else "继续处理 39 号 PR 上的合并冲突"
         intents = SimpleNamespace(
             load_context=AsyncMock(return_value=TurnContext(
-                history=[previous], previous_reply=previous,
                 dialogue=[{"role": "assistant", "content": previous}],
             )),
             detect=AsyncMock(return_value=IntentDecision("coding", SOURCE_LLM, "coding")),
@@ -125,7 +124,7 @@ async def test_target_is_bound_inside_executor_ignoring_old_task_9(tmp_path, mon
                 assert config["configurable"]["turn_state"].work_task_id is None
                 assert config["configurable"]["turn_state"].work_task_payload is None
                 assert state["messages"][-1].content == message
-                assert previous in config["configurable"]["turn_state"].history
+                assert previous == config["configurable"]["turn_state"].intent_context.dialogue[-1]["content"]
                 args = {"requirement_summary": "continue", "relation": "same", "session_repo_id": binding.id}
                 args.update({"plan_id": 79, "operation": "verify"} if delivery else {"pr_number": 39})
                 return {"messages": [AIMessage(content="", tool_calls=[{

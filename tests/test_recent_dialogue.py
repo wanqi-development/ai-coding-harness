@@ -181,7 +181,7 @@ async def test_turn_context_shares_session_and_recovers_after_one_failed_query(m
 
     monkeypatch.setattr(dao, "recent_user_summaries", query("history", ["问题"]))
     monkeypatch.setattr(dao, "latest_assistant_tail", query("reply", RuntimeError("query failed")))
-    monkeypatch.setattr(dao, "latest_assistant_intent", query("intent", "qa"))
+    monkeypatch.setattr(dao, "latest_assistant_intent", query("intent", RuntimeError("query failed")))
     monkeypatch.setattr(dao, "recent_dialogue", query("dialogue", [("user", "问题")]))
     service = TurnIntent(
         settings=SimpleNamespace(intent_history_turns=6),
@@ -190,9 +190,9 @@ async def test_turn_context_shares_session_and_recovers_after_one_failed_query(m
 
     context = await service.load_context(SimpleNamespace(db_id=1))
     assert context == TurnContext(
-        history=["问题"], previous_intent="qa", dialogue=[{"role": "user", "content": "问题"}],
+        dialogue=[{"role": "user", "content": "问题"}],
     )
-    assert events == ["open", "history", "reply", "rollback", "intent", "dialogue", "close"]
+    assert events == ["open", "intent", "rollback", "dialogue", "close"]
 
     service._settings.intent_history_turns = 0
     events.clear()

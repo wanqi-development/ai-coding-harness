@@ -137,7 +137,7 @@ def final_text(result: Any) -> str:
 
 
 def _inner_input(
-    message: str, history: Sequence[str], *, form: str, reason: str, notes: str
+    message: str, dialogue: list[dict[str, str]], *, form: str, reason: str, notes: str
 ) -> str:
     """内层那一轮的用户消息：原话 + 最近几轮 + 交接说明。
 
@@ -146,9 +146,9 @@ def _inner_input(
     指代要靠它）。
     """
     parts: list[str] = []
-    if history:
-        recent = "\n".join(f"- {item}" for item in history)
-        parts.append(f"最近几条用户消息（由远及近）：\n{recent}")
+    if dialogue:
+        recent = "\n".join(f"[{item['role']}] {item['content']}" for item in dialogue)
+        parts.append(f"最近对话（由远及近）：\n{recent}")
     parts.append(f"本轮消息：{message}")
     parts.append(
         f"（上面这轮请求原本派给了「{form}」形态，它判断自己做不了，理由是：{reason}。"
@@ -204,7 +204,7 @@ def build_handoff_tools(ctx: HandoffContext) -> list[BaseTool]:
             if state.rejudge is None:
                 return NO_REJUDGE
 
-            decision = await state.rejudge(state.message, state.history)
+            decision = await state.rejudge(state.message)
             if decision.source != SOURCE_LLM:
                 logger.info(
                     "交接被拒：重判未走模型 source=%s public_id=%s",
@@ -297,7 +297,7 @@ def build_handoff_tools(ctx: HandoffContext) -> list[BaseTool]:
                 {
                     "role": "user",
                     "content": _inner_input(
-                        state.message, state.history,
+                        state.message, state.intent_context.dialogue,
                         form=ctx.form, reason=reason, notes=notes,
                     ),
                 }

@@ -264,7 +264,8 @@ class ApprovalFlow:
         )
         state.rejudge = partial(
             self._intents.rejudge,
-            session=session,
+            user_id=getattr(session, "user_id", None),
+            context=state.intent_context,
             accounting=state.accounting,
             allowed_intents=TASK_TYPES,
         )

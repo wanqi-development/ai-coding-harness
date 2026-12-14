@@ -80,6 +80,12 @@ class TurnAccounting:
         self.calls_by_role[role] = (models, tools + 1)
 
 
+@dataclass(slots=True)
+class TurnContext:
+    previous_intent: str | None = None
+    dialogue: list[dict[str, str]] = field(default_factory=list)
+
+
 class TurnState:
     """一轮的运行时状态：请求、仓库快照、交接、PR、方案与中止标记。
 
@@ -95,12 +101,12 @@ class TurnState:
         self,
         *,
         message: str = "",
-        history: Sequence[str] = (),
+        intent_context: TurnContext | None = None,
         repeats: int = 5,
         tool_call_limit: int = DEFAULT_TURN_TOOL_CALL_LIMIT,
         tool_call_warning: int = DEFAULT_TURN_TOOL_CALL_WARNING,
         max_handoffs: int = 1,
-        rejudge: Callable[[str, Sequence[str]], Awaitable[Any]] | None = None,
+        rejudge: Callable[[str], Awaitable[Any]] | None = None,
         allowed_intents: Sequence[str] = (),
         plan_id: int | None = None,
         confirmed_plan_id: int | None = None,
@@ -110,7 +116,7 @@ class TurnState:
     ) -> None:
         self.message = message
         self.accounting = accounting if accounting is not None else TurnAccounting()
-        self.history: tuple[str, ...] = tuple(history)
+        self.intent_context = intent_context if intent_context is not None else TurnContext()
         self.user_preferences: str | None = None
         self.repeats = repeats
         self.tool_call_limit = tool_call_limit

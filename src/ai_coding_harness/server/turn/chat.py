@@ -113,10 +113,6 @@ class ChatTurn:
             return
         user_id = getattr(session, "user_id", None)
         context = await self._intents.load_context(session)
-        history = context.history
-        previous_reply = context.previous_reply
-        previous_intent = context.previous_intent
-        dialogue = context.dialogue
         accounting = TurnAccounting()
         if chosen is not None:
             message, chosen_intent, chosen_label = chosen
@@ -128,10 +124,7 @@ class ChatTurn:
         else:
             decision = await self._intents.detect(
                 message,
-                history,
-                previous_reply,
-                previous_intent,
-                dialogue,
+                context,
                 allowed_intents=TASK_TYPES,
                 user_id=user_id,
                 accounting=accounting,
@@ -180,21 +173,17 @@ class ChatTurn:
         # 智能体是长期存活对象，逐轮变化的东西只能经 config 注入。
         state = TurnState(
             message=message,
-            history=history,
+            intent_context=context,
             repeats=self._settings.loop_guard_repeats,
             tool_call_limit=self._settings.turn_tool_call_limit,
             tool_call_warning=self._settings.turn_tool_call_warning,
             allowed_intents=TASK_TYPES,
             accounting=accounting,
-            # 回调契约是 (message, history)：把 session 与「助手上一轮末尾」先绑进去，
-            # 让重判也能看到「用户在回答哪个问题」（不绑的话它只看得到用户那几句）。
             rejudge=partial(
                 self._intents.rejudge,
                 accounting=accounting,
-                session=session,
-                previous_reply=previous_reply,
-                previous_intent=previous_intent,
-                dialogue=dialogue,
+                user_id=user_id,
+                context=context,
                 allowed_intents=TASK_TYPES,
             ),
         )

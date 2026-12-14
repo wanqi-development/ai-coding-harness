@@ -5,7 +5,7 @@ import json
 import pytest
 from langchain_core.messages import AIMessage
 
-from ai_coding_harness.agent.turn_state import PrReviewTarget, TurnState
+from ai_coding_harness.agent.turn_state import PrReviewTarget, TurnContext, TurnState
 from ai_coding_harness.config import Settings
 from ai_coding_harness.core.stream import RUN_EVENT_KIND
 from ai_coding_harness.server.turn.collector import StreamSignal, ToolFinished, TurnStreamCollector
@@ -62,7 +62,7 @@ def test_approval_snapshot_round_trip_restores_usage_and_replay_state():
     collector = _collector()
     list(collector.feed(message_finish(usage={"input_tokens": 10, "output_tokens": 2})))
     list(collector.feed(tool_start("execute", call_id="resume-call")))
-    state = TurnState(message="继续", history=("旧消息",), plan_id=7)
+    state = TurnState(message="继续", intent_context=TurnContext(previous_intent="coding", dialogue=[{"role": "user", "content": "旧消息"}]), plan_id=7)
     state.accounting.intent_usage.update(input=20, output=2, calls=1)
     state.accounting.count_model("main")
     state.accounting.count_tool("coder", "resume-call", task_id="first-task")
@@ -88,7 +88,7 @@ def test_approval_snapshot_round_trip_restores_usage_and_replay_state():
         allowed_intents=("coding",),
         rejudge=rejudge,
     )
-    assert restored.history == ("旧消息",) and restored.plan_id == 7
+    assert restored.intent_context == state.intent_context and restored.plan_id == 7
     assert restored.accounting.intent_usage == {"input": 20, "output": 2, "calls": 1}
     restored.accounting.count_tool("coder", "resume-call", task_id="first-task")
     restored.accounting.count_tool("coder", "resume-call", task_id="second-task")

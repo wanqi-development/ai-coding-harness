@@ -23,7 +23,7 @@ from langchain.tools import ToolRuntime
 from langchain_core.messages import AIMessage
 from langchain_core.runnables.config import var_child_runnable_config
 
-from ai_coding_harness.agent.middleware import TurnState
+from ai_coding_harness.agent.turn_state import TurnContext, TurnState
 from ai_coding_harness.agent.profiles import QA_FORM
 from ai_coding_harness.config import Settings
 from ai_coding_harness.server.intent import SOURCE_CLARIFY, SOURCE_LLM, IntentDecision
@@ -387,7 +387,10 @@ class TestDispatch:
         inner = _Inner([AIMessage("做完了")])
         state = TurnState(
             message="把 src/a.py 里的 create_user 改成不用 ORM",
-            history=("先看看这个仓库", "再给我出个方案"),
+            intent_context=TurnContext(dialogue=[
+                {"role": "user", "content": "先看看这个仓库"},
+                {"role": "assistant", "content": "再给我出个方案"},
+            ]),
             rejudge=_rejudge("coding"),
         )
         ambient(state)
@@ -470,7 +473,7 @@ class TestFinalText:
 
 
 def _fixed(decision: IntentDecision):
-    async def _rejudge(message: str, history: Any) -> IntentDecision:
+    async def _rejudge(message: str) -> IntentDecision:
         return decision
 
     return _rejudge

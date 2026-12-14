@@ -7,7 +7,7 @@ from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import asdict, dataclass
 from typing import Any
 
-from ai_coding_harness.agent.turn_state import PrReviewTarget, TurnAccounting, TurnState
+from ai_coding_harness.agent.turn_state import PrReviewTarget, TurnAccounting, TurnContext, TurnState
 from ai_coding_harness.config import Settings
 
 from .collector import TurnStreamCollector
@@ -61,7 +61,7 @@ class TurnContinuation:
         result = collector.snapshot()
         return cls(
             state={
-                "history": list(state.history),
+                "intent_context": asdict(state.intent_context),
                 "plan_id": state.plan_id,
                 "confirmed_plan_id": state.confirmed_plan_id,
                 "pr": state.pr,
@@ -107,7 +107,7 @@ class TurnContinuation:
         message: str,
         settings: Settings,
         allowed_intents: Sequence[str],
-        rejudge: Callable[[str, Sequence[str]], Awaitable[Any]] | None = None,
+        rejudge: Callable[[str], Awaitable[Any]] | None = None,
     ) -> TurnState:
         saved = dict(self.state)
         saved.pop("open_prs", None)
@@ -132,6 +132,8 @@ class TurnContinuation:
         runtime_state = saved.pop("runtime_state", {})
         review_targets = saved.pop("review_targets", {})
         saved.pop("delivery", None)
+        saved.pop("history", None)
+        context = TurnContext(**(saved.pop("intent_context", None) or {}))
         state = TurnState(
             message=message,
             repeats=settings.loop_guard_repeats,
@@ -140,6 +142,7 @@ class TurnContinuation:
             allowed_intents=allowed_intents,
             rejudge=rejudge,
             accounting=accounting,
+            intent_context=context,
             **saved,
         )
         state.tool_attempts = attempts
