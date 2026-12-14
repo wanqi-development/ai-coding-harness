@@ -1,6 +1,7 @@
 import json
 import logging
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 from uuid import uuid4
 
 import pytest
@@ -13,12 +14,22 @@ from ai_coding_harness.backends.composite import build_composite_backend
 from ai_coding_harness.backends.opensandbox_backend import OpenSandboxBackend
 from ai_coding_harness.config import Settings
 from ai_coding_harness.db import dao
-from ai_coding_harness.db.dao.command_environment import EnvironmentScope, environment_cipher, save_variable
+from ai_coding_harness.db.dao.command_environment import (
+    EnvironmentScope,
+    environment_cipher,
+    save_variable,
+)
 from ai_coding_harness.db.dao.session_repositories import add_binding, list_bindings
 from ai_coding_harness.db.models import RegisteredRepository, User
+from ai_coding_harness.infra.temporary_credentials import TemporaryCredentials
 from ai_coding_harness.observability.logging import _TraceIdFilter
 from ai_coding_harness.sandbox.client import SandboxClient
-from ai_coding_harness.tools.command_execute import build_execute_tool
+from ai_coding_harness.sandbox.types import CommandResult
+from ai_coding_harness.tools.command_execute import (
+    build_execute_tool,
+    build_invalidate_task_env_tool,
+)
+from tests.fake_redis import FakeRedis
 from tests.sqlite_database import SQLiteTestDatabase
 
 
@@ -144,5 +155,95 @@ async def test_coder_execute_resolves_bound_repository_and_redacts_sdk_output(tm
         for value in (web_secret, short_secret, *multiline_secret.splitlines()):
             assert value not in str(wrapped.value)
             assert value not in caplog.text
+    finally:
+        await database.dispose()
+
+
+@pytest.mark.asyncio
+async def test_invalidate_task_env_is_scoped_idempotent_and_preserves_ttl(tmp_path):
+    settings = Settings(
+        _env_file=None, command_env_encryption_key="23" * 32, task_credential_ttl_seconds=60,
+        database_url=f"sqlite+aiosqlite:///{tmp_path / 'invalidate.sqlite3'}",
+    )
+    database = SQLiteTestDatabase(settings)
+    await database.prepare()
+    redis = FakeRedis()
+    credentials = TemporaryCredentials(redis, settings)
+    try:
+        async with database.session() as db:
+            db.add(User(id=1, username="owner"))
+            await db.flush()
+            session = await dao.create_session(db, public_id=uuid4(), user_id=1)
+            other_session = await dao.create_session(db, public_id=uuid4(), user_id=1)
+            for session_id, name, is_primary in (
+                (session.id, "api", True), (session.id, "web", False), (other_session.id, "web", True),
+            ):
+                await add_binding(db, session_id=session_id, platform="github", owner="team", name=name,
+                                  url=f"https://github.com/team/{name}", alias=name, is_primary=is_primary)
+            primary, web = await list_bindings(db, session.id)
+            other_web, = await list_bindings(db, other_session.id)
+            scope = dao.WorkTaskScope(1, "github", "team", "web", session_id=session.id)
+            current = await dao.create_work_task(db, scope=scope, title="Current", requirement_summary="Current")
+            another = await dao.create_work_task(db, scope=scope, title="Another", requirement_summary="Another")
+            await save_variable(
+                db, EnvironmentScope(user_id=1, session_id=session.id, session_repository_id=web.id),
+                cipher=environment_cipher(settings), name="API_TOKEN", value="session-fallback", description="",
+            )
+
+        target_key = credentials.task_key(1, session.id, web.repository_id, current.id)
+        unrelated_keys = (
+            credentials.task_key(1, session.id, primary.repository_id, current.id),
+            credentials.task_key(1, session.id, web.repository_id, another.id),
+            credentials.task_key(1, other_session.id, other_web.repository_id, current.id),
+        )
+        await credentials.update_task(target_key, {"API_TOKEN": "temporary-token", "KEEP": "keep-value"})
+        for key in unrelated_keys:
+            await credentials.update_task(key, {"API_TOKEN": "untouched"})
+        redis.advance(45)
+
+        sandbox = SimpleNamespace(run=AsyncMock(return_value=CommandResult(0, "ok", "", "")))
+        backend = OpenSandboxBackend(sandbox, cwd="/worktree/web")
+
+        def graph(session_repo_id):
+            scope = dict(database=database, session_id=session.id, user_id=1,
+                         session_repo_id=session_repo_id, temporary_credentials=credentials)
+            tools = [
+                build_invalidate_task_env_tool(**scope),
+                build_execute_tool(**scope, settings=settings, backend=backend,
+                                   sandbox_backend=backend, cwd="/worktree/web"),
+            ]
+            return StateGraph(MessagesState).add_node("tools", ToolNode(tools)).add_edge(START, "tools").compile()
+
+        async def invoke(agent, tool_name, **args):
+            message = AIMessage(content="", tool_calls=[{
+                "id": "command", "name": tool_name, "args": args,
+            }])
+            config = {"configurable": {"turn_state": SimpleNamespace(work_task_id=current.id)}}
+            result = await agent.ainvoke({"messages": [message]}, config)
+            return result["messages"][-1].content
+
+        refused = await invoke(graph(primary.id), "invalidateTaskEnv", name="API_TOKEN")
+        assert "当前任务不属于" in refused
+        refused = await invoke(graph(other_web.id), "invalidateTaskEnv", name="API_TOKEN")
+        assert "无法核验" in refused
+        assert await credentials.read(target_key) == {"API_TOKEN": "temporary-token", "KEEP": "keep-value"}
+
+        agent = graph(web.id)
+        removed = await invoke(agent, "invalidateTaskEnv", name="API_TOKEN")
+        duplicate = await invoke(agent, "invalidateTaskEnv", name="API_TOKEN")
+        assert "已清除" in removed and "没有可清除" in duplicate
+        assert "temporary-token" not in removed + duplicate
+        assert await credentials.read(target_key) == {"KEEP": "keep-value"}
+        for key in unrelated_keys:
+            assert await credentials.read(key) == {"API_TOKEN": "untouched"}
+
+        await invoke(agent, "execute", command="pytest", required_env=["API_TOKEN", "KEEP"])
+        sandbox.run.assert_awaited_once()
+        assert sandbox.run.await_args.kwargs["envs"] == {"API_TOKEN": "session-fallback", "KEEP": "keep-value"}
+
+        redis.advance(14)
+        assert await credentials.read(target_key) == {"KEEP": "keep-value"}
+        redis.advance(2)
+        assert await credentials.read(target_key) is None
     finally:
         await database.dispose()

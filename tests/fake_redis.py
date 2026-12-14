@@ -103,6 +103,7 @@ class FakeRedis:
         ex: int | None = None,
         nx: bool = False,
         xx: bool = False,
+        keepttl: bool = False,
     ) -> bool | None:
         self._record("set")
         exists = key in self._values
@@ -113,7 +114,7 @@ class FakeRedis:
         self._values[key] = str(value)
         if ex is not None:
             self._expires[key] = self._now + ex
-        else:
+        elif not keepttl:
             self._expires.pop(key, None)
         return True
 

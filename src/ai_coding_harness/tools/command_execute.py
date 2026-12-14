@@ -22,9 +22,10 @@ from ai_coding_harness.infra.temporary_credentials import TemporaryCredentials
 from ai_coding_harness.safety.redact import redact
 from ai_coding_harness.tools.command_credentials import (
     CredentialInputError,
+    active_credential_task,
     request_command_variables,
 )
-from ai_coding_harness.tools.context import get_redact_terms
+from ai_coding_harness.tools.context import get_configurable, get_redact_terms
 
 logger = logging.getLogger(__name__)
 
@@ -49,6 +50,45 @@ class ExecuteInput(BaseModel):
         default=None, max_length=32,
         description="按 required_env 中的变量名提供 description（用途）、example（虚构格式示例）和 optional（是否允许跳过，默认必填）。",
     )
+
+
+class InvalidateTaskEnvInput(BaseModel):
+    name: EnvironmentName = Field(description="要清除的任务级临时环境变量名，例如 API_TOKEN。")
+
+
+def build_invalidate_task_env_tool(
+    *, database: Database, session_id: int, user_id: int, session_repo_id: int | None,
+    temporary_credentials: TemporaryCredentials,
+) -> BaseTool:
+    @tool("invalidateTaskEnv", args_schema=InvalidateTaskEnvInput)
+    async def invalidate_task_env(name: str) -> str:
+        """按用户要求清除当前任务和当前仓库的单个临时变量。先完成清除，再执行依赖该变量的命令。"""
+        task_id = getattr(get_configurable("turn_state"), "work_task_id", None)
+        if type(task_id) is not int:
+            return "当前轮次没有已绑定的任务，无法清除任务级临时变量。"
+        async with database.session() as db:
+            target = await command_variables(
+                db, user_id=user_id, session_id=session_id, session_repo_id=session_repo_id, names=(),
+            )
+            if target is None:
+                return "无法核验本轮命令的仓库工作区或会话权限。"
+            repository_id, _ = target
+            if not await active_credential_task(
+                db, user_id=user_id, session_id=session_id, repository_id=repository_id, task_id=task_id,
+            ):
+                return "当前任务不属于此会话和仓库，或任务已结束。"
+
+        key = temporary_credentials.task_key(user_id, session_id, repository_id, task_id)
+        try:
+            removed = await temporary_credentials.invalidate_task_variable(key, name)
+        except Exception:  # noqa: BLE001 - storage failures must not expose credential data
+            logger.warning("清除任务级临时变量失败 session_id=%s task_id=%s", session_id, task_id)
+            return "暂时无法清除任务级临时变量，请稍后重试。"
+        if not removed:
+            return f"当前任务没有可清除的任务级临时值：{name}。"
+        return f"已清除当前任务的临时变量 {name}。后续命令将按原优先级重新解析。"
+
+    return invalidate_task_env
 
 
 def build_execute_tool(

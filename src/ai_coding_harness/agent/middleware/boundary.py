@@ -109,7 +109,7 @@ class BoundaryMiddleware(AgentMiddleware):
         turn = get_configurable("turn_state")
         if getattr(turn, "work_target_binding_failed", False) and name in {
             "task", "execute", "write_file", "edit_file", "create_pr", "comment_pr",
-            "close_pr", "recordTaskSubmission", "updateWorkTask",
+            "close_pr", "recordTaskSubmission", "updateWorkTask", "invalidateTaskEnv",
         }:
             return self._tool_error(request, "目标工作区绑定失败，请先用 openWorkTask 重新绑定。")
         reason = self._policy.check_tool(name, args)

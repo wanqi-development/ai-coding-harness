@@ -101,6 +101,8 @@ async def command_variables(
     if bound is None:
         return None
     binding_id, repository_id = bound
+    if not names:
+        return repository_id, {}
 
     row = CommandEnvironmentVariable
     records = await db.execute(select(row.name, row.session_id, row.repository_id, row.session_repository_id, row.ciphertext).where(

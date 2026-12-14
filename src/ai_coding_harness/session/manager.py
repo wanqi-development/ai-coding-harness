@@ -64,7 +64,7 @@ from ai_coding_harness.tools.fetch_url import build_fetch_url_tool
 from ai_coding_harness.tools.handoff import HandoffContext
 from ai_coding_harness.tools.plan import PlanContext, build_plan_tools
 from ai_coding_harness.infra.temporary_credentials import TemporaryCredentials
-from ai_coding_harness.tools.command_execute import build_execute_tool
+from ai_coding_harness.tools.command_execute import build_execute_tool, build_invalidate_task_env_tool
 from ai_coding_harness.tools.register import build_main_tools, build_subagent_tools
 from ai_coding_harness.tools.repo_access import repository_spec, verify_repo_access
 from ai_coding_harness.db.dao.session_repositories import RepositoryBinding, add_binding, list_bindings
@@ -820,6 +820,7 @@ echo "__HARNESS_RECOVERY_SAVED__ $recovery_dir/$stamp"
         main_uses_credentials = profile.form in (QA_FORM, ORCHESTRATE_FORM) and not profile.review_only
         coder_uses_credentials = "coder" in profile.subagents and not profile.review_only
         credential_tools = []
+        temporary_credentials = getattr(self, "_temporary_credentials", None)
         if (
             (main_uses_credentials or coder_uses_credentials)
             and user_id is not None
@@ -830,9 +831,15 @@ echo "__HARNESS_RECOVERY_SAVED__ $recovery_dir/$stamp"
                 backend=runtime.backend, sandbox_backend=sandbox_backend,
                 database=self._db, settings=settings, session_id=session.db_id, user_id=user_id,
                 session_repo_id=getattr(runtime, "session_repo_id", None),
-                temporary_credentials=getattr(self, "_temporary_credentials", None),
+                temporary_credentials=temporary_credentials,
                 cwd=plan_repo_dir or f"{settings.sandbox_project_dir.rstrip('/')}/{session.repo.repo}",
             ))
+            if temporary_credentials is not None and profile.form == ORCHESTRATE_FORM and not profile.review_only:
+                main_tools.append(build_invalidate_task_env_tool(
+                    database=self._db, session_id=session.db_id, user_id=user_id,
+                    session_repo_id=getattr(runtime, "session_repo_id", None),
+                    temporary_credentials=temporary_credentials,
+                ))
         subagents = build_subagents(
             tools_by_role={
                 role: build_subagent_tools(

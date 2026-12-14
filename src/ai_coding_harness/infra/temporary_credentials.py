@@ -3,8 +3,11 @@
 import json
 import logging
 from base64 import urlsafe_b64decode, urlsafe_b64encode
+from collections.abc import Callable
 from os import urandom
 from typing import Any
+
+from redis.exceptions import WatchError
 
 from ai_coding_harness.config import Settings
 from ai_coding_harness.db.dao.command_environment import environment_cipher
@@ -28,12 +31,14 @@ class TemporaryCredentials:
         ciphertext = environment_cipher(self._settings).encrypt(nonce, json.dumps(payload).encode(), key.encode())
         return urlsafe_b64encode(nonce + ciphertext).decode()
 
-    async def read(self, key: str) -> dict | None:
-        raw = await self._redis.get(key)
+    def _unseal(self, key: str, raw: str | bytes | None) -> dict | None:
         if raw is None:
             return None
         sealed = urlsafe_b64decode(raw)
         return json.loads(environment_cipher(self._settings).decrypt(sealed[:12], sealed[12:], key.encode()))
+
+    async def read(self, key: str) -> dict | None:
+        return self._unseal(key, await self._redis.get(key))
 
     async def submit(self, reference: str, *, mode: str, values: dict[str, str]) -> None:
         key = self.submission_key(reference)
@@ -41,8 +46,39 @@ class TemporaryCredentials:
                               ex=self._settings.command_credential_ttl_seconds, nx=True)
 
     async def update_task(self, key: str, values: dict[str, str]) -> None:
-        merged = {**(await self.read(key) or {}), **values}
-        await self._redis.set(key, self._seal(key, merged), ex=self._settings.task_credential_ttl_seconds)
+        await self._change_task(key, lambda current: {**current, **values}, preserve_ttl=False)
+
+    async def invalidate_task_variable(self, key: str, name: str) -> bool:
+        def remove(current: dict[str, str]) -> dict[str, str] | None:
+            if name not in current:
+                return None
+            del current[name]
+            return current
+
+        return await self._change_task(key, remove, preserve_ttl=True)
+
+    async def _change_task(
+        self, key: str, change: Callable[[dict[str, str]], dict[str, str] | None], *, preserve_ttl: bool,
+    ) -> bool:
+        while True:
+            try:
+                async with self._redis.pipeline() as pipe:
+                    await pipe.watch(key)
+                    current = self._unseal(key, await pipe.get(key)) or {}
+                    updated = change(current)
+                    if updated is None:
+                        return False
+                    pipe.multi()
+                    if not updated:
+                        pipe.delete(key)
+                    elif preserve_ttl:
+                        pipe.set(key, self._seal(key, updated), keepttl=True, xx=True)
+                    else:
+                        pipe.set(key, self._seal(key, updated), ex=self._settings.task_credential_ttl_seconds)
+                    results = await pipe.execute()
+                    return bool(results[0])
+            except WatchError:
+                continue
 
     async def discard(self, key: str) -> None:
         try:
