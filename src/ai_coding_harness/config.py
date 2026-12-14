@@ -741,30 +741,11 @@ class Settings(BaseSettings):
         )
 
     def code_platform_secret_values(self) -> tuple[str, ...]:
-        """两家的访问令牌 —— 给脱敏词表用。
-
-        它们可能在设置页里配（2026-10-20 起），也就可能被模型复述进日志 / 记录里；
-        与会话里那份（``session.repo.token``）一起进词表，见 ``server/turn/runner.py``。
-        """
         return secret_terms(self.gitee_access_token, self.github_access_token)
 
     def model_secret_values(self) -> tuple[str, ...]:
-        """所有**模型凭据**（界面配的那些行 + ``.env`` 里几家 + JEV / 分类）—— 给脱敏词表用。
-
-        2026-10-13 之前词表里只有 git token（模型 key 只在 ``.env``、不进沙箱）。现在 key
-        既可能出现在界面上、也可能被模型自己复述出来，所以一并纳入；
-        ``redact.secret_terms`` 自己会滤掉空值与过短的值。
-        """
-        from_env = (
-            self.deepseek_api_key,
-            self.kimi_api_key,
-            self.glm_api_key,
-            self.gpt_api_key,
-            self.qwen_api_key,
-            self.typesafe_api_key,
-        )
         from_rows = tuple(row.api_key or "" for row in self.agent_models.values())
-        return tuple(value for value in (*from_env, *from_rows) if value)
+        return tuple(value for value in from_rows if value)
 
     def provider_metas(self) -> tuple[ProviderMeta, ...]:
         """启动时读进来的那份目录 —— 现在只当**兜底**用（见下）。

@@ -46,6 +46,7 @@ from ai_coding_harness.config import Settings
 from ai_coding_harness.core.codeplatform import RepoSpec
 from ai_coding_harness.infra.circuit import CircuitStore
 from ai_coding_harness.observability.logging import MAIN_AGENT
+from ai_coding_harness.safety.credential_pii import build_credential_middleware, credential_terms
 from ai_coding_harness.safety.git_approval import GitApprovalContext
 from ai_coding_harness.safety.permissions import CommandSafety
 from ai_coding_harness.safety.policy import policy_for
@@ -131,6 +132,7 @@ def get_middleware(
             LoopGuardMiddleware(agent=role),
             ToolCallIdMiddleware(),
             PromptContextMiddleware(is_main=is_main),
+            build_credential_middleware(credential_terms(settings, context.repo)),
             RedactionMiddleware(),
             SkillToolValidationMiddleware(),
             ModelRedactionMiddleware(),

@@ -23,8 +23,6 @@ from .turn.clarify import TurnClarifications
 from .turn.common import (
     _CHANGES_MAX_FILES,
     _PLAN_TOOLS,
-    _REFUSAL_HINT,
-    _REFUSAL_HINTS,
     _TITLE_MAX,
     _USAGE_FRAME_MIN_GAP,
     CANCELLED_BY_USER,
@@ -38,7 +36,6 @@ from .turn.common import (
     _redacted_parts,
     _redacted_todos,
     _title_from,
-    credential_refusal,
     plan_payload,
 )
 from .turn.intent import TurnIntent
@@ -144,8 +141,6 @@ __all__ = [
     "WORKSPACE_ERROR_MESSAGE",
     "_CHANGES_MAX_FILES",
     "_PLAN_TOOLS",
-    "_REFUSAL_HINT",
-    "_REFUSAL_HINTS",
     "_TITLE_MAX",
     "_USAGE_FRAME_MIN_GAP",
     "HarnessService",
@@ -156,7 +151,6 @@ __all__ = [
     "_redacted_parts",
     "_redacted_todos",
     "_title_from",
-    "credential_refusal",
     "dao",
     "detect_intent",
     "plan_payload",

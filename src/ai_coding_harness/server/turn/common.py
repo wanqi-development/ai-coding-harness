@@ -17,7 +17,6 @@ from ai_coding_harness.agent.profiles import (
 from ai_coding_harness.config import Settings
 from ai_coding_harness.db.dao import structured_plans as structured
 from ai_coding_harness.safety.redact import (
-    CRED_TERM,
     redact,
 )
 
@@ -205,19 +204,3 @@ def _title_from(message: str) -> str:
     """会话标题取首条用户消息：压成单行（含换行/多空格）再截断。"""
     line = " ".join(message.split())
     return line[:_TITLE_MAX] + ("…" if len(line) > _TITLE_MAX else "")
-
-
-# 入口拒收的回执：只说命中了哪一类，绝不复述命中的内容（回执本身也要下发与落库）
-_REFUSAL_HINTS = {
-    CRED_TERM: "请把凭据换成占位符再发。",
-    "赋值字面量": "如果是在贴代码，请把字面量换成读环境变量的写法（如 os.getenv）。",
-}
-_REFUSAL_HINT = "沙箱里的凭据由平台注入，不需要贴进对话。"
-
-
-def credential_refusal(label: str) -> str:
-    """含凭据消息的拒收回执。"""
-    return (
-        f"这条消息里检测到疑似凭据（{label}），已拒绝执行，也没有发送给模型。"
-        f"{_REFUSAL_HINTS.get(label, _REFUSAL_HINT)}"
-    )

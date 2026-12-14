@@ -13,9 +13,12 @@ import uuid
 from contextlib import asynccontextmanager
 from types import SimpleNamespace
 from typing import Any
+from unittest.mock import AsyncMock
 
 import pytest
+from langchain.agents import create_agent
 from langchain.agents.middleware import (
+    PIIMiddleware,
     ExtendedModelResponse,
     ModelRequest,
     ModelResponse,
@@ -36,6 +39,7 @@ from ai_coding_harness.agent.middleware import (
 )
 from ai_coding_harness.agent.subagents import build_subagents
 from ai_coding_harness.config import Settings
+from ai_coding_harness.safety.credential_pii import CREDENTIAL_REDACTION, build_credential_middleware
 from ai_coding_harness.safety.redact import (
     CRED_TERM,
     REDACTED,
@@ -315,6 +319,15 @@ def read_secret() -> str:
 
 
 class TestGraphWiring:
+    async def test_pii_middleware_redacts_model_input_and_tool_results(self):
+        model = _ToolCaller()
+        agent = create_agent(
+            model, tools=[read_secret], middleware=[build_credential_middleware((FAKE,))],
+        )
+        await agent.ainvoke({"messages": [{"role": "user", "content": f"检查 {FAKE_PREFIXED}"}]})
+        assert CREDENTIAL_REDACTION in model.seen[0][-1].content
+        assert model.seen[-1][-1].content == f"文件内容：{CREDENTIAL_REDACTION}"
+
     # 这组用例只看脱敏，边界取最宽的那个形态（不隐藏工具）以免混入别的变量
     async def test_terms_from_config_reach_the_state(self):
         """值匹配这条腿只能靠 config 传进来（智能体是长期存活对象）。"""
@@ -354,6 +367,7 @@ class TestGraphWiring:
         for spec in specs:
             # 按类型判（类下每个子智能体各建一份实例，不是同一个对象）
             kinds = [type(middleware) for middleware in spec["middleware"]]
+            assert PIIMiddleware in kinds, spec["name"]
             assert RedactionMiddleware in kinds, spec["name"]
             assert ModelRedactionMiddleware in kinds, spec["name"]
 
@@ -570,43 +584,48 @@ def _service(manager: Any) -> HarnessService:
     )
 
 
-class TestEntryRejection:
-    """入口就拒：含凭据的消息整条不收，模型、落库、会话标题三个方向都不能留下它。"""
+class TestEntryRedaction:
+    @pytest.mark.parametrize("secret", [FAKE, FAKE_PREFIXED])
+    async def test_credential_is_redacted_and_turn_continues(self, spy, monkeypatch, secret):
+        manager = _TrackingManager([text_delta("好")])
+        service = _service(manager)
+        classify = AsyncMock(return_value=IntentDecision("coding", "keyword"))
+        monkeypatch.setattr(service._intents, "detect", classify)
+        example = 'password = "example123"'
+        safe = f"参考 {example}，并检查 {CREDENTIAL_REDACTION}"
+        frames = [event async for event in service.chat(
+            _session_with_token(FAKE), f"参考 {example}，并检查 {secret}",
+        )]
 
-    async def test_credential_message_is_refused(self, spy):
-        manager = _TrackingManager([])
-        out = [
-            e
-            async for e in _service(manager).chat(
-                _session_with_token(FAKE), f"帮我把 {FAKE_PREFIXED} 配上"
-            )
-        ]
+        assert [event["type"] for event in frames][-3:] == ["ai", "usage", "done"]
+        assert all(event["type"] != "error" for event in frames)
+        assert classify.await_args.args[0] == safe
+        assert manager.requested == manager.ensured == 1
+        assert spy.records[0]["content"] == safe
+        assert secret not in str(spy.records)
+        assert len(spy.titles) == 1 and spy.titles[0].startswith(f"参考 {example}")
+        assert secret not in spy.titles[0]
 
-        assert [e["type"] for e in out] == ["ai", "done"]
-        assert "已知凭据前缀" in out[0]["content"]
-        assert FAKE_PREFIXED not in out[0]["content"], "回执不能复述命中的值"
-        assert manager.requested == 0, "拒收的消息不能交给智能体"
-        assert manager.ensured == 0, "拒收的消息不该白建一个工作区"
-        assert spy.titles == [], "会话标题不能写成含凭据的消息"
+    async def test_clarification_text_and_label_are_redacted(self, spy, monkeypatch):
+        service = _service(_TrackingManager([text_delta("好")]))
+        graph = AsyncMock()
+        # Wrap execution to inspect the exact message passed into the graph.
+        original = service._executor.execute
+        async def execute(*args, **kwargs):
+            await graph(args[2])
+            async for frame in original(*args, **kwargs):
+                yield frame
 
-        assert len(spy.records) == 2, "用户消息与回执各留一条"
-        for record in spy.records:
-            assert FAKE_PREFIXED not in (record["content"] or "")
-            assert FAKE_PREFIXED not in (record["summary"] or "")
-        assert spy.records[0]["extra"]["credential"] == "已知凭据前缀"
-
-    async def test_session_token_in_the_message_is_refused(self, spy):
-        """按值比对：令牌长得再普通，只要等于本会话那一份就拦得住。"""
-        out = [
-            e
-            async for e in _service(_TrackingManager([])).chat(
-                _session_with_token(FAKE), f"用这个 {FAKE} 拉一下代码"
-            )
-        ]
-
-        assert [e["type"] for e in out] == ["ai", "done"]
-        assert CRED_TERM in out[0]["content"]
-        assert FAKE not in "\n".join(str(e) for e in spy.records)
+        monkeypatch.setattr(service._executor, "execute", execute)
+        monkeypatch.setattr(service._clarifications, "consume", AsyncMock(
+            return_value=(f"执行 {FAKE}", "coding", f"选项 {FAKE_PREFIXED}"),
+        ))
+        frames = [event async for event in service.chat(
+            _session_with_token(FAKE), "", clarification_id="test", choice=0,
+        )]
+        assert frames[-1]["type"] == "done"
+        graph.assert_awaited_once_with(f"执行 {CREDENTIAL_REDACTION}")
+        assert spy.records[0]["content"] == f"选择：选项 {CREDENTIAL_REDACTION}"
 
     async def test_clean_message_still_runs(self, spy, monkeypatch):
         """别拦过头：普通消息照常派给智能体、照常命名会话。"""

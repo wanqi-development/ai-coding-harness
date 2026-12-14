@@ -117,7 +117,7 @@ class TestMiddlewareAssembly:
             expected.append("DelegationGateMiddleware")
         expected.extend([
             "LoopGuardMiddleware", "ToolCallIdMiddleware", "PromptContextMiddleware",
-            "RedactionMiddleware", "SkillToolValidationMiddleware", "ModelRedactionMiddleware",
+            "PIIMiddleware", "RedactionMiddleware", "SkillToolValidationMiddleware", "ModelRedactionMiddleware",
             "HistoryRepairMiddleware",
         ])
         if role == "coder":

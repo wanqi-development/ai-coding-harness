@@ -11,7 +11,7 @@
   键名像凭据的赋值右侧）。裸的高熵长串一律不动：git SHA、sha256、正常 base64 在代码与
   diff 里到处都是，靠猜着打会把正常输出打花，那比漏一点更伤 —— 模型看不懂 diff 就没法干活。
 
-同一张表还供 ``detect_credential()`` 用：入口拦截靠它判断一条用户消息能不能收。
+同一张表还供 ``detect_credential()`` 用：用户偏好等配置写入路径用它检查疑似凭据。
 """
 
 from __future__ import annotations
@@ -90,7 +90,7 @@ _RULES: tuple[Rule, ...] = (
 )
 
 
-def secret_terms(
+def  secret_terms(
     *values: str | None, min_length: int = _MIN_TERM_LENGTH
 ) -> tuple[str, ...]:
     """把候选凭据值过滤成词表：空值、过短的值、重复值都丢掉。
@@ -121,8 +121,7 @@ def mask_secret(value: str | None) -> str:
 def detect_credential(text: str, terms: Iterable[str] = ()) -> str | None:
     """这段文本里是否含凭据：含则返回类别名，不含返回 None。
 
-    给入口拦截用。判定走**全部**规则，所以能通过检定的文本必然没有任何规则命中项 ——
-    一旦放行就不必再对输入补一遍脱敏（那是空操作）。
+    用于配置写入校验。判定走**全部**规则，命中表示文本符合已知值或疑似凭据模式。
 
     返回值只用于告知用户「命中了哪一类」，**绝不回传命中的值**：回执、日志、落库都不该出现它。
     """

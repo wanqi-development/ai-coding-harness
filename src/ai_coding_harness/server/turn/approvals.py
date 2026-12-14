@@ -16,6 +16,7 @@ from ai_coding_harness.config import Settings
 from ai_coding_harness.db import Database, dao
 from ai_coding_harness.db.dao import git_approvals
 from ai_coding_harness.db.models import GitApproval
+from ai_coding_harness.safety.credential_pii import credential_detector, credential_terms, redact_credentials
 from ai_coding_harness.safety.redact import redact, secret_terms
 from ai_coding_harness.server.intent import TASK_TYPES
 from ai_coding_harness.server.output_run_context import current_output_run
@@ -257,11 +258,20 @@ class ApprovalFlow:
         if action == git_approvals.COMMAND_ENV_ACTION and expired:
             resume_payload["choice"] = "expired"
 
+        get_settings = getattr(self._manager, "settings_for", None)
+        settings = get_settings(session) if get_settings is not None else self._settings
+        terms = credential_terms(settings, session.repo)
+        detector = credential_detector(terms)
+        message = redact_credentials(message, detector)
         state = continuation.restore_state(
             message=message,
             settings=self._settings,
             allowed_intents=TASK_TYPES,
         )
+        state.intent_context.dialogue = [
+            {**item, "content": redact_credentials(item["content"], detector)}
+            for item in state.intent_context.dialogue
+        ]
         state.rejudge = partial(
             self._intents.rejudge,
             user_id=getattr(session, "user_id", None),
@@ -272,11 +282,6 @@ class ApprovalFlow:
         state.validation_backend = runtime.backend
         state.validation_repo_dir = getattr(runtime, "repo_dir", None) or (
             f"{self._settings.sandbox_project_dir.rstrip('/')}/{session.repo.repo}"
-        )
-        terms = secret_terms(
-            session.repo.token,
-            *self._settings.code_platform_secret_values(),
-            *self._settings.model_secret_values(),
         )
         paused = False
         try:

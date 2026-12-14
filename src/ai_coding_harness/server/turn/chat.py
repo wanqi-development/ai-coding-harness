@@ -8,11 +8,8 @@ from typing import Any
 
 from ai_coding_harness.agent.turn_state import TurnAccounting, TurnState
 from ai_coding_harness.config import Settings
-from ai_coding_harness.safety.redact import (
-    detect_credential,
-    redact,
-    secret_terms,
-)
+from ai_coding_harness.safety.credential_pii import credential_detector, credential_terms, redact_credentials
+from ai_coding_harness.safety.redact import redact
 from ai_coding_harness.server.intent import (
     SOURCE_CLARIFY_CHOICE,
     TASK_TYPES,
@@ -31,7 +28,6 @@ logger = logging.getLogger(__name__)
 from .clarify import TurnClarifications
 from .common import (
     WORKSPACE_ERROR_MESSAGE,
-    credential_refusal,
 )
 from .intent import TurnIntent
 from .records import TurnRecords
@@ -73,20 +69,18 @@ class ChatTurn:
         由 API 层序列化为 SSE。
 
         出口（进状态前、落日志前、下发前、直接执行返回前）各拦一道，词表在这里算一次，
-        按会话取 —— 令牌是每会话一份，不能进模块级常量。此外入口先做一次**拒收**：
-        消息里含凭据就整条不收，凭据连模型都不发（见 ``detect_credential``）。
+        按会话取 —— 令牌是每会话一份，不能进模块级常量。
+        消息中的凭据在意图分类和写入会话记录前脱敏。
 
         会话这个日志维度**不在这里设** —— 设在 ``api/session_lookup.resolve_session``：
         每个会话级请求都从那儿过，连 ``/workspace`` 触发的 provisioning 也算这个会话的日志。
         """
         started_at = time.perf_counter()
-        terms = secret_terms(
-            session.repo.token,
-            # 两家平台的令牌都可能被模型复述（设置页配的那份）
-            *self._settings.code_platform_secret_values(),
-            # 模型凭据也进词表（2026-10-13）：库里/界面配的 key 同样不该出现在日志与记录里
-            *self._settings.model_secret_values(),
-        )
+        get_settings = getattr(self._manager, "settings_for", None)
+        settings = get_settings(session) if get_settings is not None else self._settings
+        terms = credential_terms(settings, session.repo)
+        detector = credential_detector(terms)
+        message = redact_credentials(message, detector)
         # 结构化选择：先消费 pending；普通消息则立刻让旧澄清失效（用户口径 2026-10-19）。
         chosen: tuple[str, str, str] | None = None
         if clarification_id and (answers or choice is not None) and str(choice) != "other":
@@ -104,18 +98,16 @@ class ChatTurn:
                 await self._clarifications.clear(session)
         else:
             await self._clarifications.clear(session)
-        label = detect_credential(message, terms)
-        if label is not None:
-            # 拒收在建模之前：意图分类那一跳也会把消息发给模型，晚一步就白拦了
-            await self._reject_credential(session, message, label, terms)
-            yield {"type": "ai", "content": credential_refusal(label)}
-            yield {"type": "done"}
-            return
         user_id = getattr(session, "user_id", None)
         context = await self._intents.load_context(session)
+        context.dialogue = [
+            {**item, "content": redact_credentials(item["content"], detector)} for item in context.dialogue
+        ]
         accounting = TurnAccounting()
         if chosen is not None:
             message, chosen_intent, chosen_label = chosen
+            message = redact_credentials(message, detector)
+            chosen_label = redact_credentials(chosen_label, detector)
             decision = IntentDecision(
                 chosen_intent,
                 SOURCE_CLARIFY_CHOICE,
@@ -232,28 +224,3 @@ class ChatTurn:
                 except Exception:
                     logger.exception("回收 PR 审查快照失败")
         yield {"type": "done"}
-
-    async def _reject_credential(
-        self, session: Session, message: str, label: str, terms: tuple[str, ...]
-    ) -> None:
-        """拒收含凭据的消息，并把这次拒收留痕。
-
-        原文不进 Postgres、不进日志、不进模型：落库的是脱敏版，``extra`` 里只留类别名。
-        也**不调** ``_name_session`` —— 首条消息会变成会话标题写进库，那等于给凭据留了后门。
-        """
-        safe = redact(message, terms)
-        await self._records.record(
-            session,
-            type="user",
-            summary=safe[:200],
-            content=safe,
-            extra={"intent": "rejected", "credential": label},
-        )
-        notice = credential_refusal(label)
-        await self._records.record(
-            session,
-            type="assistant",
-            summary=notice,
-            content=notice,
-            extra={"rejected": label},
-        )
