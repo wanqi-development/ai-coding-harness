@@ -36,7 +36,6 @@ from ai_coding_harness.backends.opensandbox_backend import OpenSandboxBackend
 from ai_coding_harness.config import Settings
 from ai_coding_harness.constants.paths import SANDBOX_SKILLS_DIR, draft_root, import_root
 from ai_coding_harness.core.codeplatform import Platform, RepoSpec, parse_repo_url
-from tests.sqlite_database import SQLiteTestDatabase
 from ai_coding_harness.db.dao import git_approvals, skills
 from ai_coding_harness.db.models import (
     AgentSession,
@@ -70,6 +69,7 @@ from ai_coding_harness.tools.skills import (
     build_skill_management,
     build_skill_queries,
 )
+from tests.postgres_database import PostgresTestDatabase, postgres_url
 
 CASES = [
     {"prompt": "Standardize release notes", "should_trigger": True, "expected": "Changelog"},
@@ -287,9 +287,9 @@ async def skill_env(tmp_path: Path):
 
     settings = Settings(
         _env_file=None,
-        database_url=f"sqlite+aiosqlite:///{(tmp_path / 'skills.sqlite3').as_posix()}",
+        database_url=postgres_url(),
     )
-    database = SQLiteTestDatabase(settings)
+    database = PostgresTestDatabase(settings)
     await database.prepare()
     async with database._engine.begin() as connection:
         await connection.run_sync(seed_builtin_skills, ROOT_DIR / settings.sandbox_local_skills_dir)
@@ -879,8 +879,8 @@ async def test_skill_publish_defers_draft_cleanup_until_sandbox_refresh_succeeds
 
 
 @pytest.mark.parametrize("duplicate", [False, True])
-def test_unified_skill_schema_migrates_sqlite_history_and_checks_duplicates(duplicate):
-    engine = create_engine("sqlite://")
+def test_unified_skill_schema_migrates_legacy_data_and_checks_duplicates(duplicate):
+    engine = create_engine(postgres_url())
     skills_table, versions, roles, files, drafts, draft_files = _normalized_tables()
     metadata = skills_table.metadata
     with engine.begin() as connection:

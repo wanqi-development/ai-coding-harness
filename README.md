@@ -423,7 +423,7 @@ AUTH_LOGIN_LOCK_SECONDS=60
 
 ### 模型
 
-模型不在 `.env` 中配置。进入设置页「模型配置」，按 `qa / plan / coding / coder / review / unified / fallback / jev / classifier` 等行配置。没有“全仓默认”：
+模型不在 `.env` 中配置。进入设置页「模型配置」，按 `qa / plan / coding / coder / review / unified / fallback / classifier` 等行配置。没有“全仓默认”：
 
 1. 先取该智能体自己的行；
 2. 没配时再取“统一模型”；
@@ -465,7 +465,12 @@ Worker 写各自的 `LOG_DIR/workers/<host>-<pid>.log`，Gateway 写 `api.log` /
 
 ## 验证
 
-根目录的回归测试可独立执行，无需同级 Standalone 目录。SQLite 仅用于部分 DAO 和 HTTP 测试的夹具，不是 Multi Worker 的运行依赖。
+根目录的回归测试可独立执行，无需同级 Standalone 目录。数据库、迁移和 LangGraph 持久化测试使用独立的 PostgreSQL 数据库。先创建一个以 `_test` 结尾的测试库，授予测试账号建 schema 权限。测试仅读取进程环境中的 `TEST_DATABASE_URL`，不回退到业务库；每次分配独立 schema，测试结束后清理。未配置时会跳过数据库测试，不能视为完整验收。
+
+```powershell
+$env:TEST_DATABASE_URL = 'postgresql://tester@localhost/harness_test'
+uv run --locked --extra dev pytest -q -rs
+```
 
 ```powershell
 $env:PYTHONPATH='src'

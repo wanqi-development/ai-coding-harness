@@ -12,7 +12,7 @@ from ai_coding_harness.config import Settings
 from ai_coding_harness.db import dao
 from ai_coding_harness.db.dao.command_environment import EnvironmentScope, environment_cipher
 from ai_coding_harness.db.models import CommandEnvironmentVariable, RegisteredRepository, User
-from tests.sqlite_database import SQLiteTestDatabase
+from tests.postgres_database import PostgresTestDatabase, postgres_url
 
 SECRET = "synthetic-secret-54321"
 
@@ -21,9 +21,9 @@ SECRET = "synthetic-secret-54321"
 async def test_environment_configuration_is_encrypted_write_only_and_owner_scoped(tmp_path, caplog):
     settings = Settings(
         _env_file=None, command_env_encryption_key="19" * 32,
-        database_url=f"sqlite+aiosqlite:///{tmp_path / 'env.sqlite3'}",
+        database_url=postgres_url(),
     )
-    database = SQLiteTestDatabase(settings)
+    database = PostgresTestDatabase(settings)
     await database.prepare()
     try:
         async with database.session() as db:

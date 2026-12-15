@@ -6,8 +6,7 @@ from os import urandom
 
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from sqlalchemy import and_, case, delete, or_, select
-from sqlalchemy.dialects.postgresql import insert as pg_insert
-from sqlalchemy.dialects.sqlite import insert as sqlite_insert
+from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ai_coding_harness.config import Settings
@@ -59,7 +58,6 @@ async def save_variable(
 ) -> CommandEnvironmentVariable:
     nonce = urandom(12)
     ciphertext = nonce + cipher.encrypt(nonce, value.encode(), scope.associated_data(name))
-    insert = sqlite_insert if db.get_bind().dialect.name == "sqlite" else pg_insert
     changes = {"description": description, "ciphertext": ciphertext, "updated_at": datetime.now(UTC)}
     row = CommandEnvironmentVariable
     conflict_filter = None

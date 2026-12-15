@@ -20,6 +20,9 @@ from ai_coding_harness.config import Settings
 from ai_coding_harness.db import Database
 from ai_coding_harness.infra.temporary_credentials import TemporaryCredentials
 from ai_coding_harness.server.pull_tracking import PullTracker
+from ai_coding_harness.session.context import Session
+from ai_coding_harness.session.sandbox_runtime import SandboxRuntime
+from ai_coding_harness.session.workspace import Workspace, workspace_directory, workspace_task
 from ai_coding_harness.tools.environment import build_environment_tools
 from ai_coding_harness.tools.execution_audit import build_execution_audit_tools
 from ai_coding_harness.tools.git import build_git_client, build_pr_tools
@@ -30,9 +33,6 @@ from ai_coding_harness.tools.memory import (
     MemoryContext,
     build_memory_tools,
 )
-from ai_coding_harness.session.context import Session
-from ai_coding_harness.session.sandbox_runtime import SandboxRuntime
-from ai_coding_harness.session.workspace import Workspace, workspace_directory, workspace_task
 from ai_coding_harness.tools.plan import build_plan_tools
 from ai_coding_harness.tools.repo_sync import RepoSyncContext, build_repo_sync_tools
 from ai_coding_harness.tools.review import ReviewContext, build_review_tools
@@ -144,7 +144,7 @@ def build_main_tools(
     repo = session.repo
     backend = runtime.backend
     repo_dir = workspace_directory(settings, session, runtime)
-    multi_repository = len(session.repositories) > 1
+    multi_repository = len(getattr(session, "repositories", {})) > 1
     if review_only:
         wanted = _REVIEWING_TOOLS
     elif form == PLAN_FORM:

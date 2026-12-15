@@ -24,7 +24,6 @@ from ai_coding_harness.api.routes import sessions as session_routes
 from ai_coding_harness.config import Settings
 from ai_coding_harness.core.codeplatform import RepoSpec
 from ai_coding_harness.db import dao
-from tests.sqlite_database import SQLiteTestDatabase
 from ai_coding_harness.db.dao.git_approvals import REQUEST_PLAN_CLOSE
 from ai_coding_harness.db.dao.structured_plans import validate_dependencies
 from ai_coding_harness.db.models import AgentSession, PlanStep
@@ -36,13 +35,14 @@ from ai_coding_harness.session.sandbox_runtime import SandboxRuntime
 from ai_coding_harness.session.workspace import WorkspaceManager
 from ai_coding_harness.tools.plan import build_plan_tools
 from tests.agent_middleware import graph_middleware
+from tests.postgres_database import PostgresTestDatabase, postgres_url
 from tests.test_plan_events import FAKE_SETTINGS
 
 
 @pytest.fixture
 async def plans(tmp_path):
-    database = SQLiteTestDatabase(Settings(
-        _env_file=None, database_url=f"sqlite+aiosqlite:///{(tmp_path / "plans.sqlite3").as_posix()}",
+    database = PostgresTestDatabase(Settings(
+        _env_file=None, database_url=postgres_url(),
     ))
     await database.prepare()
     async with database.session() as db:
@@ -561,7 +561,7 @@ async def test_revision_resumes_same_plan_through_main_planner_and_coder(plans, 
     assert "修订正文 S2" in card.content and "原正文 S2" not in card.content
 
 
-async def test_structured_plan_workflow_on_sqlite(plans):
+async def test_structured_plan_workflow_on_postgres(plans):
     database, session_id, other_id = plans
     tools = _tools(database, session_id)
     created = await tools["create_plan"].ainvoke({
@@ -972,8 +972,8 @@ async def test_prepare_plan_execution_reuses_sandbox_and_pins_repository_and_bas
 async def test_multi_repository_delivery_runs_backend_first_and_finishes_after_two_prs(plans, monkeypatch):
     from unittest.mock import AsyncMock
 
-    from ai_coding_harness.db.dao.session_repositories import add_binding, list_bindings
     from ai_coding_harness.db.dao.plan_repositories import list_plan_repository_ids
+    from ai_coding_harness.db.dao.session_repositories import add_binding, list_bindings
     from ai_coding_harness.server.plan_delivery import list_repository_stages, next_repository_stage
     from ai_coding_harness.tools import git
     from ai_coding_harness.tools.work_task import WorkTaskContext

@@ -7,6 +7,7 @@ from typing import Any
 
 from ai_coding_harness.config import (
     DEFAULT_PROVIDER_PROTOCOL,
+    MODEL_AGENT_LABEL,
     PROVIDER_SEED_PATH,
     ModelConfig,
     Settings,
@@ -15,7 +16,7 @@ from ai_coding_harness.config import (
     provider_key_for,
     provider_metas_of,
 )
-from ai_coding_harness.db import Database, dao
+from ai_coding_harness.db import Database
 
 logger = logging.getLogger(__name__)
 
@@ -54,9 +55,7 @@ async def apply_model_endpoints(settings: Settings, database: Database) -> None:
     settings.agent_models = {}
     settings.user_agent_models = {}
     provider_metas = (
-        provider_metas_of(provider_rows)
-        if provider_rows
-        else settings.provider_metas()
+        provider_metas_of(provider_rows) if provider_rows else settings.provider_metas()
     )
 
     def runtime_model(row: Any) -> ModelConfig:
@@ -74,11 +73,16 @@ async def apply_model_endpoints(settings: Settings, database: Database) -> None:
             protocol=meta.protocol if meta is not None else DEFAULT_PROVIDER_PROTOCOL,
             context_window=int(row.context_window or 0),
         )
+
     for row in rows:
-        if row.agent in {"jev", "intent_mode"} or not (row.model_name or "").strip():
+        if row.agent not in MODEL_AGENT_LABEL or not (row.model_name or "").strip():
             continue
         user_id = getattr(row, "user_id", None)
-        target = settings.agent_models if user_id is None else settings.user_agent_models.setdefault(int(user_id), {})
+        target = (
+            settings.agent_models
+            if user_id is None
+            else settings.user_agent_models.setdefault(int(user_id), {})
+        )
         target[row.agent] = runtime_model(row)
     logger.info(
         "模型连接已从库里加载：%d 个用户各自一份配置",

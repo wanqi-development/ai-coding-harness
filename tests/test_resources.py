@@ -2,10 +2,10 @@ from __future__ import annotations
 
 import base64
 import json
-from io import BytesIO
 import re
 import shlex
 import uuid
+from io import BytesIO
 from types import SimpleNamespace
 
 import httpx
@@ -15,12 +15,12 @@ from fastapi import FastAPI
 from ai_coding_harness.api.routes import resources as route
 from ai_coding_harness.config import Settings
 from ai_coding_harness.core.codeplatform import Platform, RepoSpec
-from tests.sqlite_database import SQLiteTestDatabase
+from ai_coding_harness.core.skill_spec import SkillDraft, SkillFile
+from ai_coding_harness.db.dao import skill_drafts as drafts
 from ai_coding_harness.db.models import AgentSession, Plan, User
 from ai_coding_harness.server.resources import PREVIEW_BYTES, ResourceError, relative_path
-from ai_coding_harness.db.dao import skill_drafts as drafts
-from ai_coding_harness.core.skill_spec import SkillDraft, SkillFile
 from ai_coding_harness.tools.artifacts import build_artifact_tool
+from tests.postgres_database import PostgresTestDatabase, postgres_url
 
 
 class Sandbox:
@@ -50,7 +50,7 @@ class Sandbox:
 @pytest.fixture
 async def resources(tmp_path, monkeypatch):
     settings = Settings(
-        _env_file=None, database_url=f"sqlite+aiosqlite:///{(tmp_path / "resources.db").as_posix()}",
+        _env_file=None, database_url=postgres_url(),
     )
     settings = settings.model_copy(update={
         "archive_minio_access_key": "test-key", "archive_minio_secret_key": "test-secret",
@@ -86,7 +86,7 @@ async def resources(tmp_path, monkeypatch):
             objects.pop((bucket, key), None)
 
     monkeypatch.setattr("minio.Minio", FakeMinio)
-    database = SQLiteTestDatabase(settings)
+    database = PostgresTestDatabase(settings)
     await database.prepare()
     session_ids = [uuid.uuid4(), uuid.uuid4()]
     async with database.session() as sql:

@@ -19,11 +19,12 @@ from ai_coding_harness.db.models import (
 )
 from ai_coding_harness.server.intent import _user_prompt
 from ai_coding_harness.server.turn.intent import TurnContext, TurnIntent
+from tests.postgres_database import postgres_url
 
 
 @asynccontextmanager
 async def _database(tmp_path: Path):
-    engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'dialogue.sqlite3'}")
+    engine = create_async_engine(postgres_url())
     factory = async_sessionmaker(engine, expire_on_commit=False)
     async with engine.begin() as connection:
         await connection.run_sync(Base.metadata.create_all)

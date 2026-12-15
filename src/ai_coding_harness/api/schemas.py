@@ -560,7 +560,7 @@ class RecordItem(BaseModel):
     @field_validator("created_at")
     @classmethod
     def _created_at_utc(cls, value: datetime) -> datetime:
-        # SQLite and older archives may omit the offset from a UTC timestamp.
+        # Older archives may omit the offset from a UTC timestamp.
         return value.replace(tzinfo=UTC) if value.tzinfo is None else value.astimezone(UTC)
 
 

@@ -30,16 +30,16 @@ from ai_coding_harness.tools.command_execute import (
     build_invalidate_task_env_tool,
 )
 from tests.fake_redis import FakeRedis
-from tests.sqlite_database import SQLiteTestDatabase
+from tests.postgres_database import PostgresTestDatabase, postgres_url
 
 
 @pytest.mark.asyncio
 async def test_coder_execute_resolves_bound_repository_and_redacts_sdk_output(tmp_path, caplog):
     settings = Settings(
         _env_file=None, command_env_encryption_key="23" * 32,
-        database_url=f"sqlite+aiosqlite:///{tmp_path / 'execute.sqlite3'}",
+        database_url=postgres_url(),
     )
-    database = SQLiteTestDatabase(settings)
+    database = PostgresTestDatabase(settings)
     await database.prepare()
     repo_secret = "repository-specific-value"
     session_secret = "session-specific-value"
@@ -166,9 +166,9 @@ async def test_coder_execute_resolves_bound_repository_and_redacts_sdk_output(tm
 async def test_invalidate_task_env_is_scoped_idempotent_and_preserves_ttl(tmp_path):
     settings = Settings(
         _env_file=None, command_env_encryption_key="23" * 32, task_credential_ttl_seconds=60,
-        database_url=f"sqlite+aiosqlite:///{tmp_path / 'invalidate.sqlite3'}",
+        database_url=postgres_url(),
     )
-    database = SQLiteTestDatabase(settings)
+    database = PostgresTestDatabase(settings)
     await database.prepare()
     redis = FakeRedis()
     credentials = TemporaryCredentials(redis, settings)
@@ -185,8 +185,8 @@ async def test_invalidate_task_env_is_scoped_idempotent_and_preserves_ttl(tmp_pa
                                   url=f"https://github.com/team/{name}")
             primary, web = await list_bindings(db, session.id)
             other_web, = await list_bindings(db, other_session.id)
-            from ai_coding_harness.session.context import Session
             from ai_coding_harness.core.codeplatform import RepoSpec
+            from ai_coding_harness.session.context import Session
             owner = Session(str(session.public_id), session.id, RepoSpec(owner="team", repo="web"), web.url, user_id=1)
             current = await dao.create_work_task(db, session=owner, session_repo_id=web.id, title="Current", requirement_summary="Current")
             another = await dao.create_work_task(db, session=owner, session_repo_id=web.id, title="Another", requirement_summary="Another")

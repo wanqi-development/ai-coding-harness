@@ -10,19 +10,19 @@ from httpx import ASGITransport, AsyncClient
 from ai_coding_harness.api.routes import chat, repo, repository_catalog, sessions
 from ai_coding_harness.config import Settings
 from ai_coding_harness.db import dao
-from ai_coding_harness.session.session_cache import MemorySessionCache
-from ai_coding_harness.server.session_loader import load_worker_session
-from tests.sqlite_database import SQLiteTestDatabase
 from ai_coding_harness.db.models import AgentSession, SessionRecord, User
+from ai_coding_harness.server.session_loader import load_worker_session
+from ai_coding_harness.session.session_cache import MemorySessionCache
+from tests.postgres_database import PostgresTestDatabase, postgres_url
 
 
 @pytest.mark.asyncio
 async def test_session_owner_and_read_only_admin_access(tmp_path, monkeypatch):
     settings = Settings(
         _env_file=None,
-        database_url=f"sqlite+aiosqlite:///{(tmp_path / 'harness.sqlite3').as_posix()}",
+        database_url=postgres_url(),
     )
-    db = SQLiteTestDatabase(settings)
+    db = PostgresTestDatabase(settings)
     await db.prepare()
     public_id = uuid4()
     try:

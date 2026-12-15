@@ -35,8 +35,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-# SQLite remains a test dependency for shared DAO / compatibility fixtures only.
-dev = ["pytest", "pytest-asyncio", "ruff", "aiosqlite", "langgraph-checkpoint-sqlite"]
+dev = ["pytest", "pytest-asyncio", "ruff"]
 
 [project.scripts]
 ai-coding-harness = "ai_coding_harness.main:main"

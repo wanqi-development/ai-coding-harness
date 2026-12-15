@@ -27,7 +27,6 @@ from ai_coding_harness.agent.turn_state import TurnAccounting
 from ai_coding_harness.api.routes import sessions as sessions_route
 from ai_coding_harness.api.schemas import UsageContext
 from ai_coding_harness.config import ModelConfig, Settings
-from tests.sqlite_database import SQLiteTestDatabase
 from ai_coding_harness.db.models import AgentSession
 from ai_coding_harness.observability.logging import MAIN_AGENT_NAME
 from ai_coding_harness.observability.run_log import (
@@ -39,6 +38,7 @@ from ai_coding_harness.observability.run_log import (
 )
 from ai_coding_harness.server.turn.records import TurnRecords
 from ai_coding_harness.server.turn.usage import TurnUsage
+from tests.postgres_database import PostgresTestDatabase, postgres_url
 from tests.v3_events import MAIN_NS, RunLogFeed, message_finish, sub_ns
 
 #: 各「智能体行」给的窗口（2026-10-15 起窗口写在行里，不再是 ``.env`` 的逐家常量）
@@ -550,9 +550,9 @@ async def _get(
 
 async def test_history_preserves_persisted_tool_counts(tmp_path) -> None:
     settings = Settings(
-        _env_file=None, database_url=f"sqlite+aiosqlite:///{(tmp_path / "usage.sqlite").as_posix()}",
+        _env_file=None, database_url=postgres_url(),
     )
-    database = SQLiteTestDatabase(settings)
+    database = PostgresTestDatabase(settings)
     await database.prepare()
     try:
         async with database.session() as db:

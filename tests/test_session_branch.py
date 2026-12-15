@@ -1,10 +1,10 @@
-from uuid import uuid4
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
+from uuid import uuid4
 
 import pytest
-from sqlalchemy import select
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
+from sqlalchemy import select
 
 from ai_coding_harness.config import Settings
 from ai_coding_harness.db import dao
@@ -12,15 +12,18 @@ from ai_coding_harness.db.dao.session_repositories import add_binding, list_bind
 from ai_coding_harness.db.models import AgentSession, SessionArchive
 from ai_coding_harness.server.session_archive import seal_session, unfinished_session_tasks
 from ai_coding_harness.server.session_branch import (
-    create_context_branch, inherited_checkpoint_messages, inherited_model_messages, live_conversation,
+    create_context_branch,
+    inherited_checkpoint_messages,
+    inherited_model_messages,
+    live_conversation,
 )
-from tests.sqlite_database import SQLiteTestDatabase
+from tests.postgres_database import PostgresTestDatabase, postgres_url
 
 
 @pytest.mark.asyncio
 async def test_branch_prefix_and_archive_without_a_successor(tmp_path):
-    database = SQLiteTestDatabase(Settings(
-        _env_file=None, database_url=f"sqlite+aiosqlite:///{tmp_path / 'branch.sqlite3'}",
+    database = PostgresTestDatabase(Settings(
+        _env_file=None, database_url=postgres_url(),
     ))
     await database.prepare()
     try:

@@ -12,15 +12,15 @@ from ai_coding_harness.server.session_loader import load_worker_session
 from ai_coding_harness.session.context import git_credentials_for, repository_spec_for
 from ai_coding_harness.session.manager import SessionManager
 from ai_coding_harness.session.session_cache import MemorySessionCache
-from tests.sqlite_database import SQLiteTestDatabase
+from tests.postgres_database import PostgresTestDatabase, postgres_url
 
 
 @pytest.mark.asyncio
 async def test_worker_refreshes_bindings_even_on_session_cache_hit(tmp_path):
     settings = Settings(
-        _env_file=None, database_url=f"sqlite+aiosqlite:///{tmp_path / 'repositories.sqlite3'}",
+        _env_file=None, database_url=postgres_url(),
     )
-    database = SQLiteTestDatabase(settings)
+    database = PostgresTestDatabase(settings)
     await database.prepare()
     cache = MemorySessionCache(ttl_seconds=60)
     first, second = uuid4(), uuid4()
@@ -77,7 +77,7 @@ def test_migration_backfills_shared_identity_for_existing_sessions():
 
     migration = runpy.run_path(str(Path(__file__).resolve().parents[1] /
                                    "alembic/versions/19f4c7e526a8_session_repository_bindings.py"))
-    engine = create_engine("sqlite://")
+    engine = create_engine(postgres_url())
     try:
         with engine.begin() as connection:
             AgentSession.__table__.create(connection)
@@ -112,9 +112,9 @@ async def test_create_session_with_additional_repositories_is_atomic(tmp_path):
 
     settings = Settings(
         _env_file=None, verify_repo_access=False,
-        database_url=f"sqlite+aiosqlite:///{tmp_path / 'create_repositories.sqlite3'}",
+        database_url=postgres_url(),
     )
-    database = SQLiteTestDatabase(settings)
+    database = PostgresTestDatabase(settings)
     await database.prepare()
     manager = object.__new__(SessionManager)
     manager._db, manager._settings = database, settings
@@ -148,9 +148,9 @@ async def test_credentials_follow_user_and_target_platform_without_entering_bind
     settings = Settings(
         _env_file=None, verify_repo_access=False,
         github_access_token="global-github-token", gitee_access_token="global-gitee-token",
-        database_url=f"sqlite+aiosqlite:///{tmp_path / 'credentials.sqlite3'}",
+        database_url=postgres_url(),
     )
-    database = SQLiteTestDatabase(settings)
+    database = PostgresTestDatabase(settings)
     await database.prepare()
     manager = object.__new__(SessionManager)
     manager._db, manager._settings = database, settings
@@ -191,7 +191,7 @@ def test_plan_repository_migration_backfills_legacy_steps_and_orders_dependencie
 
     migration = runpy.run_path(str(Path(__file__).resolve().parents[1] /
                                    "alembic/versions/b931e82c5120_plan_repository_order.py"))
-    engine = create_engine("sqlite://")
+    engine = create_engine(postgres_url())
     try:
         with engine.begin() as connection:
             connection.exec_driver_sql("CREATE TABLE plans (id INTEGER PRIMARY KEY, session_id INTEGER)")

@@ -7,7 +7,12 @@ from collections.abc import Mapping
 from dataclasses import asdict, dataclass
 from typing import Any
 
-from ai_coding_harness.agent.turn_state import PrReviewTarget, TurnAccounting, TurnContext, TurnState
+from ai_coding_harness.agent.turn_state import (
+    PrReviewTarget,
+    TurnAccounting,
+    TurnContext,
+    TurnState,
+)
 from ai_coding_harness.config import Settings
 
 from .collector import TurnStreamCollector
@@ -171,7 +176,7 @@ class TurnContinuation:
         state.replaying_tool_attempts = attempt_ids.copy()
         state.replaying_repeat_calls = repeat_ids.copy()
         state.tool_budget_notified = budget_notified
-        # Older continuations on SQLite can still contain NUL-delimited keys.
+        # Older continuations can still contain NUL-delimited keys.
         state._counts = {
             json.dumps(key.split("\x00", 3)) if "\x00" in key else key: count
             for key, count in counts.items()

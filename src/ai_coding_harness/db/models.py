@@ -11,7 +11,6 @@ from datetime import datetime
 from typing import Any, ClassVar
 
 from sqlalchemy import (
-    JSON,
     BigInteger,
     Boolean,
     CheckConstraint,
@@ -39,8 +38,8 @@ from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from ai_coding_harness.db.base import Base
 
-_AUTO_BIGINT = BigInteger().with_variant(Integer, "sqlite")
-_JSON = JSON().with_variant(JSONB(), "postgresql")
+_AUTO_BIGINT = BigInteger()
+_JSON = JSONB()
 
 
 class PlatformSkill(Base):
@@ -68,7 +67,6 @@ class PlatformSkillVersion(Base):
         ),
         Index(
             "uq_platform_skill_draft_name", "name", unique=True,
-            sqlite_where=text("status = 'draft' AND session_id IS NOT NULL AND user_id IS NOT NULL"),
             postgresql_where=text("status = 'draft' AND session_id IS NOT NULL AND user_id IS NOT NULL"),
         ),
         Index("ix_skill_version_owner_status", "session_id", "user_id", "status"),
@@ -1434,7 +1432,6 @@ class CommandEnvironmentVariable(Base):
         Index(
             "command_env_session_name_uq", "session_id", "name", unique=True,
             postgresql_where=text("session_repository_id IS NULL"),
-            sqlite_where=text("session_repository_id IS NULL"),
         ),
         UniqueConstraint("session_repository_id", "name", name="command_env_binding_name_uq"),
         UniqueConstraint("user_id", "repository_id", "name", name="command_env_repository_name_uq"),

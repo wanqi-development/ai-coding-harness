@@ -16,7 +16,11 @@ from ai_coding_harness.agent.profiles import QA_FORM
 from ai_coding_harness.config import Settings
 from ai_coding_harness.core.codeplatform import RepoSpec
 from ai_coding_harness.db import dao
-from ai_coding_harness.db.dao.session_repositories import add_binding, list_bindings, repository_index
+from ai_coding_harness.db.dao.session_repositories import (
+    add_binding,
+    list_bindings,
+    repository_index,
+)
 from ai_coding_harness.db.models import Plan, PlanCheckout, PlanRepository, PlanStep, WorkTask
 from ai_coding_harness.server.intent import SOURCE_LLM, IntentDecision
 from ai_coding_harness.server.turn.approvals import ApprovalFlow
@@ -30,7 +34,7 @@ from ai_coding_harness.session.sandbox_runtime import SandboxRuntime
 from ai_coding_harness.session.workspace import Workspace, WorkspaceManager
 from ai_coding_harness.tools.handoff import HandoffContext, build_handoff_tools
 from ai_coding_harness.tools.work_task import WorkTaskContext, build_work_task_tools
-from tests.sqlite_database import SQLiteTestDatabase
+from tests.postgres_database import PostgresTestDatabase, postgres_url
 
 
 @pytest.mark.asyncio
@@ -40,9 +44,9 @@ from tests.sqlite_database import SQLiteTestDatabase
 )
 async def test_target_is_bound_inside_executor_ignoring_old_task_9(tmp_path, monkeypatch, delivery, qa_handoff, by_task):
     settings = Settings(
-        _env_file=None, database_url=f"sqlite+aiosqlite:///{tmp_path / 'target.sqlite3'}",
+        _env_file=None, database_url=postgres_url(),
     )
-    database = SQLiteTestDatabase(settings)
+    database = PostgresTestDatabase(settings)
     await database.prepare()
     sha = "a" * 40
     try:
@@ -253,8 +257,8 @@ async def test_direct_repository_target_scopes_runtime_without_mutating_session(
     from ai_coding_harness.server.turn.task_target import WorkTarget, bind_work_target
     from ai_coding_harness.session.task_context import TaskContext
 
-    database = SQLiteTestDatabase(Settings(
-        _env_file=None, database_url=f"sqlite+aiosqlite:///{tmp_path / 'repo-target.sqlite3'}",
+    database = PostgresTestDatabase(Settings(
+        _env_file=None, database_url=postgres_url(),
     ))
     await database.prepare()
     try:
@@ -326,8 +330,8 @@ async def test_plain_task_is_bound_once_and_reopened_by_exact_id(tmp_path, multi
     from ai_coding_harness.agent.turn_state import TurnState
     from ai_coding_harness.server.turn.task_target import WorkTarget, bind_work_target
 
-    settings = Settings(_env_file=None, database_url=f"sqlite+aiosqlite:///{tmp_path / 'ordinary.sqlite3'}")
-    database = SQLiteTestDatabase(settings)
+    settings = Settings(_env_file=None, database_url=postgres_url())
+    database = PostgresTestDatabase(settings)
     await database.prepare()
     try:
         async with database.session() as db:

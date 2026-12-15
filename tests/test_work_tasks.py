@@ -18,16 +18,21 @@ from ai_coding_harness.agent.turn_state import TurnState
 from ai_coding_harness.config import Settings
 from ai_coding_harness.core.codeplatform import Platform, RepoSpec
 from ai_coding_harness.db import Base, dao
+from ai_coding_harness.db.dao.session_repositories import (
+    add_binding,
+    list_bindings,
+    repository_index,
+)
 from ai_coding_harness.db.models import PullRequest, User
-from ai_coding_harness.db.dao.session_repositories import add_binding, list_bindings, repository_index
-from ai_coding_harness.session.context import Session
 from ai_coding_harness.server.pull_tracking import PullTracker
+from ai_coding_harness.session.context import Session
 from ai_coding_harness.tools.work_task import WorkTaskContext, build_work_task_tools
+from tests.postgres_database import postgres_url
 
 
 @asynccontextmanager
 async def _database(tmp_path: Path):
-    engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'tasks.sqlite3'}")
+    engine = create_async_engine(postgres_url())
     factory = async_sessionmaker(engine, expire_on_commit=False)
     async with engine.begin() as connection:
         await connection.run_sync(Base.metadata.create_all)

@@ -3,8 +3,7 @@
 from dataclasses import dataclass
 
 from sqlalchemy import select
-from sqlalchemy.dialects.postgresql import insert as pg_insert
-from sqlalchemy.dialects.sqlite import insert as sqlite_insert
+from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ai_coding_harness.db.models import RepositoryIdentity, SessionRepository
@@ -37,7 +36,6 @@ async def ensure_repository_identity(
     db: AsyncSession, *, platform: str, owner: str, name: str,
 ) -> int:
     identity = {"platform": platform.lower(), "owner_key": owner.lower(), "name_key": name.lower()}
-    insert = sqlite_insert if db.get_bind().dialect.name == "sqlite" else pg_insert
     await db.execute(insert(RepositoryIdentity).values(**identity).on_conflict_do_nothing(
         index_elements=["platform", "owner_key", "name_key"],
     ))

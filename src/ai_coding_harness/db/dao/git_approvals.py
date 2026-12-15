@@ -18,7 +18,7 @@ REQUEST_PLAN_CLOSE = "request_plan_close"
 
 
 def _utc(value: datetime) -> datetime:
-    # SQLite drops the timezone annotation from DateTime(timezone=True).
+    # Legacy timestamps without offsets use UTC.
     return value.replace(tzinfo=UTC) if value.tzinfo is None else value.astimezone(UTC)
 
 

@@ -7,15 +7,16 @@ import sqlalchemy as sa
 from alembic.migration import MigrationContext
 from alembic.operations import Operations
 
+from tests.postgres_database import postgres_url
+
 
 def test_task_binding_migration_and_downgrade(caplog):
     migration = runpy.run_path(str(Path(__file__).resolve().parents[1] /
                                    "alembic/versions/7cd1f430aa62_work_task_session_repository.py"))
-    engine = sa.create_engine("sqlite://")
+    engine = sa.create_engine(postgres_url())
     try:
         with engine.begin() as db:
             for statement in (
-                "PRAGMA foreign_keys=ON",
                 "CREATE TABLE sessions(id INTEGER PRIMARY KEY, user_id INTEGER)",
                 "CREATE TABLE plans(id INTEGER PRIMARY KEY, session_id INTEGER)",
                 "CREATE TABLE plan_repositories(plan_id INTEGER, session_repo_id INTEGER)",

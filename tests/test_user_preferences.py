@@ -9,7 +9,7 @@ from unittest.mock import AsyncMock, Mock
 import httpx
 from fastapi import FastAPI
 from langgraph.store.memory import InMemoryStore
-from langgraph.store.sqlite.aio import AsyncSqliteStore
+from langgraph.store.postgres.aio import AsyncPostgresStore
 
 from ai_coding_harness.agent.profiles import profile_for
 from ai_coding_harness.agent.turn_state import TurnState
@@ -26,6 +26,7 @@ from ai_coding_harness.core.codeplatform import Platform, RepoSpec
 from ai_coding_harness.server.turn.runner import TurnExecutor
 from ai_coding_harness.session import manager as manager_module
 from ai_coding_harness.tools.user_preferences import build_user_preference_tools
+from tests.postgres_database import postgres_dsn
 
 _KEY = "git.feature_branch_prefix"
 _RULE = "功能需求的分支使用 `feature/` 前缀。"
@@ -33,11 +34,12 @@ _NEW_RULE = "功能需求的分支使用 `feat/` 前缀。"
 _TOOL_NAMES = {"get_user_preferences", "save_user_preference", "delete_user_preference"}
 
 
-async def test_sqlite_concurrent_writes_persist_across_connections(tmp_path):
-    path = str(tmp_path / "preferences.sqlite")
-    async with AsyncSqliteStore.from_conn_string(path) as first:
+async def test_postgres_concurrent_writes_persist_across_connections():
+    dsn = postgres_dsn()
+    async with AsyncPostgresStore.from_conn_string(dsn) as first:
         await first.setup()
-        async with AsyncSqliteStore.from_conn_string(path) as second:
+        async with AsyncPostgresStore.from_conn_string(dsn) as second:
+            await second.setup()
             await asyncio.gather(
                 UserPreferenceStore(first, 1).save(_KEY, _RULE),
                 UserPreferenceStore(second, 1).save("workflow.approval", "先确认方案再实施。"),
@@ -45,7 +47,8 @@ async def test_sqlite_concurrent_writes_persist_across_connections(tmp_path):
             )
             await UserPreferenceStore(second, 1).save(_KEY, _NEW_RULE)
 
-    async with AsyncSqliteStore.from_conn_string(path) as reopened:
+    async with AsyncPostgresStore.from_conn_string(dsn) as reopened:
+        await reopened.setup()
         mine = UserPreferenceStore(reopened, 1)
         assert render_preferences(await mine.list()) == (
             "# 用户偏好\n\n## 需求协作\n\n- 先确认方案再实施。\n"

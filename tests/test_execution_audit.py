@@ -30,11 +30,14 @@ from ai_coding_harness.agent.prompts import QA_AGENT_PROMPT
 from ai_coding_harness.agent.turn_state import TurnState, TurnStop
 from ai_coding_harness.config import Settings
 from ai_coding_harness.db import AgentSession
-from tests.sqlite_database import SQLiteTestDatabase
 from ai_coding_harness.db.models import ExecutionEvent, ExecutionRun
-from ai_coding_harness.observability.execution_audit import AUDIT_RUN_METADATA_KEY, ExecutionRecorder
+from ai_coding_harness.observability.execution_audit import (
+    AUDIT_RUN_METADATA_KEY,
+    ExecutionRecorder,
+)
 from ai_coding_harness.observability.tool_audit_policy import tool_evidence
 from ai_coding_harness.tools.execution_audit import build_execution_audit_tools
+from tests.postgres_database import PostgresTestDatabase, postgres_url
 
 
 class _FakeModel(GenericFakeChatModel):
@@ -128,9 +131,9 @@ def test_tool_policies_keep_full_content_only_where_configured():
 async def test_native_task_collects_delegated_events_and_scopes_qa_reads(tmp_path: Path):
     settings = Settings(
         _env_file=None,
-        database_url=f"sqlite+aiosqlite:///{(tmp_path / 'audit.db').as_posix()}",
+        database_url=postgres_url(),
     )
-    database = SQLiteTestDatabase(settings)
+    database = PostgresTestDatabase(settings)
     await database.prepare()
     try:
         thread = str(uuid4())

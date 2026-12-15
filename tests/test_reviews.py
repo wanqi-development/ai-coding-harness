@@ -17,6 +17,7 @@ from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from ai_coding_harness.agent.turn_state import TurnState
 from ai_coding_harness.config import Settings
 from ai_coding_harness.db import Base, dao
+from ai_coding_harness.db.dao.session_repositories import list_bindings, repository_index
 from ai_coding_harness.db.models import (
     AgentSession,
     PullRequest,
@@ -24,6 +25,7 @@ from ai_coding_harness.db.models import (
     SessionRecordDetail,
     User,
 )
+from ai_coding_harness.session.context import Session
 from ai_coding_harness.tools import git as git_mod
 from ai_coding_harness.tools import review as review_mod
 from ai_coding_harness.tools.git import GiteeRepo, build_pr_tools
@@ -35,14 +37,12 @@ from ai_coding_harness.tools.review import (
     current_code_version,
 )
 from ai_coding_harness.tools.work_task import WorkTaskContext
-
-from ai_coding_harness.session.context import Session
-from ai_coding_harness.db.dao.session_repositories import list_bindings, repository_index
+from tests.postgres_database import postgres_url
 
 
 @asynccontextmanager
 async def _database(tmp_path: Path):
-    engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'reviews.sqlite3'}")
+    engine = create_async_engine(postgres_url())
     factory = async_sessionmaker(engine, expire_on_commit=False)
     async with engine.begin() as connection:
         await connection.run_sync(Base.metadata.create_all)

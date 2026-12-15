@@ -5,7 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from pathlib import Path
 
-from ai_coding_harness.config import ModelConfig, Settings
+from ai_coding_harness.config import MODEL_AGENT_LABEL, ModelConfig, Settings
 from ai_coding_harness.db import Database, dao
 
 
@@ -73,7 +73,7 @@ async def load_user_runtime_settings(
     )
     agent_models: dict[str, ModelConfig] = {}
     for endpoint in endpoints:
-        if endpoint.agent in {"jev", "intent_mode"} or not (endpoint.model_name or "").strip():
+        if endpoint.agent not in MODEL_AGENT_LABEL or not (endpoint.model_name or "").strip():
             continue
         agent_models[endpoint.agent] = ModelConfig(
             model=(endpoint.model_name or "").strip(),
@@ -86,24 +86,16 @@ async def load_user_runtime_settings(
         repo_view_dir=repo_dir,
         repo_view_dir_source=source,
         gitee_base_branch=(
-            row.gitee_base_branch
-            if row is not None and row.gitee_base_branch is not None
-            else ""
+            row.gitee_base_branch if row is not None and row.gitee_base_branch is not None else ""
         ),
         github_base_branch=(
-            row.github_base_branch
-            if row is not None and row.github_base_branch is not None
-            else ""
+            row.github_base_branch if row is not None and row.github_base_branch is not None else ""
         ),
         gitee_access_token=(
-            row.gitee_access_token
-            if row is not None and row.gitee_access_token is not None
-            else ""
+            row.gitee_access_token if row is not None and row.gitee_access_token is not None else ""
         ),
         gitee_username=(
-            row.gitee_username
-            if row is not None and row.gitee_username is not None
-            else ""
+            row.gitee_username if row is not None and row.gitee_username is not None else ""
         ),
         github_access_token=(
             row.github_access_token
@@ -111,17 +103,13 @@ async def load_user_runtime_settings(
             else ""
         ),
         github_username=(
-            row.github_username
-            if row is not None and row.github_username is not None
-            else ""
+            row.github_username if row is not None and row.github_username is not None else ""
         ),
         agent_models=agent_models,
     )
 
 
-def settings_for_user(
-    settings: Settings, values: UserRuntimeSettings
-) -> Settings:
+def settings_for_user(settings: Settings, values: UserRuntimeSettings) -> Settings:
     """A request/session-local settings view with personal path and branch overrides."""
     user_models = dict(settings.user_agent_models)
     user_models[values.user_id] = values.agent_models

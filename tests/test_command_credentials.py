@@ -10,7 +10,7 @@ import httpx
 import pytest
 from fastapi import FastAPI
 from langchain_core.messages import AIMessage
-from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
+from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
 from langgraph.graph import START, MessagesState, StateGraph
 from langgraph.prebuilt import ToolNode
 
@@ -40,7 +40,7 @@ from ai_coding_harness.tools.command_execute import build_execute_tool
 from ai_coding_harness.tools.work_task import WorkTaskContext, build_work_task_tools
 from tests.fake_redis import FakeRedis
 from tests.memory_run_store import MemoryRunBuffer, MemoryRunLock
-from tests.sqlite_database import SQLiteTestDatabase
+from tests.postgres_database import PostgresTestDatabase, postgres_dsn, postgres_url
 from tests.test_distributed_runs import _Redis as StreamRedis
 
 
@@ -75,9 +75,9 @@ class SharedRedis(FakeRedis):
 async def test_credentials_are_submitted_once_and_restored_by_replacement_worker(tmp_path, caplog, mode):
     settings = Settings(
         _env_file=None, command_env_encryption_key="ab" * 32, verify_repo_access=False,
-        database_url=f"sqlite+aiosqlite:///{tmp_path / 'interrupt.sqlite3'}",
+        database_url=postgres_url(),
     )
-    database = SQLiteTestDatabase(settings)
+    database = PostgresTestDatabase(settings)
     await database.prepare()
     redis = SharedRedis()
     secret = "synthetic-temporary-credential"
@@ -85,8 +85,9 @@ async def test_credentials_are_submitted_once_and_restored_by_replacement_worker
     buffer = MemoryRunBuffer()
     lock = MemoryRunLock()
     checkpoints = AsyncExitStack()
-    checkpoint_path = str(tmp_path / "checkpoints.sqlite3")
-    checkpointer = await checkpoints.enter_async_context(AsyncSqliteSaver.from_conn_string(checkpoint_path))
+    checkpoint_path = postgres_dsn()
+    checkpointer = await checkpoints.enter_async_context(AsyncPostgresSaver.from_conn_string(checkpoint_path))
+    await checkpointer.setup()
     repo_secret = "synthetic-web-repository-credential"
     primary_secret = "synthetic-api-repository-credential"
     scoped_secret = "synthetic-session-web-override"
@@ -263,7 +264,8 @@ async def test_credentials_are_submitted_once_and_restored_by_replacement_worker
         }
         del original_graph
         await checkpoints.aclose()
-        checkpointer = await checkpoints.enter_async_context(AsyncSqliteSaver.from_conn_string(checkpoint_path))
+        checkpointer = await checkpoints.enter_async_context(AsyncPostgresSaver.from_conn_string(checkpoint_path))
+        await checkpointer.setup()
 
         url = f"/sessions/{session.public_id}/environment-requests/{approval_id}"
         submission_mode = "task" if mode == "task" else "command"

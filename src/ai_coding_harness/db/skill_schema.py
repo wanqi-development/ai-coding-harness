@@ -32,7 +32,7 @@ def _normalized_tables():
     metadata = MetaData()
     for name in ("users", "sessions"):
         Table(name, metadata, Column("id", BigInteger, primary_key=True))
-    identity = BigInteger().with_variant(Integer, "sqlite")
+    identity = BigInteger()
     skills = PlatformSkill.__table__.to_metadata(metadata)
     roles = PlatformSkillRole.__table__.to_metadata(metadata)
     files = PlatformSkillVersionFile.__table__.to_metadata(metadata)
@@ -80,15 +80,12 @@ def upgrade_skill_schema(connection) -> None:
     ):
         return
     skills, versions, roles, files, drafts, draft_files = _normalized_tables()
-    if connection.dialect.name == "sqlite":
-        connection.exec_driver_sql("BEGIN IMMEDIATE")
     for table in (roles, versions, skills):
         connection.exec_driver_sql(f"ALTER TABLE {table.name} RENAME TO legacy_{table.name}")
     for table in (skills, versions, roles, files, drafts, draft_files):
         table.create(connection)
-    if connection.dialect.name != "sqlite":
-        constraint = next(item for item in skills.foreign_key_constraints if item.use_alter)
-        connection.execute(AddConstraint(constraint))
+    constraint = next(item for item in skills.foreign_key_constraints if item.use_alter)
+    connection.execute(AddConstraint(constraint))
     legacy = MetaData()
     old_skills, old_versions, old_roles = (
         Table(f"legacy_{table.name}", legacy, autoload_with=connection)

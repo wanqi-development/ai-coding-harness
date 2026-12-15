@@ -501,7 +501,6 @@ class Settings(BaseSettings):
     # 分类与主智能体的差别只在参数：分类必须关思考（vLLM 只认 chat_template_kwargs
     # 那个键，实测 2.8~5.0s → 0.3s），主智能体不传该参数。同一模型两套参数，所以它的
     # **模型连接单独一行**（「意图识别（大模型）」，见 ``llm.build_classifier_model``）；
-    # ``INTENT_MODEL`` / ``INTENT_BASE_URL`` / ``INTENT_API_KEY`` 三个 .env 键 2026-10-15 作废。
     intent_llm_enabled: bool = True
     intent_timeout_seconds: float = 5.0
     # 分类上下文里的完整用户轮次数（中断轮不计入，其中断消息仍会带上）

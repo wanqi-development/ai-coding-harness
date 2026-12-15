@@ -9,16 +9,16 @@ from ai_coding_harness.api.routes import repository_catalog, sessions
 from ai_coding_harness.config import Settings
 from ai_coding_harness.db import dao
 from ai_coding_harness.db.models import RegisteredRepository, User
-from tests.sqlite_database import SQLiteTestDatabase
+from tests.postgres_database import PostgresTestDatabase, postgres_url
 
 
 @pytest.mark.asyncio
 async def test_only_registered_repositories_can_be_used_in_sessions(tmp_path, monkeypatch):
     settings = Settings(
         _env_file=None, verify_repo_access=False,
-        database_url=f"sqlite+aiosqlite:///{tmp_path / 'catalog.sqlite3'}",
+        database_url=postgres_url(),
     )
-    database = SQLiteTestDatabase(settings)
+    database = PostgresTestDatabase(settings)
     await database.prepare()
     async with database.session() as db:
         db.add_all([User(id=1, username="one"), User(id=2, username="two")])
@@ -103,7 +103,7 @@ def test_catalog_migration_backfills_each_owner_once():
 
     migration = runpy.run_path(str(Path(__file__).resolve().parents[1] /
                                    "alembic/versions/c41f9509d2e7_registered_repositories.py"))
-    engine = create_engine("sqlite://")
+    engine = create_engine(postgres_url())
     with engine.begin() as db:
         for model in (User, AgentSession, RepositoryIdentity, SessionRepository):
             model.__table__.create(db)

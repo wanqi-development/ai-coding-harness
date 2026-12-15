@@ -29,7 +29,6 @@ from ai_coding_harness.session.context import Session
 from ai_coding_harness.tools.context import get_configurable
 from ai_coding_harness.tools.structured_plan import build_structured_plan_tools, format_manifest
 
-
 _PLAN_CLOSE_OPTIONS = [
     {"id": "deny", "label": "保留方案", "tone": "safe"},
     {"id": "allow", "label": "确认关闭方案", "tone": "danger"},
@@ -183,7 +182,7 @@ def build_plan_tools(
 
         try:
             async with database.session() as db:
-                # Consuming first serializes SQLite writers; PostgreSQL also locks the plan row.
+                # PostgreSQL also locks the plan row.
                 if not await dao.consume_approval(db, session_id=session.db_id, approval_id=approval.id):
                     return "关闭确认已失效，请重新发起。"
                 plan = await dao.get_plan(db, session_id=session.db_id, plan_id=plan_id, for_update=True)

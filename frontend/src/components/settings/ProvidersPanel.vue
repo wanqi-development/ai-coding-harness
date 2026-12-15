@@ -199,12 +199,12 @@ async function save() {
               v-model="editingKey"
               class="input"
               :disabled="!isNew"
-              placeholder="如 typesafe（小写字母 / 数字 / _ / -）"
+              placeholder="如 deepseek（小写字母 / 数字 / _ / -）"
             />
           </label>
           <label class="field">
             <span class="field-label">显示名</span>
-            <input v-model="editing.label" class="input" placeholder="如 JEV / GLM（智谱）" />
+            <input v-model="editing.label" class="input" placeholder="如 DeepSeek / GLM（智谱）" />
           </label>
           <label class="field">
             <span class="field-label">运行时协议</span>

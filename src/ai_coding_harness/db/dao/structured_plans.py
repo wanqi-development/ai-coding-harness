@@ -45,7 +45,7 @@ async def lock_structured_plan(
     db: AsyncSession, *, session_id: int, plan_id: int, statuses: Sequence[str],
     touch: bool = True,
 ) -> bool:
-    """Serialize mutations for this plan on both SQLite and PostgreSQL."""
+    """Serialize mutations for this plan."""
     result = await db.execute(
         update(Plan)
         .where(

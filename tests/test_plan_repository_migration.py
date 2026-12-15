@@ -8,6 +8,8 @@ import sqlalchemy as sa
 from alembic.migration import MigrationContext
 from alembic.operations import Operations
 
+from tests.postgres_database import postgres_url
+
 MIGRATION = runpy.run_path(str(
     Path(__file__).resolve().parents[1] / "alembic/versions/3ae42c7b91fd_normalize_plan_repositories.py"
 ))
@@ -15,7 +17,7 @@ MIGRATION = runpy.run_path(str(
 
 @pytest.fixture
 def legacy():
-    engine = sa.create_engine("sqlite://")
+    engine = sa.create_engine(postgres_url())
     try:
         with engine.begin() as db:
             for statement in (

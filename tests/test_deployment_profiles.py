@@ -11,7 +11,7 @@ def test_default_database_uses_postgres() -> None:
 
 
 def test_multi_rejects_non_postgres_database() -> None:
-    settings = Settings(_env_file=None, database_url="sqlite+aiosqlite:///test.db")
+    settings = Settings(_env_file=None, database_url="mysql+pymysql://localhost/test.db")
     with pytest.raises(ValueError, match="PostgreSQL"):
         settings.validate_deployment()
 
