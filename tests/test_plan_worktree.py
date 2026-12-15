@@ -48,3 +48,33 @@ def test_worktrees_preserve_each_plans_uncommitted_changes(tmp_path):
     assert right.read_text(encoding="utf-8") == "baseline"
     assert tracked.read_text(encoding="utf-8") == "baseline"
     assert left.read_text(encoding="utf-8") == "draft from plan 1"
+
+@pytest.mark.asyncio
+async def test_plan_paths_survive_rebinding_but_task_uses_current_binding(monkeypatch):
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from ai_coding_harness.config import Settings
+    from ai_coding_harness.db.dao.session_repositories import RepositoryBinding
+    from ai_coding_harness.session.context import Session
+    from ai_coding_harness.session.sandbox_runtime import SandboxRuntime
+    from ai_coding_harness.session.workspace import WorkspaceManager, default_repo_dir
+
+    settings = Settings(_env_file=None)
+    manager = WorkspaceManager(settings=settings, database=None, store=None, safety=None)
+    sha = "a" * 40
+    pinned = SimpleNamespace(base_ref="main", base_commit=sha)
+    sandbox = SimpleNamespace(run=AsyncMock(return_value=SimpleNamespace(
+        exit_code=0, stdout=f"main\n{sha}",
+    )))
+    runtime = SandboxRuntime(sandbox=sandbox, backend=object())
+    monkeypatch.setattr("ai_coding_harness.session.workspace.build_composite_backend", lambda *args: object())
+    for sid, binding_id in [(101, 11), (102, 25)]:
+        binding = RepositoryBinding(binding_id, 6, "https://github.com/team/api", "github", "team", "api")
+        session = Session(str(sid), sid, repositories={binding_id: binding})
+        monkeypatch.setattr(manager, "_plan_checkout", AsyncMock(return_value=(binding, pinned)))
+        scoped, workspace = await manager.prepare_plan(session, runtime, 81)
+        assert default_repo_dir(settings, scoped).endswith("/repos/repo-6")
+        assert workspace.task.repo_dir.endswith("/plans/plan-81/repo-6")
+        assert workspace.task.branch == "harness/plan-81-repo-6"
+        assert workspace.task.session_repo_id == binding_id

@@ -89,7 +89,7 @@ async def test_session_owner_and_read_only_admin_access(tmp_path, monkeypatch):
             repositories = added.json()
             assert repositories[0] == initial[0]
             assert repositories[1]["full_name"] == "owner/frontend"
-            assert repositories[1]["checkout_subdir"] == f"repos/repo-{repositories[1]['id']}"
+            assert repositories[1]["checkout_subdir"] == f"repos/repo-{repositories[1]['repository_id']}"
             assert (await client.post(repository_url, headers=owner, json=binding)).status_code == 409
             assert (await client.get(repository_url, headers=owner)).json() == repositories
             worker = await load_worker_session(

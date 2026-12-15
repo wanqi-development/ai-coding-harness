@@ -39,7 +39,7 @@ test('PR, pinned repository links, memory and published artifacts stay scoped to
   assert.equal(parse('https://example.test/docs/page.html'), null)
 })
 
-const repos = [{ id: 41, url: 'https://github.com/team/api' }, { id: 56, url: 'https://github.com/team/ui' }]
+const repos = [{ id: 41, checkout_subdir: 'repos/repo-56', url: 'https://github.com/team/api' }, { id: 56, checkout_subdir: 'repos/repo-6', url: 'https://github.com/team/ui' }]
 
 test('multiple repositories require a valid session selection regardless of order', () => {
   for (const list of [repos, [...repos].reverse()]) {
@@ -58,6 +58,7 @@ test('same PR number in two repositories opens distinct resources pinned to the 
   assert.equal(resourceUrl('here', ui), '/sessions/here/resources/pr/39?session_repo_id=56')
   assert.deepEqual(resolve(resourceUrl('here', api)), api)
   assert.equal(resolve('/resources/pr/39?session_repo_id=82'), null)
-  assert.equal(resolve('/ai_coding/project/repos/repo-56/src/index.ts')?.repositoryId, 56)
+  assert.equal(resolve('/ai_coding/project/repos/repo-56/src/index.ts')?.repositoryId, 41)
+  assert.equal(resolve('/ai_coding/project/repos/repo-6/src/index.ts')?.repositoryId, 56)
   assert.equal(resolve('src/index.ts')?.repositoryId, undefined)
 })
