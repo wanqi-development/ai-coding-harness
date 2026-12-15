@@ -169,9 +169,7 @@ async def put_model_config(
                 values["api_key"] = source.api_key
                 api_key_write = source.api_key
             if any(values.values()):
-                required = ("base_url", "api_key")
-                if key != "jev":
-                    required = ("model", *required)
+                required = ("model", "base_url", "api_key")
                 missing = [
                     name
                     for name in required
@@ -195,15 +193,6 @@ async def put_model_config(
                 api_key=api_key_write,
                 context_window=fields.get("context_window"),
             )
-        if payload.intent_mode is not None:
-            if payload.intent_mode not in ("jev", "llm"):
-                raise HTTPException(status_code=400, detail="intent_mode 只能是 jev / llm")
-            await dao.upsert_model_endpoint(
-                db,
-                user_id=user_id,
-                agent="intent_mode",
-                model_name=payload.intent_mode,
-            )
         stored = {
             row.agent: row
             for row in await dao.list_model_endpoints(db, user_id=user_id)
@@ -219,7 +208,7 @@ async def put_model_config(
 @router.delete("/{agent}", response_model=ModelConfigSnapshot)
 async def delete_model_config(agent: str, request: Request) -> ModelConfigSnapshot:
     """清掉一行的覆盖值 ＝ 恢复出厂默认（``.env`` 那套行为）；同样**当场刷新内存那份**。"""
-    allowed = {key for key, _ in MODEL_AGENT_ROWS} | {"intent_mode"}
+    allowed = {key for key, _ in MODEL_AGENT_ROWS}
     if agent not in allowed:
         raise HTTPException(status_code=400, detail=f"unknown agent key: {agent}")
     user_id = request_user_id(request)

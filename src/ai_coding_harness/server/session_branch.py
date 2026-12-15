@@ -77,12 +77,14 @@ async def create_context_branch(
     from ai_coding_harness.core.codeplatform import parse_repo_url
 
     for binding in await list_bindings(db, source.id):
-        if binding.is_primary:
+        if (binding.platform, binding.owner, binding.name) == (
+            repo.platform, repo.owner.lower(), repo.name.lower(),
+        ):
             continue
         platform, owner, name = parse_repo_url(binding.url)
         await add_binding(
             db, session_id=child.id, platform=platform.value, owner=owner, name=name,
-            url=binding.url, alias=binding.alias,
+            url=binding.url,
         )
     for row in rows:
         cloned = await dao.add_record(

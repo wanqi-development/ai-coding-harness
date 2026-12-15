@@ -3957,7 +3957,7 @@ body.resizing .changes-tree-grip::before {
 .new-repository-row {
   display: grid;
   width: min(520px, 100%);
-  grid-template-columns: minmax(0, 2fr) minmax(0, 1fr) auto;
+  grid-template-columns: minmax(0, 1fr) auto;
   gap: 0.4rem;
   align-items: center;
 }

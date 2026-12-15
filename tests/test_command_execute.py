@@ -30,16 +30,16 @@ from ai_coding_harness.tools.command_execute import (
     build_invalidate_task_env_tool,
 )
 from tests.fake_redis import FakeRedis
-from tests.sqlite_database import SQLiteTestDatabase
+from tests.postgres_database import PostgresTestDatabase, postgres_url
 
 
 @pytest.mark.asyncio
 async def test_coder_execute_resolves_bound_repository_and_redacts_sdk_output(tmp_path, caplog):
     settings = Settings(
         _env_file=None, command_env_encryption_key="23" * 32,
-        database_url=f"sqlite+aiosqlite:///{tmp_path / 'execute.sqlite3'}",
+        database_url=postgres_url(),
     )
-    database = SQLiteTestDatabase(settings)
+    database = PostgresTestDatabase(settings)
     await database.prepare()
     repo_secret = "repository-specific-value"
     session_secret = "session-specific-value"
@@ -53,15 +53,15 @@ async def test_coder_execute_resolves_bound_repository_and_redacts_sdk_output(tm
             await db.flush()
             session = await dao.create_session(db, public_id=uuid4(), user_id=1)
             separate = await dao.create_session(db, public_id=uuid4(), user_id=1)
-            for session_id, name, is_primary in (
+            for session_id, name, _ in (
                 (session.id, "backend", True), (session.id, "web", False), (separate.id, "other", True),
             ):
                 await add_binding(db, session_id=session_id, platform="github", owner="team", name=name,
-                                  url=f"https://github.com/team/{name}", alias=name, is_primary=is_primary)
+                                  url=f"https://github.com/team/{name}")
             primary, web = await list_bindings(db, session.id)
             foreign, = await list_bindings(db, separate.id)
             db.add_all([RegisteredRepository(user_id=1, repository_id=b.repository_id, url=b.url,
-                                             display_name=b.alias) for b in (primary, web)])
+                                             display_name=b.full_name) for b in (primary, web)])
             await db.flush()
             cipher = environment_cipher(settings)
             session_scope = EnvironmentScope(user_id=1, session_id=session.id)
@@ -136,11 +136,14 @@ async def test_coder_execute_resolves_bound_repository_and_redacts_sdk_output(tm
 
         await invoke(tools, "pytest")
         assert calls[-1] == ("pytest", "/worktree/web", None)
-        await invoke(node(None), "pytest", required_env=["TEST_TOKEN"])
+        unbound = await invoke(node(None), "pytest", required_env=["TEST_TOKEN"])
+        assert unbound.status == "error"
+        assert len(calls) == 2
+        await invoke(node(primary.id), "pytest", required_env=["TEST_TOKEN"])
         assert calls[-1][2] == {"TEST_TOKEN": session_secret}
         await invoke(tools, "pytest", required_env=["SETTINGS_ONLY"])
         assert calls[-1][2] == {"SETTINGS_ONLY": repo_secret}
-        other_missing = await invoke(node(None), "pytest", required_env=["SETTINGS_ONLY"])
+        other_missing = await invoke(node(primary.id), "pytest", required_env=["SETTINGS_ONLY"])
         assert other_missing.status == "error"
 
         log_filter = _TraceIdFilter()
@@ -163,9 +166,9 @@ async def test_coder_execute_resolves_bound_repository_and_redacts_sdk_output(tm
 async def test_invalidate_task_env_is_scoped_idempotent_and_preserves_ttl(tmp_path):
     settings = Settings(
         _env_file=None, command_env_encryption_key="23" * 32, task_credential_ttl_seconds=60,
-        database_url=f"sqlite+aiosqlite:///{tmp_path / 'invalidate.sqlite3'}",
+        database_url=postgres_url(),
     )
-    database = SQLiteTestDatabase(settings)
+    database = PostgresTestDatabase(settings)
     await database.prepare()
     redis = FakeRedis()
     credentials = TemporaryCredentials(redis, settings)
@@ -175,16 +178,18 @@ async def test_invalidate_task_env_is_scoped_idempotent_and_preserves_ttl(tmp_pa
             await db.flush()
             session = await dao.create_session(db, public_id=uuid4(), user_id=1)
             other_session = await dao.create_session(db, public_id=uuid4(), user_id=1)
-            for session_id, name, is_primary in (
+            for session_id, name, _ in (
                 (session.id, "api", True), (session.id, "web", False), (other_session.id, "web", True),
             ):
                 await add_binding(db, session_id=session_id, platform="github", owner="team", name=name,
-                                  url=f"https://github.com/team/{name}", alias=name, is_primary=is_primary)
+                                  url=f"https://github.com/team/{name}")
             primary, web = await list_bindings(db, session.id)
             other_web, = await list_bindings(db, other_session.id)
-            scope = dao.WorkTaskScope(1, "github", "team", "web", session_id=session.id)
-            current = await dao.create_work_task(db, scope=scope, title="Current", requirement_summary="Current")
-            another = await dao.create_work_task(db, scope=scope, title="Another", requirement_summary="Another")
+            from ai_coding_harness.core.codeplatform import RepoSpec
+            from ai_coding_harness.session.context import Session
+            owner = Session(str(session.public_id), session.id, RepoSpec(owner="team", repo="web"), web.url, user_id=1)
+            current = await dao.create_work_task(db, session=owner, session_repo_id=web.id, title="Current", requirement_summary="Current")
+            another = await dao.create_work_task(db, session=owner, session_repo_id=web.id, title="Another", requirement_summary="Another")
             await save_variable(
                 db, EnvironmentScope(user_id=1, session_id=session.id, session_repository_id=web.id),
                 cipher=environment_cipher(settings), name="API_TOKEN", value="session-fallback", description="",

@@ -1,7 +1,7 @@
 """Merge saved Skill drafts into the published version schema."""
 
 from sqlalchemy import MetaData, Table, func, inspect, select
-from sqlalchemy.schema import CreateIndex, CreateTable
+from sqlalchemy.schema import CreateIndex
 
 from ai_coding_harness.db.dao.skills import DRAFT, restore_package
 from ai_coding_harness.db.models import (
@@ -41,10 +41,7 @@ def upgrade_unified_skill_schema(connection) -> None:
 
     versions = PlatformSkillVersion.__table__
     if not any(row["name"] == "status" for row in inspector.get_columns(versions.name)):
-        if connection.dialect.name == "sqlite":
-            _upgrade_sqlite_versions(connection, versions)
-        else:
-            _upgrade_postgres_versions(connection)
+        _upgrade_postgres_versions(connection)
         for index in versions.indexes:
             connection.execute(CreateIndex(index))
 
@@ -79,29 +76,6 @@ def upgrade_unified_skill_schema(connection) -> None:
         )
     files.drop(connection)
     drafts.drop(connection)
-
-
-def _upgrade_sqlite_versions(connection, versions) -> None:
-    """Rebuild while foreign key actions are disabled by the caller."""
-    if connection.exec_driver_sql("PRAGMA foreign_keys").scalar():
-        raise RuntimeError("SQLite Skill upgrade must run with foreign key actions disabled")
-    ddl = str(CreateTable(versions).compile(dialect=connection.dialect))
-    connection.exec_driver_sql(ddl.replace("CREATE TABLE platform_skill_versions", "CREATE TABLE skill_versions_next", 1))
-    connection.exec_driver_sql("""
-        INSERT INTO skill_versions_next (
-            id, skill_id, name, version, user_id, status, description, digest,
-            trial_passed, creation_run_id, published_by_user_id, published_at
-        )
-        SELECT v.id, v.skill_id, s.name, v.version, v.published_by_user_id, 'published',
-               v.description, v.digest, v.trial_passed, v.creation_run_id,
-               v.published_by_user_id, v.published_at
-        FROM platform_skill_versions AS v JOIN platform_skills AS s ON s.id = v.skill_id
-    """)
-    connection.exec_driver_sql("DROP TABLE platform_skill_versions")
-    connection.exec_driver_sql("ALTER TABLE skill_versions_next RENAME TO platform_skill_versions")
-    for table in ("platform_skills", "platform_skill_version_files", "platform_skill_versions"):
-        if connection.exec_driver_sql(f"PRAGMA foreign_key_check({table})").first() is not None:
-            raise RuntimeError(f"Skill upgrade produced inconsistent references in {table}")
 
 
 def _upgrade_postgres_versions(connection) -> None:

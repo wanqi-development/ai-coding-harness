@@ -154,7 +154,6 @@ const error = ref('')
 const notice = ref('')
 const busy = ref(false)
 const passwordBusy = ref(false)
-const intentMode = ref('jev')
 const currentPassword = ref('')
 const newPassword = ref('')
 const confirmPassword = ref('')
@@ -251,13 +250,12 @@ function rowOf(key: string): ModelConfigRow | undefined {
   return (data.value?.rows ?? []).find((row) => row.key === key)
 }
 
-const jevRow = computed(() => rowOf('jev'))
 const classifierRows = computed(() =>
-  (rowsBySection.value.intent ?? []).filter((row) => row.key !== 'jev'),
+  rowsBySection.value.intent ?? [],
 )
 const globalRows = computed(() => rowsBySection.value.global ?? [])
 
-/** 后端没给 effective（例如 JEV / 兜底这两行不是聊天模型）时的空值 */
+/** 后端没给 effective（例如兜底行）时的空值 */
 const NO_EFFECTIVE = {
   role: '',
   row: '',
@@ -287,17 +285,6 @@ function openRoleRow(key: string) {
   if (row) openDialog(row)
 }
 
-/** JEV 那一行的次行文案：它不是聊天模型，没有「生效值」这一说。 */
-function jevDetail(row: ModelConfigRow): string {
-  if (!row.model && !row.base_url && !row.has_key) {
-    return '未配置：选了 JEV 会进入 qa 意图澄清'
-  }
-  const parts = [row.model || 'SDK 默认模型']
-  if (row.base_url) parts.push(row.base_url)
-  parts.push(row.has_key ? '已配 key' : '缺 key')
-  return parts.join(' · ')
-}
-
 /**
  * 次行文案：正常情况下由 `ModelEntry` 按**生效值**算；「兜底模型」不是聊天模型
  * （后端不给它 effective），得自己说 —— 不然会被当成「未配置」。
@@ -319,11 +306,6 @@ function rowDetail(row: ModelConfigRow): string {
   return row.model || '未配置'
 }
 
-const INTENT_MODES = [
-  { key: 'jev', label: 'JEV' },
-  { key: 'llm', label: '大模型' },
-]
-
 /** 「编码」块里某个角色对应的行还没加载到时的占位（正常不会走到）。 */
 const NO_ROW: ModelConfigRow = {
   key: '',
@@ -339,12 +321,6 @@ const NO_ROW: ModelConfigRow = {
   context_window: 0,
   source: 'unset',
   effective: null,
-}
-
-function pickIntentMode(mode: string) {
-  if (intentMode.value === mode) return
-  intentMode.value = mode
-  void saveIntentMode()
 }
 
 // -- 供应商的模型清单（**点了刷新才拉**；窗口按模型查就查这份）------------------
@@ -517,10 +493,9 @@ async function load() {
   try {
     const fresh = await getModelConfig()
     data.value = fresh
-    intentMode.value = fresh.intent_mode
     // 给每行备好「这家已登记的模型」（够填下拉就行；点「查看/刷新」再拉全量）
     for (const provider of new Set(fresh.rows.map((row) => row.provider))) {
-      // 只拉目录里真有的那几家（JEV 那一行的供应商是锁死的，可能还没进目录）
+      // 只拉目录里真有的那几家
       if (provider && provider !== 'custom' && fresh.providers.some((p) => p.key === provider)) {
         void ensureModels(provider)
       }
@@ -624,20 +599,6 @@ async function saveRow(row: ModelConfigRow) {
     closeDialog()
   } catch (e: any) {
     dialogError.value = e?.message ?? '保存失败'
-  } finally {
-    busy.value = false
-  }
-}
-
-/** 意图识别那一关（JEV / 大模型）：一个下拉，改完当场存 —— 没有「弹窗」可放保存按钮。 */
-async function saveIntentMode() {
-  busy.value = true
-  error.value = ''
-  try {
-    data.value = await putModelConfig({}, intentMode.value)
-    notice.value = '意图识别口径已保存，下一轮生效。'
-  } catch (e: any) {
-    error.value = e?.message ?? '保存失败'
   } finally {
     busy.value = false
   }
@@ -1020,35 +981,6 @@ onUnmounted(() => window.removeEventListener('keydown', onKeydown))
 
             <section class="section">
               <h3>{{ sectionLabel('intent') }}</h3>
-              <!-- **严格二选一**（2026-10-15 用户口径）：选哪一侧就只走哪一侧，不互相兜底 -->
-              <div class="set-row">
-                <span class="set-label">走哪一关</span>
-                <div class="set-control seg" role="group" aria-label="意图识别走哪一关">
-                  <button
-                    v-for="mode in INTENT_MODES"
-                    :key="mode.key"
-                    class="seg-btn"
-                    :class="{ 'is-on': intentMode === mode.key }"
-                    type="button"
-                    :aria-pressed="intentMode === mode.key"
-                    @click="pickIntentMode(mode.key)"
-                  >
-                    {{ mode.label }}
-                  </button>
-                </div>
-              </div>
-              <p v-if="intentMode === 'jev' && !data?.jev_configured" class="field-note field-note-warn">
-                JEV 这一侧还没配齐（base_url + api_key）：意图判定会进入 qa 意图澄清
-              </p>
-              <ModelEntry
-                v-if="jevRow"
-                :label="jevRow.label"
-                :effective-model="''"
-                :effective-window="0"
-                :effective-source="data?.jev_configured ? 'row' : 'unset'"
-                :detail-text="jevDetail(jevRow)"
-                @configure="openDialog(jevRow)"
-              />
               <ModelEntry
                 v-for="row in classifierRows"
                 :key="row.key"

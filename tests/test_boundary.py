@@ -461,9 +461,9 @@ class TestHideTools:
     async def test_hidden_tools_are_dropped_from_the_request(self):
         request = await _through_model_boundary(
             BoundaryMiddleware(policy_for("planner")),
-            [{"name": "write_file"}, {"name": "read_file"}, {"name": "publishPlan"}],
+            [{"name": "write_file"}, {"name": "read_file"}, {"name": "updatePlanStatus"}],
         )
-        assert [t["name"] for t in request.tools] == ["read_file", "publishPlan"]
+        assert [t["name"] for t in request.tools] == ["read_file", "updatePlanStatus"]
 
     async def test_both_tool_objects_and_raw_dicts_are_recognized(self):
         """``request.tools`` 里两种形态都可能出现 —— 只认一种就有漏网的。"""
@@ -493,8 +493,9 @@ class TestHideTools:
         assert seen[0] is original
 
 
-async def test_workspace_binding_blocks_parallel_execution():
-    binding = {"name": "openWorkTask", "args": {"plan_id": 79}, "id": "bind"}
+@pytest.mark.parametrize("args", [{"plan_id": 79}, {"task_id": 9}, {"session_repo_id": 2}, {"relation": "new"}])
+async def test_workspace_binding_blocks_parallel_execution(args):
+    binding = {"name": "openWorkTask", "args": args, "id": "bind"}
     command = {"name": "execute", "args": {"command": "git status"}, "id": "verify"}
     request = ToolCallRequest(
         tool_call=command,

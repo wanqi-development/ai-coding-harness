@@ -311,7 +311,7 @@ def _row_payload(
         label=label,
         section=MODEL_AGENT_SECTION.get(key, "agents"),
         roles=list(MODEL_AGENT_ROLES.get(key, ())),
-        # 供应商：锁死的行（JEV）就是它；新行显式存，旧行按 base_url 兼容反推
+        # 供应商：新行显式存，旧行按 base_url 兼容反推
         provider=lock
         or (
             str(getattr(row, "provider", "") or "")
@@ -344,14 +344,6 @@ def _snapshot(
         _row_payload(settings, key, label, stored.get(key), metas, user_id)
         for key, label in MODEL_AGENT_ROWS
     ]
-    mode_row = stored.get("intent_mode")
-    from ai_coding_harness.agent.llm import intent_mode_for
-
-    mode = (
-        (mode_row.model_name if mode_row is not None else None)
-        or intent_mode_for(settings, user_id)
-    )
-    jev_row = stored.get("jev")
     return ModelConfigSnapshot(
         rows=rows,
         providers=[
@@ -362,23 +354,15 @@ def _snapshot(
             CodingGroupRole(role=role, label=ROLE_LABELS.get(role, role), row=key, reused=reused)
             for role, key, reused in CODING_GROUP
         ],
-        intent_mode=mode if mode in ("jev", "llm") else "jev",
-        # JEV 这一侧配齐了没有（地址 + key 两样）—— 没配齐时选了 JEV 会进入 qa 澄清
-        jev_configured=bool(
-            jev_row is not None and jev_row.api_key and jev_row.base_url
-        )
-        and settings.intent_jev_enabled,
     )
 
 
 async def _stored_key(settings: Settings, request: Request, agent: str) -> str:
-    """某一行的 key（**现读库**；JEV 那行走 ``typesafe_*`` 那份）。明文永远不回前端。
+    """某一行的 key（**现读库**）。明文永远不回前端。
 
     读库而不是读内存那份：行里可能只填了地址与 key、还没填模型名 —— 那样的行不在
     ``settings.agent_models`` 里（那份只装「配了模型」的行），但它的 key 照样能用。
     """
-    if agent == "jev" and request_user_id(request) is None:
-        return settings.typesafe_api_key
     from ai_coding_harness.db import dao
 
     async with request.app.state.database.session() as db:

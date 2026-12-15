@@ -11,7 +11,6 @@ from datetime import datetime
 from typing import Any, ClassVar
 
 from sqlalchemy import (
-    JSON,
     BigInteger,
     Boolean,
     CheckConstraint,
@@ -39,8 +38,8 @@ from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from ai_coding_harness.db.base import Base
 
-_AUTO_BIGINT = BigInteger().with_variant(Integer, "sqlite")
-_JSON = JSON().with_variant(JSONB(), "postgresql")
+_AUTO_BIGINT = BigInteger()
+_JSON = JSONB()
 
 
 class PlatformSkill(Base):
@@ -68,7 +67,6 @@ class PlatformSkillVersion(Base):
         ),
         Index(
             "uq_platform_skill_draft_name", "name", unique=True,
-            sqlite_where=text("status = 'draft' AND session_id IS NOT NULL AND user_id IS NOT NULL"),
             postgresql_where=text("status = 'draft' AND session_id IS NOT NULL AND user_id IS NOT NULL"),
         ),
         Index("ix_skill_version_owner_status", "session_id", "user_id", "status"),
@@ -182,8 +180,8 @@ class AgentSession(Base):
     sandbox_id: Mapped[str | None] = mapped_column(
         Text, nullable=True, comment="OpenSandbox 沙箱 ID"
     )
-    workspace_id: Mapped[uuid.UUID | None] = mapped_column(
-        Uuid(as_uuid=True), comment="沿用的工作区标识；默认取会话 public_id"
+    workspace_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid(as_uuid=True), default=uuid.uuid4, nullable=False, comment="工作区标识；会话归档切换时由后继会话沿用"
     )
     workspace_volume: Mapped[str | None] = mapped_column(
         Text, nullable=True, comment="工作区卷名"
@@ -438,8 +436,6 @@ class Plan(Base):
         nullable=False,
         comment="所属会话 ID（外键 → sessions.id）",
     )
-    owner: Mapped[str] = mapped_column(Text, nullable=False, comment="仓库 owner（冗余）")
-    repo: Mapped[str] = mapped_column(Text, nullable=False, comment="仓库名（冗余）")
     title: Mapped[str | None] = mapped_column(Text, nullable=True, comment="方案标题")
     content: Mapped[str] = mapped_column(
         Text, nullable=False, comment="方案全文（Markdown，含分步骤）"
@@ -639,6 +635,10 @@ class WorkTask(Base):
     )
     session_id: Mapped[int | None] = mapped_column(
         BigInteger, ForeignKey("sessions.id", ondelete="SET NULL"), index=True,
+    )
+    session_repo_id: Mapped[int | None] = mapped_column(
+        BigInteger, ForeignKey("session_repositories.id", ondelete="SET NULL"), index=True,
+        comment="创建任务的会话仓库；无法定位的历史任务保留为 NULL",
     )
     owner: Mapped[str] = mapped_column(Text, nullable=False, comment="仓库 owner")
     repo: Mapped[str] = mapped_column(Text, nullable=False, comment="仓库名")
@@ -999,7 +999,6 @@ class ModelEndpoint(Base):
     * ``unified``：所有智能体共用它（填了就它优先）；
     * ``fallback``：主模型重试耗尽后换它再试一次（留空＝没有兜底）；
     * ``classifier``：意图识别里「大模型」那一关用的模型；
-    * ``intent_mode``：**不装连接**，只在 ``model_name`` 里存 ``jev`` / ``llm``
       （意图识别走哪一关；见 ``server/intent.py``）。
 
     **明文存 ``api_key``**：与 ``sessions`` 表那两个 git token 同口径（本地场景、单机自用）。
@@ -1433,7 +1432,6 @@ class CommandEnvironmentVariable(Base):
         Index(
             "command_env_session_name_uq", "session_id", "name", unique=True,
             postgresql_where=text("session_repository_id IS NULL"),
-            sqlite_where=text("session_repository_id IS NULL"),
         ),
         UniqueConstraint("session_repository_id", "name", name="command_env_binding_name_uq"),
         UniqueConstraint("user_id", "repository_id", "name", name="command_env_repository_name_uq"),
@@ -1457,11 +1455,6 @@ class SessionRepository(Base):
     __table_args__ = (
         UniqueConstraint("session_id", "id", name="session_repository_session_binding_uq"),
         UniqueConstraint("session_id", "repository_id"),
-        UniqueConstraint("session_id", "alias"),
-        Index(
-            "session_repositories_primary_idx", "session_id", unique=True,
-            postgresql_where=text("is_primary"), sqlite_where=text("is_primary"),
-        ),
     )
 
     id: Mapped[int] = mapped_column(_AUTO_BIGINT, primary_key=True, autoincrement=True)
@@ -1471,9 +1464,24 @@ class SessionRepository(Base):
     repository_id: Mapped[int] = mapped_column(
         BigInteger, ForeignKey("repository_identities.id"), nullable=False, index=True,
     )
-    alias: Mapped[str] = mapped_column(String(64), nullable=False)
     url: Mapped[str] = mapped_column(Text, nullable=False)
-    is_primary: Mapped[bool] = mapped_column(Boolean, nullable=False)
+
+
+class PlanRepository(Base):
+    """A repository participating in a plan, in delivery order."""
+
+    __tablename__ = "plan_repositories"
+    __table_args__ = (UniqueConstraint("plan_id", "position"),)
+
+    plan_id: Mapped[int] = mapped_column(
+        BigInteger, ForeignKey("plans.id", ondelete="CASCADE"), primary_key=True,
+    )
+    session_repo_id: Mapped[int] = mapped_column(
+        BigInteger, ForeignKey("session_repositories.id", ondelete="CASCADE"),
+        primary_key=True, index=True,
+    )
+    position: Mapped[int] = mapped_column(Integer, nullable=False)
+
 
 class PlanCheckout(Base):
     """Pinned Git baseline for one plan and one session repository."""

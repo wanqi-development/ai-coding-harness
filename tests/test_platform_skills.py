@@ -36,7 +36,6 @@ from ai_coding_harness.backends.opensandbox_backend import OpenSandboxBackend
 from ai_coding_harness.config import Settings
 from ai_coding_harness.constants.paths import SANDBOX_SKILLS_DIR, draft_root, import_root
 from ai_coding_harness.core.codeplatform import Platform, RepoSpec, parse_repo_url
-from tests.sqlite_database import SQLiteTestDatabase
 from ai_coding_harness.db.dao import git_approvals, skills
 from ai_coding_harness.db.models import (
     AgentSession,
@@ -48,7 +47,6 @@ from ai_coding_harness.db.skill_schema import _normalized_tables
 from ai_coding_harness.db.skill_version_schema import upgrade_unified_skill_schema
 from ai_coding_harness.sandbox import skill_scripts as scripts
 from ai_coding_harness.sandbox.types import CommandResult
-from ai_coding_harness.server.intent import detect_intent
 from ai_coding_harness.server.service import HarnessService
 from ai_coding_harness.session.manager import Session, SessionManager
 from ai_coding_harness.session.skill_drafts import (
@@ -71,6 +69,7 @@ from ai_coding_harness.tools.skills import (
     build_skill_management,
     build_skill_queries,
 )
+from tests.postgres_database import PostgresTestDatabase, postgres_url
 
 CASES = [
     {"prompt": "Standardize release notes", "should_trigger": True, "expected": "Changelog"},
@@ -288,9 +287,9 @@ async def skill_env(tmp_path: Path):
 
     settings = Settings(
         _env_file=None,
-        database_url=f"sqlite+aiosqlite:///{(tmp_path / 'skills.sqlite3').as_posix()}",
+        database_url=postgres_url(),
     )
-    database = SQLiteTestDatabase(settings)
+    database = PostgresTestDatabase(settings)
     await database.prepare()
     async with database._engine.begin() as connection:
         await connection.run_sync(seed_builtin_skills, ROOT_DIR / settings.sandbox_local_skills_dir)
@@ -372,34 +371,6 @@ async def publish_tested(database, tools, revision, *, call_id="publish", roles=
         Command(resume={item.id: {"approval_id": approval_id, "choice": choice}}), config
     )
     return json.loads(result["messages"][-1].content)
-
-
-async def test_intent_routes_authoring_and_browsing():
-    management = await detect_intent("把刚才的发布流程做成 Skill")
-    assert management.intent == "skill-manager"
-    assert profile_for(management.intent).form == SKILL_CREATOR_FORM
-    viewing = await detect_intent("查看已发布的技能")
-    assert viewing.intent == "qa"
-    followup = await detect_intent("确认，给 planner 试跑", previous_intent="skill-manager")
-    assert followup.intent == "skill-manager"
-
-
-@pytest.mark.parametrize(
-    ("message", "previous", "expected"),
-    [
-        ("讨论一下这个 Skill 怎么写？", None, "skill-manager"),
-        ("讨论skill的用法", None, "skill-manager"),
-        ("分析一下这个 Skill 为什么没触发", None, "skill-manager"),
-        ("这个 Skill 需要的 CLI 怎么安装？", None, "skill-manager"),
-        ("检查并安装这个 Skill 需要的 CLI", None, "skill-manager"),
-        ("修改这个 Skill 包里的 scripts/render.py", None, "skill-manager"),
-        ("那先装上试试", "skill-manager", "skill-manager"),
-        ("这个 Skill 绑定了哪些角色？", None, "qa"),
-        ("修改 skills/runtime.py，让平台按新的规则加载所有 Skill", None, "coding"),
-    ],
-)
-async def test_skill_discussion_and_dependency_routing(message, previous, expected):
-    assert (await detect_intent(message, previous_intent=previous)).intent == expected
 
 
 async def test_skill_dependency_checks_and_installs_into_session():
@@ -908,8 +879,8 @@ async def test_skill_publish_defers_draft_cleanup_until_sandbox_refresh_succeeds
 
 
 @pytest.mark.parametrize("duplicate", [False, True])
-def test_unified_skill_schema_migrates_sqlite_history_and_checks_duplicates(duplicate):
-    engine = create_engine("sqlite://")
+def test_unified_skill_schema_migrates_legacy_data_and_checks_duplicates(duplicate):
+    engine = create_engine(postgres_url())
     skills_table, versions, roles, files, drafts, draft_files = _normalized_tables()
     metadata = skills_table.metadata
     with engine.begin() as connection:

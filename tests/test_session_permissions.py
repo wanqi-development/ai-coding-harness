@@ -10,17 +10,19 @@ from httpx import ASGITransport, AsyncClient
 from ai_coding_harness.api.routes import chat, repo, repository_catalog, sessions
 from ai_coding_harness.config import Settings
 from ai_coding_harness.db import dao
-from tests.sqlite_database import SQLiteTestDatabase
 from ai_coding_harness.db.models import AgentSession, SessionRecord, User
+from ai_coding_harness.server.session_loader import load_worker_session
+from ai_coding_harness.session.session_cache import MemorySessionCache
+from tests.postgres_database import PostgresTestDatabase, postgres_url
 
 
 @pytest.mark.asyncio
 async def test_session_owner_and_read_only_admin_access(tmp_path, monkeypatch):
     settings = Settings(
         _env_file=None,
-        database_url=f"sqlite+aiosqlite:///{(tmp_path / "harness.sqlite3").as_posix()}",
+        database_url=postgres_url(),
     )
-    db = SQLiteTestDatabase(settings)
+    db = PostgresTestDatabase(settings)
     await db.prepare()
     public_id = uuid4()
     try:
@@ -49,9 +51,8 @@ async def test_session_owner_and_read_only_admin_access(tmp_path, monkeypatch):
         app.include_router(repo.router)
         app.state.database = db
         app.state.settings = settings
-        app.state.manager = SimpleNamespace(
-            session_from_row=SimpleNamespace, settings_for=lambda _: settings,
-        )
+        app.state.manager = SimpleNamespace(settings_for=lambda _: settings)
+        app.state.session_cache = MemorySessionCache()
         settings.verify_repo_access = False
         cached_status = AsyncMock(return_value=repo.RepoSyncResult(
             cloned=False, cloned_now=False, default_branch="", branches=[], git="git",
@@ -73,22 +74,30 @@ async def test_session_owner_and_read_only_admin_access(tmp_path, monkeypatch):
         stream = f"/chat/{public_id}/stream"
         async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
             repository_url = f"{base}/repositories"
-            primary = (await client.get(repository_url, headers=owner)).json()
-            assert len(primary) == 1 and primary[0]["is_primary"]
+            initial = (await client.get(repository_url, headers=owner)).json()
+            assert len(initial) == 1 and initial[0]["full_name"] == "owner/repo"
+            assert (await client.get(f"{base}/repo", headers=owner)).status_code == 200
             registered = await client.post("/me/repositories", headers=owner, json={
                 "url": "https://github.com/owner/frontend.git",
             })
             assert registered.status_code == 201
-            binding = {"repository_id": registered.json()["repository_id"], "alias": "frontend"}
+            binding = {"repository_id": registered.json()["repository_id"]}
             assert (await client.post(repository_url, headers=other, json=binding)).status_code == 404
             added = await client.post(repository_url, headers=owner, json=binding)
             assert added.status_code == 201, added.text
             repositories = added.json()
-            assert repositories[0] == primary[0]
-            assert repositories[1]["alias"] == "frontend"
+            assert repositories[0] == initial[0]
+            assert repositories[1]["full_name"] == "owner/frontend"
             assert repositories[1]["checkout_subdir"] == f"repos/repo-{repositories[1]['id']}"
             assert (await client.post(repository_url, headers=owner, json=binding)).status_code == 409
             assert (await client.get(repository_url, headers=owner)).json() == repositories
+            worker = await load_worker_session(
+                settings=settings, database=db, cache=app.state.session_cache, public_id=str(public_id),
+            )
+            assert [repo.full_name for repo in worker.repositories.values()] == [
+                item["full_name"] for item in repositories
+            ]
+            assert (await client.get(f"{base}/repo", headers=owner)).status_code == 422
             assert (await client.get(f"{base}/repo?repo_id={repositories[1]['id']}", headers=owner)).status_code == 200
             assert cached_status.await_args.args[1].repo == "frontend"
             assert (await client.get(f"{base}/repo?repo_id=999999", headers=owner)).status_code == 404

@@ -14,29 +14,19 @@ from ._common import _now
 # ---------------------------------------------------------------------------
 # plans
 # ---------------------------------------------------------------------------
-async def get_unexecuted_plan(db: AsyncSession, *, session_id: int) -> Plan | None:
-    """取该会话下最新的一条未执行（pending）方案。"""
-    return await db.scalar(
-        select(Plan)
-        .where(Plan.session_id == session_id, Plan.status == "pending")
-        .order_by(Plan.created_at.desc())
-        .limit(1)
-    )
-
-
-async def get_latest_plan(db: AsyncSession, *, session_id: int) -> Plan | None:
+async def get_latest_plan(db: AsyncSession, *, session_id: int, include_drafts: bool = False) -> Plan | None:
     """取该会话最新的一条当前方案（给「展示当前进度」用）。
 
-    ``get_unexecuted_plan`` 只认 pending，方案一开工就取不到了；面板要的是正在
-    推进或刚完成的那一份。按 id 倒序，避免同秒创建的两份方案靠 created_at 分不出先后。
+    按 id 倒序，避免同秒创建的两份方案靠 created_at 分不出先后。
     用户软删（``closed``）和已被新方案替代（``superseded``）的方案不参与：
     它们不再是当前进度，但行仍留在库里供 PR / 方案 ID 追溯。
     """
+    excluded = ("closed", "superseded") if include_drafts else ("draft", "closed", "superseded")
     return await db.scalar(
         select(Plan)
         .where(
             Plan.session_id == session_id,
-            Plan.status.not_in(("draft", "closed", "superseded")),
+            Plan.status.not_in(excluded),
         )
         .order_by(Plan.id.desc())
         .limit(1)
@@ -58,12 +48,7 @@ async def get_plan(
 async def plan_status(
     db: AsyncSession, *, session_id: int, plan_id: int
 ) -> str | None:
-    """只要**状态那一列**（方案不存在返回 ``None``）。
-
-    判「这份方案还能不能拿去实施」不该把方案正文拖回来 —— 正文是大对象（实测一份一万字），
-    而调用方要的只是一个布尔。少 SELECT 一列就少传一万字，这一条是给主控在派 coder 之前
-    反复判定用的（见 ``tools/plan.py`` 的 ``planExists``）。
-    """
+    """读取本会话方案的状态。"""
     return await db.scalar(
         select(Plan.status).where(Plan.id == plan_id, Plan.session_id == session_id)
     )

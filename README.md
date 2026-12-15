@@ -30,7 +30,7 @@
 
 - **接口**：FastAPI + SSE。`POST /chat/{session_id}` 起一轮并订阅，`GET /chat/{session_id}/stream?after=<帧号>` 刷新后接回；运行与 HTTP 请求生命周期解耦，终止必须调用 cancel。
 - **模型路由**：按当前用户和智能体角色选择设置页里的模型行。主智能体不缓存，每轮现建，因此模型配置下一轮生效。
-- **意图判定**：轮首先取 PR 快照和仓库记忆索引，再按强口令、JEV 或大模型识别意图。两关都失败或低置信度时进入 qa 意图澄清，不再用弱关键字或默认值猜意图。
+- **意图判定**：分类模型综合本轮请求和最近对话返回意图。无法确定时由 QA 核对上下文，目标明确就交接，仍有歧义才提问。
 - **仓库记忆**：主索引只保留基本信息、语义目录、压缩架构图和记忆目录；功能流程图、时序图、
   接口/数据契约和历史放在按需加载的子文档中。主索引每轮注入，详情由智能体按路径读取。
   主索引路径统一为 `/memories/<platform>/<owner>/<repo>/index.md`。
@@ -92,7 +92,7 @@
 
 ### 意图澄清弹窗
 
-- 低置信度或必要业务口径采用分步弹窗：一页一个问题，点击选项后自动进入下一页。
+- 意图或必要业务口径仍不明确时采用分步弹窗：一页一个问题，点击选项后自动进入下一页。
 - 第一步只负责确定 `qa / plan / coding` 意图；后续步骤收集无法从仓库推断的业务口径。
 - 最后一页展示全部选择，确认后通过 `answers[{step_id,choice}]` 一次提交；全选完成后才消费待澄清状态。
 - qa 不挂 `write_todos`；模型伪造的待办调用会被事件翻译层丢弃。澄清记录不保存原始
@@ -423,7 +423,7 @@ AUTH_LOGIN_LOCK_SECONDS=60
 
 ### 模型
 
-模型不在 `.env` 中配置。进入设置页「模型配置」，按 `qa / plan / coding / coder / review / unified / fallback / jev / classifier` 等行配置。没有“全仓默认”：
+模型不在 `.env` 中配置。进入设置页「模型配置」，按 `qa / plan / coding / coder / review / unified / fallback / classifier` 等行配置。没有“全仓默认”：
 
 1. 先取该智能体自己的行；
 2. 没配时再取“统一模型”；
@@ -465,7 +465,12 @@ Worker 写各自的 `LOG_DIR/workers/<host>-<pid>.log`，Gateway 写 `api.log` /
 
 ## 验证
 
-根目录的回归测试可独立执行，无需同级 Standalone 目录。SQLite 仅用于部分 DAO 和 HTTP 测试的夹具，不是 Multi Worker 的运行依赖。
+根目录的回归测试可独立执行，无需同级 Standalone 目录。数据库、迁移和 LangGraph 持久化测试使用独立的 PostgreSQL 数据库。先创建一个以 `_test` 结尾的测试库，授予测试账号建 schema 权限。测试仅读取进程环境中的 `TEST_DATABASE_URL`，不回退到业务库；每次分配独立 schema，测试结束后清理。未配置时会跳过数据库测试，不能视为完整验收。
+
+```powershell
+$env:TEST_DATABASE_URL = 'postgresql://tester@localhost/harness_test'
+uv run --locked --extra dev pytest -q -rs
+```
 
 ```powershell
 $env:PYTHONPATH='src'

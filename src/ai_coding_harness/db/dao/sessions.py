@@ -29,6 +29,7 @@ async def create_session(
 ) -> AgentSession:
     row = AgentSession(
         public_id=public_id,
+        workspace_id=uuid.uuid4(),
         user_id=user_id,
         gitee_token=gitee_token,
         gitee_username=gitee_username,

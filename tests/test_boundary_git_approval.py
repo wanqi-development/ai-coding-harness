@@ -6,7 +6,7 @@ from types import SimpleNamespace
 import pytest
 from langchain.agents.middleware import ToolCallRequest
 from langchain_core.messages import ToolMessage
-from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
+from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
 from langgraph.graph import START, StateGraph
 from langgraph.types import Command
 
@@ -16,6 +16,7 @@ from ai_coding_harness.agent.middleware.guard import ToolBudgetMiddleware
 from ai_coding_harness.agent.turn_state import TurnState, TurnStop
 from ai_coding_harness.safety.git_approval import GitApprovalContext
 from ai_coding_harness.safety.policy import policy_for
+from tests.postgres_database import postgres_dsn
 
 
 class _Db:
@@ -88,10 +89,11 @@ async def test_git_tool_interrupt_and_resume(monkeypatch, tmp_path, nested, choi
         builder.add_node("delegate", delegate)
         builder.add_edge(START, "delegate")
 
-    checkpoint = str(tmp_path / "checkpoint.sqlite")
+    checkpoint = postgres_dsn()
     state = TurnState(tool_call_limit=1)
     config = {"configurable": {"thread_id": "git-test", "turn_state": state}}
-    async with AsyncSqliteSaver.from_conn_string(checkpoint) as saver:
+    async with AsyncPostgresSaver.from_conn_string(checkpoint) as saver:
+        await saver.setup()
         stream = await builder.compile(checkpointer=saver).astream_events(
             {}, config, version="v3"
         )
@@ -101,7 +103,8 @@ async def test_git_tool_interrupt_and_resume(monkeypatch, tmp_path, nested, choi
         assert pending.value == payload
         assert executed == []
 
-    async with AsyncSqliteSaver.from_conn_string(checkpoint) as saver:
+    async with AsyncPostgresSaver.from_conn_string(checkpoint) as saver:
+        await saver.setup()
         graph = builder.compile(checkpointer=saver)
         snapshot = await graph.aget_state(config)
         assert snapshot.interrupts == (pending,)

@@ -22,7 +22,12 @@ from fastapi import FastAPI
 from ai_coding_harness.api.routes import sessions as sessions_route
 from ai_coding_harness.server.runs import RUN_ERROR_MESSAGE, RunHub, RunInProgress
 from tests.run_fakes import (
-    BoomService, GatedService, ScriptedService, StubSession, build_test_run_hub, settle,
+    BoomService,
+    GatedService,
+    ScriptedService,
+    StubSession,
+    build_test_run_hub,
+    settle,
 )
 
 
@@ -399,7 +404,7 @@ async def test_persistent_redis_write_failure_does_not_stop_or_replay_tool(tmp_p
     from ai_coding_harness.server.run_store import RunOutputUnavailable
     from ai_coding_harness.server.service import HarnessService
     from tests.memory_run_store import MemoryRunBuffer
-    from tests.sqlite_database import SQLiteTestDatabase
+    from tests.postgres_database import PostgresTestDatabase, postgres_url
     from tests.test_plan_events import FAKE_SETTINGS, _FakeManager
     from tests.v3_events import text, tool_finish, tool_start
 
@@ -438,10 +443,10 @@ async def test_persistent_redis_write_failure_does_not_stop_or_replay_tool(tmp_p
             return Agent()
 
     settings = FAKE_SETTINGS.model_copy(update={
-        "database_url": f"sqlite+aiosqlite:///{tmp_path / 'output.sqlite3'}",
+        "database_url": postgres_url(),
         "run_output_checkpoint_interval_seconds": 0.01,
     })
-    database = SQLiteTestDatabase(settings)
+    database = PostgresTestDatabase(settings)
     await database.prepare()
     harness = HarnessService(settings=settings, manager=Manager([]), database=database)
     records = harness._records

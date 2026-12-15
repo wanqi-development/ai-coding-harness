@@ -19,7 +19,7 @@ clarification block.
 
 from __future__ import annotations
 
-from collections.abc import Awaitable, Callable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Mapping
 from datetime import datetime
 from typing import Any
 from zoneinfo import ZoneInfo
@@ -42,41 +42,16 @@ def now_stamp() -> str:
     return f"{datetime.now(_TIMEZONE):%Y-%m-%d %H:%M}"
 
 
-def clarification_block(
-    info: Mapping[str, Any] | None,
-    allowed_intents: Sequence[str] | None = None,
-) -> str:
-    """低置信度澄清轮：让 qa 先追问，不直接执行。
-
-    这个块放在所有注入内容的**最后** —— qa 的常规指令是“回答问题”，这里要压过它。
-    """
-    if not info:
+def clarification_block(info: Mapping[str, Any] | None) -> str:
+    """Let QA resolve the request from dialogue before asking the user."""
+    if info is None:
         return ""
-    lines = ["## 本轮先澄清意图（不要直接执行）"]
-    confidence = info.get("confidence")
-    if isinstance(confidence, (int, float)):
-        lines.append(
-            f"- 判定置信度：{float(confidence):.2f}（低于阈值，先确认再动手）"
-        )
-    ranked: list[str] = []
-    for item in (info.get("candidates") or [])[:3]:
-        if not isinstance(item, (list, tuple)) or len(item) != 2:
-            continue
-        name, value = item
-        try:
-            ranked.append(f"{name} {float(value):.2f}")
-        except (TypeError, ValueError):
-            continue
-    if ranked:
-        lines.append("- 候选（按可能性从高到低）：" + " / ".join(ranked))
-    else:
-        lines.append("- 候选：按你从上下文判断的可能性自行排序（最多 3 个）")
-    choices = tuple(allowed_intents or CLARIFY_INTENTS)
-    allowed = " / ".join(choices)
+    allowed = " / ".join(CLARIFY_INTENTS)
+    lines = ["## 本轮核对用户意图"]
     lines += [
-        "- 先用只读工具了解必要上下文；可以按你的判断改写候选，不要机械照抄后端候选。",
-        "- 不要直接执行、不要改文件、不要创建方案、不要调用 handoffTask。",
-        "- 只输出下面这一种结构，不要 Markdown、不要解释文字；问题和选项文案可以自由写：",
+        "- 先根据会话历史和只读证据判断用户在本轮授权的动作。意图明确且由 QA 处理时直接回答。",
+        "- 意图明确且归其他形态时，直接使用 handoffTask，传 target_intent 和 reason，由目标形态按原授权处理。",
+        "- 仍无法区分用户意图时才提问。此时使用以下结构，问题和选项由你按上下文组织：",
         CLARIFY_OPEN,
         (
             '{"steps":[{"id":"intent","question":"先确认意图",'
@@ -164,9 +139,7 @@ class PromptContextMiddleware(AgentMiddleware):
                     "派发实施时传这个编号。提交、推送和 PR 按用户另行授权处理。"
                 )
             # 澄清指令放在最后，优先于常规问答指令。
-            blocks.append(clarification_block(
-                get_clarification(), getattr(state, "allowed_intents", None),
-            ))
+            blocks.append(clarification_block(get_clarification()))
         if not any(blocks):
             return await handler(request)
         base = request.system_message

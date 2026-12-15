@@ -22,7 +22,8 @@ from ai_coding_harness.config import Settings
 from ai_coding_harness.server.intent import TASK_TYPES
 from ai_coding_harness.tools.git import GiteeRepo
 from ai_coding_harness.tools.handoff import HandoffContext
-from ai_coding_harness.tools.plan import PlanContext
+from ai_coding_harness.session.context import Session
+from ai_coding_harness.session.sandbox_runtime import SandboxRuntime
 from ai_coding_harness.tools.register import build_main_tools
 
 REPO = GiteeRepo(owner="owner", repo="repo", token="test-token")
@@ -44,12 +45,10 @@ def _main_tools(form: str, *, review_only: bool = False) -> list[str]:
         Settings(),
         _fake("web_search_tool"),  # type: ignore[arg-type]
         _fake("fetch_url_tool"),  # type: ignore[arg-type]
-        REPO,
-        SimpleNamespace(awrite=None),  # type: ignore[arg-type]
+        Session("s", 1, REPO, REPO.web_url, user_id=1),
+        SandboxRuntime(None, SimpleNamespace(awrite=None)),  # type: ignore[arg-type]
         form=form,
         database=object(),  # type: ignore[arg-type]
-        plan_ctx=PlanContext(session_db_id=1, owner="owner", repo="repo"),
-        user_id=1,
         handoff=handoff,
         review_only=review_only,
     )
@@ -117,7 +116,7 @@ class TestMiddlewareAssembly:
             expected.append("DelegationGateMiddleware")
         expected.extend([
             "LoopGuardMiddleware", "ToolCallIdMiddleware", "PromptContextMiddleware",
-            "RedactionMiddleware", "SkillToolValidationMiddleware", "ModelRedactionMiddleware",
+            "PIIMiddleware", "RedactionMiddleware", "SkillToolValidationMiddleware", "ModelRedactionMiddleware",
             "HistoryRepairMiddleware",
         ])
         if role == "coder":
@@ -195,9 +194,9 @@ class TestMainTools:
     def test_independent_plan_has_planning_but_no_execution_tools(self) -> None:
         assert set(_main_tools(PLAN_FORM)) == {
             "web_search_tool", "fetch_url_tool", "get_pr_info", "list_pr_comments",
-            "getPlanReference", "planExists", "read_repo_memory", "save_repo_memory",
-            "createPlanDraft", "getPlanDraft", "revisePlan", "savePlanSteps", "publishPlan", "getPlan",
-            "deletePlan", "resetPlanStatus", "getExecutionEnvironment",
+            "getPlanReference", "read_repo_memory", "save_repo_memory",
+            "create_plan", "get_plan",
+            "deletePlan", "updatePlanStatus", "getExecutionEnvironment", "listPlanRepositories",
         }
 
     def test_orchestrate_has_the_full_crew_tools(self) -> None:
@@ -208,7 +207,7 @@ class TestMainTools:
         assert "close_pr" in names
         assert "create_pr" in names
         assert "getPlanReference" in names
-        assert "planExists" in names
+        assert "planExists" not in names
         for name in (
             "getActiveWorkTask",
             "openWorkTask",

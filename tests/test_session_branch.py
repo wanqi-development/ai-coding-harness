@@ -1,10 +1,10 @@
-from uuid import uuid4
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
+from uuid import uuid4
 
 import pytest
-from sqlalchemy import select
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
+from sqlalchemy import select
 
 from ai_coding_harness.config import Settings
 from ai_coding_harness.db import dao
@@ -12,15 +12,18 @@ from ai_coding_harness.db.dao.session_repositories import add_binding, list_bind
 from ai_coding_harness.db.models import AgentSession, SessionArchive
 from ai_coding_harness.server.session_archive import seal_session, unfinished_session_tasks
 from ai_coding_harness.server.session_branch import (
-    create_context_branch, inherited_checkpoint_messages, inherited_model_messages, live_conversation,
+    create_context_branch,
+    inherited_checkpoint_messages,
+    inherited_model_messages,
+    live_conversation,
 )
-from tests.sqlite_database import SQLiteTestDatabase
+from tests.postgres_database import PostgresTestDatabase, postgres_url
 
 
 @pytest.mark.asyncio
 async def test_branch_prefix_and_archive_without_a_successor(tmp_path):
-    database = SQLiteTestDatabase(Settings(
-        _env_file=None, database_url=f"sqlite+aiosqlite:///{tmp_path / 'branch.sqlite3'}",
+    database = PostgresTestDatabase(Settings(
+        _env_file=None, database_url=postgres_url(),
     ))
     await database.prepare()
     try:
@@ -31,7 +34,7 @@ async def test_branch_prefix_and_archive_without_a_successor(tmp_path):
             )
             await add_binding(
                 db, session_id=source.id, platform="gitee", owner="team", name="frontend",
-                url="https://gitee.com/team/frontend", alias="web",
+                url="https://gitee.com/team/frontend",
             )
             for role, content in (("user", "question"), ("assistant", "answer"), ("user", "later")):
                 record = await dao.add_record(
@@ -41,6 +44,7 @@ async def test_branch_prefix_and_archive_without_a_successor(tmp_path):
                 if role == "assistant":
                     cutoff = record.id
             rows = await live_conversation(db, source.id, cutoff)
+            assert source.workspace_id is not None and source.workspace_id != source.public_id
             child = await create_context_branch(db, source, repo, rows, cutoff)
             assert await inherited_model_messages(db, child.id) == [
                 {"role": "user", "content": "question"}, {"role": "assistant", "content": "answer"},
@@ -48,14 +52,21 @@ async def test_branch_prefix_and_archive_without_a_successor(tmp_path):
             assert (child.parent_session_id, child.fork_record_id, child.fork_checkpoint_id) == (
                 source.id, cutoff, "reply-checkpoint",
             )
-            original = dao.WorkTaskScope(1, "gitee", "team", "backend", session_id=source.id)
-            branch_scope = dao.WorkTaskScope(1, "gitee", "team", "backend", session_id=child.id)
-            task = await dao.create_work_task(db, scope=original, title="source", requirement_summary="task")
+            from ai_coding_harness.session.context import Session
+            original = Session.from_rows(source, repo)
+            branched = Session.from_rows(child, repo)
+            source_binding = (await list_bindings(db, source.id))[0]
+            child_binding = (await list_bindings(db, child.id))[0]
+            task = await dao.create_work_task(
+                db, session=original, session_repo_id=source_binding.id, title="source", requirement_summary="task",
+            )
             assert [item.id for item in await unfinished_session_tasks(db, session_id=source.id, user_id=1)] == [task.id]
             assert await unfinished_session_tasks(db, session_id=child.id, user_id=1) == []
-            assert await dao.active_work_task(db, scope=branch_scope) is None
-            assert child.workspace_id is None and child.sandbox_id is None
-            assert [item.alias for item in await list_bindings(db, child.id)] == ["primary", "web"]
+            assert not await dao.list_repository_tasks(db, session=branched, session_repo_id=child_binding.id)
+            assert await dao.get_task_by_id(db, session=branched, task_id=task.id) is None
+            assert child.workspace_id is not None and child.workspace_id != source.workspace_id
+            assert child.sandbox_id is None
+            assert [item.name for item in await list_bindings(db, child.id)] == ["backend", "frontend"]
             await seal_session(db, session_id=source.id, key="archive", sha256="x", size=1, count=3)
             assert (await db.get(SessionArchive, source.id)).successor_session_id is None
             assert len((await db.scalars(select(AgentSession.id))).all()) == 2

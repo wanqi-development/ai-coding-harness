@@ -29,7 +29,6 @@ from ai_coding_harness.backends.composite import (
 )
 from ai_coding_harness.config import Settings
 from ai_coding_harness.db import dao
-from ai_coding_harness.session.manager import SessionManager
 
 SESSION_ID = "6f1a7c58-0000-4000-8000-000000000001"
 PUBLIC_ID = UUID(SESSION_ID)
@@ -73,7 +72,6 @@ def _app(store: _FakeStore, *, repo: Any = "auto") -> FastAPI:
     app = FastAPI()
     app.include_router(sessions_route.router)
     app.state.database = _FakeDb()
-    app.state.manager = SimpleNamespace(session_from_row=SessionManager.session_from_row)
     app.state.store = store
     app.state.settings = Settings(_env_file=None)
     app.state.sessions = {}
@@ -106,7 +104,12 @@ def _patch_session(monkeypatch: pytest.MonkeyPatch, repo: Any) -> None:
         )
         return row, repo
 
+    async def list_bindings(db: Any, session_id: int) -> tuple:
+        assert session_id == 1
+        return ()
+
     monkeypatch.setattr(dao, "get_session_with_repo", get_session_with_repo)
+    monkeypatch.setattr("ai_coding_harness.session.context.list_bindings", list_bindings)
 
 
 def _repo_row() -> Any:

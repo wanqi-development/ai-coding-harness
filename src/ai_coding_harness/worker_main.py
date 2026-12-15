@@ -30,7 +30,6 @@ async def serve_worker() -> None:
             return await load_worker_session(
                 settings=settings,
                 database=runtime.database,
-                manager=runtime.manager,
                 cache=runtime.session_cache,
                 public_id=session_id,
             )

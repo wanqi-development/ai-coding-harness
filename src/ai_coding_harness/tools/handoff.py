@@ -1,37 +1,14 @@
-"""能力交接：当前形态做不了这一轮请求时，把它交给另一个形态接着做。
+"""Dispatch a request to the Agent form selected from the conversation.
 
-缘起：形态是按意图裁的（``agent/profiles.py``），裁掉的能力模型**看不见** —— 于是它
-只能对用户说「我这个形态做不了」。2026-09-21 那轮事故里，请求要的是「别给方案了，直接
-改」，而形态早被口令钉成了 plan：模型手上没有 ``create_pr``、没有子智能体，就先复述一遍
-方案再问用户要不要实施，一轮跑了 686 秒。提示词让它在做不了时**说清楚**（``_CAPABILITY_EXIT``），
-这个工具则是那个出口。
-
-工作方式与 ``task`` 像，但有三处不同：
-
-1. **参数里没有目标形态**：交去哪儿由重判意图决定，不由模型挑 —— 模型正是那个判错的
-   人，再让它挑一次形态没有意义。
-2. 重判走 ``detect_intent(force_llm=True)``，**跳过口令层**：要纠正的常常正是口令层
-   （句子里一句「实施」把意图钉成 coding，而真实诉求是「先出方案」）。只认模型判定
-   （``SOURCE_LLM``）；模型不可用就拒绝交接 —— 那时拿到的只是关键字复读，换形态等于
-   换个姿势猜。
-3. 内层跑在**派生线程**上（``<会话线程>::handoff-N``）：内层是完整的一轮智能体运行，
-   与原线程共用 checkpointer 的根槽位会覆盖外层自己的 checkpoint（``checkpoint_ns``
-   在显式给了 ``thread_id`` 之后会被重置成 ``""``，两边就落到同一个槽）。
-
-内层原始 v3 事件**不能直接混进外层事件流**：不隔离的话，内层模型的正文会以空 namespace
-被当成外层自己的回答下发、还写进业务库。但内层事件也不是消失：这里消费它们，再通过
-``runtime.stream_writer`` 发成带 run_id / parent_run_id 的 ``harness-run`` trace。前端把
-trace 内嵌在 ``handoffTask`` 卡片里，与外层正文分开；文件日志带同样的 run 标记。
-
-内层的工具调用仍然受边界与循环守卫约束（那些中间件照挂），所以「交接出去绕开检查」
-不存在；守卫的重复计数还与外层共用（同一个 ``TurnState``），内层原地打转一样会被刹。
+The derived thread keeps the inner checkpoint and stream separate. The turn
+state, budget and approval flow are shared with the original request.
 """
 
 from __future__ import annotations
 
 import logging
 import time
-from collections.abc import Mapping, Sequence
+from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
@@ -43,7 +20,7 @@ from langchain_core.tools import BaseTool, tool
 from langgraph.errors import GraphInterrupt
 from langgraph.types import Command, interrupt
 
-from ai_coding_harness.agent.profiles import profile_for
+from ai_coding_harness.agent.profiles import TASK_TYPES, IntentKind, profile_for
 from ai_coding_harness.agent.turn_state import TurnState
 from ai_coding_harness.core.stream import (
     RUN_EVENT_KIND,
@@ -59,9 +36,7 @@ from ai_coding_harness.core.stream import (
     run_id_of,
 )
 from ai_coding_harness.observability.run_log import AgentRunLog
-from ai_coding_harness.server.intent import SOURCE_LLM
 from ai_coding_harness.tools.context import (
-    get_clarification,
     get_configurable,
     get_redact_terms,
 )
@@ -71,8 +46,9 @@ if TYPE_CHECKING:
     from ai_coding_harness.session.manager import (
         Session,
         SessionManager,
-        SessionRuntime,
     )
+    from ai_coding_harness.session.sandbox_runtime import SandboxRuntime
+    from ai_coding_harness.session.workspace import Workspace
 
 logger = logging.getLogger(__name__)
 
@@ -80,13 +56,7 @@ logger = logging.getLogger(__name__)
 # 所以不给 status="error"（模型据此换做法，而不是当成环境故障）。
 NO_STATE = "当前没有轮次上下文，无法交接：请把做不了的原因和已掌握的情况直接讲给用户。"
 ALREADY = "本轮已经交接过一次了：同一个请求只能交出去一次，别来回甩锅，把已知情况讲给用户。"
-NO_REJUDGE = "现在无法重判意图（分类模型不可用），交接会把请求送到错误的能力形态上，请直接讲给用户。"
-NOT_LLM = "重判没有走模型（分类器不可用，已转 qa 澄清），不足以推翻原来的判断，请直接讲给用户。"
-SAME_FORM = "重判结果仍是当前形态：这件事本来就该你做，接着做，别交接。"
-CLARIFY_ONLY = (
-    "本轮是低置信度澄清轮：先问清用户意图，不要交接任务，也不要开始执行。"
-    "请按澄清格式给出问题和候选。"
-)
+SAME_FORM = "目标就是当前形态，请在当前形态处理。"
 EMPTY_RESULT = (
     "交接的形态这一轮跑完了但没有给出正文。别替它编内容 —— "
     "把已确认的情况讲给用户，并说明这一步没有拿到结果。"
@@ -95,14 +65,14 @@ EMPTY_RESULT = (
 
 @dataclass(frozen=True)
 class HandoffContext:
-    """交接工具绑定的会话上下文（与 ``PlanContext`` 同路子：构建时闭包捕获）。
+    """交接工具构建时捕获的会话和服务依赖。
 
-    ``form`` 是**当前**形态：重判若还落在这个形态上就不交接（否则内层是同一个装配、
+    ``form`` 是**当前**形态：目标若还是这个形态就不交接（否则内层是同一个装配、
     同一件事，白跑一趟还可能自己套自己）。
     """
 
     manager: SessionManager
-    runtime: SessionRuntime
+    runtime: SandboxRuntime | Workspace
     session: Session
     settings: Settings
     form: str
@@ -137,7 +107,7 @@ def final_text(result: Any) -> str:
 
 
 def _inner_input(
-    message: str, history: Sequence[str], *, form: str, reason: str, notes: str
+    message: str, dialogue: list[dict[str, str]], *, form: str, reason: str, notes: str
 ) -> str:
     """内层那一轮的用户消息：原话 + 最近几轮 + 交接说明。
 
@@ -146,9 +116,9 @@ def _inner_input(
     指代要靠它）。
     """
     parts: list[str] = []
-    if history:
-        recent = "\n".join(f"- {item}" for item in history)
-        parts.append(f"最近几条用户消息（由远及近）：\n{recent}")
+    if dialogue:
+        recent = "\n".join(f"[{item['role']}] {item['content']}" for item in dialogue)
+        parts.append(f"最近对话（由远及近）：\n{recent}")
     parts.append(f"本轮消息：{message}")
     parts.append(
         f"（上面这轮请求原本派给了「{form}」形态，它判断自己做不了，理由是：{reason}。"
@@ -165,6 +135,7 @@ def build_handoff_tools(ctx: HandoffContext) -> list[BaseTool]:
     @tool
     async def handoffTask(
         reason: str,
+        target_intent: IntentKind | None = None,
         notes: str = "",
         runtime: ToolRuntime = None,  # type: ignore[assignment]
     ) -> str:
@@ -174,55 +145,33 @@ def build_handoff_tools(ctx: HandoffContext) -> list[BaseTool]:
         没有建 PR 的工具）。能自己做就自己做，不要拿它当「把活推出去」的捷径。
 
         Args:
-            reason: 为什么当前形态做不了（一句话，写清缺的是什么能力）。
+            target_intent: 根据对话已经确认的目标意图。
+            reason: 为什么交给目标形态，说明用户已明确的请求。
             notes: 交给对方接手的补充说明：已查清的情况、要改的文件、注意事项。
         """
         state = get_configurable("turn_state")
         if not isinstance(state, TurnState):
             return NO_STATE
-        # 澄清轮的唯一目标是问清意图。交接会把一个低置信度判断带进另一个形态，
-        # 变成长时间执行；这条边界必须在工具层拦，不能只靠提示词。
-        if get_clarification() is not None:
-            logger.info(
-                "澄清轮拒绝交接：public_id=%s form=%s",
-                ctx.session.public_id,
-                ctx.form,
-            )
-            return CLARIFY_ONLY
         pending = state.handoff_approval
         tool_call_id = getattr(runtime, "tool_call_id", None)
-        if pending is not None and pending["tool_call_id"] == tool_call_id:
-            ordinal = pending["ordinal"]
+        resuming = pending is not None and pending["tool_call_id"] == tool_call_id
+        if resuming:
             target_intent = pending["intent"]
-            target = profile_for(target_intent)
+        if target_intent not in TASK_TYPES:
+            return "请在意图明确后提供目标 target_intent。"
+        target = profile_for(target_intent)
+        if resuming:
+            ordinal = pending["ordinal"]
         else:
-            # 额度扣在**尝试**上而不是**成功**上：被拒之后还要再试的，多半是在原地甩锅
-            # （重判结果不会在同一轮里翻盘），扣掉正好收住。
+            if target.form == ctx.form and not target.review_only:
+                return SAME_FORM
             ordinal = state.note_handoff()
             if ordinal is None:
                 return ALREADY
-            if state.rejudge is None:
-                return NO_REJUDGE
-
-            decision = await state.rejudge(state.message, state.history)
-            if decision.source != SOURCE_LLM:
-                logger.info(
-                    "交接被拒：重判未走模型 source=%s public_id=%s",
-                    decision.source, ctx.session.public_id,
-                )
-                return NOT_LLM
-            target_intent = decision.intent
-            target = profile_for(target_intent)
-            if target.form == ctx.form and not target.review_only:
-                logger.info(
-                    "交接被拒：重判仍是本形态 form=%s public_id=%s",
-                    ctx.form, ctx.session.public_id,
-                )
-                return SAME_FORM
 
         inner = ctx.manager.get_agent(ctx.runtime, ctx.session, target)
         thread = f"{ctx.manager.thread_id(ctx.session)}::handoff-{ordinal}"
-        if pending is not None and pending["tool_call_id"] == tool_call_id:
+        if resuming:
             for previous in pending.get("previous", []):
                 interrupt(previous)
             response = interrupt(pending["payload"])
@@ -297,7 +246,7 @@ def build_handoff_tools(ctx: HandoffContext) -> list[BaseTool]:
                 {
                     "role": "user",
                     "content": _inner_input(
-                        state.message, state.history,
+                        state.message, state.intent_context.dialogue,
                         form=ctx.form, reason=reason, notes=notes,
                     ),
                 }

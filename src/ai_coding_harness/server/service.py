@@ -9,7 +9,7 @@ from typing import Any
 from ai_coding_harness.config import Settings
 from ai_coding_harness.db import Database, dao
 from ai_coding_harness.infra import repo_cache
-from ai_coding_harness.server.intent import IntentDecider, detect_intent
+from ai_coding_harness.server.intent import detect_intent
 from ai_coding_harness.session.manager import Session, SessionManager
 
 from .turn import changes as turn_changes
@@ -23,8 +23,6 @@ from .turn.clarify import TurnClarifications
 from .turn.common import (
     _CHANGES_MAX_FILES,
     _PLAN_TOOLS,
-    _REFUSAL_HINT,
-    _REFUSAL_HINTS,
     _TITLE_MAX,
     _USAGE_FRAME_MIN_GAP,
     CANCELLED_BY_USER,
@@ -38,7 +36,6 @@ from .turn.common import (
     _redacted_parts,
     _redacted_todos,
     _title_from,
-    credential_refusal,
     plan_payload,
 )
 from .turn.intent import TurnIntent
@@ -56,10 +53,9 @@ class HarnessService:
         settings: Settings,
         manager: SessionManager,
         database: Database,
-        intent_jev: IntentDecider | None = None,
     ) -> None:
         self._manager = manager
-        self._intents = TurnIntent(settings=settings, database=database, intent_jev=intent_jev)
+        self._intents = TurnIntent(settings=settings, database=database)
         self._clarifications = TurnClarifications(database=database)
         self._approval_store = ApprovalStore(settings=settings, database=database, manager=manager)
         records = TurnRecords(database=database)
@@ -76,7 +72,6 @@ class HarnessService:
         )
         self._chat_turn = ChatTurn(
             settings=settings,
-            database=database,
             manager=manager,
             intents=self._intents,
             clarifications=self._clarifications,
@@ -88,7 +83,6 @@ class HarnessService:
             database=database,
             manager=manager,
             approvals=self._approval_store,
-            intents=self._intents,
             records=records,
             executor=self._executor,
         )
@@ -127,11 +121,8 @@ class HarnessService:
     async def pending_clarification(self, session: Session) -> dict[str, Any] | None:
         return await self._clarifications.pending_clarification(session)
 
-    async def aclose(self) -> None:
-        await self._intents.aclose()
-
     async def invalidate_model_cache(self, user_id: int) -> None:
-        await self._intents.invalidate_model_cache(user_id)
+        self._intents.invalidate_model_cache(user_id)
 
     async def capture_restart_recovery(self, session: Any) -> str | None:
         """Save the active workspace before graceful shutdown."""
@@ -145,8 +136,6 @@ __all__ = [
     "WORKSPACE_ERROR_MESSAGE",
     "_CHANGES_MAX_FILES",
     "_PLAN_TOOLS",
-    "_REFUSAL_HINT",
-    "_REFUSAL_HINTS",
     "_TITLE_MAX",
     "_USAGE_FRAME_MIN_GAP",
     "HarnessService",
@@ -157,7 +146,6 @@ __all__ = [
     "_redacted_parts",
     "_redacted_todos",
     "_title_from",
-    "credential_refusal",
     "dao",
     "detect_intent",
     "plan_payload",

@@ -164,7 +164,8 @@ _SEARCH = SearchAuditPolicy()
 _WRITE = FileWriteAuditPolicy()
 _POLICIES: dict[str, ToolAuditPolicy] = {
     "task": TaskAuditPolicy(),
-    "readPlanStep": PlanStepAuditPolicy(),
+    "get_plan": PlanStepAuditPolicy(),
+    "readPlanStep": PlanStepAuditPolicy(),  # Historical tool receipts.
     "write_todos": TodoAuditPolicy(),
     "read_file": _READ,
     "ls": _READ,

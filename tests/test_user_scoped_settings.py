@@ -13,8 +13,7 @@ from fastapi import FastAPI, Request
 from httpx import ASGITransport, AsyncClient
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
-from ai_coding_harness.agent.llm import effective_for, intent_mode_for, model_rows_for
-from ai_coding_harness.server.model_settings import apply_model_endpoints
+from ai_coding_harness.agent.llm import effective_for, model_rows_for
 from ai_coding_harness.api.routes import me as me_routes
 from ai_coding_harness.config import Settings
 from ai_coding_harness.db import dao
@@ -27,12 +26,14 @@ from ai_coding_harness.db.models import (
     User,
     UserSetting,
 )
+from ai_coding_harness.server.model_settings import apply_model_endpoints
 from ai_coding_harness.session.session_cache import MemorySessionCache
 from ai_coding_harness.session.user_runtime import (
     default_repo_view_dir,
     load_user_runtime_settings,
     settings_for_user,
 )
+from tests.postgres_database import postgres_url
 
 
 class _Db:
@@ -52,7 +53,7 @@ class _Db:
 
 @pytest.fixture
 async def scoped_db():
-    engine = create_async_engine("sqlite+aiosqlite:///:memory:")
+    engine = create_async_engine(postgres_url())
     async with engine.begin() as conn:
         await conn.run_sync(User.__table__.create)
         await conn.run_sync(LocalCredential.__table__.create)
@@ -73,7 +74,7 @@ async def scoped_db():
     await engine.dispose()
 
 
-async def test_model_rows_and_intent_mode_do_not_leak(scoped_db) -> None:
+async def test_model_rows_do_not_leak_and_legacy_mode_is_ignored(scoped_db) -> None:
     async with scoped_db.session() as db:
         await dao.upsert_model_endpoint(
             db,
@@ -97,8 +98,7 @@ async def test_model_rows_and_intent_mode_do_not_leak(scoped_db) -> None:
 
     assert alice["qa"].model == "alice-model"
     assert bob == {}
-    assert intent_mode_for(settings, 1) == "llm"
-    assert intent_mode_for(settings, 2) == "jev"
+    assert "intent_mode" not in model_rows_for(settings, 1)
     assert effective_for(settings, "qa", 2)["source"] == "unset"
     runtime = await load_user_runtime_settings(
         Settings(_env_file=None), scoped_db, user_id=1

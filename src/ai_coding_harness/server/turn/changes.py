@@ -69,6 +69,13 @@ class TurnChanges:
                 for item in files[:_CHANGES_MAX_FILES]
             ],
         }
+        binding = next((
+            item for item in getattr(session, "repositories", {}).values()
+            if (item.platform, item.full_name.casefold())
+            == (session.repo.platform.value, session.repo.full_name.casefold())
+        ), None)
+        if binding is not None:
+            payload["session_repo_id"] = binding.id
         if len(files) > _CHANGES_MAX_FILES:
             payload["total"] = len(files)
         return payload

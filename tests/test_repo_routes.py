@@ -27,6 +27,7 @@ class _Session:
     """``repo_cache`` 只看这几个字段（``RepoSpec.from_session``）。"""
 
     public_id = "s-1"
+    repositories = ()
     repo = GiteeRepo(owner="acme", repo="demo", token="")
 
     def __init__(self, url: str) -> None:

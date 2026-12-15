@@ -189,7 +189,7 @@ async def switch_session(
         gitee_token=source.gitee_token,
         gitee_username=source.gitee_username,
         credential_version=source.credential_version,
-        workspace_id=source.workspace_id or source.public_id,
+        workspace_id=source.workspace_id,
         sandbox_id=source.sandbox_id,
         workspace_volume=source.workspace_volume,
         workspace_status=source.workspace_status,

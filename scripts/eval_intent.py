@@ -22,17 +22,13 @@ from collections import Counter
 from pathlib import Path
 from typing import Any
 
+from sqlalchemy import select
+
 from ai_coding_harness.agent.llm import build_classifier_model
 from ai_coding_harness.config import Settings
 from ai_coding_harness.db import Database
 from ai_coding_harness.db.models import SessionRecord, SessionRecordDetail
-from ai_coding_harness.server.intent import (
-    build_jev_decider,
-    classify,
-    detect_intent,
-    head_tail_excerpt,
-)
-from sqlalchemy import select
+from ai_coding_harness.server.intent import detect_intent
 
 
 def _read_rows(path: Path) -> list[dict[str, Any]]:
@@ -99,8 +95,7 @@ async def collect(out: Path, limit: int) -> None:
                 "current_intent": extra.get("intent"),
                 "current_source": extra.get("intent_source"),
                 "previous_intent": extra.get("previous_intent"),
-                "previous_reply": "",
-                "history": [],
+                "dialogue": [],
                 "record_id": record_id,
                 "session_id": session_id,
                 "created_at": created_at.isoformat() if created_at else None,
@@ -108,7 +103,7 @@ async def collect(out: Path, limit: int) -> None:
         )
     _write_rows(out, out_rows)
     print(f"已写出 {len(out_rows)} 条待标注样本 → {out}")
-    print("把 expected 填成 coding / review / rework / plan / qa / analysis / sync 之一；留空不统计。")
+    print("把 expected 填成 coding / plan / qa / skill-manager 之一；留空不统计。")
 
 
 async def enrich(path: Path) -> None:
@@ -150,32 +145,21 @@ async def enrich(path: Path) -> None:
                 row["dialogue"] = [
                     {
                         "role": str(kind),
-                        "content": str(content)
-                        if kind == "user"
-                        else head_tail_excerpt(str(content)),
+                        "content": content,
                     }
                     for kind, _extra, content in conv
                     if isinstance(content, str) and content.strip()
                 ]
-                row["history"] = [
-                    str(content)
-                    for kind, _extra, content in conv
-                    if kind == "user" and isinstance(content, str)
-                ]
                 last_assistant = next(
                     (
-                        (extra, content)
-                        for kind, extra, content in reversed(conv)
+                        extra
+                        for kind, extra, _content in reversed(conv)
                         if kind == "assistant"
                     ),
                     None,
                 )
-                if last_assistant is not None:
-                    extra, content = last_assistant
-                    if isinstance(extra, dict) and extra.get("intent"):
-                        row["previous_intent"] = extra["intent"]
-                    if isinstance(content, str) and content.strip():
-                        row["previous_reply"] = head_tail_excerpt(content)
+                if isinstance(last_assistant, dict) and last_assistant.get("intent"):
+                    row["previous_intent"] = last_assistant["intent"]
                 touched += 1
     finally:
         await database.dispose()
@@ -207,16 +191,16 @@ async def _load_model_endpoints(settings: Settings) -> None:
 
         await apply_model_endpoints(settings, database)
     except Exception as exc:  # noqa: BLE001
-        print(f"读取库里的模型配置失败（继续用 .env / 空配置）：{type(exc).__name__}: {exc}")
+        print(f"读取库里的模型配置失败（没有可用配置）：{type(exc).__name__}: {exc}")
     finally:
         await database.dispose()
 
 
-def _classifier_or_none(settings: Settings) -> Any:
+def _classifier_or_none(settings: Settings, *, user_id: int | None) -> Any:
     if not settings.intent_llm_enabled:
         return None
     try:
-        return build_classifier_model(settings)
+        return build_classifier_model(settings, user_id=user_id)
     except Exception as exc:  # noqa: BLE001
         print(f"分类模型不可用：{type(exc).__name__}: {exc}")
         return None
@@ -233,6 +217,7 @@ async def run(
     limit: int = 0,
     ids: set[int] | None = None,
     out: Path | None = None,
+    user_id: int | None = None,
 ) -> None:
     rows = _read_rows(path)
     labelled = [row for row in rows if str(row.get("expected") or "").strip()]
@@ -248,83 +233,38 @@ async def run(
     settings = Settings()
     # 模型连接在库里（界面「模型配置」），独立脚本不会经过 app 启动钩子，先只读载入一次
     await _load_model_endpoints(settings)
-    try:
-        jev = build_jev_decider(settings)
-    except Exception as exc:  # noqa: BLE001
-        print(f"JEV 不可用：{type(exc).__name__}: {exc}")
-        jev = None
-    model = _classifier_or_none(settings)
-    print(f"模型：分类={'有' if model else '无'}；JEV={'有' if jev else '无'}")
-
-    keyword_pairs: list[tuple[str, str]] = []
-    normal_pairs: list[tuple[str, str]] = []
+    model = _classifier_or_none(settings, user_id=user_id)
+    if model is None:
+        raise RuntimeError("没有可用的分类模型，请检查 --user-id 对应的模型配置。")
+    pairs: list[tuple[str, str]] = []
     details: list[dict[str, Any]] = []
-
     for row in labelled:
         message = str(row.get("message") or "").strip()
         expected = str(row["expected"]).strip()
-        history = [str(item) for item in (row.get("history") or [])]
-        previous_reply = row.get("previous_reply") or None
-        previous_intent = row.get("previous_intent") or None
-        dialogue = row.get("dialogue") or []
-
-        keyword = classify(message)
-        normal_intent = ""
-        normal_source = ""
-        normal_confidence = None
-        use_usage: dict[str, int] = {}
         normal = await detect_intent(
             message,
-            history=history,
-            jev=jev,
             model=model,
             timeout=settings.intent_timeout_seconds,
-            usage=use_usage,
-            previous_reply=previous_reply,
-            previous_intent=previous_intent,
-            dialogue=dialogue,
-            mode=settings.intent_mode,
+            previous_intent=row.get("previous_intent") or None,
+            dialogue=row.get("dialogue") or [],
         )
-        normal_intent = normal.intent
-        normal_source = normal.source
-        normal_confidence = normal.confidence
-
-        keyword_pairs.append((expected, keyword))
-        normal_pairs.append((expected, normal_intent))
+        pairs.append((expected, normal.intent))
         details.append(
             {
                 "expected": expected,
                 "message": message,
-                "keyword": keyword,
-                "normal": normal_intent,
-                "normal_source": normal_source,
-                "normal_confidence": normal_confidence,
-                "previous_intent": previous_intent,
+                "normal": normal.intent,
+                "normal_source": normal.source,
+                "reason": normal.reason,
+                "previous_intent": row.get("previous_intent"),
                 "record_id": row.get("record_id"),
             }
         )
+    correct, total, accuracy = _accuracy(pairs)
+    print(f"\nmodel: {correct}/{total} = {accuracy:.1%}")
+    _print_matrix("model", pairs)
 
-    methods = [("keyword", keyword_pairs), ("normal", normal_pairs)]
-    for name, pairs in methods:
-        correct, total, accuracy = _accuracy(pairs)
-        print(f"\n{name}: {correct}/{total} = {accuracy:.1%}")
-        _print_matrix(name, pairs)
-    threshold = float(settings.intent_clarify_confidence or 0)
-    low = [
-        item
-        for item in details
-        if item["normal_confidence"] is not None
-        and item["normal_source"] in {"jev", "llm"}
-        and item["normal_confidence"] < threshold
-    ]
-    if low:
-        correct = sum(1 for item in low if item["normal"] == item["expected"])
-        print(
-            f"\nclarify 模拟：{len(low)} 条 confidence < {threshold:.2f}，"
-            f"其中原判定 {correct}/{len(low)} 正确"
-        )
-
-    print("\n错例（最多 20 条，便于补评测集 / 调提示词与词典）")
+    print("\n错例（最多 20 条，便于补评测集 / 调提示词）")
     shown = 0
     for item in details:
         if item["normal"] == item["expected"]:
@@ -354,6 +294,7 @@ def main(argv: list[str] | None = None) -> int:
     p_collect.add_argument("--out", required=True, type=Path, help="输出文件路径")
     p_collect.add_argument("--limit", type=int, default=200, help="最多导出多少条")
     p_run = sub.add_parser("run", help="跑已标注文件，输出准确率与混淆矩阵")
+    p_run.add_argument("--user-id", type=int, help="使用指定用户的分类模型配置")
     p_run.add_argument("file", type=Path, help="已标注 JSON / JSONL")
     p_run.add_argument("--limit", type=int, default=0, help="只跑前 N 条已标注样本（0=全部）")
     p_run.add_argument(
@@ -367,7 +308,7 @@ def main(argv: list[str] | None = None) -> int:
         default=None,
         help="保存逐样本结果（JSON）",
     )
-    p_enrich = sub.add_parser("enrich", help="给已有标注文件补上一轮意图与回复末尾")
+    p_enrich = sub.add_parser("enrich", help="给已有标注文件补上一轮意图与最近对话")
     p_enrich.add_argument("file", type=Path, help="已标注 JSON / JSONL（原地更新）")
     p_format = sub.add_parser("format", help="把 JSONL / JSON 统一格式化成缩进 JSON 数组")
     p_format.add_argument("file", type=Path, help="待格式化文件（原地更新）")
@@ -380,17 +321,14 @@ def main(argv: list[str] | None = None) -> int:
     elif args.command == "format":
         format_file(args.file)
     else:
-        ids = {
-            int(part)
-            for part in args.ids.split(",")
-            if part.strip().isdigit()
-        }
+        ids = {int(part) for part in args.ids.split(",") if part.strip().isdigit()}
         _run(
             run(
                 args.file,
                 args.limit,
                 ids or None,
                 args.out,
+                user_id=args.user_id,
             )
         )
     return 0

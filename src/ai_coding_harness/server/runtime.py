@@ -47,7 +47,6 @@ class Runtime:
     user_admin_service: UserAdminService
     redis: Any = None
     run_jobs: Any = None
-    intent_jev: Any = None
 
 
 async def refresh_models(settings: Settings, database: Database) -> None:
@@ -64,7 +63,6 @@ async def restore_git_approval_timers(runtime: Runtime) -> None:
             session = await load_worker_session(
                 settings=runtime.settings,
                 database=runtime.database,
-                manager=runtime.manager,
                 cache=runtime.session_cache,
                 public_id=public_id,
             )
@@ -115,9 +113,8 @@ async def open_runtime(
         )
         stack.push_async_callback(manager.close_local_runtimes)
         service = HarnessService(
-            settings=settings, manager=manager, database=database, intent_jev=None,
+            settings=settings, manager=manager, database=database,
         )
-        stack.push_async_callback(service.aclose)
         runs = make_runs(service)
         stack.push_async_callback(runs.shutdown)
         runtime = Runtime(

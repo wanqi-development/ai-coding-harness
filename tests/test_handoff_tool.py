@@ -1,14 +1,4 @@
-"""能力交接：当前形态做不了这一轮请求时，把它交给更合适的形态接着做。
-
-这个工具是「形态裁掉的能力模型看不见」那个死角的出口，所以要钉住的是它**什么时候不交接**
-—— 每条拒绝都是一句「这件事该你自己做」，模型据此换做法，而不是当成环境故障去重试。
-其中最要紧的一条：**只有模型重判（``SOURCE_LLM``）才放行**。要纠正的常常正是口令层
-（句子里一个「实施」把意图钉成 coding，真实诉求是「先出方案」），拿它的复读去换形态，
-等于换个姿势再猜一次。
-
-放行之后的形状同样要钉：跑在**派生线程**上（``…::handoff-1``）、内层那一轮**不进外层
-事件流**（``var_child_runnable_config`` 被临时摘掉）、结果**截断**在上限里。
-"""
+"""Direct model-selected handoff with one shared turn budget."""
 
 from __future__ import annotations
 
@@ -23,17 +13,13 @@ from langchain.tools import ToolRuntime
 from langchain_core.messages import AIMessage
 from langchain_core.runnables.config import var_child_runnable_config
 
-from ai_coding_harness.agent.middleware import TurnState
+from ai_coding_harness.agent.turn_state import TurnContext, TurnState
 from ai_coding_harness.agent.profiles import QA_FORM
 from ai_coding_harness.config import Settings
-from ai_coding_harness.server.intent import SOURCE_CLARIFY, SOURCE_LLM, IntentDecision
 from ai_coding_harness.tools.handoff import (
     ALREADY,
-    CLARIFY_ONLY,
     EMPTY_RESULT,
-    NO_REJUDGE,
     NO_STATE,
-    NOT_LLM,
     SAME_FORM,
     HandoffContext,
     build_handoff_tools,
@@ -154,11 +140,12 @@ def _context(
 async def _call(
     tool: Any,
     *,
+    target_intent: str = "coding",
     reason: str = "手上没有建 PR 的工具",
     notes: str = "",
     runtime: ToolRuntime | None = None,
 ) -> str:
-    payload: dict[str, Any] = {"reason": reason, "notes": notes}
+    payload: dict[str, Any] = {"target_intent": target_intent, "reason": reason, "notes": notes}
     if runtime is not None:
         payload["runtime"] = runtime
     return await tool.ainvoke(payload)
@@ -186,21 +173,21 @@ class TestRefusals:
         assert out == NO_STATE
         assert inner.payloads == []
 
-    async def test_clarification_round_refuses_handoff(self, ambient):
-        """澄清轮只问意图，代码层禁止把低置信度判断交给别的形态执行。"""
-        state = TurnState(message="运费规则选择1", rejudge=_rejudge("coding"))
-        ambient(state, clarification={"confidence": 0.22, "candidates": [["qa", 0.22]]})
-        inner = _Inner([AIMessage("不该跑到这里")])
-
-        out = await _call(build_handoff_tools(_context(inner))[0])
-
-        assert out == CLARIFY_ONLY
-        assert inner.payloads == []
-        assert state._handoffs == 0
+    async def test_qa_can_handoff_when_it_resolves_clarification_from_dialogue(self, ambient):
+        state = TurnState(message="继续", intent_context=TurnContext(
+            dialogue=[{"role": "assistant", "content": "要实施方案 #79 吗？"}],
+        ))
+        ambient(state, clarification={"reason": "分类器未能分流"})
+        inner = _Inner([AIMessage("已核对范围")])
+        ctx = _context(inner, form=QA_FORM)
+        result = await _call(build_handoff_tools(ctx)[0], target_intent="coding")
+        assert "已交给「coding」" in result
+        assert "实施方案 #79" in str(inner.payloads[0])
+        assert state._handoffs == 1
 
     async def test_second_attempt_in_the_same_round_refuses(self, ambient):
         """额度扣在尝试上：同一轮第二次交接直接拒 —— 被拒之后还再试的多半是原地甩锅。"""
-        state = TurnState(message="做点事", rejudge=_rejudge("coding"))
+        state = TurnState(message="做点事")
         ambient(state)
         inner = _Inner([AIMessage("来过了")])
         tool = build_handoff_tools(_context(inner))[0]
@@ -211,32 +198,12 @@ class TestRefusals:
         assert await _call(tool) == ALREADY
         assert len(inner.payloads) == 1, "第二次不该再跑一趟内层"
 
-    async def test_missing_rejudge_callback_refuses(self, ambient):
-        """没有重判回调时宁可不交接：没有模型证据就换个形态等于再猜一次。"""
-        ambient(TurnState(message="做点事"))
-        inner = _Inner([AIMessage("不该跑到这里")])
-        out = await _call(build_handoff_tools(_context(inner))[0])
-        assert out == NO_REJUDGE
-        assert inner.payloads == []
-
-    async def test_keyword_fallback_judgement_refuses(self, ambient):
-        """重判没走模型（分类器不可用、转 qa 澄清）不足以推翻原来的判断。"""
-        state = TurnState(
-            message="做点事",
-            rejudge=_fixed(IntentDecision(intent="coding", source=SOURCE_CLARIFY)),
-        )
-        ambient(state)
-        inner = _Inner([AIMessage("不该跑到这里")])
-        out = await _call(build_handoff_tools(_context(inner))[0])
-        assert out == NOT_LLM
-        assert inner.payloads == []
-
-    async def test_rejudging_to_the_same_form_refuses(self, ambient):
+    async def test_selecting_the_same_form_refuses(self, ambient):
         """重判还落在本形态上：这件事本来就该你做，接着做。"""
-        state = TurnState(message="做点事", rejudge=_rejudge("qa"))
+        state = TurnState(message="做点事")
         ambient(state)
         inner = _Inner([AIMessage("不该跑到这里")])
-        out = await _call(build_handoff_tools(_context(inner, form=QA_FORM))[0])
+        out = await _call(build_handoff_tools(_context(inner, form=QA_FORM))[0], target_intent="qa")
         assert out == SAME_FORM
         assert inner.payloads == []
 
@@ -255,7 +222,7 @@ class TestDispatch:
     async def test_it_assembles_the_target_form(self, ambient):
         manager_inner = _Inner([AIMessage("方案已经改完了")])
         ctx = _context(manager_inner)
-        state = TurnState(message="别给方案了，直接改", rejudge=_rejudge("coding"))
+        state = TurnState(message="别给方案了，直接改")
         ambient(state)
 
         out = await _call(build_handoff_tools(ctx)[0])
@@ -275,7 +242,7 @@ class TestDispatch:
                 tool_finish(call_id="c1", output="class A: pass"),
             ],
         )
-        state = TurnState(message="直接改", rejudge=_rejudge("coding"))
+        state = TurnState(message="直接改")
         merged: list[dict[str, Any]] = []
         state.usage_sink = merged.append
         ambient(state)
@@ -304,7 +271,7 @@ class TestDispatch:
             ],
         )
         traces: list[dict[str, Any]] = []
-        state = TurnState(message="直接改", rejudge=_rejudge("coding"))
+        state = TurnState(message="直接改")
         ambient(state)
 
         await _call(build_handoff_tools(_context(inner))[0], runtime=_runtime(traces))
@@ -336,7 +303,7 @@ class TestDispatch:
     async def test_inner_run_gets_a_derived_thread(self, ambient):
         """内层不能蹭外层线程：``checkpoint_ns`` 会被重置成 ``""``，两边落到同一个根槽。"""
         inner = _Inner([AIMessage("做完了")])
-        state = TurnState(message="直接改", rejudge=_rejudge("coding"))
+        state = TurnState(message="直接改")
         ambient(state)
 
         await _call(build_handoff_tools(_context(inner))[0])
@@ -346,7 +313,7 @@ class TestDispatch:
     async def test_inner_run_carries_terms_and_the_same_state(self, ambient):
         """词表要带下去（脱敏）、``TurnState`` 与外层同一个；不注入意图文案。"""
         inner = _Inner([AIMessage("做完了")])
-        state = TurnState(message="直接改", rejudge=_rejudge("coding"))
+        state = TurnState(message="直接改")
         ambient(state, redact_terms=("synth-token",))
 
         await _call(build_handoff_tools(_context(inner))[0])
@@ -359,7 +326,7 @@ class TestDispatch:
     async def test_inner_run_gets_its_own_recursion_limit(self, ambient):
         settings = Settings(agent_recursion_limit=77)
         inner = _Inner([AIMessage("做完了")])
-        state = TurnState(message="直接改", rejudge=_rejudge("coding"))
+        state = TurnState(message="直接改")
         ambient(state)
 
         await _call(build_handoff_tools(_context(inner, settings=settings))[0])
@@ -373,7 +340,7 @@ class TestDispatch:
         当成外层自己的回答下发并落库 —— 正是要避免的那类「一轮里冒出别人的话」。
         """
         inner = _Inner([AIMessage("做完了")])
-        state = TurnState(message="直接改", rejudge=_rejudge("coding"))
+        state = TurnState(message="直接改")
         ambient(state)
 
         await _call(build_handoff_tools(_context(inner))[0])
@@ -387,8 +354,10 @@ class TestDispatch:
         inner = _Inner([AIMessage("做完了")])
         state = TurnState(
             message="把 src/a.py 里的 create_user 改成不用 ORM",
-            history=("先看看这个仓库", "再给我出个方案"),
-            rejudge=_rejudge("coding"),
+            intent_context=TurnContext(dialogue=[
+                {"role": "user", "content": "先看看这个仓库"},
+                {"role": "assistant", "content": "再给我出个方案"},
+            ]),
         )
         ambient(state)
 
@@ -406,7 +375,7 @@ class TestDispatch:
 
     async def test_notes_are_optional(self, ambient):
         inner = _Inner([AIMessage("做完了")])
-        ambient(TurnState(message="直接改", rejudge=_rejudge("coding")))
+        ambient(TurnState(message="直接改"))
         await _call(build_handoff_tools(_context(inner))[0])
         assert "交接补充" not in inner.inner_message
 
@@ -415,14 +384,14 @@ class TestResultShape:
     async def test_empty_result_is_not_padded_by_the_outer_model(self, ambient):
         """内层没正文：明确说「没拿到结果」，别让外层模型替它编。"""
         inner = _Inner([AIMessage("")])
-        ambient(TurnState(message="直接改", rejudge=_rejudge("coding")))
+        ambient(TurnState(message="直接改"))
         out = await _call(build_handoff_tools(_context(inner))[0])
         assert out == EMPTY_RESULT
 
     async def test_long_result_is_truncated(self, ambient):
         settings = Settings(handoff_result_max=20)
         inner = _Inner([AIMessage("甲" * 200)])
-        ambient(TurnState(message="直接改", rejudge=_rejudge("coding")))
+        ambient(TurnState(message="直接改"))
 
         out = await _call(build_handoff_tools(_context(inner, settings=settings))[0])
 
@@ -433,7 +402,7 @@ class TestResultShape:
     async def test_result_within_the_limit_is_untouched(self, ambient):
         body = "乙" * 20
         inner = _Inner([AIMessage(body)])
-        ambient(TurnState(message="直接改", rejudge=_rejudge("coding")))
+        ambient(TurnState(message="直接改"))
         out = await _call(build_handoff_tools(_context(inner))[0])
         assert "已截断" not in out and body in out
 
@@ -467,14 +436,3 @@ class TestFinalText:
             content = "别的角色的消息"
 
         assert final_text({"messages": [_NotAi()]}) == ""
-
-
-def _fixed(decision: IntentDecision):
-    async def _rejudge(message: str, history: Any) -> IntentDecision:
-        return decision
-
-    return _rejudge
-
-
-def _rejudge(intent: str):
-    return _fixed(_llm(intent))

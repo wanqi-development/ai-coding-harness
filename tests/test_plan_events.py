@@ -327,14 +327,14 @@ class TestPlanEventWiring:
 
     async def test_tool_event_still_emitted_for_plan_tools(self, plan_reads):
         """加钩子不能把原来的 tool 事件吃掉（起止各一帧）。"""
-        out = await _run(_tool_call("publishPlan"))
+        out = await _run(_tool_call("updatePlanStatus"))
         # usage 帧的数量不在这里钉（跑动中每个进度点都会推一帧，见 test_token_usage）
         assert [e["type"] for e in out if e["type"] != "usage"] == ["tool", "tool", "plan"]
         assert out[-1]["type"] == "usage"
 
     @pytest.mark.parametrize(
         "name",
-        ["publishPlan", "deletePlan", "updatePlanStatus", "resetPlanStatus", "revisePlan", "recordPlanStep"],
+        ["create_plan", "deletePlan", "updatePlanStatus", "recordPlanStep"],
     )
     async def test_every_plan_writing_tool_pushes_a_snapshot(self, name, plan_reads):
         """改方案的每一个工具都要推快照 —— 漏一个，前端面板就停在旧状态上。"""
@@ -343,8 +343,8 @@ class TestPlanEventWiring:
         assert [e for e in out if e["type"] == "plan"], name
 
     async def test_a_read_only_plan_tool_pushes_nothing(self, plan_reads):
-        """``getPlan`` 只读：读了不该动面板。"""
-        out = await _run(_tool_call("getPlan"))
+        """``get_plan`` 只读：读了不该动面板。"""
+        out = await _run(_tool_call("get_plan"))
 
         assert [e for e in out if e["type"] == "plan"] == []
         assert plan_reads == []
@@ -361,7 +361,7 @@ class TestPlanEventWiring:
         monkeypatch.setattr(service_mod.dao, "get_latest_plan", fake)
 
         out = await _run(
-            [*_tool_call("publishPlan"), *_tool_call("deletePlan", call_id="t2")]
+            [*_tool_call("updatePlanStatus"), *_tool_call("deletePlan", call_id="t2")]
         )
 
         plans = [e for e in out if e["type"] == "plan"]
@@ -389,8 +389,8 @@ class TestPlanEventWiring:
 
     async def test_finished_frame_carries_the_name_resolved_from_started(self, plan_reads):
         """v3 的 tool-finished 不带工具名，得靠 tool_call_id 从 started 那帧配对回来。"""
-        out = await _run(_tool_call("publishPlan"))
-        assert [e["name"] for e in out if e["type"] == "tool"] == ["publishPlan", "publishPlan"]
+        out = await _run(_tool_call("updatePlanStatus"))
+        assert [e["name"] for e in out if e["type"] == "tool"] == ["updatePlanStatus", "updatePlanStatus"]
 
 
 # ---------------------------------------------------------------------------
@@ -478,7 +478,7 @@ class TestPlanRecord:
         monkeypatch.setattr(service_mod.dao, "add_record", fake_add_record)
 
         out = await _run(
-            [*_tool_call("publishPlan"), *_tool_call("deletePlan", call_id="t2")]
+            [*_tool_call("updatePlanStatus"), *_tool_call("deletePlan", call_id="t2")]
         )
 
         plans = [e for e in out if e["type"] == "plan"]

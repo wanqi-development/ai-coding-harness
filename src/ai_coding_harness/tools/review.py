@@ -362,7 +362,12 @@ def build_review_tools(ctx: ReviewContext) -> list[BaseTool]:
             pull_request_id = pull.id
         if not report_markdown.strip():
             return "审查未保存：report_markdown 不能为空。"
-        plan_id = state.plan_id if isinstance(state, TurnState) else ctx.plan_id
+        plan_id = ctx.plan_id
+        if isinstance(state, TurnState):
+            if state.task_context is not None:
+                plan_id = state.task_context.plan_id
+            elif plan_id is None:
+                plan_id = state.plan_id
         try:
             if target is None:
                 version = await current_code_version(

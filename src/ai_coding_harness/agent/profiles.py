@@ -3,6 +3,10 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from typing import Literal, get_args
+
+IntentKind = Literal["skill-manager", "coding", "plan", "review", "qa"]
+TASK_TYPES = get_args(IntentKind)
 
 # 主控形态名同时用于模型路由和工具装配。
 QA_FORM = "qa"

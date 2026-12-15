@@ -14,13 +14,9 @@ import re
 from dataclasses import dataclass
 from typing import Any
 
-#: 澄清选项的静态全集；运行时还会按当前 PR 状态再收一次候选。
-CLARIFY_INTENTS: tuple[str, ...] = (
-    "qa",
-    "plan",
-    "coding",
-    "skill-manager",
-)
+from ai_coding_harness.agent.profiles import TASK_TYPES
+
+CLARIFY_INTENTS = TASK_TYPES
 
 CLARIFY_OPEN = "<CLARIFY>"
 CLARIFY_CLOSE = "</CLARIFY>"
@@ -121,9 +117,7 @@ def _strip_fence(raw: str) -> str:
     return "\n".join(lines).strip()
 
 
-def parse_clarification(
-    text: str, allowed_intents: tuple[str, ...] | None = None
-) -> ClarificationRequest | None:
+def parse_clarification(text: str) -> ClarificationRequest | None:
     """从 qa 回复里取出合法的 1~3 步澄清；不合法返回 ``None``。
 
     第一页负责确定意图，所以第一步的选项必须带合法且不重复的 ``intent``；
@@ -142,7 +136,7 @@ def parse_clarification(
         return None
     if not isinstance(payload, dict):
         return None
-    allowed = set(allowed_intents or CLARIFY_INTENTS)
+    allowed = set(CLARIFY_INTENTS)
     raw_steps = payload.get("steps")
     if raw_steps is None:
         raw_steps = [

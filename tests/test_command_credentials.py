@@ -10,10 +10,11 @@ import httpx
 import pytest
 from fastapi import FastAPI
 from langchain_core.messages import AIMessage
-from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
+from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
 from langgraph.graph import START, MessagesState, StateGraph
 from langgraph.prebuilt import ToolNode
 
+from ai_coding_harness.agent.turn_state import TurnState
 from ai_coding_harness.api.routes import command_environment, repository_catalog, sessions
 from ai_coding_harness.backends.composite import build_composite_backend
 from ai_coding_harness.backends.opensandbox_backend import OpenSandboxBackend
@@ -31,12 +32,15 @@ from ai_coding_harness.server.run_queue import RedisRunQueue
 from ai_coding_harness.server.runs import RunHub
 from ai_coding_harness.server.session_loader import load_worker_session
 from ai_coding_harness.server.turn.approvals import ApprovalFlow, ApprovalStore
-from ai_coding_harness.session.manager import SessionManager, SessionRuntime
+from ai_coding_harness.session.manager import SessionManager
+from ai_coding_harness.session.sandbox_runtime import SandboxRuntime
+from ai_coding_harness.session.task_context import TaskContext
+from ai_coding_harness.session.workspace import Workspace
 from ai_coding_harness.tools.command_execute import build_execute_tool
 from ai_coding_harness.tools.work_task import WorkTaskContext, build_work_task_tools
 from tests.fake_redis import FakeRedis
 from tests.memory_run_store import MemoryRunBuffer, MemoryRunLock
-from tests.sqlite_database import SQLiteTestDatabase
+from tests.postgres_database import PostgresTestDatabase, postgres_dsn, postgres_url
 from tests.test_distributed_runs import _Redis as StreamRedis
 
 
@@ -71,9 +75,9 @@ class SharedRedis(FakeRedis):
 async def test_credentials_are_submitted_once_and_restored_by_replacement_worker(tmp_path, caplog, mode):
     settings = Settings(
         _env_file=None, command_env_encryption_key="ab" * 32, verify_repo_access=False,
-        database_url=f"sqlite+aiosqlite:///{tmp_path / 'interrupt.sqlite3'}",
+        database_url=postgres_url(),
     )
-    database = SQLiteTestDatabase(settings)
+    database = PostgresTestDatabase(settings)
     await database.prepare()
     redis = SharedRedis()
     secret = "synthetic-temporary-credential"
@@ -81,8 +85,9 @@ async def test_credentials_are_submitted_once_and_restored_by_replacement_worker
     buffer = MemoryRunBuffer()
     lock = MemoryRunLock()
     checkpoints = AsyncExitStack()
-    checkpoint_path = str(tmp_path / "checkpoints.sqlite3")
-    checkpointer = await checkpoints.enter_async_context(AsyncSqliteSaver.from_conn_string(checkpoint_path))
+    checkpoint_path = postgres_dsn()
+    checkpointer = await checkpoints.enter_async_context(AsyncPostgresSaver.from_conn_string(checkpoint_path))
+    await checkpointer.setup()
     repo_secret = "synthetic-web-repository-credential"
     primary_secret = "synthetic-api-repository-credential"
     scoped_secret = "synthetic-session-web-override"
@@ -143,13 +148,13 @@ async def test_credentials_are_submitted_once_and_restored_by_replacement_worker
             assert created.status_code == 200
             public_id = created.json()["session_id"]
             bound = await client.post(f"/sessions/{public_id}/repositories", json={
-                "repository_id": web_repo_id, "alias": "web",
+                "repository_id": web_repo_id,
             })
-            assert bound.status_code == 201 and {item["alias"] for item in bound.json()} == {"primary", "web"}
+            assert bound.status_code == 201 and {item["repository_id"] for item in bound.json()} == {api.json()["repository_id"], web_repo_id}
             for name, value in (("CONFIG_TOKEN", ignored_session_secret), ("SHARED_FLAG", shared_secret)):
                 saved = await client.put(f"/sessions/{public_id}/environment/{name}", json={"value": value})
                 assert saved.status_code == 200 and value not in saved.text
-            web_binding_id = next(item["id"] for item in bound.json() if item["alias"] == "web")
+            web_binding_id = next(item["id"] for item in bound.json() if item["repository_id"] == web_repo_id)
             params = {"session_repository_id": web_binding_id}
             env_path = f"/sessions/{public_id}/environment"
             saved = await client.put(f"{env_path}/CONFIG_TOKEN", params=params, json={"value": scoped_secret})
@@ -166,15 +171,20 @@ async def test_credentials_are_submitted_once_and_restored_by_replacement_worker
 
         async def load_session(public_id):
             return await load_worker_session(
-                settings=settings, database=database, manager=manager, cache=None, public_id=public_id,
+                settings=settings, database=database, cache=None, public_id=public_id,
             )
 
         session = await load_session(public_id)
         assert session is not None
         async with database.session() as db:
             primary, binding = await list_bindings(db, session.db_id)
+            from ai_coding_harness.db.models import Plan, PlanRepository
+
+            db.add(Plan(id=17, session_id=session.db_id, content="test", format_version=2, status="executing"))
+            await db.flush()
+            db.add(PlanRepository(plan_id=17, session_repo_id=binding.id, position=1))
             task = await dao.create_work_task(
-                db, scope=dao.WorkTaskScope(1, "github", "team", "web", session_id=session.db_id),
+                db, session=session, session_repo_id=binding.id, plan_id=17, branch="feature/test", base_ref="main",
                 title="test", requirement_summary="test",
             )
             task_id = task.id
@@ -221,22 +231,31 @@ async def test_credentials_are_submitted_once_and_restored_by_replacement_worker
         approval_id = pending.value["approval_id"]
         sandbox.run.assert_not_awaited()
 
-        original_runtime = SessionRuntime(sandbox=sandbox, backend=composite)
+        original_runtime = SandboxRuntime(sandbox=sandbox, backend=composite)
         manager.ensure_runtime = AsyncMock(return_value=original_runtime)
 
         async def prepare_plan(_session, runtime, plan_id, *, expected_binding, resume_approval):
             assert (plan_id, expected_binding, resume_approval) == (17, binding.id, True)
-            return _session, SessionRuntime(sandbox=runtime.sandbox, backend=runtime.backend,
-                                            repo_dir=opening_cwd, session_repo_id=expected_binding)
+            return _session, Workspace(
+                runtime.sandbox, runtime.backend, TaskContext(
+                    _session.db_id, expected_binding, opening_cwd, plan_id=plan_id, branch="feature/test", base_ref="main",
+                ),
+            )
 
-        manager.prepare_plan_execution = prepare_plan
+        manager.workspaces = SimpleNamespace(prepare_plan=prepare_plan)
         manager.get_agent = lambda runtime, *_: graph(next(
-            target for target in (primary, binding) if target.id == runtime.session_repo_id
+            target for target in (primary, binding) if target.id == runtime.task.session_repo_id
         ))
         approvals = ApprovalStore(settings=settings, database=database, manager=manager)
-        continuation = {"runtime_state": {
-            "work_task_id": task_id, "execution_plan_id": 17, "execution_session_repo_id": binding.id,
-        }}
+        if mode == "consumed-before-restart":
+            continuation = {"runtime_state": {
+                "work_task_id": task_id, "execution_plan_id": 17, "execution_session_repo_id": binding.id,
+            }}
+        else:
+            continuation = {"task_context": TaskContext(
+                session.db_id, binding.id, opening_cwd, task_id=task_id, plan_id=17,
+                branch="feature/test", base_ref="main", operation="execute",
+            ).checkpoint()}
         payload = await approvals.bind_interrupt(
             session, approval_id, pending.id, message="run tests", intent="coding", state=continuation,
         )
@@ -245,7 +264,8 @@ async def test_credentials_are_submitted_once_and_restored_by_replacement_worker
         }
         del original_graph
         await checkpoints.aclose()
-        checkpointer = await checkpoints.enter_async_context(AsyncSqliteSaver.from_conn_string(checkpoint_path))
+        checkpointer = await checkpoints.enter_async_context(AsyncPostgresSaver.from_conn_string(checkpoint_path))
+        await checkpointer.setup()
 
         url = f"/sessions/{session.public_id}/environment-requests/{approval_id}"
         submission_mode = "task" if mode == "task" else "command"
@@ -287,15 +307,22 @@ async def test_credentials_are_submitted_once_and_restored_by_replacement_worker
         if mode == "expired":
             redis.advance(settings.command_credential_ttl_seconds)
 
+        restored_tasks = []
+
         async def execute(loaded, runtime, *_args, state, resume, **_kwargs):
-            assert loaded.db_id == session.db_id and runtime.session_repo_id == binding.id
+            assert loaded.db_id == session.db_id and runtime.task.session_repo_id == binding.id
+            assert state.task_context is runtime.task and runtime.task.task_id == task_id
+            assert state.task_context.plan_id == 17
+            if mode != "consumed-before-restart":
+                assert state.task_context.operation == "execute"
+            restored_tasks.append(state.task_context)
             resume_payload = resume.resume[pending.id]
             assert resume_payload == (
                 {"approval_id": approval_id, "choice": "expired"} if timed_out else
                 {"approval_id": approval_id, "choice": "provide", "credential_ref": approval_id}
             )
             config = {"configurable": {"thread_id": session.public_id, "turn_state": state}}
-            agent = graph()
+            agent = _kwargs["agent"]
             result = await agent.ainvoke(resume, config)
             interrupts = (await agent.aget_state(config)).interrupts
             if interrupts:
@@ -319,7 +346,7 @@ async def test_credentials_are_submitted_once_and_restored_by_replacement_worker
         resumed_approvals = ApprovalStore(settings=settings, database=database, manager=manager)
         flow = ApprovalFlow(
             settings=settings, database=database, manager=manager, approvals=resumed_approvals,
-            intents=SimpleNamespace(rejudge=AsyncMock()), records=None, executor=SimpleNamespace(execute=execute),
+            records=None, executor=SimpleNamespace(execute=execute),
         )
         service = SimpleNamespace(resume_git_approval=flow.resume)
         hub = RunHub(service, buffer=buffer, lock=lock)
@@ -414,11 +441,15 @@ async def test_credentials_are_submitted_once_and_restored_by_replacement_worker
             assert await redis.get(task_key) is None
             await temp.update_task(task_key, {"TEST_TOKEN": secret})
             task_tools = build_work_task_tools(WorkTaskContext(
-                database, dao.WorkTaskScope(1, "github", "team", "web", session_id=session.db_id),
+                database, session,
                 temporary_credentials=temp,
             ))
             update_task = next(tool for tool in task_tools if tool.name == "updateWorkTask")
-            closed = await update_task.ainvoke({"task_id": task_id, "status": "closed"})
+            active = TurnState()
+            active.task_context = restored_tasks[-1]
+            closed = await update_task.ainvoke(
+                {"task_id": task_id, "status": "closed"}, config={"configurable": {"turn_state": active}},
+            )
             assert json.loads(closed)["status"] == "closed"
         assert await redis.get(task_key) is None
 

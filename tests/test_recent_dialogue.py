@@ -19,11 +19,12 @@ from ai_coding_harness.db.models import (
 )
 from ai_coding_harness.server.intent import _user_prompt
 from ai_coding_harness.server.turn.intent import TurnContext, TurnIntent
+from tests.postgres_database import postgres_url
 
 
 @asynccontextmanager
 async def _database(tmp_path: Path):
-    engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'dialogue.sqlite3'}")
+    engine = create_async_engine(postgres_url())
     factory = async_sessionmaker(engine, expire_on_commit=False)
     async with engine.begin() as connection:
         await connection.run_sync(Base.metadata.create_all)
@@ -148,7 +149,7 @@ async def test_default_intent_context_includes_the_sixth_complete_round(
         context = await intent.load_context(SimpleNamespace(db_id=session_id))
 
     assert intent._settings.intent_history_turns == 6
-    prompt = _user_prompt("按之前说的从第 2 步继续", (), (), dialogue=context.dialogue)
+    prompt = _user_prompt("按之前说的从第 2 步继续", dialogue=context.dialogue)
     assert "[用户] 问题 1" not in prompt
     assert "[助手] 方案 #10 执行到第 2 步时中断" in prompt
     assert "[助手] 回答 7" in prompt
@@ -181,7 +182,7 @@ async def test_turn_context_shares_session_and_recovers_after_one_failed_query(m
 
     monkeypatch.setattr(dao, "recent_user_summaries", query("history", ["问题"]))
     monkeypatch.setattr(dao, "latest_assistant_tail", query("reply", RuntimeError("query failed")))
-    monkeypatch.setattr(dao, "latest_assistant_intent", query("intent", "qa"))
+    monkeypatch.setattr(dao, "latest_assistant_intent", query("intent", RuntimeError("query failed")))
     monkeypatch.setattr(dao, "recent_dialogue", query("dialogue", [("user", "问题")]))
     service = TurnIntent(
         settings=SimpleNamespace(intent_history_turns=6),
@@ -190,9 +191,9 @@ async def test_turn_context_shares_session_and_recovers_after_one_failed_query(m
 
     context = await service.load_context(SimpleNamespace(db_id=1))
     assert context == TurnContext(
-        history=["问题"], previous_intent="qa", dialogue=[{"role": "user", "content": "问题"}],
+        dialogue=[{"role": "user", "content": "问题"}],
     )
-    assert events == ["open", "history", "reply", "rollback", "intent", "dialogue", "close"]
+    assert events == ["open", "intent", "rollback", "dialogue", "close"]
 
     service._settings.intent_history_turns = 0
     events.clear()

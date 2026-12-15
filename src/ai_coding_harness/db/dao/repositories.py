@@ -36,7 +36,7 @@ async def create_repository(
     await db.flush()
     await add_binding(
         db, session_id=session_id, platform=row.platform, owner=owner, name=name,
-        url=f"https://{Platform.of(platform).host}/{owner}/{name}", alias="primary", is_primary=True,
+        url=f"https://{Platform.of(platform).host}/{owner}/{name}",
     )
     return row
 
@@ -91,11 +91,6 @@ async def lock_repo(
     事务结束自动释放，不必显式解锁；锁**必须在查之前**拿，拿晚了查的还是旧快照。
     ``hashtext`` 撞了只是让不相干的仓库偶发排一下队，不影响正确性。
     """
-    bind = db.get_bind()
-    if bind.dialect.name == "sqlite":
-        # SQLite 只用于测试夹具，不支持 PostgreSQL advisory lock。
-        # 正式部署走下方的 PostgreSQL 事务锁。
-        return
     scope = f"{Platform.of(platform).value}:{owner}/{name}".lower()
     if user_id is not None:
         scope = f"user:{user_id}:{scope}"

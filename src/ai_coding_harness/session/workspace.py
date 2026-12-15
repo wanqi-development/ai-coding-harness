@@ -1,0 +1,266 @@
+"""Prepare turn-local workspaces inside an existing session sandbox."""
+
+from __future__ import annotations
+
+import logging
+import shlex
+from dataclasses import dataclass, replace
+from datetime import timedelta
+from pathlib import PurePosixPath
+
+from deepagents.backends import BackendProtocol
+from langgraph.store.base import BaseStore
+
+from ai_coding_harness.backends.composite import build_composite_backend
+from ai_coding_harness.backends.opensandbox_backend import OpenSandboxBackend
+from ai_coding_harness.config import Settings
+from ai_coding_harness.db import Database, dao
+from ai_coding_harness.db.dao.session_repositories import RepositoryBinding
+from ai_coding_harness.db.models import PlanCheckout
+from ai_coding_harness.safety.permissions import CommandSafety
+from ai_coding_harness.sandbox.proxy import OpenSandboxProxy
+from ai_coding_harness.server.plan_delivery import list_repository_stages, next_repository_stage
+from ai_coding_harness.server.plan_worktree import PlanWorktree, repository_checkout_command, repository_command
+from ai_coding_harness.session.context import Session, repository_spec_for
+from ai_coding_harness.session.sandbox_runtime import SandboxRuntime
+from ai_coding_harness.session.task_context import TaskContext
+from ai_coding_harness.session.user_runtime import settings_for_user
+
+
+logger = logging.getLogger(__name__)
+
+
+def default_repo_dir(settings: Settings, session: Session) -> str:
+    """The original checkout path used by an unscoped session."""
+    return (PurePosixPath(settings.sandbox_project_dir) / session.repo.repo).as_posix()
+
+
+@dataclass(frozen=True, slots=True)
+class Workspace:
+    """Live resources for one selected directory. Never stored in the session cache."""
+
+    sandbox: OpenSandboxProxy
+    backend: BackendProtocol
+    task: TaskContext
+
+
+def workspace_task(runtime: SandboxRuntime | Workspace) -> TaskContext | None:
+    return runtime.task if isinstance(runtime, Workspace) else None
+
+
+def workspace_directory(settings: Settings, session: Session, runtime: SandboxRuntime | Workspace) -> str:
+    task = workspace_task(runtime)
+    return task.repo_dir if task is not None else default_repo_dir(settings, session)
+
+
+class WorkspaceManager:
+    """Prepare and verify directories. SessionManager owns the sandbox lifetime."""
+
+    def __init__(self, *, settings: Settings, database: Database, store: BaseStore, safety: CommandSafety):
+        self._settings = settings
+        self._db = database
+        self._store = store
+        self._safety = safety
+        self._root = PurePosixPath(settings.sandbox_project_dir)
+
+    def _workspace(self, runtime: SandboxRuntime, task: TaskContext) -> Workspace:
+        backend = build_composite_backend(
+            OpenSandboxBackend(runtime.sandbox, safety=self._safety, cwd=task.repo_dir),
+            self._store, self._settings.memories_prefix,
+        )
+        return Workspace(runtime.sandbox, backend, task)
+
+    @staticmethod
+    def _scope(session: Session, binding: RepositoryBinding) -> Session:
+        repo = repository_spec_for(session, binding)
+        if repo.platform != session.repo.platform:
+            raise ValueError("当前工作区不支持切换 Git 平台凭据。")
+        return replace(session, repo=repo, repo_url=binding.url)
+
+    async def _plan_checkout(
+        self, session: Session, plan_id: int, *, expected_binding: int | None,
+        delivery_only: bool, resume_approval: bool,
+    ) -> tuple[RepositoryBinding, PlanCheckout | None]:
+        async with self._db.session() as db:
+            plan = await dao.get_plan(db, session_id=session.db_id, plan_id=plan_id)
+            if plan is None:
+                raise ValueError("未找到当前会话的方案，无法绑定工作区。")
+            stages = await list_repository_stages(db, session_id=session.db_id, plan_id=plan_id)
+            if delivery_only:
+                if plan.status not in {"pending", "executing", "done", "failed"}:
+                    raise ValueError("该方案尚未确认，不能交付。")
+                candidates = [
+                    stage.binding for stage in stages
+                    if (expected_binding is None or stage.binding.id == expected_binding)
+                    and (expected_binding is not None or not stage.delivered)
+                    and await db.get(PlanCheckout, (plan_id, stage.binding.id)) is not None
+                ]
+                if len(candidates) != 1:
+                    raise ValueError("无法确定要交付的方案仓库，请明确指定仓库。")
+                expected_binding = candidates[0].id
+            if expected_binding is not None:
+                if stages and not (delivery_only or resume_approval):
+                    stage = next_repository_stage(stages)
+                    if stage is None or stage.binding.id != expected_binding:
+                        raise ValueError("指定仓库不在本方案当前可执行的阶段。")
+                binding = next((stage.binding for stage in stages if stage.binding.id == expected_binding), None)
+            elif stages:
+                stage = next_repository_stage(stages)
+                if stage is None:
+                    raise ValueError("方案涉及的仓库均已验收并登记 PR，请查看交付汇总。")
+                binding = stage.binding
+            else:
+                binding = None
+            if binding is None:
+                raise ValueError("方案目标仓库不存在或已变化，拒绝使用其他工作区。")
+            return binding, await db.get(PlanCheckout, (plan_id, binding.id))
+
+    async def prepare_plan(
+        self, session: Session, runtime: SandboxRuntime, plan_id: int,
+        *, expected_binding: int | None = None, delivery_only: bool = False,
+        resume_approval: bool = False,
+    ) -> tuple[Session, Workspace]:
+        """Resolve the plan stage and verify its pinned Git worktree."""
+        binding, pinned = await self._plan_checkout(
+            session, plan_id, expected_binding=expected_binding,
+            delivery_only=delivery_only, resume_approval=resume_approval,
+        )
+        scoped = self._scope(session, binding)
+        worktree = PlanWorktree(self._root, plan_id, binding.id)
+        base = await runtime.sandbox.run(
+            repository_command(worktree, scoped.repo.web_url, primary_branch=pinned.base_ref if pinned else ""),
+            timeout=timedelta(seconds=180),
+        )
+        lines = (base.stdout or "").splitlines()
+        if base.exit_code != 0 or len(lines) != 2:
+            raise ValueError("无法核验方案仓库和目标分支，请检查仓库权限及工作区。")
+        base_ref, base_commit = lines
+        if pinned is not None and (pinned.base_ref, pinned.base_commit) != (base_ref, base_commit):
+            raise ValueError(f"方案 #{plan_id} 的目标分支 {pinned.base_ref} 已变更，请复核基线后再继续。")
+        command = worktree.ensure_command(base_commit, require_existing=delivery_only or resume_approval)
+        if pinned is None:
+            async with self._db.session() as db:
+                db.add(PlanCheckout(
+                    plan_id=plan_id, session_repo_id=binding.id, base_ref=base_ref,
+                    base_commit=base_commit,
+                ))
+        checked = await runtime.sandbox.run(command, timeout=timedelta(seconds=120))
+        if checked.exit_code != 0:
+            raise ValueError("无法创建或验证方案 worktree。")
+        task = TaskContext(
+            session.db_id, binding.id, worktree.checkout.as_posix(),
+            plan_id=plan_id, branch=worktree.branch, base_ref=base_ref,
+        )
+        return scoped, self._workspace(runtime, task)
+
+    async def prepare_repository(
+        self, session: Session, runtime: SandboxRuntime, *, binding_id: int,
+    ) -> tuple[Session, Workspace]:
+        binding = session.get_repository(binding_id)
+        scoped = self._scope(session, binding)
+        if scoped.repo.full_name.casefold() == session.repo.full_name.casefold():
+            repo_dir = default_repo_dir(self._settings, session)
+        else:
+            directory = self._root / binding.checkout_subdir
+            result = await runtime.sandbox.run(
+                repository_checkout_command(directory, scoped.repo.web_url),
+                timeout=timedelta(seconds=180),
+            )
+            if result.exit_code != 0:
+                raise ValueError("无法准备目标仓库，请检查仓库权限及工作区。")
+            repo_dir = directory.as_posix()
+        task = TaskContext(session.db_id, binding.id, repo_dir)
+        return scoped, self._workspace(runtime, task)
+
+    def pull_tracker(self, session: Session):
+        from ai_coding_harness.server.pull_tracking import PullTracker
+        from ai_coding_harness.tools.git import build_git_client
+
+        settings = self._settings
+        if session.runtime_settings is not None:
+            settings = settings_for_user(settings, session.runtime_settings)
+        return PullTracker(settings, self._db, session.repo, session.db_id, build_git_client(settings, session.repo))
+
+    async def prepare_pull(
+        self, session: Session, runtime: SandboxRuntime, *, number: int, binding_id: int | None,
+    ) -> tuple[Session, Workspace]:
+        from ai_coding_harness.server.pr_workspace import pull_head, pull_refs, sync_pull_workspace
+        from ai_coding_harness.tools.pr_client import PrLookupError
+
+        binding = session.get_repository(binding_id)
+        scoped = self._scope(session, binding)
+        repo = scoped.repo
+        tracker = self.pull_tracker(scoped)
+        try:
+            raw, pull = await tracker.lookup(number)
+        except PrLookupError as exc:
+            raise ValueError(str(exc)) from exc
+        refs = pull_refs(raw)
+        head = raw.get("head") or {}
+        head_repo = head.get("repo") or {} if isinstance(head, dict) else {}
+        head_full_name = head_repo.get("full_name") if isinstance(head_repo, dict) else None
+        if isinstance(head_full_name, str) and head_full_name.casefold() != repo.full_name.casefold():
+            raise ValueError(f"PR #{number} 来自其他仓库，不能用当前仓库凭据直接续接。")
+        if pull.state != "open" or not refs or refs["base"] == refs["head"] or not pull_head(raw)[1]:
+            raise ValueError(f"PR #{number} 不可续接，或缺少可信的分支和提交信息。")
+        directory = (self._root / "pulls" / f"repo-{binding.id}" / f"pr-{number}").as_posix()
+        sync = await sync_pull_workspace(
+            runtime, repo_url=repo.web_url, repo_dir=directory, pull=raw, verify_origin=True,
+        )
+        if not sync.ok:
+            raise ValueError(sync.message)
+        task = TaskContext(
+            session.db_id, binding.id, directory, branch=refs["head"],
+            base_ref=refs["base"], pull_request_id=pull.id,
+        )
+        return scoped, self._workspace(runtime, task)
+
+    async def capture_restart_recovery(self, session: Session, runtime: SandboxRuntime) -> str | None:
+        """Persist uncommitted workspace work before a graceful process restart.
+
+        The volume remains the source of truth. This snapshot lives inside ``.git`` so
+        it neither dirties the worktree nor changes branch history; it gives operators
+        an auditable patch/status copy if a later sandbox rebuild loses the volume.
+        """
+        repo_dir = default_repo_dir(self._settings, session)
+        command = f"""set -eu
+repo_dir={shlex.quote(repo_dir)}
+cd "$repo_dir"
+if [ -z "$(git status --porcelain)" ]; then
+  echo "__HARNESS_RECOVERY_CLEAN__"
+  exit 0
+fi
+recovery_dir=.git/harness-recovery
+mkdir -p "$recovery_dir"
+stamp=$(date -u +%Y%m%dT%H%M%SZ)-$$
+git status --porcelain=v1 > "$recovery_dir/$stamp.status"
+git diff --binary > "$recovery_dir/$stamp.unstaged.patch"
+git diff --cached --binary > "$recovery_dir/$stamp.staged.patch"
+git rev-parse HEAD > "$recovery_dir/$stamp.head"
+echo "__HARNESS_RECOVERY_SAVED__ $recovery_dir/$stamp"
+"""
+        try:
+            result = await runtime.sandbox.run(
+                command,
+                timeout=timedelta(seconds=30),
+            )
+        except Exception:
+            logger.exception(
+                "重启前保存工作区快照失败：public_id=%s", session.public_id
+            )
+            return None
+        if not result.ok:
+            logger.warning(
+                "重启前保存工作区快照失败：public_id=%s %s",
+                session.public_id,
+                result.stderr or result.text,
+            )
+            return None
+        if "__HARNESS_RECOVERY_SAVED__" in result.text:
+            logger.info(
+                "重启前已保存工作区快照：public_id=%s %s",
+                session.public_id,
+                result.text.strip(),
+            )
+            return result.text.strip()
+        return None

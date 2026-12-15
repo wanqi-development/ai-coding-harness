@@ -5,6 +5,8 @@ from __future__ import annotations
 from contextlib import asynccontextmanager
 from types import SimpleNamespace
 
+import json
+
 import pytest
 from langchain_core.runnables.config import var_child_runnable_config
 
@@ -13,16 +15,15 @@ from ai_coding_harness.config import Settings
 from ai_coding_harness.tools import git as git_mod
 from ai_coding_harness.tools import plan as plan_mod
 from ai_coding_harness.tools.git import GiteeRepo, build_pr_tools
-from ai_coding_harness.tools.plan import (
-    PlanContext,
-    _format_plan,
-    build_plan_tools,
-)
+from ai_coding_harness.session.sandbox_runtime import SandboxRuntime
+from ai_coding_harness.session.context import Session
+from ai_coding_harness.tools.plan import build_plan_tools
 from ai_coding_harness.tools.register import build_subagent_tools
 
 
-def _ctx() -> PlanContext:
-    return PlanContext(session_db_id=1, owner="owner", repo="repo")
+def _session() -> Session:
+    repo = GiteeRepo(owner="owner", repo="repo")
+    return Session(public_id="s", db_id=1, repo=repo, repo_url=repo.web_url)
 
 
 def _plan(**over) -> SimpleNamespace:
@@ -37,89 +38,39 @@ class _Db:
         yield None
 
 
-class TestFormatPlan:
-    def test_renders_each_step_with_status(self):
-        text = _format_plan(
-            _plan(
-                steps=[
-                    {
-                        "index": 1,
-                        "goal": "改 A",
-                        "status": "done",
-                        "files": ["a.py"],
-                        "done_criteria": "测试过",
-                    },
-                    {"index": 2, "goal": "改 B", "status": "running"},
-                ]
-            )
-        )
-        assert "plan_id=7" in text
-        assert "1. [done] 改 A" in text
-        assert "   - 涉及文件：['a.py']" in text
-        assert "   - 完成标准：测试过" in text
-        assert "2. [running] 改 B" in text
+@pytest.mark.parametrize("status", ["pending", "failed", "closed", "done", None])
+async def test_reference_queries_status_without_loading_the_document(monkeypatch, status):
+    seen = {}
 
-    def test_missing_status_renders_as_pending(self):
-        text = _format_plan(_plan(steps=[{"index": 1, "goal": "改 A"}]))
-        assert "1. [pending] 改 A" in text
+    async def reference(db, *, session_id, plan_id):
+        seen.update(session_id=session_id, plan_id=plan_id)
+        return {"plan_id": plan_id, "title": "Plan", "status": status} if status else None
 
-    def test_non_dict_step_falls_back_to_plain_line(self):
-        text = _format_plan(_plan(steps=["历史遗留的纯文本步骤"]))
-        assert "1. 历史遗留的纯文本步骤" in text
+    async def no_full_read(*args, **kwargs):
+        pytest.fail("reference must not load the full plan")
 
-    def test_omits_step_section_when_no_steps(self):
-        assert "## 步骤" not in _format_plan(_plan())
+    monkeypatch.setattr(plan_mod.dao, "get_plan_reference", reference)
+    monkeypatch.setattr(plan_mod.dao, "get_plan", no_full_read)
+    tool = next(t for t in build_plan_tools(_Db(), _session(), Settings(_env_file=None)) if t.name == "getPlanReference")
+    result = json.loads(await tool.ainvoke({"plan_id": 7}))
+    assert (result["status"] if result else None) == status
+    assert seen == {"session_id": 1, "plan_id": 7}
 
 
-class TestPlanExists:
-    """``planExists``：按 id 判「还能不能拿去实施」，**只回一个布尔、不拉正文**。
+@pytest.mark.parametrize("reader", ["coding", "planner"])
+async def test_plan_content_scope_does_not_include_steps(monkeypatch, reader):
+    async def get_plan(*args, **kwargs):
+        return _plan(steps=[{"goal": "step details"}])
 
-    2026-10-13 用户口径：主控在派 coder 之前只要确认「这份方案还在、还没被执行」，
-    方案正文是大对象（一份一万字），不该为了判存在性把它整个读回来。
-    """
-
-    class _Db:
-        @asynccontextmanager
-        async def session(self):
-            yield None
-
-    async def _call(self, monkeypatch, status: str | None, plan_id: int = 7):
-        seen: dict = {}
-
-        async def fake_status(db, *, session_id, plan_id):
-            seen.update(session_id=session_id, plan_id=plan_id)
-            return status
-
-        async def no_full_read(*_a, **_kw):
-            raise AssertionError("判存在性不该拉正文（那是大对象）")
-
-        monkeypatch.setattr(plan_mod.dao, "plan_status", fake_status)
-        monkeypatch.setattr(plan_mod.dao, "get_plan", no_full_read)
-        tool = next(
-            t for t in build_plan_tools(self._Db(), _ctx()) if t.name == "planExists"
-        )
-        return await tool.ainvoke({"plan_id": plan_id}), seen
-
-    async def test_a_pending_plan_is_true(self, monkeypatch):
-        assert await self._call(monkeypatch, "pending") == (True, {"session_id": 1, "plan_id": 7})
-
-    async def test_a_closed_plan_is_false(self, monkeypatch):
-        """软删（closed）＝ 用户已经把它删了，不能再拿去实施。"""
-        result, _ = await self._call(monkeypatch, "closed")
-
-        assert result is False
-
-    async def test_a_done_plan_is_false(self, monkeypatch):
-        """执行完的也不能再派 coder（那会重复实施）。"""
-        result, _ = await self._call(monkeypatch, "done")
-
-        assert result is False
-
-    async def test_a_missing_plan_is_false(self, monkeypatch):
-        """不存在 / 不属于本会话：``plan_status`` 返回 None。"""
-        result, _ = await self._call(monkeypatch, None, plan_id=999)
-
-        assert result is False
+    monkeypatch.setattr(plan_mod.dao, "get_plan", get_plan)
+    tool = next(t for t in build_plan_tools(_Db(), _session(), Settings(_env_file=None), reader=reader) if t.name == "get_plan")
+    content = json.loads(await tool.ainvoke({"plan_id": 7}))
+    assert content["content"] == "正文" and "steps" not in content
+    result = await tool.ainvoke({"plan_id": 7, "key": "steps"})
+    if reader == "coding":
+        assert "只能查询方案全局正文" in result
+    else:
+        assert json.loads(result)["steps"] == [{"goal": "step details"}]
 
 
 class TestPlanCrud:
@@ -137,7 +88,7 @@ class TestPlanCrud:
             calls.append(("get_plan", plan_id, session_id))
             return plan
 
-        async def fake_get_latest(db, *, session_id):
+        async def fake_get_latest(db, *, session_id, include_drafts=False):
             calls.append(("get_latest", session_id))
             return latest
 
@@ -156,7 +107,7 @@ class TestPlanCrud:
             ("delete_plan_record", fake_delete_record),
         ):
             monkeypatch.setattr(plan_mod.dao, attr, fn)
-        tool = next(t for t in build_plan_tools(self._Db(), _ctx()) if t.name == name)
+        tool = next(t for t in build_plan_tools(self._Db(), _session(), Settings(_env_file=None)) if t.name == name)
         return await tool.ainvoke(args), calls
 
     async def test_delete_requires_a_checkpointed_confirmation(self, monkeypatch):
@@ -189,7 +140,7 @@ class TestPlanCrud:
         assert "未找到方案 7" in msg
 
     async def test_get_plan_defaults_to_the_latest(self, monkeypatch):
-        msg, calls = await self._call(monkeypatch, "getPlan", latest=_plan(content="最新正文"))
+        msg, calls = await self._call(monkeypatch, "get_plan", latest=_plan(content="最新正文"))
 
         assert "最新正文" in msg
         assert calls == [("get_latest", 1)]
@@ -197,25 +148,25 @@ class TestPlanCrud:
     async def test_get_plan_by_id_can_read_a_deleted_one(self, monkeypatch):
         """软删之后记录还在：按 id 仍读得到（状态里看得见 closed）。"""
         msg, calls = await self._call(
-            monkeypatch, "getPlan", plan=_plan(status="closed"), plan_id=7
+            monkeypatch, "get_plan", plan=_plan(status="closed"), plan_id=7
         )
 
-        assert "状态=closed" in msg
+        assert json.loads(msg)["status"] == "closed"
         assert calls == [("get_plan", 7, 1)]
 
     async def test_get_plan_without_any_plan_says_so(self, monkeypatch):
-        msg, _ = await self._call(monkeypatch, "getPlan", latest=None)
-        assert "还没有方案" in msg
+        msg, _ = await self._call(monkeypatch, "get_plan", latest=None)
+        assert "未找到本会话" in msg
 
 
 class TestRoundStateCapture:
-    async def test_get_unexecuted_plan_writes_plan_id_to_turn_state(
+    async def test_coding_get_plan_writes_plan_id_to_turn_state(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        async def fake_get(db, *, session_id):
+        async def fake_get(db, *, session_id, include_drafts=False):
             return _plan(id=11, content="方案正文", steps=[])
 
-        monkeypatch.setattr(plan_mod.dao, "get_unexecuted_plan", fake_get)
+        monkeypatch.setattr(plan_mod.dao, "get_latest_plan", fake_get)
         state = TurnState()
         token = var_child_runnable_config.set(
             {"configurable": {"turn_state": state}}
@@ -223,8 +174,8 @@ class TestRoundStateCapture:
         try:
             tool = next(
                 t
-                for t in build_plan_tools(_Db(), _ctx())
-                if t.name == "get_unexecuted_plan"
+                for t in build_plan_tools(_Db(), _session(), Settings(_env_file=None), reader="coding")
+                if t.name == "get_plan"
             )
             await tool.ainvoke({})
         finally:
@@ -349,41 +300,26 @@ class TestRoundStateCapture:
 
 
 def test_exports_plan_tools():
-    names = [t.name for t in build_plan_tools(None, _ctx())]
+    names = [t.name for t in build_plan_tools(None, _session(), Settings(_env_file=None))]
     assert names == [
-        "getPlan",
-        "getPlanReference",
-        "planExists",
-        "deletePlan",
-        "get_unexecuted_plan",
-        "updatePlanStatus",
-        "listPlanRepositories",
-        "createPlanDraft",
-        "getPlanDraft",
-        "revisePlan",
-        "savePlanSteps",
-        "publishPlan",
-        "getPlanDelivery",
-        "readPlanStep",
-        "recordPlanStep",
-        "resetPlanStatus",
+        "get_plan", "getPlanReference", "deletePlan", "listPlanRepositories",
+        "create_plan", "updatePlanStatus", "getPlanDelivery", "recordPlanStep",
     ]
 
 
 def test_coder_only_writes_the_progress_not_the_plan():
     """进度回写留在 coder 手上（实施期间的实时进度靠它）；方案内容的改动不归它。"""
-    repo = GiteeRepo(owner="owner", repo="repo", token="test-token")
     tools = build_subagent_tools(
         "coder",
         Settings(),
         web_search_tool=None,  # type: ignore[arg-type]
         fetch_url_tool=None,  # type: ignore[arg-type]
-        repo=repo,
+        runtime=SandboxRuntime(None, None),  # type: ignore[arg-type]
         database=object(),  # type: ignore[arg-type]  # 只用来通过 build_plan_tools 的真值判断
-        plan_ctx=_ctx(),
+        session=_session(),
     )
     assert [t.name for t in tools] == [
-        "readPlanStep",
+        "get_plan",
         "recordPlanStep",
         "list_pr_comments",
     ]

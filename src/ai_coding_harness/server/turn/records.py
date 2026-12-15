@@ -1,15 +1,14 @@
 """Server 轮次编排：records。"""
 
-
 import json
 import logging
 import re
 from collections.abc import Mapping
+from datetime import UTC, datetime
 from typing import Any
 
 from sqlalchemy import select
-from sqlalchemy.dialects.postgresql import insert as pg_insert
-from sqlalchemy.dialects.sqlite import insert as sqlite_insert
+from sqlalchemy.dialects.postgresql import insert
 
 from ai_coding_harness.db import Database, dao
 from ai_coding_harness.db.dao import structured_plans as structured
@@ -17,10 +16,10 @@ from ai_coding_harness.db.models import Plan, SessionRecord, SessionRecordDetail
 from ai_coding_harness.safety.redact import (
     redact,
 )
+from ai_coding_harness.server.output_run_context import current_output_run
 from ai_coding_harness.server.repo_memory_sync import (
     PrMemorySummary,
 )
-from ai_coding_harness.server.output_run_context import current_output_run
 from ai_coding_harness.session.manager import (
     Session,
 )
@@ -90,14 +89,22 @@ class TurnRecords:
         run_id = current_output_run.get()
         if type == "assistant" and run_id:
             return await self.save_output_snapshot(
-                session, run_id, content or "", extra if isinstance(extra, dict) else {},
+                session,
+                run_id,
+                content or "",
+                extra if isinstance(extra, dict) else {},
                 status="final",
             )
         try:
             async with self._db.session() as db:
                 row = await dao.add_record(
-                    db, session_id=session.db_id, type=type,
-                    summary=summary, ref_id=ref_id, content=content, extra=extra,
+                    db,
+                    session_id=session.db_id,
+                    type=type,
+                    summary=summary,
+                    ref_id=ref_id,
+                    content=content,
+                    extra=extra,
                 )
                 return row.id
         except Exception:
@@ -105,17 +112,33 @@ class TurnRecords:
             return None
 
     async def save_output_snapshot(
-        self, session: Session, run_id: str, content: str, extra: dict, *, status: str,
+        self,
+        session: Session,
+        run_id: str,
+        content: str,
+        extra: dict,
+        *,
+        status: str,
     ) -> int | None:
         try:
             async with self._db.session() as db:
-                insert = sqlite_insert if db.get_bind().dialect.name == "sqlite" else pg_insert
-                await db.execute(insert(SessionRecord).values(
-                    session_id=session.db_id, run_id=run_id, type="assistant",
-                ).on_conflict_do_nothing(index_elements=["session_id", "run_id"]))
-                row = await db.scalar(select(SessionRecord).where(
-                    SessionRecord.session_id == session.db_id, SessionRecord.run_id == run_id,
-                ).with_for_update())
+                await db.execute(
+                    insert(SessionRecord)
+                    .values(
+                        session_id=session.db_id,
+                        run_id=run_id,
+                        type="assistant",
+                    )
+                    .on_conflict_do_nothing(index_elements=["session_id", "run_id"])
+                )
+                row = await db.scalar(
+                    select(SessionRecord)
+                    .where(
+                        SessionRecord.session_id == session.db_id,
+                        SessionRecord.run_id == run_id,
+                    )
+                    .with_for_update()
+                )
                 assert row is not None
                 detail = await db.get(SessionRecordDetail, row.id)
                 if detail is None:
@@ -134,19 +157,28 @@ class TurnRecords:
 
     async def is_output_interrupted(self, session: Session, run_id: str) -> bool:
         async with self._db.session() as db:
-            return await db.scalar(
-                select(SessionRecord.id)
-                .join(SessionRecordDetail, SessionRecordDetail.record_id == SessionRecord.id)
-                .where(
-                    SessionRecord.session_id == session.db_id,
-                    SessionRecordDetail.extra["run_id"].as_string() == run_id,
-                    (
-                        (SessionRecordDetail.extra["reason"].as_string() == "output_unavailable")
-                        | (SessionRecordDetail.extra["output_snapshot_status"].as_string() == "final")
-                    ),
+            return (
+                await db.scalar(
+                    select(SessionRecord.id)
+                    .join(SessionRecordDetail, SessionRecordDetail.record_id == SessionRecord.id)
+                    .where(
+                        SessionRecord.session_id == session.db_id,
+                        SessionRecordDetail.extra["run_id"].as_string() == run_id,
+                        (
+                            (
+                                SessionRecordDetail.extra["reason"].as_string()
+                                == "output_unavailable"
+                            )
+                            | (
+                                SessionRecordDetail.extra["output_snapshot_status"].as_string()
+                                == "final"
+                            )
+                        ),
+                    )
+                    .limit(1)
                 )
-                .limit(1)
-            ) is not None
+                is not None
+            )
 
     async def record_plan_once(self, session: Session, plan: dict[str, Any]) -> None:
         """把「方案已生成」写进聊天流（``type='plan'``），**同一份方案只写一条**。
@@ -161,9 +193,7 @@ class TurnRecords:
         plan_id = int(plan["plan_id"])
         try:
             async with self._db.session() as db:
-                if await dao.plan_record_exists(
-                    db, session_id=session.db_id, plan_id=plan_id
-                ):
+                if await dao.plan_record_exists(db, session_id=session.db_id, plan_id=plan_id):
                     return
         except Exception:
             logger.exception("查方案记录失败（不影响主流程）")
@@ -238,10 +268,13 @@ class TurnRecords:
         if has_todos or progress:
             # 有 parts 时前端按 parts 回放、content 整段被忽略，标记得补进块序列尾部
             fields["parts"] = [
-                *_redacted_parts([
-                    *({"kind": "progress_text", "content": part} for part in (progress or [])),
-                    *(part for part in parts if not progress or part["kind"] == "todos"),
-                ], terms),
+                *_redacted_parts(
+                    [
+                        *({"kind": "progress_text", "content": part} for part in (progress or [])),
+                        *(part for part in parts if not progress or part["kind"] == "todos"),
+                    ],
+                    terms,
+                ),
                 {"kind": "text", "content": note},
             ]
         await self.record(
@@ -256,9 +289,7 @@ class TurnRecords:
         """用首条用户消息命名会话（已有标题的会话不受影响）。"""
         try:
             async with self._db.session() as db:
-                await dao.set_session_title_if_empty(
-                    db, session.db_id, _title_from(message)
-                )
+                await dao.set_session_title_if_empty(db, session.db_id, _title_from(message))
         except Exception:
             logger.exception("写会话标题失败（不影响主流程）")
 
@@ -271,6 +302,7 @@ class TurnRecords:
         except Exception:
             logger.exception("读方案失败（不影响主流程）")
             return None
+
     async def confirm_requested_plan(self, session: Session, message: str) -> int | None:
         """Only an explicit user message can authorize a published structured plan."""
         match = _CONFIRM_PLAN.fullmatch(message.strip())
@@ -280,24 +312,34 @@ class TurnRecords:
         return await self.confirm_plan_target(session, requested, resume=bool(match["resume"]))
 
     async def confirm_plan_target(
-        self, session: Session, requested: int | None, *, resume: bool = False,
+        self,
+        session: Session,
+        requested: int | None,
+        *,
+        resume: bool = False,
     ) -> int | None:
         """Validate a structured selection against this session and its plan state."""
         async with self._db.session() as db:
             if requested is None:
-                candidates = (await db.scalars(
-                    select(Plan)
-                    .where(
-                        Plan.session_id == session.db_id,
-                        Plan.status.in_(("pending", "executing", "failed", structured.AWAITING_CONFIRMATION)),
+                candidates = (
+                    await db.scalars(
+                        select(Plan)
+                        .where(
+                            Plan.session_id == session.db_id,
+                            Plan.status.in_(
+                                ("pending", "executing", "failed", structured.AWAITING_CONFIRMATION)
+                            ),
+                        )
+                        .order_by(Plan.id.desc())
+                        .limit(2)
                     )
-                    .order_by(Plan.id.desc())
-                    .limit(2)
-                )).all()
+                ).all()
                 if len(candidates) > 1:
                     ids = "、".join(f"#{candidate.id}" for candidate in candidates)
                     command = "续跑方案" if resume else "确认实施"
-                    raise ValueError(f"本会话有多个未结束的方案（例如 {ids}），请回复「{command} #方案编号」。")
+                    raise ValueError(
+                        f"本会话有多个未结束的方案（例如 {ids}），请回复「{command} #方案编号」。"
+                    )
                 plan = candidates[0] if candidates else None
             else:
                 plan = await dao.get_plan(db, session_id=session.db_id, plan_id=requested)
@@ -320,10 +362,22 @@ class TurnRecords:
                 raise ValueError(f"方案 #{plan.id} 当前不可实施，状态为 {plan.status}。")
             if plan.status == "failed":
                 if resume:
-                    raise ValueError(f"方案 #{plan.id} 已失败，请回复「确认实施 #{plan.id}」重置并重试。")
-                await structured.reset_failed_plan(
-                    db, session_id=session.db_id, plan_id=plan.id, confirmed=True,
-                )
+                    raise ValueError(
+                        f"方案 #{plan.id} 已失败，请先用 create_plan 修正，或明确确认重试。"
+                    )
+                if not await structured.lock_structured_plan(
+                    db,
+                    session_id=session.db_id,
+                    plan_id=plan.id,
+                    statuses=("failed",),
+                ):
+                    raise ValueError(f"方案 #{plan.id} 状态已变化，请重新核对。")
+                now = datetime.now(UTC).isoformat()
+                for step in await structured.list_plan_steps(db, plan.id):
+                    if step.status == "failed":
+                        structured.reset_failed_step(step, reset_at=now)
+                plan.status = "pending"
+                plan.started_at = plan.finished_at = plan.parallel_validation = None
                 return plan.id
             if plan.status == "pending":
                 return plan.id

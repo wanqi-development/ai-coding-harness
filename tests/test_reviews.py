@@ -17,6 +17,7 @@ from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from ai_coding_harness.agent.turn_state import TurnState
 from ai_coding_harness.config import Settings
 from ai_coding_harness.db import Base, dao
+from ai_coding_harness.db.dao.session_repositories import list_bindings, repository_index
 from ai_coding_harness.db.models import (
     AgentSession,
     PullRequest,
@@ -24,6 +25,7 @@ from ai_coding_harness.db.models import (
     SessionRecordDetail,
     User,
 )
+from ai_coding_harness.session.context import Session
 from ai_coding_harness.tools import git as git_mod
 from ai_coding_harness.tools import review as review_mod
 from ai_coding_harness.tools.git import GiteeRepo, build_pr_tools
@@ -35,13 +37,12 @@ from ai_coding_harness.tools.review import (
     current_code_version,
 )
 from ai_coding_harness.tools.work_task import WorkTaskContext
-
-TASK_SCOPE = dao.WorkTaskScope(1, "gitee", "owner", "repo")
+from tests.postgres_database import postgres_url
 
 
 @asynccontextmanager
 async def _database(tmp_path: Path):
-    engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'reviews.sqlite3'}")
+    engine = create_async_engine(postgres_url())
     factory = async_sessionmaker(engine, expire_on_commit=False)
     async with engine.begin() as connection:
         await connection.run_sync(Base.metadata.create_all)
@@ -59,11 +60,17 @@ async def _database(tmp_path: Path):
 
     db = _Db()
     async with db.session() as session:
-        session.add(User(id=TASK_SCOPE.user_id, username="owner"))
-        row = AgentSession(public_id=uuid.uuid4(), user_id=TASK_SCOPE.user_id)
+        session.add(User(id=1, username="owner"))
+        row = AgentSession(public_id=uuid.uuid4(), user_id=1)
         session.add(row)
         await session.flush()
         session_id = row.id
+        repo = await dao.create_repository(
+            session, session_id=row.id, owner="owner", name="repo", url="https://gitee.com/owner/repo",
+        )
+        db.owner = Session.from_rows(row, repo)
+        db.owner.repositories = repository_index(await list_bindings(session, row.id))
+        db.binding_id = db.owner.get_repository().id
     try:
         yield db, session_id
     finally:
@@ -354,7 +361,7 @@ async def test_current_code_version_stays_stable_across_commit(
 
 
 @pytest.mark.parametrize("existing", [False, True])
-async def test_create_pr_uses_task_and_submission_from_a_previous_session(
+async def test_create_pr_uses_only_task_and_submission_from_current_session(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     existing: bool,
@@ -376,7 +383,7 @@ async def test_create_pr_uses_task_and_submission_from_a_previous_session(
         async with db.session() as session:
             task = await dao.create_work_task(
                 session,
-                scope=TASK_SCOPE,
+                session=db.owner, session_repo_id=db.binding_id,
                 title="task",
                 requirement_summary="实现功能",
                 base_ref="master",
@@ -384,7 +391,7 @@ async def test_create_pr_uses_task_and_submission_from_a_previous_session(
             )
             await dao.append_task_submission(
                 session,
-                scope=TASK_SCOPE,
+                session=db.owner, session_repo_id=db.binding_id,
                 task_id=task.id,
                 commit_sha="a" * 40,
                 head_sha="a" * 40,
@@ -394,22 +401,31 @@ async def test_create_pr_uses_task_and_submission_from_a_previous_session(
                 merged_summary="完成实现",
             )
             task_id = task.id
-            resumed = AgentSession(public_id=uuid.uuid4(), user_id=TASK_SCOPE.user_id)
+            resumed = AgentSession(public_id=uuid.uuid4(), user_id=1)
             session.add(resumed)
             await session.flush()
-            resumed_session_id = resumed.id
-            await dao.delete_session(session, session_id)
+            other_repo = await dao.create_repository(
+                session, session_id=resumed.id, owner="owner", name="repo", url="https://gitee.com/owner/repo",
+            )
+            other = Session.from_rows(resumed, other_repo)
+            other.repositories = repository_index(await list_bindings(session, resumed.id))
+            assert await dao.get_task_by_id(session, session=other, task_id=task_id) is None
 
         monkeypatch.setattr(git_mod, "build_git_client", lambda *_a, **_kw: _Client())
-        ctx = WorkTaskContext(
-            database=db,
-            scope=TASK_SCOPE,
+        other_tools = build_pr_tools(
+            Settings(_env_file=None), GiteeRepo(owner="owner", repo="repo", token="t"),
+            database=db, session_id=other.db_id, work_task_ctx=WorkTaskContext(db, other),
         )
+        foreign_create = next(item for item in other_tools if item.name == "create_pr")
+        denied = await foreign_create.ainvoke({"title": "t", "task_id": task_id, "body": "b"})
+        assert "当前仓库没有任务" in denied
+        assert calls == []
+        ctx = WorkTaskContext(database=db, session=db.owner)
         tools = build_pr_tools(
             Settings(_env_file=None),
             GiteeRepo(owner="owner", repo="repo", token="t"),
             database=db,
-            session_id=resumed_session_id,
+            session_id=session_id,
             work_task_ctx=ctx,
         )
         create = next(item for item in tools if item.name == "create_pr")
@@ -426,20 +442,19 @@ async def test_create_pr_uses_task_and_submission_from_a_previous_session(
             var_child_runnable_config.reset(token)
 
         async with db.session() as session:
-            current = await dao.active_work_task(session, scope=TASK_SCOPE)
-            assert current is not None
-            task, submissions = current
+            task, = await dao.list_repository_tasks(session, session=db.owner, session_repo_id=db.binding_id)
+            submissions = await dao.submissions_for(session, task.id)
             assert task.id == task_id
             assert task.status == "pr_open"
             assert len(submissions) == 1
             pull = await session.get(PullRequest, task.pull_request_id)
-            assert pull is not None and pull.session_id == resumed_session_id
+            assert pull is not None and pull.session_id == session_id
             pull.state = "merged"
 
         async with db.session() as session:
-            assert await dao.active_work_task(session, scope=TASK_SCOPE) is None
-            stored = await dao.get_work_task(session, scope=TASK_SCOPE, task_id=task_id)
-            assert stored is not None and stored[0].status == "merged"
+            assert not await dao.list_repository_tasks(session, session=db.owner, session_repo_id=db.binding_id)
+            stored = await dao.get_task_by_id(session, session=db.owner, task_id=task_id)
+            assert stored is not None and stored.status == "merged"
 
     assert ("PR 已存在，直接复用" if existing else "PR 已创建") in allowed
     assert state.pr == 8
@@ -460,7 +475,7 @@ async def test_create_pr_rejects_task_and_submission_ref_mismatch_before_remote(
         async with db.session() as session:
             task = await dao.create_work_task(
                 session,
-                scope=TASK_SCOPE,
+                session=db.owner, session_repo_id=db.binding_id,
                 title="task",
                 requirement_summary="实现功能",
                 base_ref="main",
@@ -468,7 +483,7 @@ async def test_create_pr_rejects_task_and_submission_ref_mismatch_before_remote(
             )
             await dao.append_task_submission(
                 session,
-                scope=TASK_SCOPE,
+                session=db.owner, session_repo_id=db.binding_id,
                 task_id=task.id,
                 commit_sha="a" * 40,
                 head_sha="a" * 40,
@@ -480,7 +495,7 @@ async def test_create_pr_rejects_task_and_submission_ref_mismatch_before_remote(
             # 模拟旧版本留下的坏数据：base 被写成了 head。
             await dao.update_work_task(
                 session,
-                scope=TASK_SCOPE,
+                session=db.owner, session_repo_id=db.binding_id,
                 task_id=task.id,
                 base_ref="feature/x",
             )
@@ -489,7 +504,7 @@ async def test_create_pr_rejects_task_and_submission_ref_mismatch_before_remote(
         monkeypatch.setattr(git_mod, "build_git_client", lambda *_a, **_kw: _Client())
         ctx = WorkTaskContext(
             database=db,
-            scope=TASK_SCOPE,
+            session=db.owner,
         )
         create = next(
             item

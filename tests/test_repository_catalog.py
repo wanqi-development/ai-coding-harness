@@ -9,16 +9,16 @@ from ai_coding_harness.api.routes import repository_catalog, sessions
 from ai_coding_harness.config import Settings
 from ai_coding_harness.db import dao
 from ai_coding_harness.db.models import RegisteredRepository, User
-from tests.sqlite_database import SQLiteTestDatabase
+from tests.postgres_database import PostgresTestDatabase, postgres_url
 
 
 @pytest.mark.asyncio
 async def test_only_registered_repositories_can_be_used_in_sessions(tmp_path, monkeypatch):
     settings = Settings(
         _env_file=None, verify_repo_access=False,
-        database_url=f"sqlite+aiosqlite:///{tmp_path / 'catalog.sqlite3'}",
+        database_url=postgres_url(),
     )
-    database = SQLiteTestDatabase(settings)
+    database = PostgresTestDatabase(settings)
     await database.prepare()
     async with database.session() as db:
         db.add_all([User(id=1, username="one"), User(id=2, username="two")])
@@ -37,7 +37,7 @@ async def test_only_registered_repositories_can_be_used_in_sessions(tmp_path, mo
         async def create_session(self, url, *, user_id, additional_repositories):
             assert url == "https://github.com/team/backend"
             assert user_id == 1
-            assert additional_repositories == (("https://github.com/team/web", "web"),)
+            assert additional_repositories == ("https://github.com/team/web",)
             return SimpleNamespace(session=session, reused=True, workspace_status="ready")
 
         def settings_for(self, session):
@@ -74,19 +74,19 @@ async def test_only_registered_repositories_can_be_used_in_sessions(tmp_path, mo
             assert (await client.post("/sessions", json={"repo_url": backend.json()["url"]})).status_code == 422
             assert (await client.post("/sessions", json={
                 "repository_id": backend_id,
-                "additional_repositories": [{"repository_id": backend_id, "alias": "other"}],
+                "additional_repositories": [{"repository_id": backend_id}],
             })).status_code == 422
             created = await client.post("/sessions", json={
                 "repository_id": backend_id,
-                "additional_repositories": [{"repository_id": web_id, "alias": "web"}],
+                "additional_repositories": [{"repository_id": web_id}],
             })
             assert created.status_code == 200
             binding_route = f"/sessions/{public_id}/repositories"
-            assert (await client.post(binding_route, json={"repo_url": web.json()["url"], "alias": "web"})).status_code == 422
-            assert (await client.post(binding_route, json={"repository_id": web_id + 1, "alias": "web"})).status_code == 404
-            bound = await client.post(binding_route, json={"repository_id": web_id, "alias": "web"})
+            assert (await client.post(binding_route, json={"repo_url": web.json()["url"]})).status_code == 422
+            assert (await client.post(binding_route, json={"repository_id": web_id + 1})).status_code == 404
+            bound = await client.post(binding_route, json={"repository_id": web_id})
             assert bound.status_code == 201
-            assert [(row["repository_id"], row["alias"]) for row in bound.json()] == [(web_id, "web")]
+            assert [row["repository_id"] for row in bound.json()] == [web_id]
     finally:
         await database.dispose()
 
@@ -103,7 +103,7 @@ def test_catalog_migration_backfills_each_owner_once():
 
     migration = runpy.run_path(str(Path(__file__).resolve().parents[1] /
                                    "alembic/versions/c41f9509d2e7_registered_repositories.py"))
-    engine = create_engine("sqlite://")
+    engine = create_engine(postgres_url())
     with engine.begin() as db:
         for model in (User, AgentSession, RepositoryIdentity, SessionRepository):
             model.__table__.create(db)
@@ -114,7 +114,7 @@ def test_catalog_migration_backfills_each_owner_once():
         for session_id, user_id in enumerate((1, 1, 2, None), start=1):
             db.execute(AgentSession.__table__.insert().values(id=session_id, user_id=user_id, public_id=uuid4()))
             db.execute(SessionRepository.__table__.insert().values(
-                session_id=session_id, repository_id=10, alias="primary", is_primary=True,
+                session_id=session_id, repository_id=10,
                 url="https://github.com/team/backend",
             ))
         with Operations.context(MigrationContext.configure(db)):

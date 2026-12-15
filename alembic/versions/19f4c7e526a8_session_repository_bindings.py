@@ -1,5 +1,6 @@
 """Add a normalized repository catalog and backfill existing primary bindings."""
 
+import sqlalchemy as sa
 from alembic import op
 import sqlalchemy as sa
 

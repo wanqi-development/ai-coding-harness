@@ -191,7 +191,7 @@ class TestFallbackAndClassifier:
 
 
 class TestSecretTerms:
-    def test_model_keys_enter_the_redaction_terms(self):
+    def test_only_configured_model_keys_enter_the_redaction_terms(self):
         """库里/界面配的 key 也要进脱敏词表 —— 少一格就漏一格（2026-10-13）。"""
         settings = _settings(
             deepseek_api_key="env-key-123456",
@@ -200,7 +200,7 @@ class TestSecretTerms:
 
         values = settings.model_secret_values()
 
-        assert "env-key-123456" in values and "db-key-abcdef" in values
+        assert values == ("db-key-abcdef",)
         assert "" not in values, "空值不进词表（replace(\"\") 会把整段文本切碎）"
 
 
@@ -383,7 +383,7 @@ class _FakeDb:
         yield None
 
 
-async def test_startup_loading_reads_rows_and_intent_mode(monkeypatch):
+async def test_startup_loading_ignores_legacy_intent_configuration(monkeypatch):
     from ai_coding_harness.db import dao
 
     row = SimpleNamespace(
@@ -408,14 +408,8 @@ async def test_startup_loading_reads_rows_and_intent_mode(monkeypatch):
     assert settings.agent_models["qa"].model == "row-model"
     assert settings.agent_models["qa"].context_window == 4096
     assert "plan" not in settings.agent_models, "没模型名的行＝没配"
-    assert settings.intent_mode == "llm"
-    # JEV 那一行不建 BaseChatModel（走 SDK）：地址 / key 装到 typesafe_* 上，模型名留空 = SDK 默认
-    assert (settings.typesafe_api_key, settings.typesafe_base_url) == (
-        "sk-jev",
-        "https://openrouter.ai/api",
-    )
-    assert settings.typesafe_model_name == "jev-latest"
-    assert "jev" not in settings.agent_models, "JEV 不是聊天模型，不进 agent_models"
+    assert "jev" not in settings.agent_models
+    assert "intent_mode" not in settings.agent_models
 
 
 async def test_a_broken_table_only_warns(monkeypatch):
@@ -430,8 +424,7 @@ async def test_a_broken_table_only_warns(monkeypatch):
 
     await apply_model_endpoints(settings, _FakeDb([]))
 
-    assert settings.agent_models == {} and settings.intent_mode == "jev"
-    assert settings.typesafe_api_key == "", "JEV 也要清干净（先清空再落的另一半）"
+    assert settings.agent_models == {}
 
 
 class TestProviderStartup:
@@ -804,10 +797,9 @@ class TestApi:
         assert "abcdefghijk" not in str(body), "明文 key 绝不出口"
         assert rows["plan"]["source"] == "unset", "没配就是 unset（没有出厂默认可回显）"
         assert rows["plan"]["base_url"] == "" and rows["plan"]["model"] == ""
-        assert body["intent_mode"] == "jev"
+        assert "intent_mode" not in body
         # 界面分组与「编码一主三从」的角色归属都由后端下发（前端不再硬编码行名）
         assert [item["key"] for item in body["sections"]] == ["agents", "global", "intent"]
-        assert {row["key"]: row["section"] for row in body["rows"]}["jev"] == "intent"
         assert {role["role"]: role["row"] for role in body["coding_group"]} == {
             "orchestrate": "coding",
             "planner": "plan",
@@ -815,7 +807,6 @@ class TestApi:
             "reviewer": "review",
         }
         assert rows["plan"]["roles"] == ["plan", "planner"], "一行服务哪些角色由后端下发"
-        assert rows["jev"]["provider"] == "typesafe" and rows["jev"]["provider_locked"] is True
 
     async def test_effective_says_what_is_really_in_use(self, monkeypatch):
         """「生效值」= 现在**真的**用谁：自己配的、靠统一模型兜底的、还是没配。"""
@@ -967,13 +958,12 @@ class TestApi:
         assert "缺少 api_key" in resp.json()["detail"]
         assert store["qa"].api_key == "sk-x", "失败时不能真的清掉旧 key"
 
-    async def test_put_rejects_unknown_keys_and_bad_mode(self, monkeypatch):
+    async def test_put_rejects_unknown_keys(self, monkeypatch):
         _patch_dao(monkeypatch, {})
 
         bad_key = await _call(_app(), "PUT", "/model-config", json={"rows": {"nope": {}}})
-        bad_mode = await _call(_app(), "PUT", "/model-config", json={"intent_mode": "x"})
 
-        assert bad_key.status_code == 400 and bad_mode.status_code == 400
+        assert bad_key.status_code == 400
 
     async def test_delete_clears_the_row(self, monkeypatch):
         store: dict[str, Any] = {
@@ -1093,38 +1083,6 @@ class TestApi:
 
         assert "plan" not in settings.agent_models
 
-    async def test_saving_the_jev_row_feeds_typesafe_settings(self, monkeypatch):
-        """JEV 那一行：走 SDK、不建 ``BaseChatModel``，所以它的连接灌进 ``typesafe_*``
-        （2026-10-15 用户口径：供应商锁 ``typesafe``，只填 base_url + key 就能用）。"""
-        store: dict[str, Any] = {}
-        _patch_dao(monkeypatch, store)
-        settings = _settings()
-
-        body = (
-            await _call(
-                _app(settings),
-                "PUT",
-                "/model-config",
-                json={
-                    "rows": {
-                        "jev": {
-                            "base_url": "https://openrouter.ai/api",
-                            "api_key": "sk-jev",
-                        }
-                    }
-                },
-            )
-        ).json()
-
-        assert settings.typesafe_api_key == "sk-jev"
-        assert settings.typesafe_base_url == "https://openrouter.ai/api"
-        assert settings.typesafe_model_name == "jev-latest", "模型名留空 = SDK 默认"
-        assert "jev" not in settings.agent_models, "JEV 不是聊天模型"
-        rows = {row["key"]: row for row in body["rows"]}
-        assert rows["jev"]["provider"] == "typesafe" and rows["jev"]["provider_locked"] is True
-        assert rows["jev"]["model"] == "", "库里的模型名留空（走 SDK 默认）"
-        assert body["jev_configured"] is True, "配齐了：地址 + key"
-        assert "sk-jev" not in str(body), "明文 key 绝不出口"
 
     async def test_probe_returns_models_and_window(self, monkeypatch):
         _patch_dao(monkeypatch, {})
@@ -1217,25 +1175,6 @@ class TestApi:
 
         assert seen["api_key"] == "sk-from-row"
 
-    async def test_probe_can_borrow_the_jev_key(self, monkeypatch):
-        """JEV 那一行的 key 存在 ``typesafe_api_key`` 上（它不建 BaseChatModel）。"""
-        _patch_dao(monkeypatch, {})
-        seen: dict[str, str] = {}
-
-        async def fake(base_url: str, api_key: str, **kw: Any):
-            seen.update(base_url=base_url, api_key=api_key)
-            return [], 0
-
-        monkeypatch.setattr(route.probe, "fetch_provider_models", fake)
-
-        await _call(
-            _app(_settings(typesafe_api_key="sk-jev")),
-            "POST",
-            "/model-config/probe",
-            json={"base_url": "https://openrouter.ai/api", "key_from": "jev"},
-        )
-
-        assert seen["api_key"] == "sk-jev"
 
 
 def _provider(**over: Any) -> config_mod.ProviderMeta:

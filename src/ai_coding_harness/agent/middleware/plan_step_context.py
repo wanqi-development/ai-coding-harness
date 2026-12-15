@@ -20,7 +20,7 @@ class PlanStepContextMiddleware(AgentMiddleware):
         for index in range(len(messages) - 1, -1, -1):
             message = messages[index]
             if not isinstance(message, ToolMessage) or message.name not in (
-                "readPlanStep", "recordPlanStep",
+                "get_plan", "recordPlanStep", "readPlanStep",
             ):
                 continue
             if not isinstance(message.content, str):
@@ -33,10 +33,10 @@ class PlanStepContextMiddleware(AgentMiddleware):
             status = value.get("status")
             if message.name == "recordPlanStep" and status in ("done", "failed"):
                 settled.setdefault(key, status)
-            elif message.name == "readPlanStep" and key in settled:
+            elif message.name in {"get_plan", "readPlanStep"} and key in settled:
                 plan_id, step_id = key
                 messages[index] = message.model_copy(update={
                     "content": f"方案 #{plan_id} 步骤 {step_id} 已记录为 {settled[key]}。"
-                    "如需原文，用 readPlanStep 按编号重读。",
+                    "如需原文，用 get_plan 按步骤编号重读。",
                 })
         return await handler(request.override(messages=messages) if settled else request)

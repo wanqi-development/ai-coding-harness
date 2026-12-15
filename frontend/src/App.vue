@@ -949,14 +949,19 @@ const activity = ref('正在思考')
 
 // 新建对话：从当前用户的仓库目录选择
 const pendingRepo = ref(false)
-const primaryRepositoryId = ref(0)
 const registeredRepositories = ref<RegisteredRepository[]>([])
 const catalogLoading = ref(false)
 const catalogError = ref('')
 let catalogRevision = 0
-const newRepositories = ref<RepositoryBindingInput[]>([])
+const newRepositories = ref<RepositoryBindingInput[]>([{ repository_id: 0 }])
 const sessionRepositories = ref<SessionRepository[]>([])
 const browseRepositoryId = ref<number>()
+const browsedRepositories = new Map<string, number>()
+
+function selectBrowseRepository(id: number) {
+  browseRepositoryId.value = id
+  if (currentId.value) browsedRepositories.set(currentId.value, id)
+}
 const repositoryListError = ref('')
 let repositoryListRevision = 0
 const repositoryDialog = ref<{
@@ -969,7 +974,7 @@ const repositoryDialog = ref<{
 watch(currentId, async (id) => {
   const revision = ++repositoryListRevision
   sessionRepositories.value = []
-  browseRepositoryId.value = undefined
+  browseRepositoryId.value = browsedRepositories.get(id)
   repositoryListError.value = ''
   if (!id) return
   try {
@@ -983,7 +988,7 @@ watch(currentId, async (id) => {
 })
 
 function openRepositoryDialog(sessionId: string) {
-  repositoryDialog.value = { sessionId, input: { repository_id: 0, alias: '' }, saving: false, error: '' }
+  repositoryDialog.value = { sessionId, input: { repository_id: 0 }, saving: false, error: '' }
 }
 
 function closeRepositoryDialog() {
@@ -997,7 +1002,7 @@ async function saveRepositoryBinding() {
   dialog.error = ''
   try {
     const result = await bindSessionRepository(dialog.sessionId, {
-      repository_id: dialog.input.repository_id, alias: dialog.input.alias.trim(),
+      repository_id: dialog.input.repository_id,
     })
     if (currentId.value === dialog.sessionId) {
       repositoryListRevision += 1
@@ -1314,8 +1319,7 @@ function startNewChat() {
   writePref(NEW_CHAT_KEY, '1')
   writePref(LAST_SESSION_KEY, '')
   pendingRepo.value = true
-  primaryRepositoryId.value = 0
-  newRepositories.value = []
+  newRepositories.value = [{ repository_id: 0 }]
   messages.value = []
   currentId.value = ''
   // 会话号清空后旧流再也复位不了 loading，这里自己收：否则「开始」按钮会一直禁用
@@ -1332,18 +1336,10 @@ function resetWorkspace() {
 }
 
 async function confirmNewChat() {
-  const repositoryId = primaryRepositoryId.value
-  if (!repositoryId || loading.value || catalogLoading.value || catalogError.value) return
-  const additional = newRepositories.value.map((repo) => ({
-    repository_id: repo.repository_id, alias: repo.alias.trim(),
-  }))
-  if (additional.some((repo) => !repo.repository_id || !repo.alias)) {
-    createError.value = '请选择每个附加仓库并填写别名，或移除空白项。'
-    return
-  }
+  if (loading.value || catalogLoading.value || catalogError.value || newRepositories.value.some((repo) => !repo.repository_id)) return
   loading.value = true
   try {
-    const created = await createSession(repositoryId, additional)
+    const created = await createSession(newRepositories.value)
     if (created.reused) {
       throw new Error('服务端返回了已有会话，未创建新会话。请确认后端已更新。')
     }
@@ -1651,15 +1647,10 @@ const TOOL_ACTIVITY: Record<string, string> = {
   grep: '正在检索代码',
   glob: '正在查找文件',
   write_todos: '正在整理任务',
-  createPlanDraft: '正在建立方案草稿',
-  getPlanDraft: '正在读取方案草稿',
-  savePlanSteps: '正在保存方案步骤',
-  publishPlan: '正在发布方案',
-  get_unexecuted_plan: '正在读取方案',
-  readPlanStep: '正在读取方案步骤',
-  recordPlanStep: '正在更新步骤验收',
-  resetPlanStatus: '正在重置方案状态',
+  create_plan: '正在保存方案',
+  get_plan: '正在读取方案',
   updatePlanStatus: '正在更新方案状态',
+  recordPlanStep: '正在更新步骤验收',
   web_search_tool: '正在联网检索',
   fetch_url: '正在抓取网页',
   create_pr: '正在提交 PR',
@@ -2138,11 +2129,7 @@ async function isRunInProgress(id: string): Promise<boolean> {
 }
 
 /**
- * 快捷动作：把预置的那句话填进输入框并直接发出去。
- *
- * 只留「无参数、点了就该发生」的两条 —— 措辞都**命中关键字层的强口令**
- * （`刷新仓库记忆` → analysis；`同步仓库` → sync **直接执行**，不经智能体、不烧 token），
- * 所以判定是确定的，不取决于分类模型怎么想。
+ * 快捷动作将预置请求填入输入框并发送，沿用会话的模型判定流程。
  */
 function quickAct(text: string) {
   if (loading.value || !workspaceReady.value || !currentId.value) return
@@ -2665,22 +2652,19 @@ onUnmounted(() => {
         <p v-else-if="catalogError" class="hint" role="alert">{{ catalogError }}</p>
         <button v-else-if="!registeredRepositories.length" type="button" class="btn"
           @click="openRepositorySettings">前往设置添加仓库</button>
-        <RepositoryPicker v-else v-model="primaryRepositoryId" label="主仓库"
-          :repositories="registeredRepositories" :disabled="loading"
-          :used-ids="newRepositories.map((repo) => repo.repository_id)" />
+        <template v-else>
         <div v-for="(repository, index) in newRepositories" :key="index" class="new-repository-row">
-          <RepositoryPicker v-model="repository.repository_id" :label="'附加仓库 ' + (index + 1)"
+          <RepositoryPicker v-model="repository.repository_id" :label="'仓库 ' + (index + 1)"
             :repositories="registeredRepositories" :disabled="loading || catalogLoading || !!catalogError"
-            :used-ids="[primaryRepositoryId, ...newRepositories.filter((_, i) => i !== index).map((repo) => repo.repository_id)]" />
-          <input v-model="repository.alias" class="repo-input" :aria-label="'附加仓库 ' + (index + 1) + ' 别名'"
-            placeholder="别名，如 frontend" :disabled="loading" />
-          <button type="button" class="btn" :disabled="loading" :aria-label="'移除附加仓库 ' + (index + 1)"
+            :used-ids="newRepositories.filter((_, i) => i !== index).map((repo) => repo.repository_id)" />
+          <button v-if="newRepositories.length > 1" type="button" class="btn" :disabled="loading" :aria-label="'移除仓库 ' + (index + 1)"
             @click="newRepositories.splice(index, 1)">移除</button>
         </div>
-        <button type="button" class="btn" :disabled="loading || catalogLoading || !!catalogError || newRepositories.length >= 20 ||
-            newRepositories.length + 1 >= registeredRepositories.length"
-          @click="newRepositories.push({ repository_id: 0, alias: '' })">＋ 添加仓库</button>
-        <button class="primary" :disabled="loading || catalogLoading || !!catalogError || !primaryRepositoryId" @click="confirmNewChat">
+        </template>
+        <button type="button" class="btn" :disabled="loading || catalogLoading || !!catalogError || newRepositories.length >= 21 ||
+            newRepositories.length >= registeredRepositories.length"
+          @click="newRepositories.push({ repository_id: 0 })">＋ 添加仓库</button>
+        <button class="primary" :disabled="loading || catalogLoading || !!catalogError || newRepositories.some((repo) => !repo.repository_id)" @click="confirmNewChat">
           开始
         </button>
       </div>
@@ -3197,12 +3181,12 @@ onUnmounted(() => {
         <!-- 代码：本机那份只读缓存（与沙箱无关）。方案不再是标签 —— 它进了聊天流 -->
         <RepoPanel
           v-else-if="!activeResource && activeTab === 'code'"
-          :key="`${currentId}:${browseRepositoryId ?? 'primary'}`"
+          :key="`${currentId}:${browseRepositoryId ?? 'default'}`"
           :session-id="currentId"
           :repositories="sessionRepositories"
           :repository-id="browseRepositoryId"
           :repository-error="repositoryListError"
-          @select-repository="browseRepositoryId = $event"
+          @select-repository="selectBrowseRepository"
         />
         <!-- 记忆：StoreBackend 上那份仓库记忆（只读；正文由 coding / review 收尾写） -->
         <MemoryPanel v-else-if="!activeResource && activeTab === 'memory'" :session-id="currentId" />
@@ -3305,8 +3289,6 @@ onUnmounted(() => {
           <RepositoryPicker v-else v-model="repositoryDialog.input.repository_id" label="仓库"
             :repositories="registeredRepositories" :disabled="repositoryDialog.saving"
             :used-ids="sessionRepositories.map((repo) => repo.repository_id)" />
-          <label>别名<input v-model="repositoryDialog.input.alias" required
-            pattern="[a-z0-9][a-z0-9_\-]{0,63}" :disabled="repositoryDialog.saving" placeholder="frontend" /></label>
           <p v-if="repositoryDialog.error" class="modal-error" role="alert">{{ repositoryDialog.error }}</p>
         </div>
         <footer class="modal-foot">

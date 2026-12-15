@@ -16,6 +16,7 @@ from ai_coding_harness.auth.service import AuthService
 from ai_coding_harness.config import Settings
 from ai_coding_harness.db import dao
 from ai_coding_harness.db.models import AuthSession, LocalCredential, User
+from tests.postgres_database import postgres_url
 
 
 class _Db:
@@ -35,7 +36,7 @@ class _Db:
 
 @pytest.fixture
 async def auth_env():
-    engine = create_async_engine("sqlite+aiosqlite:///:memory:")
+    engine = create_async_engine(postgres_url())
     async with engine.begin() as conn:
         await conn.run_sync(User.__table__.create)
         await conn.run_sync(LocalCredential.__table__.create)

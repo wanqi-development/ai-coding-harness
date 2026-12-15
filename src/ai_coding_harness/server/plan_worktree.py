@@ -59,8 +59,12 @@ fi
 
 def repository_command(worktree: PlanWorktree, url: str, *, primary_branch: str = "") -> str:
     """Initialize the base clone, verify origin, and report the current target head."""
+    return repository_checkout_command(worktree.repository, url, primary_branch=primary_branch)
+
+
+def repository_checkout_command(repository: PurePosixPath, url: str, *, primary_branch: str = "") -> str:
     return f"""set -eu
-repo={shlex.quote(worktree.repository.as_posix())}
+repo={shlex.quote(repository.as_posix())}
 url={shlex.quote(url)}
 base={shlex.quote(primary_branch)}
 if [ ! -e "$repo" ]; then

@@ -21,7 +21,10 @@ from ai_coding_harness.agent.profiles import (
 from ai_coding_harness.config import Settings
 from ai_coding_harness.tools.git import GiteeRepo
 from ai_coding_harness.tools.handoff import HandoffContext
-from ai_coding_harness.tools.plan import PlanContext
+from ai_coding_harness.session.context import Session
+from ai_coding_harness.session.sandbox_runtime import SandboxRuntime
+from ai_coding_harness.session.task_context import TaskContext
+from ai_coding_harness.session.workspace import Workspace
 from ai_coding_harness.tools.register import build_main_tools, build_subagent_tools
 
 REPO = GiteeRepo(owner="owner", repo="repo", token="test-token")
@@ -48,10 +51,9 @@ def _subagent(role: str, *, review_only: bool = False) -> list[str]:
             Settings(),
             web_search_tool=_fake("web_search_tool"),  # type: ignore[arg-type]
             fetch_url_tool=_fake("fetch_url_tool"),  # type: ignore[arg-type]
-            repo=REPO,
             database=object(),  # type: ignore[arg-type]  # 只为通过 build_plan_tools 的真值判断
-            plan_ctx=PlanContext(session_db_id=1, owner="owner", repo="repo"),
-            backend=_fake_backend(),  # type: ignore[arg-type]
+            session=Session(public_id="s", db_id=1, repo=REPO, repo_url=REPO.web_url),
+            runtime=SandboxRuntime(None, _fake_backend()),  # type: ignore[arg-type]
             review_only=review_only,
         )
     )
@@ -63,8 +65,8 @@ def _main() -> list[str]:
             Settings(),
             _fake("web_search_tool"),  # type: ignore[arg-type]
             _fake("fetch_url_tool"),  # type: ignore[arg-type]
-            REPO,
-            _fake_backend(),  # type: ignore[arg-type]
+            Session("s", 1, REPO, REPO.web_url),
+            SandboxRuntime(None, _fake_backend()),  # type: ignore[arg-type]
         )
     )
 
@@ -86,12 +88,34 @@ def _main_with_handoff(form: str) -> list[str]:
             Settings(),
             _fake("web_search_tool"),  # type: ignore[arg-type]
             _fake("fetch_url_tool"),  # type: ignore[arg-type]
-            REPO,
-            _fake_backend(),  # type: ignore[arg-type]
+            Session("s", 1, REPO, REPO.web_url),
+            SandboxRuntime(None, _fake_backend()),  # type: ignore[arg-type]
             form=form,
             handoff=_handoff(form),
         )
     )
+
+
+def test_registry_uses_bound_workspace_for_all_roles(monkeypatch):
+    from ai_coding_harness.tools import register
+
+    session = Session("s", 1, REPO, REPO.web_url, user_id=1)
+    task = TaskContext(1, 8, "/project/plans/plan-79/repo-8", task_id=12, plan_id=79)
+    runtime = Workspace(None, _fake_backend(), task)  # type: ignore[arg-type]
+    args = (Settings(_env_file=None), _fake("search"), _fake("fetch"), session, runtime)
+    env, reviews, sync, contexts = [], [], [], []
+    monkeypatch.setattr(register, "build_environment_tools", lambda backend, cwd: env.append((backend, cwd)) or [])
+    monkeypatch.setattr(register, "build_review_tools", lambda ctx: reviews.append(ctx) or [])
+    monkeypatch.setattr(register, "build_repo_sync_tools", lambda ctx: sync.append(ctx) or [])
+    monkeypatch.setattr(register, "build_work_task_tools", lambda ctx: contexts.append(ctx) or [])
+    for form in (PLAN_FORM, QA_FORM, ORCHESTRATE_FORM):
+        build_main_tools(*args, database=object(), form=form)
+    for role in ("coder", "planner", "reviewer"):
+        build_subagent_tools(role, *args, database=object())
+    assert env == [(runtime.backend, task.repo_dir)] * 3
+    assert reviews and all(r.plan_id == 79 and r.repo_dir == task.repo_dir and r.backend is runtime.backend for r in reviews)
+    assert len(sync) == 1 and sync[0].repo_dir == task.repo_dir and sync[0].backend is runtime.backend
+    assert contexts and all(c.session is session and c.task is task for c in contexts)
 
 
 def test_main_can_read_and_post_pr_comments():
@@ -106,9 +130,8 @@ def test_main_can_read_and_post_pr_comments():
         "close_pr",
         "getPlanReference",
         "getPlanDelivery",
-        "get_unexecuted_plan",
+        "get_plan",
         "updatePlanStatus",
-        "planExists",
         "save_repo_memory",
         "read_repo_memory",
     ]
@@ -166,51 +189,30 @@ def test_planner_gets_no_pr_tools():
         "web_search_tool",
         "fetch_url_tool",
         "listPlanRepositories",
-        "createPlanDraft",
-        "getPlanDraft",
-        "revisePlan",
-        "savePlanSteps",
-        "publishPlan",
-        "getPlan",
+        "create_plan",
+        "get_plan",
         "deletePlan",
         "getExecutionEnvironment",
         "updatePlanStatus",
-        "resetPlanStatus",
         "read_repo_memory",
         "save_repo_memory",
     }
 
 
-def test_plan_exists_is_the_cheap_lookup():
-    """``planExists`` 是只回布尔的轻量查询：两个形态都该拿到它（2026-10-13 用户口径）。
-
-    plan 形态用它代替「为了判存在性把一万字正文读回来」，coding 形态用它做「派 coder 之前
-    确认那份方案还能实施」—— 正文让 coder 自己用 ``get_unexecuted_plan`` 取。
-    """
-    assert "planExists" in _main_with_handoff(PLAN_FORM)
-    assert "planExists" in _main_with_handoff(ORCHESTRATE_FORM)
+def test_reference_is_the_cheap_lookup():
+    for form in (PLAN_FORM, ORCHESTRATE_FORM):
+        names = _main_with_handoff(form)
+        assert "getPlanReference" in names and "planExists" not in names
 
 
 @pytest.mark.parametrize("form", [ORCHESTRATE_FORM, QA_FORM])
-def test_other_forms_have_no_plan_crud_tools(form):
-    """别的形态不该拿到改方案的工具：qa 不碰方案，orchestrate 只管编排。"""
-    names = set(_main_with_handoff(form))
-
-    assert not names & {
-        "createPlanDraft", "revisePlan", "savePlanSteps", "publishPlan", "getPlan", "deletePlan",
-    }, form
+def test_other_forms_cannot_edit_plan_contents(form):
+    assert not set(_main_with_handoff(form)) & {"create_plan", "deletePlan"}
 
 
-def test_orchestrate_can_look_up_an_unexecuted_plan_but_not_edit_one():
+def test_orchestrate_can_read_plan_contents_and_change_status():
     names = set(_main_with_handoff(ORCHESTRATE_FORM))
-
-    assert {"getPlanReference", "get_unexecuted_plan"} <= names
-    assert not (
-        names & {
-            "createPlanDraft", "revisePlan", "savePlanSteps", "publishPlan",
-            "getPlan", "deletePlan",
-        }
-    )
+    assert {"getPlanReference", "get_plan", "updatePlanStatus"} <= names
 
 
 @pytest.mark.parametrize(

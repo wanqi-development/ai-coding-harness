@@ -37,7 +37,7 @@ def get_thread_id() -> str | None:
 
 
 def get_clarification() -> dict[str, Any] | None:
-    """低置信度澄清信息（configurable.clarification）；不是澄清轮就是 ``None``。"""
+    """QA 意图核对信息（configurable.clarification）；不是澄清轮就是 ``None``。"""
     value = get_configurable("clarification")
     return value if isinstance(value, dict) else None
 

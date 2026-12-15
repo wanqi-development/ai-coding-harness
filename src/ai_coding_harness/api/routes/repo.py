@@ -23,7 +23,7 @@ from ai_coding_harness.api.schemas import (
     RepoTreeEntry,
 )
 from ai_coding_harness.api.session_lookup import resolve_session
-from ai_coding_harness.tools.repo_access import repository_spec
+from ai_coding_harness.session.context import repository_spec_for
 from ai_coding_harness.infra.repo_cache import (
     GitMissingError,
     RepoSpec,
@@ -66,14 +66,13 @@ async def _spec(request: Request, session_id: str, repo_id: int | None = None):
         if manager is not None
         else request.app.state.settings
     )
-    if repo_id is None:
+    if repo_id is None and not session.repositories:
         return settings, RepoSpec.from_session(session)
-    binding = next((item for item in session.repositories if item.id == repo_id), None)
-    if binding is None:
-        raise HTTPException(status_code=404, detail="没有找到该会话的仓库。")
-    if binding.is_primary:
-        return settings, RepoSpec.from_session(session)
-    repo = repository_spec(settings, binding.url)
+    try:
+        binding = session.get_repository(repo_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=422 if repo_id is None else 404, detail=str(exc)) from None
+    repo = repository_spec_for(session, binding)
     return settings, RepoSpec(
         owner=repo.owner, repo=repo.repo, url=repo.web_url, token=repo.token,
         git_username=repo.git_username, platform=repo.platform,

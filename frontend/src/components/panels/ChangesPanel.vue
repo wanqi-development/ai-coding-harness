@@ -227,6 +227,7 @@ async function pick(file: FileChange): Promise<void> {
       props.changes.base,
       props.changes.head,
       file.path,
+      props.changes.session_repo_id,
     )
     cache.value = {
       ...cache.value,

@@ -6,8 +6,7 @@ from os import urandom
 
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from sqlalchemy import and_, case, delete, or_, select
-from sqlalchemy.dialects.postgresql import insert as pg_insert
-from sqlalchemy.dialects.sqlite import insert as sqlite_insert
+from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ai_coding_harness.config import Settings
@@ -59,7 +58,6 @@ async def save_variable(
 ) -> CommandEnvironmentVariable:
     nonce = urandom(12)
     ciphertext = nonce + cipher.encrypt(nonce, value.encode(), scope.associated_data(name))
-    insert = sqlite_insert if db.get_bind().dialect.name == "sqlite" else pg_insert
     changes = {"description": description, "ciphertext": ciphertext, "updated_at": datetime.now(UTC)}
     row = CommandEnvironmentVariable
     conflict_filter = None
@@ -90,14 +88,15 @@ async def command_variables(
 ) -> tuple[int, dict[str, tuple[EnvironmentScope, bytes]]] | None:
     """Validate the workspace binding and fetch only requested, winning values."""
     binding = SessionRepository
-    target = binding.id == session_repo_id if session_repo_id is not None else binding.is_primary.is_(True)
     result = await db.execute(
         select(binding.id, binding.repository_id).join(AgentSession, AgentSession.id == binding.session_id).where(
-            binding.session_id == session_id, target,
+            binding.session_id == session_id,
             AgentSession.user_id == user_id, AgentSession.status == "active",
-        )
+            *((binding.id == session_repo_id,) if session_repo_id is not None else ()),
+        ).limit(2)
     )
-    bound = result.one_or_none()
+    rows = result.all()
+    bound = rows[0] if len(rows) == 1 else None
     if bound is None:
         return None
     binding_id, repository_id = bound

@@ -3,29 +3,30 @@
 from __future__ import annotations
 
 from collections.abc import AsyncIterator
-from functools import partial
 from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
 from langchain_core.messages import AIMessage, HumanMessage
 from langgraph.types import Command
 
-from ai_coding_harness.agent.profiles import profile_for
+from ai_coding_harness.agent.profiles import TASK_TYPES, profile_for
 from ai_coding_harness.agent.turn_state import TurnState
 from ai_coding_harness.config import Settings
 from ai_coding_harness.db import Database, dao
 from ai_coding_harness.db.dao import git_approvals
 from ai_coding_harness.db.models import GitApproval
+from ai_coding_harness.safety.credential_pii import credential_detector, credential_terms, redact_credentials
 from ai_coding_harness.safety.redact import redact, secret_terms
-from ai_coding_harness.server.intent import TASK_TYPES
 from ai_coding_harness.server.output_run_context import current_output_run
 from ai_coding_harness.session.manager import Session, SessionManager
+from ai_coding_harness.session.sandbox_runtime import SandboxRuntime
+from ai_coding_harness.session.workspace import Workspace, default_repo_dir
 from ai_coding_harness.tools.review import cleanup_pr_review_snapshots
 
 from .collector import redact_run_payload
 from .continuation import TurnContinuation
-from .intent import TurnIntent
 from .records import TurnRecords
+from .task_target import WorkTarget, bind_work_target
 
 if TYPE_CHECKING:
     from .runner import TurnExecutor
@@ -109,7 +110,6 @@ class ApprovalFlow:
         database: Database,
         manager: SessionManager,
         approvals: ApprovalStore,
-        intents: TurnIntent,
         records: TurnRecords,
         executor: TurnExecutor,
     ) -> None:
@@ -117,9 +117,42 @@ class ApprovalFlow:
         self._db = database
         self._manager = manager
         self._approvals = approvals
-        self._intents = intents
         self._records = records
         self._executor = executor
+
+    async def _restore_workspace(
+        self, session: Session, runtime: SandboxRuntime, execution: dict[str, Any], *, state: TurnState | None = None,
+    ) -> tuple[Session, SandboxRuntime | Workspace]:
+        """Only reopen the saved target. Never choose another task or confirm a plan."""
+        if not execution:
+            return session, runtime
+        plan_id = execution.get("plan_id")
+        binding_id = execution.get("session_repo_id")
+        pr_number = execution.get("pr_number")
+        task_id = execution.get("task_id")
+        ids = (plan_id, binding_id, pr_number, task_id, execution.get("session_id"), execution.get("pull_request_id"))
+        kind = "PR " if pr_number is not None else "方案" if plan_id is not None else "仓库"
+        try:
+            if execution.get("session_id", session.db_id) != session.db_id:
+                raise ValueError("invalid approval session")
+            if binding_id is None and (task_id is None or "session_repo_id" in execution):
+                raise ValueError("missing approval repository")
+            if task_id is None and execution.get("pull_request_id") is not None:
+                raise ValueError("missing approval task")
+            if any(type(value) is not int or value <= 0 for value in ids if value is not None):
+                raise ValueError("invalid approval target")
+            if (plan_id is not None or pr_number is not None) and (binding_id is None or task_id is None):
+                raise ValueError("incomplete approval target")
+            target = WorkTarget(
+                task_id=task_id, session_repo_id=binding_id, requirement="",
+                operation=execution.get("operation") or "resume",
+            ).model_copy(update={"plan_id": plan_id, "pr_number": pr_number})
+            return await bind_work_target(
+                self._manager, self._db, self._records, session, runtime,
+                state if state is not None else TurnState(), target, saved=execution,
+            )
+        except ValueError as exc:
+            raise ValueError(f"无法核对审批对应的{kind}工作区，未执行 Git 操作。") from exc
 
     async def resume(
         self, session: Session, approval_id: str, choice: str
@@ -176,35 +209,14 @@ class ApprovalFlow:
             return
         runtime = await self._manager.ensure_runtime(session)
         continuation = TurnContinuation.from_details(turn)
-        execution = continuation.state.get("runtime_state") or {}
-        plan_id = execution.get("execution_plan_id")
-        binding_id = execution.get("execution_session_repo_id")
-        pr_number = execution.get("execution_pr_number")
-        if pr_number is not None:
-            try:
-                if type(pr_number) is not int or type(binding_id) is not int:
-                    raise ValueError("invalid PR approval target")
-                session, runtime = await self._manager.prepare_pull_execution(
-                    session, runtime, number=pr_number, binding_id=binding_id,
-                    requirement=message or "",
-                )
-            except ValueError:
-                yield {"type": "error", "error": "无法核对审批对应的 PR 工作区，未执行 Git 操作。"}
-                yield {"type": "done"}
-                return
-        elif plan_id is not None or binding_id is not None:
-            if type(plan_id) is not int or type(binding_id) is not int:
-                yield {"type": "error", "error": "审批缺少方案工作区绑定，未执行 Git 操作。"}
-                yield {"type": "done"}
-                return
-            try:
-                session, runtime = await self._manager.prepare_plan_execution(
-                    session, runtime, plan_id, expected_binding=binding_id, resume_approval=True,
-                )
-            except ValueError:
-                yield {"type": "error", "error": "无法核对审批对应的方案工作区，未执行 Git 操作。"}
-                yield {"type": "done"}
-                return
+        try:
+            execution = continuation.workspace_checkpoint()
+            state = continuation.restore_state(message=message or "", settings=self._settings)
+            session, runtime = await self._restore_workspace(session, runtime, execution, state=state)
+        except ValueError as exc:
+            yield {"type": "error", "error": str(exc)}
+            yield {"type": "done"}
+            return
         profile = profile_for(intent)
         agent = self._manager.get_agent(runtime, session, profile)
         snapshot = await agent.aget_state({"configurable": {"thread_id": thread_id}})
@@ -246,26 +258,19 @@ class ApprovalFlow:
         if action == git_approvals.COMMAND_ENV_ACTION and expired:
             resume_payload["choice"] = "expired"
 
-        state = continuation.restore_state(
-            message=message,
-            settings=self._settings,
-            allowed_intents=TASK_TYPES,
-        )
-        state.rejudge = partial(
-            self._intents.rejudge,
-            session=session,
-            accounting=state.accounting,
-            allowed_intents=TASK_TYPES,
-        )
-        state.validation_backend = runtime.backend
-        state.validation_repo_dir = getattr(runtime, "repo_dir", None) or (
-            f"{self._settings.sandbox_project_dir.rstrip('/')}/{session.repo.repo}"
-        )
-        terms = secret_terms(
-            session.repo.token,
-            *self._settings.code_platform_secret_values(),
-            *self._settings.model_secret_values(),
-        )
+        get_settings = getattr(self._manager, "settings_for", None)
+        settings = get_settings(session) if get_settings is not None else self._settings
+        terms = credential_terms(settings, session.repo)
+        detector = credential_detector(terms)
+        message = redact_credentials(message, detector)
+        state.message = message
+        state.intent_context.dialogue = [
+            {**item, "content": redact_credentials(item["content"], detector)}
+            for item in state.intent_context.dialogue
+        ]
+        if not isinstance(runtime, Workspace):
+            state.validation_backend = runtime.backend
+            state.validation_repo_dir = default_repo_dir(self._settings, session)
         paused = False
         try:
             async for event in self._executor.execute(
@@ -278,6 +283,7 @@ class ApprovalFlow:
                 clarification=turn.get("clarification"),
                 initial_pr_refs=continuation.pr_refs,
                 continuation=continuation,
+                agent=agent,
                 resume=Command(
                     resume={interrupt_id: resume_payload}
                 ),
