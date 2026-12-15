@@ -12,16 +12,15 @@ import json
 import logging
 import os
 import time
-from dataclasses import asdict, dataclass, replace
+from dataclasses import asdict, dataclass
 from typing import Any
 
 from ai_coding_harness.config import Settings
 from ai_coding_harness.session.context import Session
-from ai_coding_harness.core.codeplatform import Platform, RepoSpec
 
 logger = logging.getLogger(__name__)
 
-SESSION_SNAPSHOT_SCHEMA_VERSION = 1
+SESSION_SNAPSHOT_SCHEMA_VERSION = 2
 
 
 def _b64e(value: bytes) -> str:
@@ -56,75 +55,21 @@ class SessionSnapshot:
     db_id: int
     user_id: int | None
     status: str
-    repo_url: str
-    platform: str
-    owner: str
-    repo: str
-    git_username: str
-    git_token: str
 
     @classmethod
     def from_session(cls, session: Session) -> SessionSnapshot:
-        # Bindings may be added without changing the cached session version.
-        return cls.from_parts(
-            public_id=session.public_id, db_id=session.db_id, user_id=session.user_id,
-            status=session.status, repo_url=session.repo_url, repo=session.repo,
-            credential_version=session.credential_version, session_version=session.session_version,
-        )
-
-    @classmethod
-    def from_parts(
-        cls,
-        *,
-        public_id: str,
-        db_id: int,
-        user_id: int | None,
-        status: str,
-        repo_url: str,
-        repo: RepoSpec,
-        credential_version: int,
-        session_version: int,
-    ) -> SessionSnapshot:
+        # Repository bindings, user settings and workspace selection are request-local.
         return cls(
             schema_version=SESSION_SNAPSHOT_SCHEMA_VERSION,
-            session_version=int(session_version),
-            credential_version=int(credential_version),
-            public_id=public_id,
-            db_id=int(db_id),
-            user_id=user_id,
-            status=status,
-            repo_url=repo_url,
-            platform=repo.platform.value,
-            owner=repo.owner,
-            repo=repo.repo,
-            git_username=repo.git_username,
-            git_token=repo.token,
-        )
-
-    def with_credentials(self, *, token: str, git_username: str) -> SessionSnapshot:
-        return replace(
-            self,
-            git_token=token,
-            git_username=git_username,
-            credential_version=self.credential_version + 1,
-            session_version=self.session_version + 1,
+            public_id=session.public_id, db_id=session.db_id, user_id=session.user_id,
+            status=session.status, credential_version=session.credential_version,
+            session_version=session.session_version,
         )
 
     def to_session(self) -> Session:
         return Session(
-            public_id=self.public_id,
-            db_id=self.db_id,
-            user_id=self.user_id,
-            repo=RepoSpec(
-                platform=Platform.of(self.platform),
-                owner=self.owner,
-                repo=self.repo,
-                token=self.git_token,
-                git_username=self.git_username,
-            ),
-            repo_url=self.repo_url,
-            status=self.status,
-            credential_version=self.credential_version,
+            public_id=self.public_id, db_id=self.db_id, user_id=self.user_id,
+            status=self.status, credential_version=self.credential_version,
             session_version=self.session_version,
         )
 

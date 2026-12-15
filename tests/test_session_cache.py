@@ -8,7 +8,7 @@ import json
 import pytest
 
 from ai_coding_harness.config import Settings
-from ai_coding_harness.core.codeplatform import Platform, RepoSpec
+from ai_coding_harness.session.context import Session
 from ai_coding_harness.session.session_cache import (
     MemorySessionCache,
     RedisSessionCache,
@@ -44,23 +44,11 @@ class FakeRedis:
         return 1 if self.data.pop(key, None) is not None else 0
 
 
-def _snapshot(token: str = "ghp_super_secret") -> SessionSnapshot:
-    return SessionSnapshot.from_parts(
-        public_id="11111111-1111-1111-1111-111111111111",
-        db_id=7,
-        user_id=3,
-        status="active",
-        repo_url="https://github.com/acme/demo.git",
-        repo=RepoSpec(
-            platform=Platform.GITHUB,
-            owner="acme",
-            repo="demo",
-            token=token,
-            git_username="x-access-token",
-        ),
-        credential_version=4,
-        session_version=9,
-    )
+def _snapshot() -> SessionSnapshot:
+    return SessionSnapshot.from_session(Session(
+        public_id="11111111-1111-1111-1111-111111111111", db_id=7, user_id=3,
+        credential_version=4, session_version=9,
+    ))
 
 
 def _key() -> bytes:
@@ -81,10 +69,10 @@ async def test_redis_snapshot_round_trip_is_encrypted() -> None:
     await cache.put(source)
 
     raw = next(iter(redis.data.values()))
-    assert "ghp_super_secret" not in raw
-    assert "acme" not in raw
+    assert source.public_id not in raw
+    assert not {"git_token", "git_username", "repo_url", "repo", "platform", "owner"} & source.payload().keys()
     envelope = json.loads(raw)
-    assert envelope["schema_version"] == 1
+    assert envelope["schema_version"] == 2
     assert envelope["key_version"] == 2
     assert envelope["nonce"]
     assert envelope["ciphertext"]
@@ -105,7 +93,7 @@ async def test_an_incompatible_cached_schema_is_discarded() -> None:
     await cache.put(snapshot)
     key = next(iter(redis.data))
     envelope = json.loads(redis.data[key])
-    envelope["schema_version"] = 999
+    envelope["schema_version"] = 1
     redis.data[key] = json.dumps(envelope)
 
     assert await cache.get(snapshot.public_id) is None

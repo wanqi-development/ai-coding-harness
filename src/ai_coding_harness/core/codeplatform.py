@@ -1,7 +1,6 @@
 """代码托管平台（Gitee / GitHub）的公共口径。
 
-一个会话绑一个仓库 → 一个平台。平台由**仓库地址**解析（会话级，记在
-``sessions.git_platform``），也能由 **PR 链接**解析（工具入参级：贴的是哪个平台的链接
+一个会话可以绑定多个仓库。平台由**仓库地址**解析，也能由 **PR 链接**解析（工具入参级：贴的是哪个平台的链接
 就查哪个）。对模型暴露的工具只有一套（见 ``tools/git.py``），平台差异全在
 ``tools/gitee_client.py`` / ``tools/github_client.py`` 两个实现里。
 
@@ -17,14 +16,14 @@ from urllib.parse import urlparse
 
 
 class Platform(str, Enum):
-    """支持的平台。``sessions.git_platform`` 存的就是这里的取值。"""
+    """支持的代码托管平台。"""
 
     GITEE = "gitee"
     GITHUB = "github"
 
     @classmethod
     def of(cls, value: str | None) -> Platform:
-        """按库里的取值还原；空值与认不出的取值一律当 **Gitee**（老会话零迁移）。"""
+        """按库里的取值还原；空值与认不出的取值一律当 **Gitee**。"""
         try:
             return cls(str(value or "").strip().lower())
         except ValueError:

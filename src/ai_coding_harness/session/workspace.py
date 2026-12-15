@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import logging
 import shlex
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from datetime import timedelta
 from pathlib import PurePosixPath
 
@@ -21,7 +21,7 @@ from ai_coding_harness.safety.permissions import CommandSafety
 from ai_coding_harness.sandbox.proxy import OpenSandboxProxy
 from ai_coding_harness.server.plan_delivery import list_repository_stages, next_repository_stage
 from ai_coding_harness.server.plan_worktree import PlanWorktree, repository_checkout_command, repository_command
-from ai_coding_harness.session.context import Session, repository_spec_for
+from ai_coding_harness.session.context import Session
 from ai_coding_harness.session.sandbox_runtime import SandboxRuntime
 from ai_coding_harness.session.task_context import TaskContext
 from ai_coding_harness.session.user_runtime import settings_for_user
@@ -31,8 +31,10 @@ logger = logging.getLogger(__name__)
 
 
 def default_repo_dir(settings: Settings, session: Session) -> str:
-    """The original checkout path used by an unscoped session."""
-    return (PurePosixPath(settings.sandbox_project_dir) / session.repo.repo).as_posix()
+    """Use a bound repository's checkout, or the sandbox project root before binding."""
+    binding = getattr(session, "target_binding", None)
+    root = PurePosixPath(settings.sandbox_project_dir)
+    return (root / binding.checkout_subdir).as_posix() if binding is not None else root.as_posix()
 
 
 @dataclass(frozen=True, slots=True)
@@ -69,13 +71,6 @@ class WorkspaceManager:
             self._store, self._settings.memories_prefix,
         )
         return Workspace(runtime.sandbox, backend, task)
-
-    @staticmethod
-    def _scope(session: Session, binding: RepositoryBinding) -> Session:
-        repo = repository_spec_for(session, binding)
-        if repo.platform != session.repo.platform:
-            raise ValueError("当前工作区不支持切换 Git 平台凭据。")
-        return replace(session, repo=repo, repo_url=binding.url)
 
     async def _plan_checkout(
         self, session: Session, plan_id: int, *, expected_binding: int | None,
@@ -125,7 +120,7 @@ class WorkspaceManager:
             session, plan_id, expected_binding=expected_binding,
             delivery_only=delivery_only, resume_approval=resume_approval,
         )
-        scoped = self._scope(session, binding)
+        scoped = session.for_repository(binding.id)
         worktree = PlanWorktree(self._root, plan_id, binding.id)
         base = await runtime.sandbox.run(
             repository_command(worktree, scoped.repo.web_url, primary_branch=pinned.base_ref if pinned else ""),
@@ -157,19 +152,15 @@ class WorkspaceManager:
         self, session: Session, runtime: SandboxRuntime, *, binding_id: int,
     ) -> tuple[Session, Workspace]:
         binding = session.get_repository(binding_id)
-        scoped = self._scope(session, binding)
-        if scoped.repo.full_name.casefold() == session.repo.full_name.casefold():
-            repo_dir = default_repo_dir(self._settings, session)
-        else:
-            directory = self._root / binding.checkout_subdir
-            result = await runtime.sandbox.run(
-                repository_checkout_command(directory, scoped.repo.web_url),
-                timeout=timedelta(seconds=180),
-            )
-            if result.exit_code != 0:
-                raise ValueError("无法准备目标仓库，请检查仓库权限及工作区。")
-            repo_dir = directory.as_posix()
-        task = TaskContext(session.db_id, binding.id, repo_dir)
+        scoped = session.for_repository(binding.id)
+        directory = self._root / binding.checkout_subdir
+        result = await runtime.sandbox.run(
+            repository_checkout_command(directory, scoped.repo.web_url),
+            timeout=timedelta(seconds=180),
+        )
+        if result.exit_code != 0:
+            raise ValueError("无法准备目标仓库，请检查仓库权限及工作区。")
+        task = TaskContext(session.db_id, binding.id, directory.as_posix())
         return scoped, self._workspace(runtime, task)
 
     def pull_tracker(self, session: Session):
@@ -188,7 +179,7 @@ class WorkspaceManager:
         from ai_coding_harness.tools.pr_client import PrLookupError
 
         binding = session.get_repository(binding_id)
-        scoped = self._scope(session, binding)
+        scoped = session.for_repository(binding.id)
         repo = scoped.repo
         tracker = self.pull_tracker(scoped)
         try:

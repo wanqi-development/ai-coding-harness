@@ -29,8 +29,8 @@ async def test_branch_prefix_and_archive_without_a_successor(tmp_path):
     try:
         async with database.session() as db:
             source = await dao.create_session(db, public_id=uuid4(), user_id=1)
-            repo = await dao.create_repository(
-                db, session_id=source.id, owner="team", name="backend", url="https://gitee.com/team/backend",
+            await add_binding(
+                db, session_id=source.id, platform="gitee", owner="team", name="backend", url="https://gitee.com/team/backend",
             )
             await add_binding(
                 db, session_id=source.id, platform="gitee", owner="team", name="frontend",
@@ -45,7 +45,7 @@ async def test_branch_prefix_and_archive_without_a_successor(tmp_path):
                     cutoff = record.id
             rows = await live_conversation(db, source.id, cutoff)
             assert source.workspace_id is not None and source.workspace_id != source.public_id
-            child = await create_context_branch(db, source, repo, rows, cutoff)
+            child = await create_context_branch(db, source, rows, cutoff)
             assert await inherited_model_messages(db, child.id) == [
                 {"role": "user", "content": "question"}, {"role": "assistant", "content": "answer"},
             ]
@@ -53,8 +53,8 @@ async def test_branch_prefix_and_archive_without_a_successor(tmp_path):
                 source.id, cutoff, "reply-checkpoint",
             )
             from ai_coding_harness.session.context import Session
-            original = Session.from_rows(source, repo)
-            branched = Session.from_rows(child, repo)
+            original = Session.from_row(source)
+            branched = Session.from_row(child)
             source_binding = (await list_bindings(db, source.id))[0]
             child_binding = (await list_bindings(db, child.id))[0]
             task = await dao.create_work_task(

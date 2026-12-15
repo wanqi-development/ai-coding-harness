@@ -66,12 +66,10 @@ async def _spec(request: Request, session_id: str, repo_id: int | None = None):
         if manager is not None
         else request.app.state.settings
     )
-    if repo_id is None and not session.repositories:
-        return settings, RepoSpec.from_session(session)
     try:
         binding = session.get_repository(repo_id)
     except ValueError as exc:
-        raise HTTPException(status_code=422 if repo_id is None else 404, detail=str(exc)) from None
+        raise HTTPException(status_code=404 if repo_id is not None else 422, detail=str(exc)) from None
     repo = repository_spec_for(session, binding)
     return settings, RepoSpec(
         owner=repo.owner, repo=repo.repo, url=repo.web_url, token=repo.token,

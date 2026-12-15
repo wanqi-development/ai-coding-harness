@@ -10,6 +10,7 @@ import json
 import pytest
 from langchain_core.runnables.config import var_child_runnable_config
 
+from tests.session_factory import single_repo_session
 from ai_coding_harness.agent.turn_state import TurnState
 from ai_coding_harness.config import Settings
 from ai_coding_harness.tools import git as git_mod
@@ -23,7 +24,7 @@ from ai_coding_harness.tools.register import build_subagent_tools
 
 def _session() -> Session:
     repo = GiteeRepo(owner="owner", repo="repo")
-    return Session(public_id="s", db_id=1, repo=repo, repo_url=repo.web_url)
+    return single_repo_session(public_id="s", db_id=1, repo=repo)
 
 
 def _plan(**over) -> SimpleNamespace:

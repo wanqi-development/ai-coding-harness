@@ -13,7 +13,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from ai_coding_harness.db import dao
 from ai_coding_harness.db.dao.session_repositories import add_binding, list_bindings
-from ai_coding_harness.db.models import AgentSession, Repository, SessionArchive, SessionRecord, SessionRecordDetail
+from ai_coding_harness.db.models import AgentSession, SessionArchive, SessionRecord, SessionRecordDetail
 from ai_coding_harness.server.archive_storage import ObjectStore
 
 _CONVERSATION_TYPES = ("user", "assistant")
@@ -52,16 +52,17 @@ async def live_conversation(db: AsyncSession, session_id: int, record_id: int | 
 
 
 async def create_context_branch(
-    db: AsyncSession, source: AgentSession, repo: Repository, rows: list[dict], record_id: int | None,
+    db: AsyncSession, source: AgentSession, rows: list[dict], record_id: int | None,
 ) -> AgentSession:
     if record_id is not None and (
         not rows or rows[-1]["id"] != record_id or rows[-1]["type"] != "assistant"
     ):
         raise ValueError("未找到当前会话中指定的 Agent 回复。")
+    bindings = await list_bindings(db, source.id)
+    if not bindings:
+        raise ValueError("原会话没有可继承的仓库。")
     child = await dao.create_session(
         db, public_id=uuid4(), user_id=source.user_id,
-        git_platform=source.git_platform, gitee_token=source.gitee_token,
-        gitee_username=source.gitee_username,
     )
     child.parent_session_id = source.id
     child.fork_record_id = record_id if record_id is not None else (rows[-1]["id"] if rows else None)
@@ -71,20 +72,10 @@ async def create_context_branch(
         checkpoint = extra.get("completed_checkpoint_id")
         if isinstance(checkpoint, str) and 0 < len(checkpoint) <= 128:
             child.fork_checkpoint_id = checkpoint
-    await dao.create_repository(
-        db, session_id=child.id, owner=repo.owner, name=repo.name, url=repo.url, platform=repo.platform,
-    )
-    from ai_coding_harness.core.codeplatform import parse_repo_url
-
-    for binding in await list_bindings(db, source.id):
-        if (binding.platform, binding.owner, binding.name) == (
-            repo.platform, repo.owner.lower(), repo.name.lower(),
-        ):
-            continue
-        platform, owner, name = parse_repo_url(binding.url)
+    for binding in bindings:
         await add_binding(
-            db, session_id=child.id, platform=platform.value, owner=owner, name=name,
-            url=binding.url,
+            db, session_id=child.id, platform=binding.platform, owner=binding.owner,
+            name=binding.name, url=binding.url,
         )
     for row in rows:
         cloned = await dao.add_record(

@@ -237,9 +237,7 @@ export async function putMySettings(payload: {
 export interface SessionItem {
   session_id: string
   title: string | null
-  owner: string | null
-  repo: string | null
-  repo_url: string | null
+  repositories: SessionRepository[]
   status: string
   read_only?: boolean
   user_id?: number | null
@@ -625,8 +623,8 @@ export async function listSessions(allUsers = false): Promise<SessionItem[]> {
 /** 用户明确新建会话，即使已有同仓会话也不复用。 */
 export async function createSession(
   repositories: RepositoryBindingInput[],
-): Promise<{ sessionId: string; reused: boolean }> {
-  const body = { repositories, reuse_existing: false }
+): Promise<{ sessionId: string }> {
+  const body = { repositories }
   const r = await fetch('/sessions', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
@@ -634,7 +632,7 @@ export async function createSession(
   })
   if (!r.ok) throw new Error(await errorDetail(r, `创建会话失败：${r.status}`))
   const data = await r.json()
-  return { sessionId: data.session_id, reused: Boolean(data.reused) }
+  return { sessionId: data.session_id }
 }
 
 export async function destroySession(id: string): Promise<void> {
@@ -796,8 +794,12 @@ export async function resolveGitApproval(
  * 记忆正文由授权的智能体写入，PR 相关字段由平台在处理对应 PR 时增量更新 ——
  * 所以这里只有读，没有写。
  */
-export async function getMemory(id: string): Promise<MemorySnapshot> {
-  const r = await fetch(`/sessions/${id}/memory`)
+function repositoryQuery(repositoryId?: number): string {
+  return repositoryId === undefined ? '' : '?session_repo_id=' + repositoryId
+}
+
+export async function getMemory(id: string, repositoryId?: number): Promise<MemorySnapshot> {
+  const r = await fetch(`/sessions/${id}/memory${repositoryQuery(repositoryId)}`)
   if (!r.ok) throw new Error(await errorDetail(r, `记忆加载失败：${r.status}`))
   return r.json()
 }
@@ -806,8 +808,10 @@ export async function getMemory(id: string): Promise<MemorySnapshot> {
 export async function getMemoryDocument(
   id: string,
   path: string,
+  repositoryId?: number,
 ): Promise<MemoryDocumentSnapshot> {
   const query = new URLSearchParams({ path })
+  if (repositoryId !== undefined) query.set('session_repo_id', String(repositoryId))
   const r = await fetch(`/sessions/${id}/memory/document?${query}`)
   if (!r.ok) throw new Error(await errorDetail(r, `记忆文档加载失败：${r.status}`))
   return r.json()
@@ -819,8 +823,8 @@ export async function getMemoryDocument(
  * **查不到会抛错**（后端 502 + 原因），不是返回空列表 —— 「一个 PR 都没有」和「这次没查成」
  * 在界面上必须是两句话，所以调用方要把错误单独显示，别当成空态。
  */
-export async function getPulls(id: string): Promise<PullList> {
-  const r = await fetch(`/sessions/${id}/pulls`)
+export async function getPulls(id: string, repositoryId?: number): Promise<PullList> {
+  const r = await fetch(`/sessions/${id}/pulls${repositoryQuery(repositoryId)}`)
   if (!r.ok) throw new Error(await errorDetail(r, `PR 查询失败：${r.status}`))
   return r.json()
 }
@@ -1358,6 +1362,7 @@ export interface SessionRepository {
   full_name: string
   url: string
   platform: string
+  checkout_subdir: string
 }
 
 export async function getSessionRepositories(id: string): Promise<SessionRepository[]> {

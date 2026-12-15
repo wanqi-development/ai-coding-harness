@@ -1,7 +1,7 @@
 """业务表 ORM 模型。
 
 - ``AgentSession``（表 ``sessions``）：一次会话。
-- ``Repository``（表 ``repositories``）：会话关联的仓库（1:1，``session_id`` 为外键）。
+- ``SessionRepository``：会话与仓库身份的多对多绑定，以及会话工作区中的仓库目录。
 """
 
 from __future__ import annotations
@@ -151,20 +151,6 @@ class AgentSession(Base):
     )
     fork_record_id: Mapped[int | None] = mapped_column(BigInteger)
     fork_checkpoint_id: Mapped[str | None] = mapped_column(Text)
-    gitee_token: Mapped[str | None] = mapped_column(
-        Text, nullable=True, comment="会话 git 令牌（Gitee / GitHub 通用）"
-    )
-    gitee_username: Mapped[str | None] = mapped_column(
-        Text,
-        nullable=True,
-        comment="git 认证用户名（oauth2 / x-access-token / 平台用户名）",
-    )
-    git_platform: Mapped[str] = mapped_column(
-        Text,
-        nullable=False,
-        server_default="gitee",
-        comment="代码平台：gitee / github（见 codeplatform.Platform）",
-    )
     credential_version: Mapped[int] = mapped_column(
         Integer,
         nullable=False,
@@ -212,44 +198,6 @@ class AgentSession(Base):
     expires_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True), nullable=True, comment="过期时间"
     )
-
-    repository: Mapped[Repository | None] = relationship(
-        back_populates="session", cascade="all, delete-orphan", uselist=False
-    )
-
-
-class Repository(Base):
-    """仓库表：一个会话关联一个仓库（``UNIQUE(session_id)``）。"""
-
-    __tablename__ = "repositories"
-    __table_args__: ClassVar[dict[str, str]] = {
-        "comment": "会话关联的仓库表（1:1）"
-    }
-
-    id: Mapped[int] = mapped_column(
-        _AUTO_BIGINT, primary_key=True, autoincrement=True, comment="主键"
-    )
-    session_id: Mapped[int] = mapped_column(
-        BigInteger,
-        ForeignKey("sessions.id", ondelete="CASCADE"),
-        nullable=False,
-        unique=True,
-        comment="所属会话 ID（外键 → sessions.id）",
-    )
-    owner: Mapped[str] = mapped_column(Text, nullable=False, comment="仓库所属者")
-    name: Mapped[str] = mapped_column(Text, nullable=False, comment="仓库名")
-    url: Mapped[str] = mapped_column(Text, nullable=False, comment="仓库地址")
-    platform: Mapped[str] = mapped_column(
-        Text,
-        nullable=False,
-        server_default="gitee",
-        comment="代码平台：gitee / github；仓库长期数据按平台 + owner + name 共享",
-    )
-    created_at: Mapped[datetime] = mapped_column(
-        DateTime(timezone=True), nullable=False, server_default=func.now(), comment="创建时间"
-    )
-
-    session: Mapped[AgentSession] = relationship(back_populates="repository")
 
 
 class User(Base):
@@ -1001,7 +949,7 @@ class ModelEndpoint(Base):
     * ``classifier``：意图识别里「大模型」那一关用的模型；
       （意图识别走哪一关；见 ``server/intent.py``）。
 
-    **明文存 ``api_key``**：与 ``sessions`` 表那两个 git token 同口径（本地场景、单机自用）。
+    **明文存 ``api_key``**：与 ``user_settings`` 的代码平台凭据同口径。
     ``provider`` + 目录行的 ``protocol`` 共同决定运行时 Adapter；旧行 provider 为空时按
     ``base_url`` 反推一次，兼容升级前的数据。
     接口只回打码值，写回时留空＝不修改；DB 里的 key 会一并进脱敏词表（``redact.secret_terms``）。

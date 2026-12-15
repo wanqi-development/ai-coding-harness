@@ -11,11 +11,12 @@
 
 from __future__ import annotations
 
-from types import SimpleNamespace
 from typing import Any
 
 import httpx
 import pytest
+
+from tests.session_factory import single_repo_session
 from fastapi import FastAPI
 
 from ai_coding_harness.agent.middleware import memory_reconcile
@@ -57,12 +58,8 @@ class _FakeClient:
 
 
 def _session() -> Any:
-    return SimpleNamespace(
-        public_id="s-1",
-        db_id=1,
-        repo=RepoSpec(owner="acme", repo="demo", token="t", platform=Platform.GITEE),
-        repo_url="https://gitee.com/acme/demo.git",
-    )
+    return single_repo_session(public_id="s-1",
+        db_id=1, repo=RepoSpec(owner="acme", repo="demo", token="t", platform=Platform.GITEE),)
 
 
 def _app(client: _FakeClient, session: Any = "auto") -> FastAPI:
@@ -76,7 +73,7 @@ def _app(client: _FakeClient, session: Any = "auto") -> FastAPI:
 async def _get(app: FastAPI, path: str = "/sessions/s-1/pulls") -> httpx.Response:
     transport = httpx.ASGITransport(app=app)
     async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
-        return await client.get(path)
+        return await client.get(path, params={"session_repo_id": 1})
 
 
 def _patch_factory(monkeypatch: pytest.MonkeyPatch, client: _FakeClient) -> None:
@@ -166,7 +163,7 @@ async def test_an_unknown_session_is_rejected(monkeypatch) -> None:
     async def no_such_session(db: Any, *, public_id: Any) -> Any:
         return None
 
-    monkeypatch.setattr(dao, "get_session_with_repo", no_such_session)
+    monkeypatch.setattr(dao, "get_session_by_public_id", no_such_session)
     app = _app(client, session=None)
     app.state.database = _Db()
 

@@ -16,6 +16,7 @@ from ai_coding_harness.db import dao
 from ai_coding_harness.db.dao.models import UNSET
 from ai_coding_harness.db.models import AuthSession
 from ai_coding_harness.safety.redact import mask_secret
+from ai_coding_harness.session.context import Session
 from ai_coding_harness.session.session_cache import SessionSnapshot
 from ai_coding_harness.session.user_runtime import (
     default_repo_view_dir,
@@ -125,7 +126,7 @@ async def put_my_settings(
     async with request.app.state.database.session() as db:
         current = await dao.get_user_settings(db, user_id=user_id)
         active = (
-            await dao.list_active_sessions_with_repo_for_user(db, user_id=user_id)
+            await dao.list_active_session_bindings_for_user(db, user_id=user_id)
             if touches_credentials
             else []
         )
@@ -164,7 +165,7 @@ async def put_my_settings(
         affected = [
             (session_row, stored)
             for session_row, stored in active
-            if session_row.git_platform == platform.value
+            if stored.platform == platform.value
         ]
         if next_tokens[platform]:
             try:
@@ -210,41 +211,14 @@ async def put_my_settings(
             github_access_token=next_tokens[Platform.GITHUB],
             github_username=next_usernames[Platform.GITHUB],
         )
-        bumped: list[tuple[Platform, list[object]]] = []
-        for platform in changed_platforms:
-            rows = await dao.bump_user_session_credentials(
-                db,
-                user_id=user_id,
-                platform=platform.value,
-                token=next_tokens[platform],
-                git_username=next_usernames[platform],
-            )
-            bumped.append((platform, list(rows)))
+        bumped = await dao.bump_user_session_credentials(
+            db, user_id=user_id,
+            session_ids={row.id for row, repo in active if Platform.of(repo.platform) in changed_platforms},
+        )
         fresh = await dao.get_user_settings(db, user_id=user_id)
 
     cache = getattr(request.app.state, "session_cache", None)
     if cache is not None:
-        stored_by_session = {session_row.id: stored for session_row, stored in active}
-        for platform, rows in bumped:
-            for row in rows:
-                stored = stored_by_session.get(row.id)
-                if stored is None:
-                    continue
-                snapshot = SessionSnapshot.from_parts(
-                    public_id=str(row.public_id),
-                    db_id=int(row.id),
-                    user_id=row.user_id,
-                    status=row.status,
-                    repo_url=stored.url,
-                    repo=RepoSpec(
-                        platform=platform,
-                        owner=stored.owner,
-                        repo=stored.name,
-                        token=next_tokens[platform],
-                        git_username=next_usernames[platform],
-                    ),
-                    credential_version=row.credential_version,
-                    session_version=row.session_version,
-                )
-                await cache.put(snapshot)
+        for row in bumped:
+            await cache.put(SessionSnapshot.from_session(Session.from_row(row)))
     return _settings_info(fresh, user_id=user_id, echo_secrets=False)

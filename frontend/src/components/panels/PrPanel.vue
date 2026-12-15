@@ -12,7 +12,7 @@
 import { computed, ref, watch } from 'vue'
 import { getPulls, type PullList } from '../../lib/api'
 
-const props = defineProps<{ sessionId: string }>()
+const props = defineProps<{ sessionId: string; repositoryId: number }>()
 
 const data = ref<PullList | null>(null)
 const error = ref('')
@@ -41,7 +41,7 @@ async function load() {
   loading.value = true
   error.value = ''
   try {
-    const result = await getPulls(id)
+    const result = await getPulls(id, props.repositoryId)
     // 用户可能已经切走：旧会话的 PR 不许盖到新会话上
     if (props.sessionId === id) data.value = result
   } catch (e: any) {

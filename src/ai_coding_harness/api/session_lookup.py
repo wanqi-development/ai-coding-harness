@@ -77,6 +77,8 @@ async def resolve_session(
         session = copy(cached)
         if hasattr(state, "database") and isinstance(session, Session):
             await refresh_session_context(session, state.database, getattr(state, "settings", None))
+            if not session.repositories:
+                raise HTTPException(status_code=409, detail="会话缺少仓库信息，请新建会话。")
         session.request_actor_id = user_id
         return session
 
@@ -87,21 +89,19 @@ async def resolve_session(
         raise HTTPException(status_code=400, detail="invalid session_id") from None
 
     async with db.session() as s:
-        found = await dao.get_session_with_repo(s, public_id=public_id)
-    if found is None:
+        row = await dao.get_session_by_public_id(s, public_id=public_id)
+    if row is None:
         raise HTTPException(status_code=404, detail="session not found")
-    row, repo = found
     if not can_read_session(request, getattr(row, "user_id", None), allow_admin=allow_admin_read):
         raise HTTPException(status_code=404, detail="session not found")
     if row.status != "active":
         raise HTTPException(
             status_code=409, detail=f"会话已失效（{row.status}），请新建会话。"
         )
-    if repo is None:
-        raise HTTPException(status_code=409, detail="会话缺少仓库信息，请新建会话。")
-
-    session = Session.from_rows(row, repo)
+    session = Session.from_row(row)
     await refresh_session_context(session, db, getattr(state, "settings", None))
+    if not session.repositories:
+        raise HTTPException(status_code=409, detail="会话缺少仓库信息，请新建会话。")
     if cache is not None:
         await cache.put_if_absent(SessionSnapshot.from_session(session))
     elif isinstance(legacy, dict):

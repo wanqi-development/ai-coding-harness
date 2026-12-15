@@ -55,6 +55,7 @@ class PullTracker:
     store: BaseStore | None = None
     runtime: Any = None
     repo_url: str = ""
+    repo_dir: str | None = None
 
     async def lookup(self, number: int) -> tuple[dict, PullRequest]:
         """Read the exact PR in this session's repository; refresh the local mirror."""
@@ -114,11 +115,11 @@ class PullTracker:
             logger.exception("更新 PR 镜像失败：#%s", _number(raw))
 
     async def sync_workspace(self, raw: dict, pull_id: int) -> PullSyncResult:
-        if self.runtime is None:
+        if self.runtime is None or self.repo_dir is None:
             return PullSyncResult(False, "当前工作区不可用，无法继续此 PR。", pull=raw)
         result = await sync_pull_workspace(
             self.runtime, repo_url=self.repo_url,
-            repo_dir=f"{self.settings.sandbox_project_dir.rstrip('/')}/{self.repo.repo}", pull=raw,
+            repo_dir=self.repo_dir, pull=raw,
         )
         if not result.ok:
             return result

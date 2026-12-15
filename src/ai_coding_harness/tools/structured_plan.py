@@ -205,18 +205,7 @@ async def format_manifest(db, plan: Plan, *, max_step_retries: int = 3) -> str:
     })
 
 
-def build_structured_plan_tools(
-    database: Database, session: Session, settings: Settings, *, can_publish: bool
-) -> list[BaseTool]:
-    def resolve_target(bindings, binding_id, step_id):
-        if binding_id is not None:
-            if not any(binding.id == binding_id for binding in bindings):
-                raise ValueError(f"步骤 {step_id} 指定的仓库不属于本会话。")
-            return binding_id
-        if len(bindings) > 1:
-            raise ValueError(f"多仓会话的步骤 {step_id} 必须指定 session_repo_id。")
-        return bindings[0].id if bindings else None
-
+def build_list_plan_repositories_tool(session: Session) -> BaseTool:
     @tool
     async def listPlanRepositories() -> str:
         """列出本会话绑定的目标仓库及其 session_repo_id，不返回凭据。"""
@@ -225,13 +214,28 @@ def build_structured_plan_tools(
             "url": binding.url, "platform": binding.platform,
         } for binding in session.repositories.values()]})
 
+    return listPlanRepositories
+
+
+def build_structured_plan_tools(
+    database: Database, session: Session, settings: Settings, *, can_publish: bool
+) -> list[BaseTool]:
+    def resolve_target(bindings, binding_id, step_id):
+        if binding_id is not None:
+            if not any(binding.id == binding_id for binding in bindings):
+                raise ValueError(f"步骤 {step_id} 指定的仓库不属于本会话。")
+            return binding_id
+        if bindings:
+            raise ValueError(f"步骤 {step_id} 必须指定 session_repo_id，不能隐式选择仓库。")
+        return None  # Older repository-less plan records have no checkout to bind.
+
     @tool(args_schema=CreatePlanArgs)
     async def create_plan(
         plan_id: int | None = None, title: str | None = None, content: str | None = None,
         steps: list[StepRevision] | None = None, parallel_execution: bool | None = None,
         remove_step_ids: list[str] | None = None,
     ) -> str:
-        """创建或保存草稿，或原地修正失败方案。修正成功后恢复为待执行。"""
+        """创建或保存草稿，或原地修正failed或pending方案。修正成功后恢复为待执行。"""
         if (title is not None and not title.strip()) or (content is not None and not content.strip()):
             return "方案标题和全局说明不能留空。"
         if plan_id is None and (title is None or content is None):
@@ -627,5 +631,5 @@ def build_structured_plan_tools(
         return _json(result)
 
     return [
-        listPlanRepositories, create_plan, updatePlanStatus, getPlanDelivery, recordPlanStep,
+        build_list_plan_repositories_tool(session), create_plan, updatePlanStatus, getPlanDelivery, recordPlanStep,
     ]

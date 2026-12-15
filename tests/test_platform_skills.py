@@ -26,6 +26,7 @@ from langgraph.types import Command
 from pydantic import ValidationError
 from sqlalchemy import create_engine, inspect, select
 
+from tests.session_factory import single_repo_session
 from ai_coding_harness.agent.middleware import role_skills
 from ai_coding_harness.agent.middleware.assembly import MiddlewareContext, get_middleware
 from ai_coding_harness.agent.middleware.role_skills import TurnSkills
@@ -35,7 +36,7 @@ from ai_coding_harness.agent.turn_state import TurnState
 from ai_coding_harness.backends.opensandbox_backend import OpenSandboxBackend
 from ai_coding_harness.config import Settings
 from ai_coding_harness.constants.paths import SANDBOX_SKILLS_DIR, draft_root, import_root
-from ai_coding_harness.core.codeplatform import Platform, RepoSpec, parse_repo_url
+from ai_coding_harness.core.codeplatform import Platform, RepoSpec
 from ai_coding_harness.db.dao import git_approvals, skills
 from ai_coding_harness.db.models import (
     AgentSession,
@@ -48,7 +49,7 @@ from ai_coding_harness.db.skill_version_schema import upgrade_unified_skill_sche
 from ai_coding_harness.sandbox import skill_scripts as scripts
 from ai_coding_harness.sandbox.types import CommandResult
 from ai_coding_harness.server.service import HarnessService
-from ai_coding_harness.session.manager import Session, SessionManager
+from ai_coding_harness.session.manager import SessionManager
 from ai_coding_harness.session.skill_drafts import (
     published_location,
     restore_session_drafts,
@@ -535,9 +536,8 @@ async def test_skill_creator_graph_uses_the_chat_checkpoint_and_loads_guides(
         _fetch_url=fetch_url,
     )
     runtime = SimpleNamespace(sandbox=sandbox, backend=OpenSandboxBackend(sandbox))
-    repo_url = "https://github.com/acme/demo"
-    session = Session(
-        public_id="work", db_id=1, repo=parse_repo_url(repo_url), repo_url=repo_url, user_id=1
+    session = single_repo_session(
+        public_id="work", db_id=1, repo=RepoSpec(platform=Platform.GITHUB, owner="acme", repo="demo"), user_id=1
     )
     model_tools = set()
 
@@ -698,12 +698,10 @@ async def test_skill_publish_resumes_through_chat_approval(skill_env, legacy):
     )
     settings = Settings(_env_file=None, context_summary_enabled=False)
     service = HarnessService(settings=settings, manager=manager, database=database)
-    repo_url = "https://github.com/acme/demo"
-    session = Session(
+    session = single_repo_session(
         public_id="work",
         db_id=1,
         repo=RepoSpec(platform=Platform.GITHUB, owner="acme", repo="demo"),
-        repo_url=repo_url,
         user_id=1,
     )
     message = "发布 release-notes"

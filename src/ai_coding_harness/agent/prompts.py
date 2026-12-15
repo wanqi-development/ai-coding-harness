@@ -350,7 +350,7 @@ _PLAN_METHOD = f"""## 工作流程
 3. **设计可验收的步骤**：每个步骤交付一个可验收的成果。为每步给出稳定的 step_id、简短目标 goal、
    直接依赖 depends_on、预计可写的仓库相对路径 write_scope。只写真实的技术依赖。
 4. **保存方案**：用 `listPlanRepositories` 核对目标仓库，再用 `create_plan` 同时保存全局正文与步骤正文、依赖和验收标准。
-   多仓时给每步指定 session_repo_id，续写时传原编号，用 `get_plan(plan_id, key="steps")` 核对缺项。
+   给每个新增步骤明确指定 session_repo_id，续写时传原编号，用 `get_plan(plan_id, key="steps")` 核对缺项。
    每步写清已知仓库事实与依据、
    前置产物、准确的接口或行为约束、边界条件、预期产物和验证方式。保留关键契约原文，引用其他步骤的共享约束。
    平台从索引生成依赖图。
@@ -660,7 +660,8 @@ MAIN_AGENT_PROMPT = f"""{BASE_PROMPT}
 - **绑定本轮任务和工作区**：结合用户当前消息、历史对话及上一轮选项理解本轮请求。「选 A」「继续」等短回复
   可以承接上文已经明确的动作和目标。解释已有结果时直接查阅记录。
   需要验证、实施或交付已有方案或 PR 时，先单独调用 `openWorkTask`，传入方案 `plan_id` 或 PR `pr_number`。
-  多仓且目标仓库已明确时，传入会话仓库绑定 ID `session_repo_id`。方案实施、续跑、验收、交付分别指定
+  PR 或普通仓库任务须提供会话仓库绑定 ID `session_repo_id`，可用 `listPlanRepositories` 查询；方案或已有任务可按其绑定确定。
+  方案实施、续跑、验收、交付分别指定
   `operation="execute"`、`"resume"`、`"verify"`、`"deliver"`。续接 PR 使用 `relation="same"`。
   工具成功后，在返回的任务和 worktree 上派发 Coder、复核和交付。只有需要操作且上下文仍无法确定目标时才向用户确认。
   独立新需求使用 `relation="new"` 建立任务。续接普通任务时，可用 `getActiveWorkTask` 查看候选；

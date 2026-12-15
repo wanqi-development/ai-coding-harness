@@ -32,6 +32,7 @@ from ai_coding_harness.api.schemas import (
     RecordPage,
     SessionDetail,
     SessionListItem,
+    SessionRepositoryItem,
     SessionResponse,
     SessionTitle,
     UsageActor,
@@ -51,7 +52,9 @@ from ai_coding_harness.backends.composite import (
     read_memory_document,
 )
 from ai_coding_harness.db import dao
-from ai_coding_harness.db.dao.session_repositories import add_binding, list_bindings
+from ai_coding_harness.db.dao.session_repositories import (
+    RepositoryBinding, add_binding, bindings_by_session, list_bindings,
+)
 from ai_coding_harness.db.dao.structured_plans import STRUCTURED_FORMAT
 from ai_coding_harness.db.models import AgentSession, SessionArchive
 from ai_coding_harness.infra.temporary_credentials import TemporaryCredentials
@@ -75,6 +78,7 @@ from ai_coding_harness.server.session_branch import (
     archived_conversation, create_context_branch, live_conversation,
 )
 from ai_coding_harness.server.turn.common import load_plan_payload
+from ai_coding_harness.session.context import repository_spec_for
 from ai_coding_harness.session.manager import WORKSPACE_READY, WorkspaceError
 from ai_coding_harness.session.session_cache import SessionSnapshot
 from ai_coding_harness.tools.git import build_git_client
@@ -86,16 +90,7 @@ logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/sessions", tags=["sessions"])
 
 
-class SessionRepositoryItem(BaseModel):
-    id: int
-    repository_id: int
-    url: str
-    platform: str
-    full_name: str
-    checkout_subdir: str
-
-
-def _repository_items(bindings) -> list[SessionRepositoryItem]:
+def _repository_items(bindings: Iterable[RepositoryBinding]) -> list[SessionRepositoryItem]:
     return [SessionRepositoryItem.model_validate(binding, from_attributes=True) for binding in bindings]
 
 
@@ -139,33 +134,11 @@ async def bind_session_repository(
 async def create_session(
     req: CreateSessionRequest, request: Request
 ) -> SessionResponse:
-    """创建一次会话（只落库，绑定 Gitee / GitHub 仓库）。
-
-    单仓请求默认复用已有活跃会话。带附加仓库时，在同一事务内创建独立会话及全部绑定，
-    避免把用户在新建页填写的仓库静默加到旧会话。
-
-    平台由目录中登记的仓库地址判定（gitee.com / github.com），令牌取该平台在设置页
-    「代码平台」那一栏配的那份（``.env`` 的同名键只是初始值）。
-
-    代码工作区在后台建（~10s），接口立即返回，前端按 ``workspace_status`` 显示进度，
-    打开会话时再 ``POST /sessions/{id}/workspace`` 等它就绪。
-    """
-    if req.repositories and (req.repository_id is not None or req.additional_repositories):
-        raise HTTPException(422, "请选择一种仓库传参方式。")
-    repository_ids = [item.repository_id for item in req.repositories]
-    if req.repository_id is not None:
-        repository_ids = [req.repository_id, *(item.repository_id for item in req.additional_repositories)]
-    if not repository_ids:
-        raise HTTPException(422, "至少选择一个仓库。")
-    urls = await registered_urls(request, repository_ids)
+    """创建独立会话，原子绑定全部已登记仓库，后台准备工作区。"""
+    urls = await registered_urls(request, [item.repository_id for item in req.repositories])
     manager = request.app.state.manager
     try:
-        created = await manager.create_session(
-            urls[0],
-            user_id=current_user_id(request),
-            **({} if req.reuse_existing else {"reuse_existing": False}),
-            **({"additional_repositories": tuple(urls[1:])} if len(urls) > 1 else {}),
-        )
+        created = await manager.create_session(urls, user_id=current_user_id(request))
     except RepoAccessError as exc:
         raise HTTPException(status_code=403, detail=str(exc)) from None
     except ValueError as exc:
@@ -178,12 +151,10 @@ async def create_session(
         legacy = getattr(request.app.state, "sessions", None)
         if isinstance(legacy, dict):
             legacy[created.session.public_id] = created.session
-    if not created.reused:
-        manager.start_provisioning(created.session)
+    manager.start_provisioning(created.session)
     return SessionResponse(
         session_id=created.session.public_id,
         workspace_status=created.workspace_status,
-        reused=created.reused,
     )
 
 
@@ -197,22 +168,21 @@ async def list_sessions(
     if all_users and not is_session_admin(request):
         raise HTTPException(status_code=403, detail="只有管理员可以查看全部会话")
     async with db.session() as s:
-        rows = await dao.list_sessions_with_repo(
+        rows = await dao.list_sessions_for_user(
             s, limit=limit, user_id=None if all_users else viewer_id
         )
+        grouped = await bindings_by_session(s, [row.id for row in rows])
     return [
         SessionListItem(
             session_id=str(sess.public_id),
             title=sess.title,
-            owner=(repo.owner if repo else None),
-            repo=(repo.name if repo else None),
-            repo_url=(repo.url if repo else None),
+            repositories=_repository_items(grouped.get(sess.id, ())),
             status=sess.status,
             read_only=viewer_id is not None and getattr(sess, "user_id", None) != viewer_id,
             user_id=getattr(sess, "user_id", None) if all_users else None,
             created_at=sess.created_at,
         )
-        for sess, repo in rows
+        for sess in rows
     ]
 
 
@@ -229,10 +199,10 @@ async def get_session_detail(session_id: str, request: Request) -> SessionDetail
     except ValueError:
         raise HTTPException(status_code=400, detail="invalid session_id") from None
     async with db.session() as s:
-        found = await dao.get_session_with_repo(s, public_id=public_id)
-    if found is None:
+        row = await dao.get_session_by_public_id(s, public_id=public_id)
+        bindings = await list_bindings(s, row.id) if row else ()
+    if row is None:
         raise HTTPException(status_code=404, detail="session not found")
-    row, repo = found
     user_id = current_user_id(request)
     owner_id = getattr(row, "user_id", None)
     if not can_read_session(request, owner_id, allow_admin=True):
@@ -252,9 +222,7 @@ async def get_session_detail(session_id: str, request: Request) -> SessionDetail
         parent_session_id=parent_public_id,
         fork_record_id=getattr(row, "fork_record_id", None),
         title=row.title,
-        owner=(repo.owner if repo else None),
-        repo=(repo.name if repo else None),
-        repo_url=(repo.url if repo else None),
+        repositories=_repository_items(bindings),
         status=row.status,
         workspace_status=row.workspace_status,
         running=row.status == "active" and await runs.is_running(canonical_id),
@@ -420,14 +388,14 @@ async def _archive_source(request: Request, session_id: str, *, allow_admin: boo
     except ValueError:
         raise HTTPException(status_code=400, detail="invalid session_id") from None
     async with request.app.state.database.session() as db:
-        found = await dao.get_session_with_repo(db, public_id=public_id)
-    if found is None or not can_read_session(request, found[0].user_id, allow_admin=allow_admin):
+        source = await dao.get_session_by_public_id(db, public_id=public_id)
+    if source is None or not can_read_session(request, source.user_id, allow_admin=allow_admin):
         raise HTTPException(status_code=404, detail="session not found")
-    return found
+    return source
 
 
 async def _archive_entry(request: Request, session_id: str):
-    session, _ = await _archive_source(request, session_id, allow_admin=True)
+    session = await _archive_source(request, session_id, allow_admin=True)
     async with request.app.state.database.session() as db:
         entry = await db.get(SessionArchive, session.id)
         if entry is None or session.status != "archived":
@@ -441,7 +409,7 @@ async def _archive_entry(request: Request, session_id: str):
 
 @router.get("/{session_id}/archive/preflight", response_model=ArchivePreflight)
 async def archive_preflight(session_id: str, request: Request) -> ArchivePreflight:
-    source, _ = await _archive_source(request, session_id)
+    source = await _archive_source(request, session_id)
     async with request.app.state.database.session() as db:
         tasks = await unfinished_session_tasks(db, session_id=source.id, user_id=source.user_id)
         return ArchivePreflight(
@@ -459,11 +427,11 @@ async def archive_session(
 ) -> ArchiveInfo:
     state = request.app.state
     async with session_mutation(request, session_id) as locked_db:
-        source, repo = await _archive_source(request, session_id)
+        source = await _archive_source(request, session_id)
         session_id = str(source.public_id)
         if source.status == "archived":
             return await get_archive(session_id, request)
-        if source.status != "active" or repo is None:
+        if source.status != "active":
             raise HTTPException(status_code=409, detail="只有活跃的仓库会话可以归档")
         transaction = nullcontext(locked_db) if locked_db else state.database.session()
         async with transaction as db:
@@ -477,7 +445,7 @@ async def archive_session(
             raise HTTPException(status_code=409, detail="请等当前轮次结束后再归档")
         try:
             store = archive_store(state.settings)
-            key, sha256, size, count = await store_archive(state.database, store, source, repo)
+            key, sha256, size, count = await store_archive(state.database, store, source)
         except Exception as exc:
             logger.error("归档存储失败：session=%s error=%s", session_id, type(exc).__name__)
             raise HTTPException(status_code=503, detail="聊天归档保存失败，请检查归档存储") from exc
@@ -535,8 +503,8 @@ async def branch_session(
     session_id: str, req: BranchSessionRequest, request: Request,
 ) -> SessionResponse:
     state = request.app.state
-    source, repo = await _archive_source(request, session_id)
-    if source.status not in {"active", "archived"} or repo is None:
+    source = await _archive_source(request, session_id)
+    if source.status not in {"active", "archived"}:
         raise HTTPException(409, "当前会话不能创建分支。")
     if req.plan_id is not None:
         raise HTTPException(409, "方案和工作区移交暂不可用，未创建分支。")
@@ -558,7 +526,7 @@ async def branch_session(
         else:
             rows = await live_conversation(db, locked.id, req.record_id)
         try:
-            branch = await create_context_branch(db, locked, repo, rows, req.record_id)
+            branch = await create_context_branch(db, locked, rows, req.record_id)
         except ValueError as exc:
             raise HTTPException(422, str(exc)) from exc
     return SessionResponse(session_id=str(branch.public_id), workspace_status=branch.workspace_status)
@@ -778,8 +746,20 @@ def _aggregate_usage(rows: Iterable[Any]) -> UsageSnapshot:
     )
 
 
+def _target_binding(session, session_repo_id: int | None):
+    try:
+        return session.get_repository(session_repo_id)
+    except ValueError as exc:
+        code = 404 if session_repo_id is not None else 422
+        raise HTTPException(code, str(exc)) from None
+
+
+def _target_repo(session, session_repo_id: int | None):
+    return repository_spec_for(session, _target_binding(session, session_repo_id))
+
+
 @router.get("/{session_id}/pulls", response_model=PullList)
-async def get_pulls(session_id: str, request: Request) -> PullList:
+async def get_pulls(session_id: str, request: Request, session_repo_id: int | None = None) -> PullList:
     """本仓库的 PR 列表（右栏「PR」标签；``open_count`` 顺带喂主区顶部的角标）。
 
     **查不到 ≠ 没有**：查询失败一律 502 + 原因，**绝不返回空列表** —— 「这个仓库一个 PR 都
@@ -796,7 +776,7 @@ async def get_pulls(session_id: str, request: Request) -> PullList:
         if manager is not None
         else request.app.state.settings
     )
-    client = build_git_client(settings, session.repo)
+    client = build_git_client(settings, _target_repo(session, session_repo_id))
     try:
         raw = await client.all_pulls()
     except PrLookupError as exc:
@@ -835,7 +815,7 @@ async def get_usage(session_id: str, request: Request) -> UsageSnapshot:
 
 
 @router.get("/{session_id}/memory", response_model=MemorySnapshot)
-async def get_memory(session_id: str, request: Request) -> MemorySnapshot:
+async def get_memory(session_id: str, request: Request, session_repo_id: int | None = None) -> MemorySnapshot:
     """仓库记忆主索引和按需文档目录（**只读**）。
 
     记忆原先只活在系统提示词里 —— 模型看得到、用户看不到。这里把它显示出来（右栏「记忆」
@@ -845,7 +825,7 @@ async def get_memory(session_id: str, request: Request) -> MemorySnapshot:
     缺口和长期约束；平台维护 PR 头。界面只读，要更新就走对话。
     """
     session = await resolve_session(request, session_id)
-    repo = session.repo
+    repo = _target_repo(session, session_repo_id)
     prefix = request.app.state.settings.memories_prefix
     content = await read_memory(
         request.app.state.store,
@@ -873,11 +853,11 @@ async def get_memory(session_id: str, request: Request) -> MemorySnapshot:
     response_model=MemoryDocumentSnapshot,
 )
 async def get_memory_document(
-    session_id: str, path: str, request: Request
+    session_id: str, path: str, request: Request, session_repo_id: int | None = None,
 ) -> MemoryDocumentSnapshot:
     """读取主索引「记忆目录」中的一份详情文档。"""
     session = await resolve_session(request, session_id)
-    repo = session.repo
+    repo = _target_repo(session, session_repo_id)
     prefix = request.app.state.settings.memories_prefix
     index = await read_memory(
         request.app.state.store,

@@ -185,9 +185,8 @@ async def test_invalidate_task_env_is_scoped_idempotent_and_preserves_ttl(tmp_pa
                                   url=f"https://github.com/team/{name}")
             primary, web = await list_bindings(db, session.id)
             other_web, = await list_bindings(db, other_session.id)
-            from ai_coding_harness.core.codeplatform import RepoSpec
             from ai_coding_harness.session.context import Session
-            owner = Session(str(session.public_id), session.id, RepoSpec(owner="team", repo="web"), web.url, user_id=1)
+            owner = Session(str(session.public_id), session.id, user_id=1, repositories={web.id: web})
             current = await dao.create_work_task(db, session=owner, session_repo_id=web.id, title="Current", requirement_summary="Current")
             another = await dao.create_work_task(db, session=owner, session_repo_id=web.id, title="Another", requirement_summary="Another")
             await save_variable(

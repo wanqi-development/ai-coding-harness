@@ -16,7 +16,6 @@ import {
   getRepoTree,
   syncRepo,
   type RepoFile,
-  type SessionRepository,
   type RepoStatus,
   type RepoTree,
   type RepoTreeEntry,
@@ -25,23 +24,11 @@ import { renderCode } from '../../lib/markdown'
 
 const props = defineProps<{
   sessionId: string
-  repositories?: SessionRepository[]
   repositoryId?: number
-  repositoryError?: string
   /** 外部要求打开某个文件（计划步骤里的「涉及文件」点了就会传进来）；`at` 用来区分同一路径的重复点击 */
   target?: { ref: string; path: string; at: number } | null
 }>()
 
-const emit = defineEmits<{ 'select-repository': [id: number] }>()
-const selectedRepository = computed(() =>
-  props.repositoryId ?? props.repositories?.[0]?.id,
-)
-
-function selectRepository(event: Event) {
-  const id = Number((event.target as HTMLSelectElement).value)
-  const repo = props.repositories?.find((candidate) => candidate.id === id)
-  if (repo) emit('select-repository', repo.id)
-}
 
 const status = ref<RepoStatus | null>(null)
 const branch = ref('')
@@ -96,7 +83,7 @@ const fileHtml = computed(() => {
 async function loadTree(path: string): Promise<void> {
   loading.value = true
   try {
-    tree.value = await getRepoTree(props.sessionId, currentRef.value, path, selectedRepository.value)
+    tree.value = await getRepoTree(props.sessionId, currentRef.value, path, props.repositoryId)
   } finally {
     loading.value = false
   }
@@ -105,7 +92,7 @@ async function loadTree(path: string): Promise<void> {
 async function openFile(path: string): Promise<void> {
   loading.value = true
   try {
-    file.value = await getRepoFile(props.sessionId, currentRef.value, path, selectedRepository.value)
+    file.value = await getRepoFile(props.sessionId, currentRef.value, path, props.repositoryId)
   } finally {
     loading.value = false
   }
@@ -119,7 +106,7 @@ async function bootstrap(): Promise<void> {
   tree.value = null
   let loaded: RepoStatus
   try {
-    loaded = await getRepoStatus(props.sessionId, selectedRepository.value)
+    loaded = await getRepoStatus(props.sessionId, props.repositoryId)
   } catch (e) {
     status.value = null
     error.value = (e as Error).message
@@ -140,7 +127,7 @@ async function runSync(): Promise<void> {
   error.value = ''
   notice.value = ''
   try {
-    const result = await syncRepo(props.sessionId, selectedRepository.value)
+    const result = await syncRepo(props.sessionId, props.repositoryId)
     status.value = result
     branch.value = result.default_branch || result.branches[0]?.name || ''
     notice.value = result.cloned_now ? '仓库已下载到本机' : '已更新到最新'
@@ -214,14 +201,7 @@ watch(notice, (value) => {
 
 <template>
   <div class="repo-panel">
-    <div v-if="(repositories?.length ?? 0) > 1 || status || error" class="repo-bar">
-      <select v-if="(repositories?.length ?? 0) > 1" :value="selectedRepository"
-        class="repo-branch" aria-label="仓库" @change="selectRepository">
-        <option v-for="repository in repositories" :key="repository.id" :value="repository.id">
-          {{ repository.full_name }} · {{ repository.platform === 'github' ? 'GitHub' : 'Gitee' }}
-        </option>
-      </select>
-      <template v-if="status || error">
+    <div v-if="status || error" class="repo-bar">
         <select v-model="branch" class="repo-branch" aria-label="分支" :disabled="syncing" @change="switchBranch">
           <option v-for="b in status?.branches ?? []" :key="b.name" :value="b.name">
             {{ b.name }}{{ b.is_default ? '（默认）' : '' }}
@@ -230,9 +210,7 @@ watch(notice, (value) => {
         <button class="repo-sync" :disabled="syncing" @click="runSync">
           {{ syncing ? '同步中…' : '同步' }}
         </button>
-      </template>
     </div>
-    <p v-if="repositoryError" class="repo-error">{{ repositoryError }}</p>
     <!-- 还没下载：这一步会慢（要 clone），所以状态写清楚 -->
     <template v-if="!status && !error">
       <p class="repo-hint">

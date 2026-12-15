@@ -143,7 +143,7 @@ async def test_credentials_are_submitted_once_and_restored_by_replacement_worker
             saved = await client.put(f"{catalog}/{web_repo_id}/environment/CONFIG_TOKEN", json={"value": repo_secret})
             assert saved.status_code == 200 and repo_secret not in saved.text
             created = await client.post("/sessions", json={
-                "repository_id": api.json()["repository_id"], "reuse_existing": False,
+                "repositories": [{"repository_id": api.json()["repository_id"]}],
             })
             assert created.status_code == 200
             public_id = created.json()["session_id"]
@@ -162,7 +162,7 @@ async def test_credentials_are_submitted_once_and_restored_by_replacement_worker
             assert [item["name"] for item in (await client.get(env_path, params=params)).json()] == ["CONFIG_TOKEN"]
             assert {item["name"] for item in (await client.get(env_path)).json()} == {"CONFIG_TOKEN", "SHARED_FLAG"}
             other = await client.post("/sessions", json={
-                "repository_id": api.json()["repository_id"], "reuse_existing": False,
+                "repositories": [{"repository_id": api.json()["repository_id"]}],
             })
             other_id = other.json()["session_id"]
             denied = await client.put(f"/sessions/{other_id}/environment/CONFIG_TOKEN",

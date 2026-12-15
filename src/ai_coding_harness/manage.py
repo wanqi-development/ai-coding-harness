@@ -24,7 +24,8 @@ from ai_coding_harness.backends.composite import (
 from ai_coding_harness.config import Settings, get_settings
 from ai_coding_harness.constants.paths import ENV_FILE, ROOT_DIR
 from ai_coding_harness.db import Database, dao
-from ai_coding_harness.db.models import AgentSession, Repository
+from ai_coding_harness.core.codeplatform import parse_repo_url
+from ai_coding_harness.db.models import SessionRepository
 from ai_coding_harness.session.state import build_store, close_persistence
 
 
@@ -131,23 +132,18 @@ async def _migrate_repo_memory(args: argparse.Namespace) -> int:
     conflicts = 0
     try:
         async with database.session() as db:
-            rows = (
-                await db.execute(
-                    select(AgentSession, Repository)
-                    .join(Repository, Repository.session_id == AgentSession.id)
-                    .order_by(AgentSession.id)
-                )
-            ).all()
+            urls = list(await db.scalars(select(SessionRepository.url).order_by(SessionRepository.id)))
         seen: set[tuple[str, str, str]] = set()
-        for session, repo in rows:
-            platform = str(repo.platform or session.git_platform or "gitee").lower()
-            identity = (platform, repo.owner, repo.name)
+        for url in urls:
+            git_platform, owner, name = parse_repo_url(url)
+            platform = git_platform.value
+            identity = (platform, owner, name)
             if identity in seen:
                 continue
             seen.add(identity)
-            old_key = f"/{repo.owner}/{repo.name}.md"
+            old_key = f"/{owner}/{name}.md"
             new_key = memory_store_key(
-                platform, repo.owner, repo.name, settings.memories_prefix
+                platform, owner, name, settings.memories_prefix
             )
             old = await store.aget(MEMORIES_NAMESPACE, old_key)
             if old is None:
@@ -157,7 +153,7 @@ async def _migrate_repo_memory(args: argparse.Namespace) -> int:
             if current is not None and not args.overwrite:
                 conflicts += 1
                 print(
-                    f"冲突，未覆盖：{platform}:{repo.owner}/{repo.name} "
+                    f"冲突，未覆盖：{platform}:{owner}/{name} "
                     f"({old_key} → {new_key})",
                     file=sys.stderr,
                 )

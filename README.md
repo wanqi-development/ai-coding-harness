@@ -234,7 +234,7 @@ POST   /users/{id}/reset-password
 POST   /users/{id}/revoke-sessions
 
 POST   /sessions
-       {"repo_url":"..."}
+       {"repositories":[{"repository_id":1},{"repository_id":2}]}
 GET    /sessions?limit=50
 GET    /sessions/{id}
 DELETE /sessions/{id}

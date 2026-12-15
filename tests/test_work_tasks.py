@@ -55,12 +55,13 @@ async def _database(tmp_path: Path):
         await session.flush()
         user_id = row.id
         owner = await dao.create_session(session, public_id=uuid4(), user_id=user_id)
-        repo = await dao.create_repository(
-            session, session_id=owner.id, owner="OWNER", name="REPO", url="https://gitee.com/OWNER/REPO",
+        await add_binding(
+            session, session_id=owner.id, platform="gitee", owner="OWNER", name="REPO", url="https://gitee.com/OWNER/REPO",
         )
-        db.owner = Session.from_rows(owner, repo)
+        db.owner = Session.from_row(owner)
         db.owner.repositories = repository_index(await list_bindings(session, owner.id))
-        db.binding_id = db.owner.get_repository().id
+        (db.binding_id,) = db.owner.repositories
+        db.owner = db.owner.for_repository(db.binding_id)
     try:
         yield db, user_id
     finally:

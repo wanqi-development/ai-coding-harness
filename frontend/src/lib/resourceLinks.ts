@@ -5,13 +5,14 @@ export interface ResourceLink {
   path: string
   ref: string
   line: number | null
+  repositoryId?: number
 }
 
 const kinds = new Set<string>(['plan', 'review', 'memory', 'pr', 'repo', 'repo-link', 'workspace', 'sandbox', 'artifact'])
 const captions: Partial<Record<ResourceKind, string>> = { plan: '方案 #', review: '评审 #', pr: 'PR #' }
 
 export function resourceKey(link: ResourceLink): string {
-  return JSON.stringify([link.kind, link.path, link.ref])
+  return JSON.stringify([link.kind, link.path, link.ref, link.repositoryId])
 }
 
 export function resourceTitle(link: ResourceLink): string {
@@ -23,6 +24,7 @@ export function resourceTitle(link: ResourceLink): string {
 export function resourceUrl(sessionId: string, link: ResourceLink, offset = 0, version?: string): string {
   const path = link.path.split('/').map(encodeURIComponent).join('/')
   const params = new URLSearchParams()
+  if (link.repositoryId !== undefined) params.set('session_repo_id', String(link.repositoryId))
   if (link.ref) params.set('ref', link.ref)
   if (link.line && !offset) params.set('line', String(link.line))
   if (offset) params.set('offset', String(offset))
@@ -109,4 +111,36 @@ export function parseResourceLink(
   } catch {
     return null
   }
+}
+
+export function selectedRepositoryId(repositories: readonly { id: number }[], selected?: number) {
+  return repositories.find(repo => repo.id === selected)?.id
+}
+
+export function repositoryResource(link: ResourceLink): boolean {
+  return ['pr', 'repo', 'repo-link', 'memory', 'workspace'].includes(link.kind)
+}
+
+export function sessionResourceLink(
+  href: string, sessionId: string, origin: string, repositories: readonly { id: number; url: string }[],
+): ResourceLink | null {
+  const local = parseResourceLink(href, sessionId, null, origin)
+  if (local) {
+    if (!repositoryResource(local)) return local
+    const id = new URL(normalizeFileLineLink(href), origin).searchParams.get('session_repo_id')
+    if (id === null) return local
+    const target = repositories.find(repo => String(repo.id) === id)
+    return target ? { ...local, repositoryId: target.id } : null
+  }
+  const memoryPlatform = href.match(/^\/memories\/(github|gitee)\//)?.[1]
+  for (const repo of repositories) {
+    if (memoryPlatform && !repo.url.startsWith('https://' + memoryPlatform + '.com/')) continue
+    const prefix = '/ai_coding/project/repos/repo-' + repo.id + '/'
+    const path = href.startsWith(prefix) ? './' + href.slice(prefix.length) : href
+    const link = parseResourceLink(path, sessionId, repo.url, origin)
+    if (link && (repositories.length === 1 || !href.startsWith('/ai_coding/project/') || path !== href)) {
+      return { ...link, repositoryId: repo.id }
+    }
+  }
+  return null
 }

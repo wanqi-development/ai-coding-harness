@@ -112,23 +112,24 @@ class BindRepositoryRequest(BaseModel):
     repository_id: int = Field(gt=0)
 
 
-class CreateSessionRequest(BaseModel):
-    repositories: list[BindRepositoryRequest] = Field(default_factory=list, max_length=21)
-    repository_id: int | None = Field(default=None, gt=0)
-    reuse_existing: bool = True
-    additional_repositories: list[BindRepositoryRequest] = Field(default_factory=list, max_length=20)
+class CreateSessionRequest(BaseModel, extra="forbid"):
+    repositories: list[BindRepositoryRequest] = Field(min_length=1, max_length=21)
 
 
 class SessionResponse(BaseModel):
-    """建会话 / 准备代码工作区的回执。``workspace_status`` 见 ``SessionDetail``。
-
-    ``reused`` 为真表示这个仓库已有活跃会话，本次落到既有会话上（没新建也没建工作区），
-    前端据此还原历史而不是当新会话；准备代码工作区的回执里恒为假。
-    """
+    """新建会话或准备工作区的回执。"""
 
     session_id: str
     workspace_status: str
-    reused: bool = False
+
+
+class SessionRepositoryItem(BaseModel):
+    id: int
+    repository_id: int
+    url: str
+    platform: str
+    full_name: str
+    checkout_subdir: str
 
 
 class SessionDetail(BaseModel):
@@ -142,9 +143,7 @@ class SessionDetail(BaseModel):
     parent_session_id: str | None = None
     fork_record_id: int | None = None
     title: str | None = None
-    owner: str | None = None
-    repo: str | None = None
-    repo_url: str | None = None
+    repositories: list[SessionRepositoryItem] = Field(default_factory=list)
     status: str
     workspace_status: str
     running: bool = False
@@ -156,9 +155,7 @@ class SessionDetail(BaseModel):
 class SessionListItem(BaseModel):
     session_id: str
     title: str | None = None
-    owner: str | None = None
-    repo: str | None = None
-    repo_url: str | None = None
+    repositories: list[SessionRepositoryItem] = Field(default_factory=list)
     status: str
     read_only: bool = False
     user_id: int | None = None
