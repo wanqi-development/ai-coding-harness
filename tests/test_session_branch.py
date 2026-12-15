@@ -44,6 +44,7 @@ async def test_branch_prefix_and_archive_without_a_successor(tmp_path):
                 if role == "assistant":
                     cutoff = record.id
             rows = await live_conversation(db, source.id, cutoff)
+            assert source.workspace_id is not None and source.workspace_id != source.public_id
             child = await create_context_branch(db, source, repo, rows, cutoff)
             assert await inherited_model_messages(db, child.id) == [
                 {"role": "user", "content": "question"}, {"role": "assistant", "content": "answer"},
@@ -63,7 +64,8 @@ async def test_branch_prefix_and_archive_without_a_successor(tmp_path):
             assert await unfinished_session_tasks(db, session_id=child.id, user_id=1) == []
             assert not await dao.list_repository_tasks(db, session=branched, session_repo_id=child_binding.id)
             assert await dao.get_task_by_id(db, session=branched, task_id=task.id) is None
-            assert child.workspace_id is None and child.sandbox_id is None
+            assert child.workspace_id is not None and child.workspace_id != source.workspace_id
+            assert child.sandbox_id is None
             assert [item.name for item in await list_bindings(db, child.id)] == ["backend", "frontend"]
             await seal_session(db, session_id=source.id, key="archive", sha256="x", size=1, count=3)
             assert (await db.get(SessionArchive, source.id)).successor_session_id is None

@@ -180,8 +180,8 @@ class AgentSession(Base):
     sandbox_id: Mapped[str | None] = mapped_column(
         Text, nullable=True, comment="OpenSandbox 沙箱 ID"
     )
-    workspace_id: Mapped[uuid.UUID | None] = mapped_column(
-        Uuid(as_uuid=True), comment="沿用的工作区标识；默认取会话 public_id"
+    workspace_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid(as_uuid=True), default=uuid.uuid4, nullable=False, comment="工作区标识；会话归档切换时由后继会话沿用"
     )
     workspace_volume: Mapped[str | None] = mapped_column(
         Text, nullable=True, comment="工作区卷名"

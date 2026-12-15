@@ -40,6 +40,7 @@ from ai_coding_harness.infra.circuit import CircuitStore
 from ai_coding_harness.observability.logging import MAIN_AGENT
 from ai_coding_harness.safety.git_approval import GitApprovalContext
 from ai_coding_harness.safety.permissions import CommandSafety
+from ai_coding_harness.sandbox.client import SandboxClient
 from ai_coding_harness.sandbox.factory import build_sandbox_provider
 from ai_coding_harness.sandbox.skill_scripts import build_script_runner
 from ai_coding_harness.session.context import Session, git_credentials_for
@@ -679,22 +680,11 @@ class SessionManager:
         async with self._db.session() as db:
             row = await dao.get_session(db, session.db_id)
             stored = row.sandbox_id if row is not None else None
-            inherited_id = getattr(row, "workspace_id", None)
-        workspace_id = str(inherited_id or session.public_id)
+        workspace_id = str(row.workspace_id)
         volumes, volume_name, env = self._runtime_inputs(session, workspace_id=workspace_id)
-        client = None
-        if stored:
-            client = await self._provider.reconnect(stored, session_id=workspace_id, env=env)
-            if client is not None:
-                logger.info("工作区重连成功：public_id=%s sandbox=%s", session.public_id, client.id)
-        if client is None:
-            client = await self._provider.create(
-                volumes,
-                env,
-                session_id=workspace_id,
-            )
-            logger.info("工作区创建完成：public_id=%s sandbox=%s", session.public_id, client.id)
-
+        client = await self._create_sandbox_client(
+            volumes, env, workspace_id, session.public_id, sandbox_id=stored
+        )
         if pending.cancelled:
             # 等待方已经放弃（删会话/超时）：这个容器刚建出来就没主了，就地回收
             await self._destroy_quietly(client)
@@ -730,8 +720,25 @@ class SessionManager:
             credential_version=session.credential_version,
         )
 
+
+    async def _create_sandbox_client(self, volumes, env, workspace_id, public_id, sandbox_id: str | None = None) -> SandboxClient | None:
+        client = None
+        if sandbox_id:
+            client = await self._provider.reconnect(sandbox_id, session_id=workspace_id, env=env)
+            if client is not None:
+                logger.info("工作区重连成功：public_id=%s sandbox=%s", public_id, client.id)
+        if client is None:
+            client = await self._provider.create(
+                volumes,
+                env,
+                session_id=workspace_id,
+            )
+            logger.info("工作区创建完成：public_id=%s sandbox=%s", public_id, client.id)
+        return client
+
+
     def _runtime_inputs(
-        self, session: Session, *, workspace_id: str | None = None
+        self, session: Session, *, workspace_id: str
     ) -> tuple[list[Any] | None, str | None, dict[str, str]]:
         """建/重连沙箱的入参：工作区卷（挂 public_id 名下，重建可复用）+ 环境变量。
 
@@ -741,7 +748,6 @@ class SessionManager:
         Maven 本地仓库另挂一个缓存卷（``/ai_coding/.m2``）：默认跨会话共享，让「每次构建
         都重新下依赖」变成最多只下一次（见 ``sandbox/volumes.py``）。
         """
-        workspace_id = workspace_id or session.public_id
         volumes: list[Any] = []
         volume_name = None
         if self._settings.sandbox_volume_enabled:
