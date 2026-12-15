@@ -17,22 +17,18 @@ async def load_worker_session(
     cache: SessionSnapshotCache | None,
     public_id: str,
 ) -> Session | None:
+    try:
+        parsed = uuid.UUID(public_id)
+    except ValueError:
+        return None
+    # A queued job can outlive archive cache invalidation on another worker.
+    async with database.session() as db:
+        row = await dao.get_session_by_public_id(db, public_id=parsed)
+    if row is None or row.status != "active":
+        return None
     cached = await cache.get(public_id) if cache is not None else None
-    if cached is not None:
-        session = cached.to_session()
-    else:
-        try:
-            parsed = uuid.UUID(public_id)
-        except ValueError:
-            return None
-        async with database.session() as db:
-            row = await dao.get_session_by_public_id(db, public_id=parsed)
-        if row is None:
-            return None
-        if row.status != "active":
-            return None
-        session = Session.from_row(row)
-    if session.status != "active":
+    session = cached.to_session() if cached else Session.from_row(row)
+    if session.db_id != row.id or session.user_id != row.user_id or session.status != "active":
         return None
     await refresh_session_context(session, database, settings)
     if not session.repositories:

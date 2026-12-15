@@ -10,7 +10,7 @@ import {
   type RegisteredRepository,
   type RepositoryBindingInput,
   type SessionRepository,
-  archiveSessionOnly,
+  submitArchive,
   getArchivePreflight,
   type ArchivePreflight,
   branchSession,
@@ -1507,7 +1507,7 @@ async function openSession(id: string) {
 
 const archiveDialog = ref<{ sessionId: string; preflight: ArchivePreflight; error: string } | null>(null)
 
-async function archiveSession(id: string, confirmedVersion?: string) {
+async function archiveSession(id: string, confirmedVersion?: string, resume = false) {
   if (archivingId.value) return
   archivingId.value = id
   try {
@@ -1518,11 +1518,12 @@ async function archiveSession(id: string, confirmedVersion?: string) {
         return
       }
     }
-    await archiveSessionOnly(id, confirmedVersion)
+    const successor = await submitArchive(id, confirmedVersion, resume)
     archiveDialog.value = null
     await reloadSessions()
-    if (currentId.value === id) await openSession(id)
-    setNotice('已归档')
+    if (successor) await openSession(successor)
+    else if (currentId.value === id) await openSession(id)
+    setNotice(successor ? '已归档并续接到新会话' : '已归档')
   } catch (err) {
     const error = err instanceof Error ? err.message : String(err)
     if (archiveDialog.value?.sessionId === id) archiveDialog.value.error = error
@@ -1530,13 +1531,6 @@ async function archiveSession(id: string, confirmedVersion?: string) {
   } finally {
     archivingId.value = ''
   }
-}
-
-function branchInsteadOfArchiving() {
-  const sessionId = archiveDialog.value?.sessionId
-  if (!sessionId || archivingId.value) return
-  archiveDialog.value = null
-  branchDialog.value = { sessionId, busy: false, error: '' }
 }
 
 const branchDialog = ref<{ sessionId: string; recordId?: number; busy: boolean; error: string } | null>(null)
@@ -3241,14 +3235,15 @@ onUnmounted(() => {
               <p>{{ task.summary }}</p>
             </li>
           </ul>
-          <p>分支只继承仓库和对话，原会话暂不归档。停止任务并归档不会关闭远端 PR，也不会删除原工作区中的改动。</p>
+          <p>归档并续接会将对话、仓库和未完成任务移到新会话，保留本地提交和未提交的改动。废弃任务不会关闭远端 PR。</p>
           <p v-if="archiveDialog.error" class="modal-error" role="alert">{{ archiveDialog.error }}</p>
         </div>
         <footer class="modal-foot">
           <button type="button" class="btn" :disabled="Boolean(archivingId)" @click="archiveDialog = null">取消</button>
-          <button type="button" class="btn" :disabled="Boolean(archivingId)" @click="branchInsteadOfArchiving">创建分支会话</button>
+          <button type="button" class="btn" :disabled="Boolean(archivingId)"
+            @click="archiveSession(archiveDialog.sessionId, archiveDialog.preflight.task_version)">废弃任务并归档</button>
           <button type="button" class="primary" :disabled="Boolean(archivingId)"
-            @click="archiveSession(archiveDialog.sessionId, archiveDialog.preflight.task_version)">停止这些任务并归档</button>
+            @click="archiveSession(archiveDialog.sessionId, archiveDialog.preflight.task_version, true)">归档并续接</button>
         </footer>
       </section>
     </div>

@@ -7,6 +7,7 @@ import logging
 import uuid
 from collections.abc import Iterable, Mapping
 from contextlib import nullcontext
+from copy import copy
 from datetime import datetime
 from typing import Any
 
@@ -78,6 +79,7 @@ from ai_coding_harness.server.session_branch import (
     archived_conversation, create_context_branch, live_conversation,
 )
 from ai_coding_harness.server.turn.common import load_plan_payload
+from ai_coding_harness.server.workspace_handoff import transfer_workspace, validate_handoff
 from ai_coding_harness.session.context import repository_spec_for
 from ai_coding_harness.session.manager import WORKSPACE_READY, WorkspaceError
 from ai_coding_harness.session.session_cache import SessionSnapshot
@@ -375,7 +377,8 @@ class ArchivePreflight(BaseModel):
     task_version: str
 
 
-class ArchiveRequest(BaseModel):
+class ArchiveRequest(BaseModel, extra="forbid"):
+    continue_tasks_version: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
     abandon_tasks_version: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
 
 
@@ -426,53 +429,72 @@ async def archive_session(
     session_id: str, request: Request, body: ArchiveRequest | None = None,
 ) -> ArchiveInfo:
     state = request.app.state
-    async with session_mutation(request, session_id) as locked_db:
+    continuation = body.continue_tasks_version if body else None
+    abandon = body.abandon_tasks_version if body else None
+    if continuation and abandon:
+        raise HTTPException(422, "续接和废弃任务不能同时选择。")
+    async with session_mutation(request, session_id) as db:
         source = await _archive_source(request, session_id)
         session_id = str(source.public_id)
         if source.status == "archived":
             return await get_archive(session_id, request)
-        if source.status != "active":
-            raise HTTPException(status_code=409, detail="只有活跃的仓库会话可以归档")
-        transaction = nullcontext(locked_db) if locked_db else state.database.session()
-        async with transaction as db:
-            pending = await dao.resumable_approval(db, session_id=source.id)
-            tasks = await unfinished_session_tasks(
-                db, session_id=source.id, user_id=source.user_id, lock=True,
-            )
-            if tasks and (body is None or body.abandon_tasks_version != archive_task_version(tasks)):
-                raise HTTPException(409, "会话仍有未完成任务，或任务已变化；请重新确认归档。")
+        source = await db.get(AgentSession, source.id, with_for_update=True)
+        if source is None or source.status != "active" or source.user_id != current_user_id(request):
+            raise HTTPException(409, "只有自己的活跃会话可以归档。")
+        pending = await dao.resumable_approval(db, session_id=source.id)
         if pending is not None or await state.runs.is_busy_for_archive(session_id):
-            raise HTTPException(status_code=409, detail="请等当前轮次结束后再归档")
+            raise HTTPException(409, "请等当前轮次结束后再归档")
+        tasks = await unfinished_session_tasks(
+            db, session_id=source.id, user_id=source.user_id, lock=True,
+        )
+        if (continuation or abandon) != (archive_task_version(tasks) if tasks else None):
+            raise HTTPException(409, "未完成任务已变化，请重新确认归档。")
+        if continuation:
+            try:
+                validate_handoff(state.settings, source)
+            except ArchiveConflict as exc:
+                raise HTTPException(409, str(exc)) from exc
+        # Redis keys reference the original session and binding even after the transfer.
+        cleanup = [copy(task) for task in tasks]
         try:
             store = archive_store(state.settings)
             key, sha256, size, count = await store_archive(state.database, store, source)
         except Exception as exc:
-            logger.error("归档存储失败：session=%s error=%s", session_id, type(exc).__name__)
-            raise HTTPException(status_code=503, detail="聊天归档保存失败，请检查归档存储") from exc
+            logger.exception("归档存储失败：session=%s", session_id)
+            raise HTTPException(503, "聊天归档保存失败，请检查归档存储") from exc
 
         try:
-            transaction = nullcontext(locked_db) if locked_db else state.database.session()
-            async with transaction as db:
+            rows = await live_conversation(db, source.id, None) if continuation else []
+            entry = await seal_session(
+                db, session_id=source.id, key=key, sha256=sha256, size=size, count=count,
+            )
+            if continuation:
+                await transfer_workspace(db, source, entry, rows, tasks)
                 try:
-                    await seal_session(
-                        db, session_id=source.id, key=key, sha256=sha256, size=size, count=count
-                    )
-                    for task in tasks:
-                        task.status = "cancelled"
-                        task.finished_at = datetime.now().astimezone()
-                    await db.flush()
-                except Exception:
-                    # The transaction has yet to commit. Keep the object on an
-                    # ambiguous commit failure so a successful commit stays readable.
-                    await asyncio.to_thread(discard_uncommitted_archive, store, key)
-                    raise
-        except ArchiveConflict as exc:
-            raise HTTPException(status_code=409, detail=str(exc)) from exc
+                    await state.manager.release_workspace(session_id, source.sandbox_id)
+                except Exception as exc:
+                    logger.exception("无法释放原工作区：session=%s", session_id)
+                    raise ArchiveConflict("无法确认原沙箱已释放，未移交工作区，请稍后重试。") from exc
+                source.sandbox_id = None
+            else:
+                for task in tasks:
+                    task.status = "cancelled"
+                    task.finished_at = datetime.now().astimezone()
+            await db.flush()
+        except Exception as exc:
+            # Only discard on a known rollback, never on an ambiguous commit.
+            await asyncio.to_thread(discard_uncommitted_archive, store, key)
+            if isinstance(exc, ArchiveConflict):
+                raise HTTPException(409, str(exc)) from exc
+            raise
 
-    if tasks and getattr(state, "redis", None) is not None:
-        temporary = TemporaryCredentials(state.redis, state.settings)
-        for task in tasks:
-            await discard_task_credentials(temporary, state.database, task)
+    if cleanup and getattr(state, "redis", None) is not None:
+        try:
+            temporary = TemporaryCredentials(state.redis, state.settings)
+            for task in cleanup:
+                await discard_task_credentials(temporary, state.database, task)
+        except Exception:
+            logger.exception("清理归档任务临时凭证失败，等待过期：session=%s", session_id)
     state.manager.forget_archived_runtime(session_id)
     legacy = getattr(state, "sessions", None)
     if isinstance(legacy, dict):

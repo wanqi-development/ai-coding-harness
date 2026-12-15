@@ -660,15 +660,16 @@ export async function getArchivePreflight(id: string): Promise<ArchivePreflight>
   return r.json()
 }
 
-export async function archiveSessionOnly(id: string, taskVersion?: string): Promise<void> {
+export async function submitArchive(id: string, taskVersion?: string, resume = false): Promise<string | null> {
   const r = await fetch(`/sessions/${encodeURIComponent(id)}/archive`, {
     method: 'POST',
     ...(taskVersion ? {
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ abandon_tasks_version: taskVersion }),
+      body: JSON.stringify({ [resume ? 'continue_tasks_version' : 'abandon_tasks_version']: taskVersion }),
     } : {}),
   })
   if (!r.ok) throw new Error(await errorDetail(r, `归档失败：${r.status}`))
+  return (await r.json()).successor_session_id ?? null
 }
 
 export async function branchSession(id: string, recordId?: number): Promise<string> {
