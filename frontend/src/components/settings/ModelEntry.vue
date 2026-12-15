@@ -25,7 +25,7 @@ const props = defineProps<{
   reused?: boolean
   /** 复用的是哪一行 */
   reusedFrom?: string
-  /** 直接给一句次行文案（JEV 那一行不是聊天模型，说不了「生效值」） */
+  /** 直接给一句次行文案 */
   detailText?: string
 }>()
 

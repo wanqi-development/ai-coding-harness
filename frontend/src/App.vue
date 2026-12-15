@@ -2129,11 +2129,7 @@ async function isRunInProgress(id: string): Promise<boolean> {
 }
 
 /**
- * 快捷动作：把预置的那句话填进输入框并直接发出去。
- *
- * 只留「无参数、点了就该发生」的两条 —— 措辞都**命中关键字层的强口令**
- * （`刷新仓库记忆` → analysis；`同步仓库` → sync **直接执行**，不经智能体、不烧 token），
- * 所以判定是确定的，不取决于分类模型怎么想。
+ * 快捷动作将预置请求填入输入框并发送，沿用会话的模型判定流程。
  */
 function quickAct(text: string) {
   if (loading.value || !workspaceReady.value || !currentId.value) return

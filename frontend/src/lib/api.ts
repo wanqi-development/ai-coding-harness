@@ -896,7 +896,7 @@ export interface ModelConfigRow {
   roles: string[]
   /** 界面「提供商」那一栏选中的是谁；新数据显式存库，旧数据按 base_url 兼容反推 */
   provider: string
-  /** 供应商被锁死（界面上不让改）：JEV 那一行锁 `typesafe` */
+  /** 供应商被锁死（界面上不让改） */
   provider_locked: boolean
   base_url: string
   model: string
@@ -990,10 +990,6 @@ export interface ModelConfigSnapshot {
   sections: SectionOption[]
   /** 「编码」那一组按角色展示：角色 → 落在哪一行、是不是复用 */
   coding_group: CodingGroupRole[]
-  /** 意图识别走哪一关：`jev` / `llm`（**严格二选一**，不互相兜底） */
-  intent_mode: string
-  /** JEV 这一侧配齐了没有（地址 + key）：false 时选了 JEV 会进入 qa 意图澄清 */
-  jev_configured: boolean
 }
 
 export interface ProviderProbeResult {
@@ -1025,12 +1021,11 @@ export async function putModelConfig(
       context_window?: number
     }
   >,
-  intentMode?: string,
 ): Promise<ModelConfigSnapshot> {
   const r = await fetch('/model-config', {
     method: 'PUT',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(intentMode ? { rows, intent_mode: intentMode } : { rows }),
+    body: JSON.stringify({ rows }),
   })
   if (!r.ok) throw new Error(await errorDetail(r, `保存模型配置失败：${r.status}`))
   return r.json()
