@@ -36,14 +36,14 @@ class ChatTurn:
     """Handle a new request, including short-circuits before any graph run."""
 
     def __init__(
-        self,
-        *,
-        settings: Settings,
-        manager: SessionManager,
-        intents: TurnIntent,
-        clarifications: TurnClarifications,
-        records: TurnRecords,
-        executor: TurnExecutor,
+            self,
+            *,
+            settings: Settings,
+            manager: SessionManager,
+            intents: TurnIntent,
+            clarifications: TurnClarifications,
+            records: TurnRecords,
+            executor: TurnExecutor,
     ) -> None:
         self._settings = settings
         self._manager = manager
@@ -53,13 +53,13 @@ class ChatTurn:
         self._executor = executor
 
     async def chat(
-        self,
-        session: Session,
-        message: str,
-        *,
-        clarification_id: str | None = None,
-        choice: int | str | None = None,
-        answers: list[dict[str, Any]] | None = None,
+            self,
+            session: Session,
+            message: str,
+            *,
+            clarification_id: str | None = None,
+            choice: int | str | None = None,
+            answers: list[dict[str, Any]] | None = None,
     ) -> AsyncIterator[dict[str, Any]]:
         """处理用户消息。
 
@@ -111,6 +111,11 @@ class ChatTurn:
                 SOURCE_CLARIFY_CHOICE,
                 "用户选择了澄清候选",
             )
+            record_content = f"选择：{chosen_label}"
+            record_extra = {
+                "intent": chosen_intent,
+                "intent_source": SOURCE_CLARIFY_CHOICE,
+            }
         else:
             decision = await self._intents.detect(
                 message,
@@ -118,28 +123,16 @@ class ChatTurn:
                 user_id=user_id,
                 accounting=accounting,
             )
-        reason = redact(decision.reason, terms)
-        clarification = {"reason": reason} if decision.needs_clarification else None
-        intent = decision.intent
-        logger.info(
-            "意图分析：intent=%s source=%s 理由=%s public_id=%s",
-            intent,
-            decision.source,
-            reason or "-",
-            session.public_id,
-        )
-        if chosen is not None:
-            record_content = f"选择：{chosen_label}"
-            record_extra = {
-                "intent": intent,
-                "intent_source": SOURCE_CLARIFY_CHOICE,
-            }
-        else:
             record_content = message
             record_extra = {
-                "intent": intent,
+                "intent": decision.intent,
                 "intent_source": decision.source,
             }
+        reason = decision.reason
+        clarification = {"reason": reason} if decision.needs_clarification else None
+        intent = decision.intent
+        logger.info("意图分析：intent=%s source=%s 理由=%s public_id=%s",
+                    intent, decision.source, reason or "-", session.public_id)
         # 记录session_records， session_record_detail中user_type=user的聊天
         await self._records.record(
             session,
@@ -173,14 +166,14 @@ class ChatTurn:
         paused = False
         try:
             async for event in self._executor.execute(
-                session,
-                runtime,
-                message,
-                intent,
-                terms,
-                state=state,
-                clarification=clarification,
-                started_at=started_at,
+                    session,
+                    runtime,
+                    message,
+                    intent,
+                    terms,
+                    state=state,
+                    clarification=clarification,
+                    started_at=started_at,
             ):
                 paused |= event["type"] == "approval"
                 yield event
