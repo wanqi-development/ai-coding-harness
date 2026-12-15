@@ -319,7 +319,7 @@ async def test_credentials_are_submitted_once_and_restored_by_replacement_worker
         resumed_approvals = ApprovalStore(settings=settings, database=database, manager=manager)
         flow = ApprovalFlow(
             settings=settings, database=database, manager=manager, approvals=resumed_approvals,
-            intents=SimpleNamespace(rejudge=AsyncMock()), records=None, executor=SimpleNamespace(execute=execute),
+            records=None, executor=SimpleNamespace(execute=execute),
         )
         service = SimpleNamespace(resume_git_approval=flow.resume)
         hub = RunHub(service, buffer=buffer, lock=lock)

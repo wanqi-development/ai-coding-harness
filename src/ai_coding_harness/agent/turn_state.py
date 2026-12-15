@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import json
-from collections.abc import Awaitable, Callable, Mapping, Sequence
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
@@ -106,8 +106,6 @@ class TurnState:
         tool_call_limit: int = DEFAULT_TURN_TOOL_CALL_LIMIT,
         tool_call_warning: int = DEFAULT_TURN_TOOL_CALL_WARNING,
         max_handoffs: int = 1,
-        rejudge: Callable[[str], Awaitable[Any]] | None = None,
-        allowed_intents: Sequence[str] = (),
         plan_id: int | None = None,
         confirmed_plan_id: int | None = None,
         pr: int | None = None,
@@ -138,7 +136,6 @@ class TurnState:
         self.skill_snapshot = None
         self.last_validation: str | None = None
         self.max_handoffs = max_handoffs
-        self.allowed_intents: tuple[str, ...] = tuple(allowed_intents)
         #: 本轮真实创建 / 复用的 PR 编号；没有就是 ``None``。
         self.pr: int | None = pr
         self.pr_refs: dict[str, str] | None = None
@@ -168,7 +165,6 @@ class TurnState:
         if self.work_task_payload is not None:
             self.work_task_id = int(self.work_task_payload["task_id"])
         #: 重判意图的回调（``handoffTask`` 使用）。
-        self.rejudge = rejudge
         self._counts: dict[str, int] = {}
         self._handoffs = 0
         self.handoff_approval: dict[str, Any] | None = None

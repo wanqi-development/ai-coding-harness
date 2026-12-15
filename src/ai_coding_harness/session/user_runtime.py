@@ -21,7 +21,6 @@ class UserRuntimeSettings:
     github_access_token: str
     github_username: str
     agent_models: dict[str, ModelConfig]
-    intent_mode: str
 
 
 def default_repo_view_dir(user_id: int) -> Path:
@@ -64,7 +63,6 @@ async def load_user_runtime_settings(
             github_access_token=settings.github_access_token,
             github_username=settings.github_username,
             agent_models=dict(settings.agent_models),
-            intent_mode=settings.intent_mode,
         )
     async with database.session() as db:
         row = await dao.get_user_settings(db, user_id=user_id)
@@ -74,18 +72,11 @@ async def load_user_runtime_settings(
         user_id=user_id,
     )
     agent_models: dict[str, ModelConfig] = {}
-    intent_mode = "jev"
     for endpoint in endpoints:
-        if endpoint.agent == "intent_mode":
-            mode = (endpoint.model_name or "").strip().lower()
-            if mode in ("jev", "llm"):
-                intent_mode = mode
-            continue
-        if endpoint.agent != "jev" and not (endpoint.model_name or "").strip():
+        if endpoint.agent in {"jev", "intent_mode"} or not (endpoint.model_name or "").strip():
             continue
         agent_models[endpoint.agent] = ModelConfig(
-            model=(endpoint.model_name or "").strip()
-            or ("jev-latest" if endpoint.agent == "jev" else ""),
+            model=(endpoint.model_name or "").strip(),
             api_key=endpoint.api_key or "",
             base_url=endpoint.base_url or "",
             context_window=int(endpoint.context_window or 0),
@@ -125,7 +116,6 @@ async def load_user_runtime_settings(
             else ""
         ),
         agent_models=agent_models,
-        intent_mode=intent_mode,
     )
 
 
@@ -135,8 +125,6 @@ def settings_for_user(
     """A request/session-local settings view with personal path and branch overrides."""
     user_models = dict(settings.user_agent_models)
     user_models[values.user_id] = values.agent_models
-    intent_modes = dict(settings.user_intent_modes)
-    intent_modes[values.user_id] = values.intent_mode
     return settings.model_copy(
         update={
             "repo_view_dir": values.repo_view_dir,
@@ -147,6 +135,5 @@ def settings_for_user(
             "github_access_token": values.github_access_token,
             "github_username": values.github_username,
             "user_agent_models": user_models,
-            "user_intent_modes": intent_modes,
         }
     )

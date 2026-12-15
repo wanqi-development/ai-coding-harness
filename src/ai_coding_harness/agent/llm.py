@@ -77,12 +77,6 @@ def model_rows_for(
     return settings.user_agent_models.get(int(user_id), {})
 
 
-def intent_mode_for(settings: Settings, user_id: int | None = None) -> str:
-    if user_id is None:
-        return settings.intent_mode if settings.intent_mode in ("jev", "llm") else "jev"
-    mode = settings.user_intent_modes.get(int(user_id), "jev")
-    return mode if mode in ("jev", "llm") else "jev"
-
 
 def _row_key_for(
     settings: Settings, role: str, user_id: int | None = None
@@ -340,9 +334,7 @@ def build_classifier_model(
 ) -> BaseChatModel:
     """意图分类用的模型：**界面上一行**（「意图识别（大模型）」），关思考、温度 0、不挂工具。
 
-    分类是「选一个词」的判定任务，思考纯属浪费：实测关掉后 2.8~5.0s → 0.3s，
-    completion token 从约 200 降到 1，判定结果不变。关思考的键见下面 ``extra_body``
-    —— 它依供应商而异，换个模型服务得重新确认。主智能体不传该参数，两者只能是两个实例。
+    关闭思考的参数由供应商决定。分类模型返回普通 JSON，主控模型使用独立的调用参数。
 
     取值顺序：① 「意图识别（大模型）」那一行 → ② ``unified``（统一模型的场景下它就是
     「默认大模型」）→ 都没有就抛错 —— 调用方接住之后进入 **qa 意图澄清**

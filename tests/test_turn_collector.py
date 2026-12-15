@@ -79,14 +79,9 @@ def test_approval_snapshot_round_trip_restores_usage_and_replay_state():
     payload["state"]["delivery"] = {"request": {"create_pr": True}}  # legacy payload
     resumed = TurnContinuation.from_details(payload)
 
-    async def rejudge(*args):
-        raise AssertionError("restoration must not classify")
-
     restored = resumed.restore_state(
         message="继续",
         settings=Settings(_env_file=None),
-        allowed_intents=("coding",),
-        rejudge=rejudge,
     )
     assert restored.intent_context == state.intent_context and restored.plan_id == 7
     assert restored.accounting.intent_usage == {"input": 20, "output": 2, "calls": 1}
@@ -124,7 +119,6 @@ def test_publish_interrupt_persists_and_restores_repeat_counts(legacy):
     restored = TurnContinuation.from_details(json.loads(json.dumps(payload))).restore_state(
         message="发布 Skill",
         settings=Settings(_env_file=None),
-        allowed_intents=("skill-manager",),
     )
     assert restored.note_call("run_skill_trial", args, "main", input_version="rev-1") == 3
     assert restored.note_call("run_skill_trial", args, "main", input_version="rev-2") == 1

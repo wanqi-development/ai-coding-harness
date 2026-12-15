@@ -184,7 +184,7 @@ class TurnExecutor:
                 "thread_id": self._manager.thread_id(session),
                 "session_id": session.public_id,
                 "project_id": getattr(getattr(session, "repo", None), "full_name", None),
-                # 低置信度澄清：qa 的中间件读它，决定要不要先追问
+                # QA 根据会话上下文决定回答、交接或提问
                 "clarification": clarification,
                 # 智能体是长期存活对象，词表只能逐轮经 config 注入（脱敏中间件读它）
                 "redact_terms": terms,
@@ -425,7 +425,7 @@ class TurnExecutor:
         text = result.text
         clarification_frame: dict[str, Any] | None = None
         if clarification is not None:
-            parsed = parse_clarification(text, state.allowed_intents or None)
+            parsed = parse_clarification(text)
             if parsed is not None:
                 clarification_frame = await self._clarifications.save(
                     session,

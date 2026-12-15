@@ -256,41 +256,6 @@ def test_a_prompt_hit_costs_nothing_and_adds_no_actor() -> None:
     assert INTENT_ACTOR not in usage["by_actor"]
 
 
-class _FakeJevClient:
-    """``AsyncTypeSafeClient`` 的替身：只实现我们用到的那一个方法。"""
-
-    def __init__(self, *, usage: Any) -> None:
-        self._usage = usage
-        self.calls = 0
-
-    async def system_one(self, **_kwargs: Any) -> Any:
-        self.calls += 1
-        answer = SimpleNamespace(choice="coding", confidence=0.9, probabilities={})
-        return SimpleNamespace(answers={"intent": answer}, usage=self._usage, model="jev")
-
-
-async def test_the_jev_gate_pays_into_the_callers_accumulator() -> None:
-    """JEV 那一关的账进**调用方给的**累加器，判定器自己不留账。
-
-    2026-10-12 修的一处：原来记在 ``JevDecider.usage`` 上 —— 那份 dict 没人读（面板里
-    「意图分类」这一项因此少一笔），而且从不 reset，将来谁接上就会把历史几轮一起算进当轮。
-    """
-    pytest.importorskip("typesafe_sdk")
-    from ai_coding_harness.server.intent import JevDecider
-
-    decider = JevDecider(api_key="dummy", base_url="https://example.invalid", timeout=1.0)
-    decider._client = _FakeJevClient(  # 只换掉 HTTP 那一层
-        usage=SimpleNamespace(input_tokens=1234, output_tokens=5)
-    )
-    acc: dict[str, int] = {}
-
-    decision = await decider.decide("把这个需求做了", usage=acc)
-
-    assert decision is not None and decision[0] == "coding"
-    assert acc == {"input": 1234, "output": 5, "calls": 1}
-    assert not hasattr(decider, "usage"), "账不该留在判定器自己的实例上"
-
-
 def test_an_interrupted_round_keeps_the_usage_on_the_record() -> None:
     """中断轮次走 ``_record_interrupted``：账要跟着记录一起落库。"""
     log = _log()

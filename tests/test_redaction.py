@@ -507,7 +507,7 @@ async def _noop_record(*args: Any, **kwargs: Any) -> None:
 async def test_regular_turns_do_not_fetch_or_inject_pull_status(monkeypatch, intent):
     from unittest.mock import AsyncMock
 
-    from ai_coding_harness.server.intent import SOURCE_KEYWORD, IntentDecision
+    from ai_coding_harness.server.intent import SOURCE_LLM, IntentDecision
     from ai_coding_harness.tools.gitee_client import GiteeClient
 
     methods = ("all_pulls", "open_pulls", "get_pull", "list_pull_comments")
@@ -521,7 +521,7 @@ async def test_regular_turns_do_not_fetch_or_inject_pull_status(monkeypatch, int
         manager=_FakeManager([]),
         database=_FakeDb(),
     )
-    classify = AsyncMock(return_value=IntentDecision(intent, SOURCE_KEYWORD, "test"))
+    classify = AsyncMock(return_value=IntentDecision(intent, SOURCE_LLM, "test"))
     monkeypatch.setattr(service._intents, "detect", classify)
     session = _session_with_token(FAKE)
     events = [event async for event in service.chat(session, "本轮任务")]
@@ -640,11 +640,3 @@ class TestEntryRedaction:
         assert [e["type"] for e in out] == ["ai", "usage", "done"]
         assert spy.titles == [message]
         assert spy.records[0]["content"] == message
-
-
-class TestIntentDecisionPassthrough:
-    """脱敏不改判定：词表是另一条通道，别把两者搅在一起。"""
-
-    async def test_decision_from_keyword_ignores_terms(self):
-        decision = await service_mod.detect_intent("开始实施", model=None)
-        assert decision == IntentDecision("coding", "keyword", "命中口令关键字")

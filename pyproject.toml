@@ -25,7 +25,6 @@ dependencies = [
     "python-dotenv",
     "pyyaml",
     "langchain-anthropic>=1.0,<2",
-    "typesafe-sdk>=0.7.5",
     "tzdata; platform_system == 'Windows'",
     "langgraph-checkpoint-postgres",
     "psycopg[binary]",

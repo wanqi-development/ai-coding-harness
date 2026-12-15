@@ -11,7 +11,6 @@ from ai_coding_harness.server.multi_runtime import open_http_runtime
 _THRESHOLDS = {
     "CONTEXT_WARN_RATIO": ("context_warn_ratio", 0.6, 0.65),
     "CONTEXT_ALERT_RATIO": ("context_alert_ratio", 0.8, 0.85),
-    "INTENT_CLARIFY_CONFIDENCE": ("intent_clarify_confidence", 0.55, 0.0),
 }
 
 

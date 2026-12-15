@@ -148,7 +148,7 @@ async def test_default_intent_context_includes_the_sixth_complete_round(
         context = await intent.load_context(SimpleNamespace(db_id=session_id))
 
     assert intent._settings.intent_history_turns == 6
-    prompt = _user_prompt("按之前说的从第 2 步继续", (), (), dialogue=context.dialogue)
+    prompt = _user_prompt("按之前说的从第 2 步继续", dialogue=context.dialogue)
     assert "[用户] 问题 1" not in prompt
     assert "[助手] 方案 #10 执行到第 2 步时中断" in prompt
     assert "[助手] 回答 7" in prompt

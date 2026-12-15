@@ -48,7 +48,6 @@ from ai_coding_harness.db.skill_schema import _normalized_tables
 from ai_coding_harness.db.skill_version_schema import upgrade_unified_skill_schema
 from ai_coding_harness.sandbox import skill_scripts as scripts
 from ai_coding_harness.sandbox.types import CommandResult
-from ai_coding_harness.server.intent import detect_intent
 from ai_coding_harness.server.service import HarnessService
 from ai_coding_harness.session.manager import Session, SessionManager
 from ai_coding_harness.session.skill_drafts import (
@@ -372,34 +371,6 @@ async def publish_tested(database, tools, revision, *, call_id="publish", roles=
         Command(resume={item.id: {"approval_id": approval_id, "choice": choice}}), config
     )
     return json.loads(result["messages"][-1].content)
-
-
-async def test_intent_routes_authoring_and_browsing():
-    management = await detect_intent("把刚才的发布流程做成 Skill")
-    assert management.intent == "skill-manager"
-    assert profile_for(management.intent).form == SKILL_CREATOR_FORM
-    viewing = await detect_intent("查看已发布的技能")
-    assert viewing.intent == "qa"
-    followup = await detect_intent("确认，给 planner 试跑", previous_intent="skill-manager")
-    assert followup.intent == "skill-manager"
-
-
-@pytest.mark.parametrize(
-    ("message", "previous", "expected"),
-    [
-        ("讨论一下这个 Skill 怎么写？", None, "skill-manager"),
-        ("讨论skill的用法", None, "skill-manager"),
-        ("分析一下这个 Skill 为什么没触发", None, "skill-manager"),
-        ("这个 Skill 需要的 CLI 怎么安装？", None, "skill-manager"),
-        ("检查并安装这个 Skill 需要的 CLI", None, "skill-manager"),
-        ("修改这个 Skill 包里的 scripts/render.py", None, "skill-manager"),
-        ("那先装上试试", "skill-manager", "skill-manager"),
-        ("这个 Skill 绑定了哪些角色？", None, "qa"),
-        ("修改 skills/runtime.py，让平台按新的规则加载所有 Skill", None, "coding"),
-    ],
-)
-async def test_skill_discussion_and_dependency_routing(message, previous, expected):
-    assert (await detect_intent(message, previous_intent=previous)).intent == expected
 
 
 async def test_skill_dependency_checks_and_installs_into_session():

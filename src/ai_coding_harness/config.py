@@ -69,8 +69,6 @@ MODEL_AGENT_ROWS: tuple[tuple[str, str], ...] = (
     ("coder", "编码"),
     ("unified", "统一模型"),
     ("fallback", "兜底模型"),
-    # 意图识别二选一：JEV 一行（供应商锁定 typesafe）、大模型一行（走普通模型配置那一套）。
-    ("jev", "意图识别（JEV）"),
     ("classifier", "意图识别（大模型）"),
 )
 
@@ -91,7 +89,6 @@ MODEL_AGENT_SECTION: dict[str, str] = {
     "coder": "agents",
     "unified": "global",
     "fallback": "global",
-    "jev": "intent",
     "classifier": "intent",
 }
 
@@ -104,7 +101,6 @@ MODEL_AGENT_ROLES: dict[str, tuple[str, ...]] = {
     "coder": ("coder",),
     "unified": ("*",),
     "fallback": ("*",),
-    "jev": (),
     "classifier": ("classifier",),
 }
 
@@ -125,11 +121,11 @@ CODING_GROUP: tuple[tuple[str, str, bool], ...] = (
     ("reviewer", "review", True),
 )
 
-#: 供应商被**锁死**的行（界面上那一栏不可改）：JEV 就是 typesafe 那家（2026-10-15 用户口径）
-MODEL_AGENT_PROVIDER_LOCK: dict[str, str] = {"jev": "typesafe"}
 
 #: 每一行拿**哪个角色**去算「生效值」（一行服务多个角色时取值结果一致，取头一个即可）。
-#: ``fallback`` / ``jev`` 不在表里：它们不是主模型，没有「生效值」这一说。
+MODEL_AGENT_PROVIDER_LOCK: dict[str, str] = {}
+
+#: ``fallback`` 不在表里：它们不是主模型，没有「生效值」这一说。
 MODEL_AGENT_EFFECTIVE_ROLE: dict[str, str] = {
     "qa": "qa",
     "plan": "plan",
@@ -364,9 +360,6 @@ class Settings(BaseSettings):
     #: 不存在跨用户回落。
     agent_models: dict[str, ModelConfig] = {}
     user_agent_models: dict[int, dict[str, ModelConfig]] = {}
-    user_intent_modes: dict[int, str] = {}
-    #: 意图识别走哪一关：``jev``（优先，默认）/ ``llm``。库里 ``intent_mode`` 那一行覆盖它。
-    intent_mode: str = "jev"
     #: 提供商目录（表 ``model_providers`` 的当前内容；启动时读进来）。空 = 用内置那份
     #: （``PROVIDER_OPTIONS`` + ``.env`` 里的地址）—— 这样「没有种子文件 / 库是空的」时
     #: 行为与以前完全一致。
@@ -504,31 +497,15 @@ class Settings(BaseSettings):
     worker_redis_retry_initial_seconds: float = Field(default=1.0, gt=0, allow_inf_nan=False)
     worker_redis_retry_max_seconds: float = Field(default=30.0, gt=0, allow_inf_nan=False)
 
-    # 意图分类（每轮一次）：强口令直通，其余交 JEV / LLM；失败进入 qa 意图澄清。
+    # 意图分类（每轮一次）：每轮由分类模型判定，失败转 QA。
     # 分类与主智能体的差别只在参数：分类必须关思考（vLLM 只认 chat_template_kwargs
     # 那个键，实测 2.8~5.0s → 0.3s），主智能体不传该参数。同一模型两套参数，所以它的
     # **模型连接单独一行**（「意图识别（大模型）」，见 ``llm.build_classifier_model``）；
     # ``INTENT_MODEL`` / ``INTENT_BASE_URL`` / ``INTENT_API_KEY`` 三个 .env 键 2026-10-15 作废。
     intent_llm_enabled: bool = True
     intent_timeout_seconds: float = 5.0
-    #: 低置信度澄清阈值：JEV / 大模型的 confidence 低于它时，本轮转 qa 先追问用户。
-    #: 0 = 关闭。2026-10-19 200 条实测：JEV < 0.55 的 16 条只对 43.8%，≥0.55 的 147 条
-    #: 对 91.2%；0.50 / 0.60 分别会问 6.7% / 14.1%。0.55 是“低置信准确率明显塌陷、
-    #: 追问量约 10%”的折中。
-    intent_clarify_confidence: float = 0.55
     # 分类上下文里的完整用户轮次数（中断轮不计入，其中断消息仍会带上）
     intent_history_turns: int = DEFAULT_INTENT_HISTORY_TURNS
-
-    # JEV（SystemOne，决策型模型）做意图判定 —— 二选一里的另一侧（见 server/intent.py）：
-    # 强口令 → **JEV**；JEV 失败则转 qa 意图澄清。凭据来自界面上的「意图识别（JEV）」那一行
-    # （2026-10-15 起：`TYPESAFE_*` 三个 .env 键作废，供应商锁定 typesafe）。
-    # SDK 是 `typesafe-sdk`，**懒加载**：没装这个包或那一行没配齐就转 qa 澄清。
-    intent_jev_enabled: bool = True
-    typesafe_api_key: str = ""
-    typesafe_base_url: str = ""
-    #: JEV 的模型名：那一行填了就用它，留空 = SDK 默认的 ``jev-latest``
-    typesafe_model_name: str = "jev-latest"
-    typesafe_timeout_seconds: float = float(os.getenv("TYPESAFE_TIMEOUT_SECONDS", "10"))
 
     # Service
     host: str = "127.0.0.1"

@@ -11,6 +11,7 @@ from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.graph import START, MessagesState, StateGraph
 from langgraph.prebuilt import ToolNode
 
+from ai_coding_harness.agent.profiles import QA_FORM
 from ai_coding_harness.config import Settings
 from ai_coding_harness.core.codeplatform import RepoSpec
 from ai_coding_harness.db import dao
@@ -23,13 +24,17 @@ from ai_coding_harness.server.turn.records import TurnRecords
 from ai_coding_harness.server.turn.runner import TurnExecutor
 from ai_coding_harness.server.turn.usage import TurnUsage
 from ai_coding_harness.session.manager import Session, SessionManager, SessionRuntime
+from ai_coding_harness.tools.handoff import HandoffContext, build_handoff_tools
 from ai_coding_harness.tools.work_task import WorkTaskContext, build_work_task_tools
 from tests.sqlite_database import SQLiteTestDatabase
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("delivery", [True, False], ids=["short-reply-plan-79", "new-session-pr-39"])
-async def test_target_is_bound_inside_executor_ignoring_old_task_9(tmp_path, monkeypatch, delivery):
+@pytest.mark.parametrize(
+    ("delivery", "qa_handoff"), [(True, False), (False, False), (True, True)],
+    ids=["short-reply-plan-79", "new-session-pr-39", "qa-handoff-plan-79"],
+)
+async def test_target_is_bound_inside_executor_ignoring_old_task_9(tmp_path, monkeypatch, delivery, qa_handoff):
     settings = Settings(
         _env_file=None, database_url=f"sqlite+aiosqlite:///{tmp_path / 'target.sqlite3'}",
     )
@@ -105,15 +110,38 @@ async def test_target_is_bound_inside_executor_ignoring_old_task_9(tmp_path, mon
             load_context=AsyncMock(return_value=TurnContext(
                 dialogue=[{"role": "assistant", "content": previous}],
             )),
-            detect=AsyncMock(return_value=IntentDecision("coding", SOURCE_LLM, "coding")),
-            rejudge=AsyncMock(),
+            detect=AsyncMock(return_value=(
+                IntentDecision("qa", "clarify", "结合对话确认", needs_clarification=True)
+                if qa_handoff else IntentDecision("coding", SOURCE_LLM, "coding")
+            )),
             choose_task_target=AsyncMock(side_effect=AssertionError("extra model call")),
         )
         saver = InMemorySaver()
         assemblies = []
 
-        def get_agent(runtime, scoped_session, _profile):
+        def get_agent(runtime, scoped_session, profile):
             assemblies.append((runtime, scoped_session))
+            if qa_handoff and profile.form == QA_FORM:
+                handoff_tools = build_handoff_tools(HandoffContext(manager, runtime, scoped_session, settings, QA_FORM))
+
+                def choose_handoff(state, config: RunnableConfig):
+                    assert config["configurable"]["turn_state"].work_task_id is None
+                    return {"messages": [AIMessage(content="", tool_calls=[{
+                        "id": "target-form", "name": "handoffTask",
+                        "args": {"target_intent": "coding", "reason": "用户选择验收方案 #79"},
+                    }])]}
+
+                def report_handoff(state):
+                    assert "已交给「coding」形态完成" in state["messages"][-1].content
+                    assert "bound" in state["messages"][-1].content
+                    return {"messages": [AIMessage(content="bound")]}
+
+                return (
+                    StateGraph(MessagesState).add_node("select", choose_handoff)
+                    .add_node("tools", ToolNode(handoff_tools)).add_node("report", report_handoff)
+                    .add_edge(START, "select").add_edge("select", "tools").add_edge("tools", "report")
+                    .compile(checkpointer=saver)
+                )
             scope = dao.WorkTaskScope(
                 1, scoped_session.repo.platform.value, scoped_session.repo.owner, scoped_session.repo.repo,
                 plan_id=runtime.plan_id, session_id=scoped_session.db_id, pull_request_id=runtime.pull_request_id,
@@ -123,7 +151,7 @@ async def test_target_is_bound_inside_executor_ignoring_old_task_9(tmp_path, mon
             def select_tool(state, config: RunnableConfig):
                 assert config["configurable"]["turn_state"].work_task_id is None
                 assert config["configurable"]["turn_state"].work_task_payload is None
-                assert state["messages"][-1].content == message
+                assert message in state["messages"][-1].content
                 assert previous == config["configurable"]["turn_state"].intent_context.dialogue[-1]["content"]
                 args = {"requirement_summary": "continue", "relation": "same", "session_repo_id": binding.id}
                 args.update({"plan_id": 79, "operation": "verify"} if delivery else {"pr_number": 39})
@@ -170,7 +198,10 @@ async def test_target_is_bound_inside_executor_ignoring_old_task_9(tmp_path, mon
         frames = [frame async for frame in turn.chat(session, message)]
         assert any(frame["type"] == "ai" and frame["content"] == "bound" for frame in frames), frames
         assert frames[-1] == {"type": "done"}
-        assert [runtime.session_repo_id for runtime, _ in assemblies] == [None, binding.id]
+        assert [runtime.session_repo_id for runtime, _ in assemblies] == (
+            [None, None, binding.id, binding.id] if qa_handoff else [None, binding.id]
+        )
+        intents.detect.assert_awaited_once()
         intents.choose_task_target.assert_not_awaited()
         async with database.session() as db:
             assert (await db.get(WorkTask, 9)).status == "active"

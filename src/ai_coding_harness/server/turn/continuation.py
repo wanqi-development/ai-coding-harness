@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Awaitable, Callable, Mapping, Sequence
+from collections.abc import Mapping
 from dataclasses import asdict, dataclass
 from typing import Any
 
@@ -106,8 +106,6 @@ class TurnContinuation:
         *,
         message: str,
         settings: Settings,
-        allowed_intents: Sequence[str],
-        rejudge: Callable[[str], Awaitable[Any]] | None = None,
     ) -> TurnState:
         saved = dict(self.state)
         saved.pop("open_prs", None)
@@ -139,8 +137,6 @@ class TurnContinuation:
             repeats=settings.loop_guard_repeats,
             tool_call_limit=settings.turn_tool_call_limit,
             tool_call_warning=settings.turn_tool_call_warning,
-            allowed_intents=allowed_intents,
-            rejudge=rejudge,
             accounting=accounting,
             intent_context=context,
             **saved,

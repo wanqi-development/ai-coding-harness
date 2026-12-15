@@ -245,7 +245,7 @@ class TestIntentDirectives:
         assert "通用问题（非代码相关）" not in MAIN_AGENT_PROMPT
 
     def test_orchestrator_points_misrouted_readonly_work_to_qa(self) -> None:
-        assert "`handoffTask` 交给 `qa`" in MAIN_AGENT_PROMPT
+        assert '`handoffTask(target_intent="qa")` 交给 QA' in MAIN_AGENT_PROMPT
 
     def test_memory_rules_are_split_between_stable_rules_and_turn_payload(self) -> None:
         assert "save_repo_memory(kind=...)" in CODING_PROMPT

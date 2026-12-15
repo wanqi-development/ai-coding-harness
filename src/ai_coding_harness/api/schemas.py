@@ -259,7 +259,7 @@ class ModelConfigRow(BaseModel):
 
     ``effective`` 才是「现在真的用谁」：那一行可能没配、也可能被「统一模型」顶掉。
     ``roles`` 是这一行**服务哪些角色**（界面靠它把「编码」那一组按角色画出来），
-    ``provider_locked`` 为真时界面上「供应商」那一栏不可改（现在只有 JEV 那一行）。
+    ``provider_locked`` 为真时界面上「供应商」那一栏不可改。
     """
 
     key: str
@@ -270,7 +270,7 @@ class ModelConfigRow(BaseModel):
     roles: list[str] = Field(default_factory=list)
     #: 界面「提供商」那一栏选中的是谁；新数据显式存库，旧数据按 base_url 兼容反推
     provider: str = "custom"
-    #: 供应商锁死（界面不让改）：JEV 那一行锁 ``typesafe``
+    #: 供应商是否锁定
     provider_locked: bool = False
     base_url: str = ""
     model: str = ""
@@ -388,10 +388,6 @@ class ModelConfigSnapshot(BaseModel):
     sections: list[SectionOption] = Field(default_factory=list)
     #: 「编码」那一组按角色展示：``(角色, 落在哪一行, 是否复用)``
     coding_group: list[CodingGroupRole] = Field(default_factory=list)
-    #: 意图识别走哪一关：``jev`` / ``llm``（**严格二选一**，不互相兜底）
-    intent_mode: str = "jev"
-    #: JEV 这一侧配齐了没有（地址 + key 两样）；false 时界面说明「这一侧不可用，会进入 qa 澄清」
-    jev_configured: bool = False
 
 
 class SectionOption(BaseModel):
@@ -417,7 +413,6 @@ class ModelConfigUpdate(BaseModel):
     """保存请求：多行一起写 + 可选改意图识别那一关。"""
 
     rows: dict[str, ModelConfigRowUpdate] = Field(default_factory=dict)
-    intent_mode: str | None = None
 
 
 class ProviderProbe(BaseModel):

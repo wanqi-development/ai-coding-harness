@@ -999,7 +999,6 @@ class ModelEndpoint(Base):
     * ``unified``：所有智能体共用它（填了就它优先）；
     * ``fallback``：主模型重试耗尽后换它再试一次（留空＝没有兜底）；
     * ``classifier``：意图识别里「大模型」那一关用的模型；
-    * ``intent_mode``：**不装连接**，只在 ``model_name`` 里存 ``jev`` / ``llm``
       （意图识别走哪一关；见 ``server/intent.py``）。
 
     **明文存 ``api_key``**：与 ``sessions`` 表那两个 git token 同口径（本地场景、单机自用）。

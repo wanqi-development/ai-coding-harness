@@ -3,14 +3,13 @@
 from __future__ import annotations
 
 from collections.abc import AsyncIterator
-from functools import partial
 from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
 from langchain_core.messages import AIMessage, HumanMessage
 from langgraph.types import Command
 
-from ai_coding_harness.agent.profiles import profile_for
+from ai_coding_harness.agent.profiles import TASK_TYPES, profile_for
 from ai_coding_harness.agent.turn_state import TurnState
 from ai_coding_harness.config import Settings
 from ai_coding_harness.db import Database, dao
@@ -18,14 +17,12 @@ from ai_coding_harness.db.dao import git_approvals
 from ai_coding_harness.db.models import GitApproval
 from ai_coding_harness.safety.credential_pii import credential_detector, credential_terms, redact_credentials
 from ai_coding_harness.safety.redact import redact, secret_terms
-from ai_coding_harness.server.intent import TASK_TYPES
 from ai_coding_harness.server.output_run_context import current_output_run
 from ai_coding_harness.session.manager import Session, SessionManager
 from ai_coding_harness.tools.review import cleanup_pr_review_snapshots
 
 from .collector import redact_run_payload
 from .continuation import TurnContinuation
-from .intent import TurnIntent
 from .records import TurnRecords
 
 if TYPE_CHECKING:
@@ -110,7 +107,6 @@ class ApprovalFlow:
         database: Database,
         manager: SessionManager,
         approvals: ApprovalStore,
-        intents: TurnIntent,
         records: TurnRecords,
         executor: TurnExecutor,
     ) -> None:
@@ -118,7 +114,6 @@ class ApprovalFlow:
         self._db = database
         self._manager = manager
         self._approvals = approvals
-        self._intents = intents
         self._records = records
         self._executor = executor
 
@@ -266,19 +261,11 @@ class ApprovalFlow:
         state = continuation.restore_state(
             message=message,
             settings=self._settings,
-            allowed_intents=TASK_TYPES,
         )
         state.intent_context.dialogue = [
             {**item, "content": redact_credentials(item["content"], detector)}
             for item in state.intent_context.dialogue
         ]
-        state.rejudge = partial(
-            self._intents.rejudge,
-            user_id=getattr(session, "user_id", None),
-            context=state.intent_context,
-            accounting=state.accounting,
-            allowed_intents=TASK_TYPES,
-        )
         state.validation_backend = runtime.backend
         state.validation_repo_dir = getattr(runtime, "repo_dir", None) or (
             f"{self._settings.sandbox_project_dir.rstrip('/')}/{session.repo.repo}"

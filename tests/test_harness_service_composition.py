@@ -7,7 +7,7 @@ from unittest.mock import AsyncMock
 
 from ai_coding_harness.config import Settings
 from ai_coding_harness.observability.run_log import INTENT_ACTOR
-from ai_coding_harness.server.intent import SOURCE_KEYWORD, IntentDecision
+from ai_coding_harness.server.intent import SOURCE_LLM, IntentDecision
 from ai_coding_harness.server.service import HarnessService
 from ai_coding_harness.server.turn import intent as intent_module
 from ai_coding_harness.server.turn import usage as usage_module
@@ -26,7 +26,7 @@ async def test_overlapping_chats_do_not_share_intent_usage_or_live_throttle(monk
         if len(accumulators) == 2:
             both_started.set()
         await both_started.wait()
-        return IntentDecision("qa", SOURCE_KEYWORD, "test")
+        return IntentDecision("qa", SOURCE_LLM, "test")
 
     @asynccontextmanager
     async def session():

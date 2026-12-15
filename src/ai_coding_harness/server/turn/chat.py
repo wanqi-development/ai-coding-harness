@@ -3,7 +3,6 @@
 import logging
 import time
 from collections.abc import AsyncIterator
-from functools import partial
 from typing import Any
 
 from ai_coding_harness.agent.turn_state import TurnAccounting, TurnState
@@ -12,9 +11,7 @@ from ai_coding_harness.safety.credential_pii import credential_detector, credent
 from ai_coding_harness.safety.redact import redact
 from ai_coding_harness.server.intent import (
     SOURCE_CLARIFY_CHOICE,
-    TASK_TYPES,
     IntentDecision,
-    clarification_decision,
 )
 from ai_coding_harness.session.manager import (
     Session,
@@ -117,26 +114,17 @@ class ChatTurn:
             decision = await self._intents.detect(
                 message,
                 context,
-                allowed_intents=TASK_TYPES,
                 user_id=user_id,
                 accounting=accounting,
             )
-        # 低置信度：先转 qa 向用户确认，避免拿一个猜出来的形态直接干活。
-        clarification: dict[str, Any] | None = None
-        if (
-            clarified := clarification_decision(decision, self._settings.intent_clarify_confidence)
-        ) is not None:
-            decision = clarified
-            clarification = {
-                "confidence": clarified.confidence,
-                "candidates": list(clarified.candidates),
-            }
+        reason = redact(decision.reason, terms)
+        clarification = {"reason": reason} if decision.needs_clarification else None
         intent = decision.intent
         logger.info(
             "意图分析：intent=%s source=%s 理由=%s public_id=%s",
             intent,
             decision.source,
-            decision.reason or "-",
+            reason or "-",
             session.public_id,
         )
         if chosen is not None:
@@ -151,6 +139,7 @@ class ChatTurn:
                 "intent": intent,
                 "intent_source": decision.source,
             }
+        # 记录session_records， session_record_detail中user_type=user的聊天
         await self._records.record(
             session,
             type="user",
@@ -160,8 +149,7 @@ class ChatTurn:
         )
         await self._records.name_session(session, message)
 
-        # 每轮一份运行时状态：循环守卫拿它数重复，``handoffTask`` 拿它重判意图并把原话
-        # 交给另一个形态（分类模型与超时都在这一层，所以回调也从这里给）。
+        # 循环守卫和形态交接共享本轮状态与对话。
         # 智能体是长期存活对象，逐轮变化的东西只能经 config 注入。
         state = TurnState(
             message=message,
@@ -169,15 +157,7 @@ class ChatTurn:
             repeats=self._settings.loop_guard_repeats,
             tool_call_limit=self._settings.turn_tool_call_limit,
             tool_call_warning=self._settings.turn_tool_call_warning,
-            allowed_intents=TASK_TYPES,
             accounting=accounting,
-            rejudge=partial(
-                self._intents.rejudge,
-                accounting=accounting,
-                user_id=user_id,
-                context=context,
-                allowed_intents=TASK_TYPES,
-            ),
         )
         try:
             # 工作区到这一跳才准备：拒收的消息上面就 return 了，不会白建一个容器

@@ -28,7 +28,7 @@ async def apply_model_endpoints(settings: Settings, database: Database) -> None:
     **先清空再落**：只增不清的话，「恢复默认」（删掉库里那一行）在内存里会留下幽灵
     （旧连接照旧生效），而且新写入的那几行也看不出来。所以这里是一份完整刷新。
 
-    ``intent_mode`` 那一行只记「意图识别走 JEV 还是大模型」；其余行按 ``user_id``
+    模型配置按 ``user_id``
     装进各自的 ``user_agent_models``，绝不跨用户回落。``user_id`` 为空的行只保留给
     无用户的老测试夹具。
 
@@ -53,18 +53,13 @@ async def apply_model_endpoints(settings: Settings, database: Database) -> None:
     # 读成功才清空：读库失败时保留上一份（清空等于把上一份配置也弄没了）
     settings.agent_models = {}
     settings.user_agent_models = {}
-    settings.user_intent_modes = {}
-    settings.intent_mode = "jev"
-    settings.typesafe_api_key = ""
-    settings.typesafe_base_url = ""
-    settings.typesafe_model_name = "jev-latest"
     provider_metas = (
         provider_metas_of(provider_rows)
         if provider_rows
         else settings.provider_metas()
     )
 
-    def runtime_model(row: Any, *, model_override: str | None = None) -> ModelConfig:
+    def runtime_model(row: Any) -> ModelConfig:
         stored_provider = str(getattr(row, "provider", "") or "").strip()
         provider = stored_provider or provider_key_for(row.base_url or "", provider_metas)
         meta = next(
@@ -72,7 +67,7 @@ async def apply_model_endpoints(settings: Settings, database: Database) -> None:
             None,
         )
         return ModelConfig(
-            model=model_override if model_override is not None else (row.model_name or ""),
+            model=row.model_name,
             api_key=row.api_key or "",
             base_url=row.base_url or "",
             provider=provider or "custom",
@@ -80,36 +75,11 @@ async def apply_model_endpoints(settings: Settings, database: Database) -> None:
             context_window=int(row.context_window or 0),
         )
     for row in rows:
+        if row.agent in {"jev", "intent_mode"} or not (row.model_name or "").strip():
+            continue
         user_id = getattr(row, "user_id", None)
-        if user_id is None:
-            if row.agent == "intent_mode":
-                mode = (row.model_name or "").strip().lower()
-                if mode in ("jev", "llm"):
-                    settings.intent_mode = mode
-                continue
-            if row.agent == "jev":
-                settings.typesafe_api_key = row.api_key or ""
-                settings.typesafe_base_url = row.base_url or ""
-                settings.typesafe_model_name = (row.model_name or "").strip() or "jev-latest"
-                continue
-            if not (row.model_name or "").strip():
-                continue
-            settings.agent_models[row.agent] = runtime_model(row)
-            continue
-        if row.agent == "intent_mode":
-            mode = (row.model_name or "").strip().lower()
-            if mode in ("jev", "llm"):
-                settings.user_intent_modes[int(user_id)] = mode
-            continue
-        if row.agent != "jev" and not (row.model_name or "").strip():
-            continue
-        settings.user_agent_models.setdefault(int(user_id), {})[row.agent] = (
-            runtime_model(
-                row,
-                model_override=(row.model_name or "").strip()
-                or ("jev-latest" if row.agent == "jev" else ""),
-            )
-        )
+        target = settings.agent_models if user_id is None else settings.user_agent_models.setdefault(int(user_id), {})
+        target[row.agent] = runtime_model(row)
     logger.info(
         "模型连接已从库里加载：%d 个用户各自一份配置",
         len(settings.user_agent_models),

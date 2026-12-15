@@ -126,18 +126,10 @@ class TestPromptContextMiddleware:
         assert "实现模型协议适配" in text
 
     async def test_clarification_still_injects_the_ask_block(self) -> None:
-        text = _first_system_text(
-            await _run(
-                clarification={
-                    "confidence": 0.42,
-                    "candidates": [["plan", 0.42], ["coding", 0.31]],
-                }
-            )
-        )
-
-        assert "本轮先澄清意图" in text
-        assert "plan 0.42 / coding 0.31" in text
-        assert "不要直接执行" in text
+        text = _first_system_text(await _run(clarification={"reason": "结合会话判断"}))
+        assert "本轮核对用户意图" in text
+        assert "直接使用 handoffTask" in text
+        assert "仍无法区分用户意图时才提问" in text
 
 
 def test_work_task_block_contains_cumulative_summary_and_submissions() -> None:
@@ -168,24 +160,14 @@ def test_work_task_block_contains_cumulative_summary_and_submissions() -> None:
     assert "bbbbbbbb 补齐测试" in text
 
 
-def test_clarification_block_ranks_candidates_and_forbids_execution() -> None:
-    text = clarification_block(
-        {
-            "confidence": 0.42,
-            "candidates": [("plan", 0.42), ("coding", 0.31), ("qa", 0.27)],
-        }
-    )
-
-    assert "判定置信度：0.42" in text
-    assert "plan 0.42 / coding 0.31 / qa 0.27" in text
-    assert "不要直接执行" in text
-    assert "不要调用 handoffTask" in text
+def test_clarification_block_supports_direct_handoff_or_a_question() -> None:
+    text = clarification_block({"reason": "根据会话继续判断"})
+    assert "target_intent" in text
+    assert "仍无法区分用户意图时才提问" in text
     assert "<CLARIFY>" in text
     assert '"steps"' in text
-    assert '"value":"a"' in text
-    assert "2~4 个选项" in text
-    assert "qa / plan / coding" in text
-    assert "rework" not in text
+    assert "review" in text
+    assert "置信度" not in text
 
 
 def test_no_clarification_means_no_block() -> None:
