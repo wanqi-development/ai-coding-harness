@@ -7,8 +7,7 @@ import uuid
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from ai_coding_harness.db.dao.session_repositories import RepositoryBinding, bindings_by_session
-from ai_coding_harness.db.models import AgentSession
+from ai_coding_harness.db.models import AgentSession, RepositoryIdentity, SessionRepository
 
 
 # ---------------------------------------------------------------------------
@@ -61,39 +60,16 @@ async def list_sessions_for_user(
     return list(await db.scalars(query))
 
 
-async def list_active_session_bindings_for_user(
+async def list_active_repositories_for_user(
     db: AsyncSession, *, user_id: int
-) -> list[tuple[AgentSession, RepositoryBinding]]:
-    """当前用户所有活跃业务会话及其仓库（凭据变更校验/缓存刷新用）。"""
-    rows = await db.scalars(
-        select(AgentSession).where(
-            AgentSession.user_id == user_id, AgentSession.status == "active",
-        ).order_by(AgentSession.id)
+) -> list[RepositoryIdentity]:
+    """Verify a shared repository only once across the user's active sessions."""
+    query = (
+        select(RepositoryIdentity)
+        .join(SessionRepository, SessionRepository.repository_id == RepositoryIdentity.id)
+        .join(AgentSession, AgentSession.id == SessionRepository.session_id)
+        .where(AgentSession.user_id == user_id, AgentSession.status == "active")
+        .distinct()
+        .order_by(RepositoryIdentity.id)
     )
-    sessions = list(rows)
-    grouped = await bindings_by_session(db, [row.id for row in sessions])
-    return [(row, binding) for row in sessions for binding in grouped.get(row.id, ())]
-
-
-async def bump_user_session_credentials(
-    db: AsyncSession,
-    *,
-    user_id: int,
-    session_ids: set[int],
-) -> list[AgentSession]:
-    """按实际绑定仓库的平台递增会话版本，不复制凭据到会话行。"""
-    if not session_ids:
-        return []
-    rows = await db.scalars(
-        select(AgentSession).where(
-            AgentSession.user_id == user_id,
-            AgentSession.status == "active",
-            AgentSession.id.in_(session_ids),
-        )
-    )
-    out = list(rows)
-    for row in out:
-        row.credential_version = int(row.credential_version or 0) + 1
-        row.session_version = int(row.session_version or 0) + 1
-    await db.flush()
-    return out
+    return list(await db.scalars(query))

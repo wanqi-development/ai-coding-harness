@@ -185,7 +185,7 @@ async def test_me_settings_only_changes_the_current_user(scoped_db, tmp_path) ->
         assert profile["current_session_started_at"]
 
 
-async def test_token_update_rewrites_user_sessions_and_cache(scoped_db, monkeypatch) -> None:
+async def test_token_update_only_versions_user_settings(scoped_db, monkeypatch) -> None:
     app = FastAPI()
     auth_session_id = uuid.uuid4()
     public_id = uuid.uuid4()
@@ -244,19 +244,17 @@ async def test_token_update_rewrites_user_sessions_and_cache(scoped_db, monkeypa
         assert body["gitee_access_token_configured"] is True
         assert body["gitee_username"] == "alice-new"
 
-        cached = await app.state.session_cache.get(str(public_id))
-        assert cached is not None
-        assert "new-secret" not in str(cached.payload())
-        assert cached.credential_version == 1
+        assert await app.state.session_cache.get(str(public_id)) is None
+        runtime = await load_user_runtime_settings(app.state.settings, scoped_db, 1)
+        assert runtime.credential_version == 1
 
         cleared = await client.put("/me/settings", json={"clear_gitee_token": True})
         assert cleared.status_code == 200
         assert cleared.json()["gitee_access_token_configured"] is False
 
     async with scoped_db.session() as db:
-        row = await db.get(AgentSession, 1)
         settings = await dao.get_user_settings(db, user_id=1)
-        assert row.credential_version == 2
+        assert settings.credential_version == 2
         assert not settings.gitee_access_token
 
 
@@ -317,7 +315,39 @@ async def test_token_update_is_rejected_when_an_active_repo_loses_access(
     assert response.status_code == 409
 
     async with scoped_db.session() as db:
-        row = await db.get(AgentSession, 1)
         settings = await dao.get_user_settings(db, user_id=1)
         assert settings.gitee_access_token == "old-token"
-        assert row.credential_version == 0
+        assert settings.credential_version == 1
+
+
+async def test_user_credential_version_tracks_only_real_changes(scoped_db):
+    async with scoped_db.session() as db:
+        async def save(**values):
+            row = await dao.upsert_user_settings(db, user_id=1, **values)
+            return row.credential_version
+
+        assert await save(repo_view_dir="/tmp/cache") == 0
+        assert await save(gitee_access_token="a", github_access_token="b") == 1
+        assert await save(gitee_access_token="a", github_username="") == 1
+        assert await save(github_base_branch="main") == 1
+        assert await save(gitee_username="new") == 2
+        assert await save(github_access_token="") == 3
+        assert await save(github_access_token=None) == 3
+        other = await dao.upsert_user_settings(db, user_id=2, github_base_branch="main")
+        assert other.credential_version == 0
+
+
+async def test_active_repository_validation_deduplicates_sessions(scoped_db):
+    async with scoped_db.session() as db:
+        for user_id, status, name in (
+            (1, "active", "api"), (1, "active", "api"), (1, "archived", "old"), (2, "active", "web"),
+        ):
+            session = AgentSession(public_id=uuid.uuid4(), user_id=user_id, status=status)
+            db.add(session)
+            await db.flush()
+            await add_binding(
+                db, session_id=session.id, platform="github", owner="team", name=name,
+                url=f"https://github.com/team/{name}",
+            )
+        repos = await dao.list_active_repositories_for_user(db, user_id=1)
+        assert [repo.name_key for repo in repos] == ["api"]

@@ -93,7 +93,7 @@ class SandboxProvider:
         重连比重建便宜得多：容器与容器内文件系统原样保留。但容器若被重启过，
         ``.secrets`` 等非卷内容会丢失，故重连成功后仍重跑一次初始化（幂等）。
         """
-        del session_id, env
+        del session_id
         client = None
         try:
             sandbox = await Sandbox.connect(
@@ -103,7 +103,7 @@ class SandboxProvider:
             )
             client = SandboxClient(sandbox)
             if initialize:
-                await self.initialize(client)
+                await self.initialize(client, env=env)
         # 重连是「尽力而为」：任何失败（含认证、初始化）都退回 None，由调用方重建一个新容器
         except Exception:  # noqa: BLE001
             if client is not None:
@@ -111,11 +111,11 @@ class SandboxProvider:
             return None
         return client
 
-    async def initialize(self, client: SandboxClient) -> None:
+    async def initialize(self, client: SandboxClient, *, env: dict[str, str] | None = None) -> None:
         """初始化沙箱内的运行环境（幂等：建目录、推资产、写凭据）。"""
         await self._init_working_dirs(client)
         await self._install_assets(client)
-        await self._run_setup(client)
+        await self._run_setup(client, env)
 
     async def install_runtime_assets(self, client: SandboxClient) -> None:
         """Refresh scripts on an already-running sandbox before credential setup."""
@@ -241,12 +241,12 @@ class SandboxProvider:
         await client.run(f"find {shlex.quote(dest)} -mindepth 1 -type d -empty -delete")
         logger.info("清理沙箱残留资产 %d 项：%s", len(stale), dest)
 
-    async def _run_setup(self, client: SandboxClient) -> None:
+    async def _run_setup(self, client: SandboxClient, env: dict[str, str] | None = None) -> None:
         """执行初始化脚本（幂等：把注入的令牌写成凭据文件）。"""
         cmd = self._settings.sandbox_setup_command.strip()
         if not cmd:
             return
-        result = await client.run(cmd)
+        result = await client.run(cmd, envs=env) if env else await client.run(cmd)
         if not result.ok:
             raise RuntimeError(f"sandbox setup failed: {result.stderr or result.text}")
 
@@ -272,7 +272,7 @@ class SandboxProvider:
         """Terminate a sandbox created by this provider."""
         await client.destroy()
 
-    async def terminate(self, sandbox_id: str) -> None:
+    async def terminate(self, sandbox_id: str, *, strict: bool = False) -> None:
         """按 id 销毁沙箱，不初始化、不续期。
 
         用于「手上没有 client」的销毁路径：会话不在内存里（进程重启过）时删会话，
@@ -293,6 +293,8 @@ class SandboxProvider:
                 raise
             logger.info("沙箱已不存在，跳过销毁：sandbox=%s", sandbox_id)
         except (SandboxInternalException, SandboxUnhealthyException):
+            if strict:
+                raise
             # 连不上（容器不在了、网关不通）：同样按已达成目标处理。库里的记录即将失效，
             # 抛出去只会让删会话失败，而失败并不能让沙箱回来。
             logger.warning("按 id 销毁沙箱时连不上，按已销毁处理：sandbox=%s", sandbox_id)

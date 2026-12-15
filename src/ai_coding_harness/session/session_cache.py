@@ -1,7 +1,7 @@
 """Versioned, expiring cache for reconstructable session snapshots.
 
 The cache is deliberately not a serialized ``Session`` runtime object.  It carries only
-stable session identity and credential fields, while user runtime settings continue to be
+stable session identity and status, while user runtime settings continue to be
 loaded from their own source.  Redis values are encrypted with AES-GCM.
 """
 
@@ -20,7 +20,7 @@ from ai_coding_harness.session.context import Session
 
 logger = logging.getLogger(__name__)
 
-SESSION_SNAPSHOT_SCHEMA_VERSION = 2
+SESSION_SNAPSHOT_SCHEMA_VERSION = 3
 
 
 def _b64e(value: bytes) -> str:
@@ -49,8 +49,6 @@ class SessionSnapshot:
     """Explicit cache contract. Never add runtime-only objects to this dataclass."""
 
     schema_version: int
-    session_version: int
-    credential_version: int
     public_id: str
     db_id: int
     user_id: int | None
@@ -62,15 +60,13 @@ class SessionSnapshot:
         return cls(
             schema_version=SESSION_SNAPSHOT_SCHEMA_VERSION,
             public_id=session.public_id, db_id=session.db_id, user_id=session.user_id,
-            status=session.status, credential_version=session.credential_version,
-            session_version=session.session_version,
+            status=session.status,
         )
 
     def to_session(self) -> Session:
         return Session(
             public_id=self.public_id, db_id=self.db_id, user_id=self.user_id,
-            status=self.status, credential_version=self.credential_version,
-            session_version=self.session_version,
+            status=self.status,
         )
 
     def payload(self) -> dict[str, Any]:

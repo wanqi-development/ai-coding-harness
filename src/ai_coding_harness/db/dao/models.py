@@ -2,11 +2,11 @@
 
 from __future__ import annotations
 
-import uuid
 from collections.abc import Sequence
 from typing import TYPE_CHECKING
 
-from sqlalchemy import delete, func, select, update
+from sqlalchemy import case, delete, func, or_, select, update
+from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ai_coding_harness.db.models import (
@@ -107,24 +107,31 @@ async def upsert_user_settings(
     github_access_token: str | None | object = UNSET,
     github_username: str | None | object = UNSET,
 ) -> UserSetting:
-    row = await db.get(UserSetting, user_id)
-    if row is None:
-        row = UserSetting(user_id=user_id)
-        db.add(row)
-    for field, value in (
-        ("repo_view_dir", repo_view_dir),
-        ("gitee_base_branch", gitee_base_branch),
-        ("github_base_branch", github_base_branch),
-        ("gitee_access_token", gitee_access_token),
-        ("gitee_username", gitee_username),
-        ("github_access_token", github_access_token),
-        ("github_username", github_username),
-    ):
-        if value is not UNSET:
-            setattr(row, field, value)
-    row.updated_at = _now()
-    await db.flush()
-    return row
+    credentials = {
+        "gitee_access_token": gitee_access_token, "gitee_username": gitee_username,
+        "github_access_token": github_access_token, "github_username": github_username,
+    }
+    fields = {
+        **credentials, "repo_view_dir": repo_view_dir,
+        "gitee_base_branch": gitee_base_branch, "github_base_branch": github_base_branch,
+    }
+    values = {key: value for key, value in fields.items() if value is not UNSET}
+    keys = credentials.keys() & values.keys()
+    stmt = insert(UserSetting).values(
+        user_id=user_id, credential_version=int(any(values[key] for key in keys)), **values,
+    )
+    updates = {key: stmt.excluded[key] for key in values}
+    updates["updated_at"] = _now()
+    if keys:
+        # Compare under the row lock. A single request can change both platforms.
+        changed = or_(*(
+            func.coalesce(UserSetting.__table__.c[key], "") != func.coalesce(stmt.excluded[key], "")
+            for key in sorted(keys)
+        ))
+        updates["credential_version"] = UserSetting.credential_version + case((changed, 1), else_=0)
+    stmt = stmt.on_conflict_do_update(index_elements=[UserSetting.user_id], set_=updates)
+    result = await db.scalars(stmt.returning(UserSetting), execution_options={"populate_existing": True})
+    return result.one()
 
 
 async def list_model_providers(db: AsyncSession) -> list[ModelProvider]:
@@ -254,7 +261,6 @@ async def set_session_sandbox(
     session_id: int,
     *,
     sandbox_id: str | None,
-    workspace_volume: str | None,
 ) -> None:
     now = _now()
     await db.execute(
@@ -262,9 +268,7 @@ async def set_session_sandbox(
         .where(AgentSession.id == session_id)
         .values(
             sandbox_id=sandbox_id,
-            workspace_volume=workspace_volume,
             updated_at=now,
-            last_active_at=now,
         )
     )
 

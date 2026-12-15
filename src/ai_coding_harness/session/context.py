@@ -21,8 +21,6 @@ class Session:
     user_id: int | None = None
     runtime_settings: UserRuntimeSettings | None = field(default=None, repr=False)
     status: str = "active"
-    credential_version: int = 0
-    session_version: int = 0
     request_actor_id: int | None = None
     repositories: dict[int, RepositoryBinding] = field(default_factory=dict)
 
@@ -68,8 +66,6 @@ class Session:
         return cls(
             public_id=str(row.public_id), db_id=row.id, user_id=row.user_id,
             status=row.status,
-            credential_version=int(getattr(row, "credential_version", 0) or 0),
-            session_version=int(getattr(row, "session_version", 0) or 0),
         )
 
 

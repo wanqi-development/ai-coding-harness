@@ -253,7 +253,7 @@ class SessionManager:
             # 节流，失败只记日志）。运行中那一侧由代理在每次沙箱调用前兜住 —— 一轮可能跑很久，
             # 只靠这一处续期不够（见 ``sandbox/proxy.py::_maybe_renew``）。
             await runtime.sandbox.renew_if_due()
-            if runtime.credential_version >= session.credential_version:
+            if runtime.credential_version >= self._credential_version(session):
                 return runtime
             try:
                 await self._refresh_sandbox_credentials(session, runtime)
@@ -558,11 +558,11 @@ class SessionManager:
     async def _provision(self, session: Session, pending: _Pending) -> SandboxRuntime:
         async with self._db.session() as db:
             row = await dao.get_session(db, session.db_id)
-            if row is None:
-                raise WorkspaceError("会话不存在")
+            if row is None or getattr(row, "status", "active") != "active":
+                raise WorkspaceError("会话不存在或已归档")
             stored = row.sandbox_id
         workspace_id = str(row.workspace_id)
-        volumes, volume_name, env = self._runtime_inputs(session, workspace_id=workspace_id)
+        volumes, env = self._runtime_inputs(session, workspace_id=workspace_id)
         client = await self._create_sandbox_client(
             volumes, env, workspace_id, session.public_id, sandbox_id=stored
         )
@@ -575,7 +575,6 @@ class SessionManager:
                 db_id=session.db_id,
                 volumes=volumes,
                 env=env,
-                volume_name=volume_name,
             )
             backend = build_composite_backend(
                 OpenSandboxBackend(sandbox, safety=self._safety),
@@ -586,7 +585,7 @@ class SessionManager:
             # 回填 sandbox_id / 卷名：既是「下次优先重连」的依据，也是删会话时的回收线索
             async with self._db.session() as db:
                 await dao.set_session_sandbox(
-                    db, session.db_id, sandbox_id=sandbox.id, workspace_volume=volume_name
+                    db, session.db_id, sandbox_id=sandbox.id
                 )
             if pending.cancelled:
                 raise WorkspaceError("工作区构建已取消")
@@ -597,7 +596,7 @@ class SessionManager:
         return SandboxRuntime(
             sandbox=sandbox,
             backend=backend,
-            credential_version=session.credential_version,
+            credential_version=self._credential_version(session),
         )
 
 
@@ -618,6 +617,13 @@ class SessionManager:
 
 
     @staticmethod
+    def _credential_version(session: Session) -> int:
+        settings = session.runtime_settings
+        if settings is None or settings.user_id != (session.user_id or 0):
+            return 0
+        return settings.credential_version
+
+    @staticmethod
     def _sandbox_credentials(session: Session) -> tuple[str, str]:
         if session.repo is not None:
             return git_credentials_for(session, session.repo.platform)
@@ -629,8 +635,8 @@ class SessionManager:
 
     def _runtime_inputs(
         self, session: Session, *, workspace_id: str
-    ) -> tuple[list[Any] | None, str | None, dict[str, str]]:
-        """建/重连沙箱的入参：工作区卷（挂 public_id 名下，重建可复用）+ 环境变量。
+    ) -> tuple[list[Any] | None, dict[str, str]]:
+        """建/重连沙箱的入参：工作区卷（按 workspace_id 挂载，重建可复用）+ 环境变量。
 
         环境变量里带沙箱 git 凭据：git 经 GIT_ASKPASS 取（脚本由 provider 推入），令牌
         由 setup 脚本落到 .secrets；令牌与 git 用户名只在有 token 时注入。
@@ -639,18 +645,15 @@ class SessionManager:
         都重新下依赖」变成最多只下一次（见 ``sandbox/volumes.py``）。
         """
         volumes: list[Any] = []
-        volume_name = None
         if self._settings.sandbox_volume_enabled:
             from ai_coding_harness.sandbox.volumes import (
                 build_maven_cache_volume,
                 build_workspace_volume,
-                workspace_volume_name,
             )
 
             volume = build_workspace_volume(self._settings, workspace_id)
             if volume is not None:
                 volumes.append(volume)
-                volume_name = workspace_volume_name(self._settings, workspace_id)
             cache = build_maven_cache_volume(self._settings, workspace_id)
             if cache is not None:
                 volumes.append(cache)
@@ -662,22 +665,19 @@ class SessionManager:
         env[self._settings.sandbox_git_token_env] = token
         env[self._settings.sandbox_git_username_env] = username
         env["HARNESS_SESSION_ID"] = workspace_id
-        return (volumes or None), volume_name, env
+        return (volumes or None), env
 
-    def validate_workspace_handoff(
-        self, *, workspace_id: str, volume_name: str | None, sandbox_id: str | None
-    ) -> None:
-        """Check that the successor can attach the same persistent workspace."""
-        from ai_coding_harness.sandbox.volumes import workspace_volume_name
-
-        backend = self._settings.sandbox_volume_backend.strip().lower()
-        if (
-            not self._settings.sandbox_volume_enabled
-            or backend == "none"
-            or volume_name != workspace_volume_name(self._settings, workspace_id)
-            or (backend == "pvc" and self._settings.sandbox_volume_delete_on_termination)
-        ):
-            raise WorkspaceError("当前工作区没有可续接的持久卷")
+    async def release_workspace(self, public_id: str, sandbox_id: str | None) -> None:
+        """Stop the old sandbox before committing a workspace handoff."""
+        if public_id in self._pending:
+            raise WorkspaceError("工作区仍在创建中，请稍后再试。")
+        runtime = self._runtimes.get(public_id)
+        if runtime and sandbox_id and runtime.sandbox.id != sandbox_id:
+            raise WorkspaceError("沙箱状态已变化，请刷新后重试。")
+        target = sandbox_id or (runtime.sandbox.id if runtime else None)
+        if target:
+            await self._provider.terminate(target, strict=True)
+        self.forget_archived_runtime(public_id)
 
     def forget_archived_runtime(self, public_id: str) -> None:
         self._runtimes.pop(public_id, None)
@@ -704,11 +704,12 @@ class SessionManager:
             raise WorkspaceError(
                 f"刷新沙箱凭据失败：{result.stderr or result.text}"
             )
-        runtime.credential_version = session.credential_version
+        runtime.sandbox.update_git_credentials(token, username)
+        runtime.credential_version = self._credential_version(session)
         logger.info(
             "沙箱凭据已更新：public_id=%s credential_version=%s",
             session.public_id,
-            session.credential_version,
+            self._credential_version(session),
         )
 
     async def close_local_runtimes(self) -> None:
@@ -758,7 +759,6 @@ class SessionManager:
         db_id: int,
         volumes: list[Any] | None,
         env: dict[str, str] | None,
-        volume_name: str | None,
     ) -> Any:
         """把裸沙箱包成可用性代理；重建后把新 sandbox_id 回填库。
 
@@ -771,7 +771,6 @@ class SessionManager:
                     db,
                     db_id,
                     sandbox_id=new_sandbox_id,
-                    workspace_volume=volume_name,
                 )
             logger.info(
                 "沙箱重建后已回填：public_id=%s sandbox=%s", public_id, new_sandbox_id

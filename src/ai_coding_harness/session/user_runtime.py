@@ -21,6 +21,7 @@ class UserRuntimeSettings:
     github_access_token: str
     github_username: str
     agent_models: dict[str, ModelConfig]
+    credential_version: int = 0
 
 
 def default_repo_view_dir(user_id: int) -> Path:
@@ -83,6 +84,7 @@ async def load_user_runtime_settings(
         )
     return UserRuntimeSettings(
         user_id=user_id,
+        credential_version=row.credential_version if row else 0,
         repo_view_dir=repo_dir,
         repo_view_dir_source=source,
         gitee_base_branch=(

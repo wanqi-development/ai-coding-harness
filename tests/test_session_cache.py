@@ -47,7 +47,6 @@ class FakeRedis:
 def _snapshot() -> SessionSnapshot:
     return SessionSnapshot.from_session(Session(
         public_id="11111111-1111-1111-1111-111111111111", db_id=7, user_id=3,
-        credential_version=4, session_version=9,
     ))
 
 
@@ -71,8 +70,9 @@ async def test_redis_snapshot_round_trip_is_encrypted() -> None:
     raw = next(iter(redis.data.values()))
     assert source.public_id not in raw
     assert not {"git_token", "git_username", "repo_url", "repo", "platform", "owner"} & source.payload().keys()
+    assert {"session_version", "credential_version"}.isdisjoint(source.payload())
     envelope = json.loads(raw)
-    assert envelope["schema_version"] == 2
+    assert envelope["schema_version"] == 3
     assert envelope["key_version"] == 2
     assert envelope["nonce"]
     assert envelope["ciphertext"]
@@ -93,7 +93,7 @@ async def test_an_incompatible_cached_schema_is_discarded() -> None:
     await cache.put(snapshot)
     key = next(iter(redis.data))
     envelope = json.loads(redis.data[key])
-    envelope["schema_version"] = 1
+    envelope["schema_version"] = 2
     redis.data[key] = json.dumps(envelope)
 
     assert await cache.get(snapshot.public_id) is None
@@ -135,3 +135,13 @@ def test_bad_encryption_keys_refuse_to_start(key: str) -> None:
             FakeRedis(),
             Settings(_env_file=None, session_cache_encryption_key=key),
         )
+
+
+def test_session_columns_and_snapshot_exclude_retired_fields():
+    from ai_coding_harness.db.models import AgentSession, UserSetting
+
+    retired = {"credential_version", "session_version", "workspace_volume", "last_active_at", "expires_at"}
+    assert retired.isdisjoint(AgentSession.__table__.columns.keys())
+    assert retired.isdisjoint(Session.__dataclass_fields__)
+    assert retired.isdisjoint(_snapshot().payload())
+    assert "credential_version" in UserSetting.__table__.columns

@@ -198,3 +198,14 @@ def test_the_setup_script_installs_the_maven_settings() -> None:
     assert "mkdir -p /ai_coding/.m2/repository" in text
     assert "/ai_coding/maven/settings.xml" in text
     assert '.m2/settings.xml' in text
+
+
+async def test_reconnect_setup_applies_explicitly_cleared_credentials():
+    from unittest.mock import AsyncMock
+
+    settings = Settings(_env_file=None)
+    provider = SandboxProvider(settings)
+    client = SimpleNamespace(run=AsyncMock(return_value=SimpleNamespace(ok=True)))
+    cleared = {"GIT_TOKEN": "", "GIT_USERNAME": ""}
+    await provider._run_setup(client, cleared)
+    client.run.assert_awaited_once_with(settings.sandbox_setup_command, envs=cleared)

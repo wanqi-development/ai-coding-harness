@@ -122,10 +122,14 @@ class PlatformSkillVersionFile(Base):
 
 
 class AgentSession(Base):
-    """会话表：一次用户会话，关联一个仓库、一个沙箱。"""
+    """会话表：一次用户会话，关联多个仓库和一个沙箱。"""
 
     __tablename__ = "sessions"
-    __table_args__: ClassVar[dict[str, str]] = {"comment": "会话表：一次用户会话"}
+    __table_args__ = (
+        Index("sessions_active_workspace_uq", "workspace_id", unique=True,
+              postgresql_where=text("status = 'active'")),
+        {"comment": "会话表：一次用户会话"},
+    )
 
     id: Mapped[int] = mapped_column(
         _AUTO_BIGINT, primary_key=True, autoincrement=True, comment="内部主键（自增）"
@@ -151,26 +155,11 @@ class AgentSession(Base):
     )
     fork_record_id: Mapped[int | None] = mapped_column(BigInteger)
     fork_checkpoint_id: Mapped[str | None] = mapped_column(Text)
-    credential_version: Mapped[int] = mapped_column(
-        Integer,
-        nullable=False,
-        server_default="0",
-        comment="用户代码平台凭据版本；沙箱与 Session 缓存按它做懒同步",
-    )
-    session_version: Mapped[int] = mapped_column(
-        Integer,
-        nullable=False,
-        server_default="0",
-        comment="会话快照版本；每次会话元数据或凭据变化时递增",
-    )
     sandbox_id: Mapped[str | None] = mapped_column(
         Text, nullable=True, comment="OpenSandbox 沙箱 ID"
     )
     workspace_id: Mapped[uuid.UUID] = mapped_column(
-        Uuid(as_uuid=True), default=uuid.uuid4, nullable=False, comment="工作区标识；会话归档切换时由后继会话沿用"
-    )
-    workspace_volume: Mapped[str | None] = mapped_column(
-        Text, nullable=True, comment="工作区卷名"
+        Uuid(as_uuid=True), default=uuid.uuid4, nullable=False, comment="持久工作区标识"
     )
     workspace_status: Mapped[str] = mapped_column(
         Text,
@@ -191,12 +180,6 @@ class AgentSession(Base):
         server_default=func.now(),
         onupdate=func.now(),
         comment="更新时间",
-    )
-    last_active_at: Mapped[datetime | None] = mapped_column(
-        DateTime(timezone=True), nullable=True, comment="最近活动时间"
-    )
-    expires_at: Mapped[datetime | None] = mapped_column(
-        DateTime(timezone=True), nullable=True, comment="过期时间"
     )
 
 
@@ -1014,6 +997,9 @@ class UserSetting(Base):
         ForeignKey("users.id", ondelete="CASCADE"),
         primary_key=True,
         comment="所属用户",
+    )
+    credential_version: Mapped[int] = mapped_column(
+        Integer, nullable=False, server_default="0", comment="用户代码平台凭据版本",
     )
     repo_view_dir: Mapped[str | None] = mapped_column(
         Text,
