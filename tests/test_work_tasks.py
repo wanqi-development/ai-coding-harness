@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from contextlib import asynccontextmanager
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -17,7 +18,9 @@ from ai_coding_harness.agent.turn_state import TurnState
 from ai_coding_harness.config import Settings
 from ai_coding_harness.core.codeplatform import Platform, RepoSpec
 from ai_coding_harness.db import Base, dao
-from ai_coding_harness.db.models import AgentSession, PullRequest, User
+from ai_coding_harness.db.models import PullRequest, User
+from ai_coding_harness.db.dao.session_repositories import add_binding, list_bindings, repository_index
+from ai_coding_harness.session.context import Session
 from ai_coding_harness.server.pull_tracking import PullTracker
 from ai_coding_harness.tools.work_task import WorkTaskContext, build_work_task_tools
 
@@ -46,6 +49,13 @@ async def _database(tmp_path: Path):
         session.add(row)
         await session.flush()
         user_id = row.id
+        owner = await dao.create_session(session, public_id=uuid4(), user_id=user_id)
+        repo = await dao.create_repository(
+            session, session_id=owner.id, owner="OWNER", name="REPO", url="https://gitee.com/OWNER/REPO",
+        )
+        db.owner = Session.from_rows(owner, repo)
+        db.owner.repositories = repository_index(await list_bindings(session, owner.id))
+        db.binding_id = db.owner.get_repository().id
     try:
         yield db, user_id
     finally:
@@ -55,7 +65,7 @@ async def _database(tmp_path: Path):
 def _tool(db, user_id: int, name: str, state: TurnState):
     ctx = WorkTaskContext(
         database=db,
-        scope=dao.WorkTaskScope(user_id, "gitee", "owner", "repo"),
+        session=db.owner, repo_dir="/repo",
     )
     return next(item for item in build_work_task_tools(ctx) if item.name == name)
 
@@ -70,14 +80,13 @@ async def test_creating_task_does_not_query_unrelated_open_pull_requests(tmp_pat
                 source=dao.PR_SOURCE_AGENT,
             )
         client = SimpleNamespace(get_pull=AsyncMock())
-        scope = dao.WorkTaskScope(user_id, "gitee", "owner", "repo")
         tracker = PullTracker(
             Settings(_env_file=None), db,
             RepoSpec(platform=Platform.GITEE, owner="owner", repo="repo", token=""),
             1, client,
         )
         open_task = next(t for t in build_work_task_tools(
-            WorkTaskContext(db, scope, pulls=tracker),
+            WorkTaskContext(db, db.owner, pulls=tracker, repo_dir="/repo"),
         ) if t.name == "openWorkTask")
         assert '"task_id"' in await open_task.ainvoke({
             "requirement_summary": "另一个需求", "relation": relation,
@@ -89,11 +98,7 @@ async def test_creating_task_does_not_query_unrelated_open_pull_requests(tmp_pat
 @pytest.mark.parametrize("terminal", ["merged", "closed"])
 async def test_target_pr_rework_and_new_work_after_remote_completion(tmp_path, terminal):
     async with _database(tmp_path) as (db, user_id):
-        async with db.session() as sql:
-            session = AgentSession(public_id=uuid4(), user_id=user_id)
-            sql.add(session)
-            await sql.flush()
-            session_id = session.id
+        session_id = db.owner.db_id
         raw = {
             "number": 34, "title": "原需求", "state": "open",
             "head": {"ref": "feature/topic", "sha": "a" * 40},
@@ -108,9 +113,8 @@ async def test_target_pr_rework_and_new_work_after_remote_completion(tmp_path, t
             RepoSpec(platform=Platform.GITEE, owner="owner", repo="repo", token=""),
             session_id, client, runtime=runtime, repo_url="https://gitee.com/owner/repo.git",
         )
-        scope = dao.WorkTaskScope(user_id, "gitee", "owner", "repo")
         open_task = next(t for t in build_work_task_tools(
-            WorkTaskContext(db, scope, pulls=tracker),
+            WorkTaskContext(db, db.owner, pulls=tracker, repo_dir="/repo"),
         ) if t.name == "openWorkTask")
         state = TurnState()
         token = var_child_runnable_config.set({"configurable": {"turn_state": state}})
@@ -145,7 +149,7 @@ async def test_target_pr_rework_and_new_work_after_remote_completion(tmp_path, t
         finally:
             var_child_runnable_config.reset(token)
         async with db.session() as sql:
-            previous, _ = await dao.get_work_task(sql, scope=scope, task_id=task_id)
+            previous = await dao.get_task_by_id(sql, session=db.owner, task_id=task_id)
             assert previous.status == terminal
             pull = await sql.get(PullRequest, previous.pull_request_id)
             assert pull.synced_head_sha == raw["head"]["sha"]
@@ -244,17 +248,20 @@ async def test_same_relation_binds_existing_task_and_submissions_accumulate(
         assert '"changed_files"' in recorded or '"changed_files": [' in recorded
         assert resumed_state.work_task_id == task_id
         async with db.session() as session:
-            same_repo = dao.WorkTaskScope(user_id, "gitee", "OWNER", "REPO")
-            current = await dao.active_work_task(session, scope=same_repo)
-            assert current is not None and current[0].id == task_id
-            for other_scope in (
-                dao.WorkTaskScope(user_id + 1, "gitee", "owner", "repo"),
-                dao.WorkTaskScope(user_id, "github", "owner", "repo"),
-                dao.WorkTaskScope(user_id, "gitee", "owner", "another"),
+            current = await dao.list_repository_tasks(session, session=db.owner, session_repo_id=db.binding_id)
+            assert [task.id for task in current] == [task_id]
+            assert (current[0].owner, current[0].repo) == ("owner", "repo")
+            for platform, name in (("github", "repo"), ("gitee", "another")):
+                await add_binding(session, session_id=db.owner.db_id, platform=platform, owner="owner",
+                                  name=name, url=f"https://{platform}.com/owner/{name}")
+            _, github, another = await list_bindings(session, db.owner.db_id)
+            for owner, binding_id in (
+                (replace(db.owner, user_id=user_id + 1), db.binding_id),
+                (db.owner, github.id), (db.owner, another.id),
             ):
-                assert await dao.active_work_task(session, scope=other_scope) is None
+                assert not await dao.list_repository_tasks(session, session=owner, session_repo_id=binding_id)
                 assert await dao.update_work_task(
-                    session, scope=other_scope, task_id=task_id, status="closed"
+                    session, session=owner, session_repo_id=binding_id, task_id=task_id, status="closed"
                 ) is None
 
 
@@ -366,7 +373,7 @@ async def test_same_relation_repairs_legacy_invalid_base_from_submission(
             async with db.session() as session:
                 await dao.update_work_task(
                     session,
-                    scope=dao.WorkTaskScope(user_id, "gitee", "owner", "repo"),
+                    session=db.owner, session_repo_id=db.binding_id,
                     task_id=task_id,
                     base_ref="feature/retrieval-result-contract",
                 )
@@ -412,48 +419,46 @@ async def test_same_relation_without_a_task_or_pr_is_rejected(
 
 @pytest.mark.asyncio
 async def test_plan_task_scope_separates_same_repo_and_direct_tasks(tmp_path):
-    from ai_coding_harness.db.models import Plan
+    from ai_coding_harness.db.models import Plan, PlanRepository
 
     async with _database(tmp_path) as (db, user_id):
         async with db.session() as sql:
-            session = AgentSession(public_id=uuid4())
-            sql.add(session)
-            await sql.flush()
-            plans = [
-                Plan(session_id=session.id, owner="owner", repo="repo", content="separate")
-                for _ in range(2)
-            ]
+            plans = [Plan(session_id=db.owner.db_id, content="separate") for _ in range(2)]
             sql.add_all(plans)
             await sql.flush()
-            scopes = [
-                dao.WorkTaskScope(user_id, "gitee", "owner", "repo", plan.id)
-                for plan in plans
-            ] + [dao.WorkTaskScope(user_id, "gitee", "owner", "repo")]
-            tasks = [
-                await dao.create_work_task(sql, scope=scope, title="task", requirement_summary="req")
-                for scope in scopes
-            ]
-            for scope, task in zip(scopes, tasks, strict=True):
-                assert (await dao.active_work_task(sql, scope=scope))[0].id == task.id
-                for other in tasks:
-                    if other.id != task.id:
-                        assert await dao.get_work_task(sql, scope=scope, task_id=other.id) is None
+            sql.add_all([PlanRepository(plan_id=plan.id, session_repo_id=db.binding_id, position=1)
+                         for plan in plans])
+            await sql.flush()
+            tasks = [await dao.create_work_task(
+                sql, session=db.owner, session_repo_id=db.binding_id, plan_id=pid,
+                title="task", requirement_summary="req",
+            ) for pid in (plans[0].id, plans[1].id, None)]
+            for plan, expected in zip(plans, tasks[:2], strict=True):
+                task = await dao.get_task_by_plan(
+                    sql, session=db.owner, session_repo_id=db.binding_id, plan_id=plan.id,
+                )
+                assert task is expected
+                assert await dao.get_task_by_id(sql, session=db.owner, task_id=expected.id) is expected
+                assert await dao.update_work_task(
+                    sql, session=db.owner, session_repo_id=db.binding_id, task_id=expected.id, status="closed",
+                ) is None
+            assert await dao.list_repository_tasks(
+                sql, session=db.owner, session_repo_id=db.binding_id,
+            ) == [tasks[-1]]
 
 
 @pytest.mark.asyncio
 async def test_same_repository_tasks_require_a_unique_or_explicit_target(tmp_path):
     async with _database(tmp_path) as (db, user_id):
         async with db.session() as sql:
-            session = await dao.create_session(sql, public_id=uuid4(), user_id=user_id)
-            scope = dao.WorkTaskScope(user_id, "gitee", "owner", "repo", session_id=session.id)
             earlier = await dao.create_work_task(
-                sql, scope=scope, title="修复付款失败", requirement_summary="修付款", branch="fix/payment",
+                sql, session=db.owner, session_repo_id=db.binding_id, title="修复付款失败", requirement_summary="修付款", branch="fix/payment",
             )
             later = await dao.create_work_task(
-                sql, scope=scope, title="优化列表", requirement_summary="改列表", branch="feature/list",
+                sql, session=db.owner, session_repo_id=db.binding_id, title="优化列表", requirement_summary="改列表", branch="feature/list",
             )
 
-        tools = {item.name: item for item in build_work_task_tools(WorkTaskContext(db, scope))}
+        tools = {item.name: item for item in build_work_task_tools(WorkTaskContext(db, db.owner, repo_dir="/repo"))}
         state = TurnState()
         config = {"configurable": {"turn_state": state}}
         candidates = json.loads(await tools["getActiveWorkTask"].ainvoke({}, config=config))
@@ -466,6 +471,8 @@ async def test_same_repository_tasks_require_a_unique_or_explicit_target(tmp_pat
         selected = json.loads(await tools["openWorkTask"].ainvoke({**args, "task_id": earlier.id}, config=config))
         assert selected["task_id"] == state.work_task_id == earlier.id
         assert selected["branch"] == "fix/payment"
+        current = json.loads(await tools["getActiveWorkTask"].ainvoke({}, config=config))
+        assert current["task_id"] == earlier.id
         assert "本轮已绑定其他任务" in await tools["openWorkTask"].ainvoke(
             {**args, "task_id": later.id}, config=config,
         )

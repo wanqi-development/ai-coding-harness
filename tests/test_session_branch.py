@@ -48,12 +48,18 @@ async def test_branch_prefix_and_archive_without_a_successor(tmp_path):
             assert (child.parent_session_id, child.fork_record_id, child.fork_checkpoint_id) == (
                 source.id, cutoff, "reply-checkpoint",
             )
-            original = dao.WorkTaskScope(1, "gitee", "team", "backend", session_id=source.id)
-            branch_scope = dao.WorkTaskScope(1, "gitee", "team", "backend", session_id=child.id)
-            task = await dao.create_work_task(db, scope=original, title="source", requirement_summary="task")
+            from ai_coding_harness.session.context import Session
+            original = Session.from_rows(source, repo)
+            branched = Session.from_rows(child, repo)
+            source_binding = (await list_bindings(db, source.id))[0]
+            child_binding = (await list_bindings(db, child.id))[0]
+            task = await dao.create_work_task(
+                db, session=original, session_repo_id=source_binding.id, title="source", requirement_summary="task",
+            )
             assert [item.id for item in await unfinished_session_tasks(db, session_id=source.id, user_id=1)] == [task.id]
             assert await unfinished_session_tasks(db, session_id=child.id, user_id=1) == []
-            assert await dao.active_work_task(db, scope=branch_scope) is None
+            assert not await dao.list_repository_tasks(db, session=branched, session_repo_id=child_binding.id)
+            assert await dao.get_task_by_id(db, session=branched, task_id=task.id) is None
             assert child.workspace_id is None and child.sandbox_id is None
             assert [item.name for item in await list_bindings(db, child.id)] == ["backend", "frontend"]
             await seal_session(db, session_id=source.id, key="archive", sha256="x", size=1, count=3)

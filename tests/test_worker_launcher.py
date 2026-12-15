@@ -91,8 +91,8 @@ async def test_worker_entrypoint_loads_session_and_executes_job(monkeypatch):
     )
     loaded = []
 
-    async def load_session(*, settings, database, manager, cache, public_id):
-        loaded.append((settings, database, manager, cache, public_id))
+    async def load_session(*, settings, database, cache, public_id):
+        loaded.append((settings, database, cache, public_id))
         return session
 
     @asynccontextmanager
@@ -111,7 +111,7 @@ async def test_worker_entrypoint_loads_session_and_executes_job(monkeypatch):
 
     await worker_main.serve_worker()
 
-    assert loaded == [(settings, runtime.database, runtime.manager, runtime.session_cache, session.public_id)]
+    assert loaded == [(settings, runtime.database, runtime.session_cache, session.public_id)]
     runs.start.assert_awaited_once_with(
         session.public_id, session, "hello", clarification_id=None, choice=None,
         answers=None, open_buffer=False,

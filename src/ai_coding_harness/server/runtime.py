@@ -63,7 +63,6 @@ async def restore_git_approval_timers(runtime: Runtime) -> None:
             session = await load_worker_session(
                 settings=runtime.settings,
                 database=runtime.database,
-                manager=runtime.manager,
                 cache=runtime.session_cache,
                 public_id=public_id,
             )

@@ -75,7 +75,7 @@ from ai_coding_harness.server.session_branch import (
     archived_conversation, create_context_branch, live_conversation,
 )
 from ai_coding_harness.server.turn.common import load_plan_payload
-from ai_coding_harness.session.manager import WORKSPACE_READY, Session, WorkspaceError
+from ai_coding_harness.session.manager import WORKSPACE_READY, WorkspaceError
 from ai_coding_harness.session.session_cache import SessionSnapshot
 from ai_coding_harness.tools.git import build_git_client
 from ai_coding_harness.tools.pr_client import PULL_OPEN, PrLookupError, pull_summary
@@ -102,8 +102,7 @@ def _repository_items(bindings) -> list[SessionRepositoryItem]:
 @router.get("/{session_id}/repositories", response_model=list[SessionRepositoryItem])
 async def session_repositories(session_id: str, request: Request) -> list[SessionRepositoryItem]:
     session = await resolve_session(request, session_id)
-    async with request.app.state.database.session() as db:
-        return _repository_items(await list_bindings(db, session.db_id))
+    return _repository_items(session.repositories.values())
 
 
 @router.post("/{session_id}/repositories", response_model=list[SessionRepositoryItem], status_code=201)
@@ -174,18 +173,7 @@ async def create_session(
     cache = getattr(request.app.state, "session_cache", None)
     if cache is not None:
         session = created.session
-        await cache.put(
-            SessionSnapshot.from_parts(
-                public_id=session.public_id,
-                db_id=session.db_id,
-                user_id=session.user_id,
-                status=session.status,
-                repo_url=session.repo_url,
-                repo=session.repo,
-                credential_version=session.credential_version,
-                session_version=session.session_version,
-            )
-        )
+        await cache.put(SessionSnapshot.from_session(session))
     else:
         legacy = getattr(request.app.state, "sessions", None)
         if isinstance(legacy, dict):

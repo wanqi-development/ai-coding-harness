@@ -6,13 +6,13 @@ from hashlib import sha256
 
 from langgraph.prebuilt import ToolRuntime
 from langgraph.types import interrupt
-from sqlalchemy import func, or_, select
+from sqlalchemy import or_, select
 
 from ai_coding_harness.config import Settings
 from ai_coding_harness.db import Database
 from ai_coding_harness.db.dao import git_approvals
 from ai_coding_harness.db.dao.work_tasks import ACTIVE_TASK_STATUSES
-from ai_coding_harness.db.models import PullRequest, RepositoryIdentity, WorkTask
+from ai_coding_harness.db.models import PullRequest, SessionRepository, WorkTask
 from ai_coding_harness.infra.temporary_credentials import TemporaryCredentials
 from ai_coding_harness.tools.context import get_configurable
 
@@ -32,12 +32,11 @@ def credential_submission_matches(details: dict, names: set[str]) -> bool:
 
 async def active_credential_task(db, *, user_id: int, session_id: int, repository_id: int, task_id: int) -> bool:
     task = WorkTask
-    repo = RepositoryIdentity
     found = await db.scalar(select(task.id).join(
-        repo, (repo.platform == task.git_platform) & (repo.owner_key == func.lower(task.owner))
-        & (repo.name_key == func.lower(task.repo)),
+        SessionRepository, SessionRepository.id == task.session_repo_id,
     ).outerjoin(PullRequest, PullRequest.id == task.pull_request_id).where(
-        repo.id == repository_id, task.id == task_id, task.user_id == user_id,
+        SessionRepository.repository_id == repository_id, SessionRepository.session_id == session_id,
+        task.id == task_id, task.user_id == user_id,
         task.session_id == session_id, task.status.in_(ACTIVE_TASK_STATUSES),
         or_(PullRequest.state.is_(None), PullRequest.state.not_in(("closed", "merged"))),
     ))
@@ -163,10 +162,8 @@ async def discard_task_credentials(store: TemporaryCredentials, database: Databa
         return
     try:
         async with database.session() as db:
-            repository_id = await db.scalar(select(RepositoryIdentity.id).where(
-                RepositoryIdentity.platform == task.git_platform,
-                RepositoryIdentity.owner_key == task.owner.lower(),
-                RepositoryIdentity.name_key == task.repo.lower(),
+            repository_id = await db.scalar(select(SessionRepository.repository_id).where(
+                SessionRepository.id == task.session_repo_id, SessionRepository.session_id == task.session_id,
             ))
     except Exception:
         logger.warning("无法定位待清理的任务凭证，等待 Redis TTL 回收：task_id=%s", task.id)

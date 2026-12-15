@@ -493,8 +493,9 @@ class TestHideTools:
         assert seen[0] is original
 
 
-async def test_workspace_binding_blocks_parallel_execution():
-    binding = {"name": "openWorkTask", "args": {"plan_id": 79}, "id": "bind"}
+@pytest.mark.parametrize("args", [{"plan_id": 79}, {"task_id": 9}, {"session_repo_id": 2}, {"relation": "new"}])
+async def test_workspace_binding_blocks_parallel_execution(args):
+    binding = {"name": "openWorkTask", "args": args, "id": "bind"}
     command = {"name": "execute", "args": {"command": "git status"}, "id": "verify"}
     request = ToolCallRequest(
         tool_call=command,

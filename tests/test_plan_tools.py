@@ -15,15 +15,15 @@ from ai_coding_harness.config import Settings
 from ai_coding_harness.tools import git as git_mod
 from ai_coding_harness.tools import plan as plan_mod
 from ai_coding_harness.tools.git import GiteeRepo, build_pr_tools
-from ai_coding_harness.tools.plan import (
-    PlanContext,
-    build_plan_tools,
-)
+from ai_coding_harness.session.sandbox_runtime import SandboxRuntime
+from ai_coding_harness.session.context import Session
+from ai_coding_harness.tools.plan import build_plan_tools
 from ai_coding_harness.tools.register import build_subagent_tools
 
 
-def _ctx() -> PlanContext:
-    return PlanContext(session_db_id=1, owner="owner", repo="repo")
+def _session() -> Session:
+    repo = GiteeRepo(owner="owner", repo="repo")
+    return Session(public_id="s", db_id=1, repo=repo, repo_url=repo.web_url)
 
 
 def _plan(**over) -> SimpleNamespace:
@@ -51,7 +51,7 @@ async def test_reference_queries_status_without_loading_the_document(monkeypatch
 
     monkeypatch.setattr(plan_mod.dao, "get_plan_reference", reference)
     monkeypatch.setattr(plan_mod.dao, "get_plan", no_full_read)
-    tool = next(t for t in build_plan_tools(_Db(), _ctx()) if t.name == "getPlanReference")
+    tool = next(t for t in build_plan_tools(_Db(), _session(), Settings(_env_file=None)) if t.name == "getPlanReference")
     result = json.loads(await tool.ainvoke({"plan_id": 7}))
     assert (result["status"] if result else None) == status
     assert seen == {"session_id": 1, "plan_id": 7}
@@ -63,7 +63,7 @@ async def test_plan_content_scope_does_not_include_steps(monkeypatch, reader):
         return _plan(steps=[{"goal": "step details"}])
 
     monkeypatch.setattr(plan_mod.dao, "get_plan", get_plan)
-    tool = next(t for t in build_plan_tools(_Db(), _ctx(), reader=reader) if t.name == "get_plan")
+    tool = next(t for t in build_plan_tools(_Db(), _session(), Settings(_env_file=None), reader=reader) if t.name == "get_plan")
     content = json.loads(await tool.ainvoke({"plan_id": 7}))
     assert content["content"] == "正文" and "steps" not in content
     result = await tool.ainvoke({"plan_id": 7, "key": "steps"})
@@ -107,7 +107,7 @@ class TestPlanCrud:
             ("delete_plan_record", fake_delete_record),
         ):
             monkeypatch.setattr(plan_mod.dao, attr, fn)
-        tool = next(t for t in build_plan_tools(self._Db(), _ctx()) if t.name == name)
+        tool = next(t for t in build_plan_tools(self._Db(), _session(), Settings(_env_file=None)) if t.name == name)
         return await tool.ainvoke(args), calls
 
     async def test_delete_requires_a_checkpointed_confirmation(self, monkeypatch):
@@ -174,7 +174,7 @@ class TestRoundStateCapture:
         try:
             tool = next(
                 t
-                for t in build_plan_tools(_Db(), _ctx(), reader="coding")
+                for t in build_plan_tools(_Db(), _session(), Settings(_env_file=None), reader="coding")
                 if t.name == "get_plan"
             )
             await tool.ainvoke({})
@@ -300,7 +300,7 @@ class TestRoundStateCapture:
 
 
 def test_exports_plan_tools():
-    names = [t.name for t in build_plan_tools(None, _ctx())]
+    names = [t.name for t in build_plan_tools(None, _session(), Settings(_env_file=None))]
     assert names == [
         "get_plan", "getPlanReference", "deletePlan", "listPlanRepositories",
         "create_plan", "updatePlanStatus", "getPlanDelivery", "recordPlanStep",
@@ -309,15 +309,14 @@ def test_exports_plan_tools():
 
 def test_coder_only_writes_the_progress_not_the_plan():
     """进度回写留在 coder 手上（实施期间的实时进度靠它）；方案内容的改动不归它。"""
-    repo = GiteeRepo(owner="owner", repo="repo", token="test-token")
     tools = build_subagent_tools(
         "coder",
         Settings(),
         web_search_tool=None,  # type: ignore[arg-type]
         fetch_url_tool=None,  # type: ignore[arg-type]
-        repo=repo,
+        runtime=SandboxRuntime(None, None),  # type: ignore[arg-type]
         database=object(),  # type: ignore[arg-type]  # 只用来通过 build_plan_tools 的真值判断
-        plan_ctx=_ctx(),
+        session=_session(),
     )
     assert [t.name for t in tools] == [
         "get_plan",

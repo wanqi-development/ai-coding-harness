@@ -2,41 +2,21 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
 from datetime import UTC, datetime
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-from sqlalchemy import func, select
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy.sql import ColumnElement
 
-from ai_coding_harness.db.models import PullRequest, TaskSubmission, WorkTask
+from ai_coding_harness.db.models import (
+    AgentSession, Plan, PlanRepository, PullRequest, RepositoryIdentity, SessionRepository,
+    TaskSubmission, WorkTask,
+)
+
+if TYPE_CHECKING:
+    from ai_coding_harness.session.context import Session
 
 ACTIVE_TASK_STATUSES = frozenset({"active", "pr_open"})
-
-
-@dataclass(frozen=True)
-class WorkTaskScope:
-    user_id: int
-    git_platform: str
-    owner: str
-    repo: str
-    plan_id: int | None = None
-    session_id: int | None = None
-    pull_request_id: int | None = None
-
-    def predicates(self) -> tuple[ColumnElement[bool], ...]:
-        return (
-            WorkTask.user_id == self.user_id,
-            WorkTask.git_platform == self.git_platform,
-            func.lower(WorkTask.owner) == self.owner.lower(),
-            func.lower(WorkTask.repo) == self.repo.lower(),
-            WorkTask.plan_id == self.plan_id,
-            *((WorkTask.session_id == self.session_id,)
-              if self.session_id is not None and self.plan_id is None else ()),
-            *((WorkTask.pull_request_id == self.pull_request_id,)
-              if self.pull_request_id is not None else ()),
-        )
 
 
 def work_task_payload(
@@ -47,6 +27,7 @@ def work_task_payload(
         "task_id": task.id,
         "user_id": task.user_id,
         "session_id": task.session_id,
+        "session_repo_id": task.session_repo_id,
         "git_platform": task.git_platform,
         "owner": task.owner,
         "repo": task.repo,
@@ -92,76 +73,122 @@ async def submissions_for(
     return list(rows)
 
 
-async def get_work_task(
-    db: AsyncSession,
-    *,
-    scope: WorkTaskScope,
-    task_id: int,
-) -> tuple[WorkTask, list[TaskSubmission]] | None:
-    task = await db.scalar(
-        select(WorkTask).where(
-            WorkTask.id == task_id,
-            *scope.predicates(),
-        )
+def _session_tasks(session: Session):
+    if session.user_id is None:
+        raise ValueError("任务缺少所属用户。")
+    return select(WorkTask).join(SessionRepository, SessionRepository.id == WorkTask.session_repo_id).where(
+        WorkTask.user_id == session.user_id, WorkTask.session_id == session.db_id,
+        SessionRepository.session_id == session.db_id,
     )
-    if task is None:
-        return None
-    return task, await submissions_for(db, task.id)
 
 
-async def active_work_tasks(db: AsyncSession, *, scope: WorkTaskScope) -> list[WorkTask]:
-    """List live tasks, reconciling terminal states from the local PR mirror."""
-    tasks = await db.scalars(
-        select(WorkTask).where(
-            *scope.predicates(), WorkTask.status.in_(ACTIVE_TASK_STATUSES),
-        ).order_by(WorkTask.id.desc())
-    )
+async def get_task_by_id(
+    db: AsyncSession, *, session: Session, task_id: int, session_repo_id: int | None = None,
+) -> WorkTask | None:
+    """An explicit ID may refer to a plan task, a PR task or a direct task."""
+    query = _session_tasks(session).where(WorkTask.id == task_id)
+    if session_repo_id is not None:
+        query = query.where(WorkTask.session_repo_id == session_repo_id)
+    return await db.scalar(query)
+
+
+async def _live_tasks(db: AsyncSession, query) -> list[WorkTask]:
+    """Reconcile terminal PR states without choosing a task by recency."""
+    tasks = await db.scalars(query.where(WorkTask.status.in_(ACTIVE_TASK_STATUSES)).order_by(WorkTask.id))
     live = []
     for task in tasks:
         pull = await db.get(PullRequest, task.pull_request_id) if task.pull_request_id is not None else None
         if pull is None or pull.state not in {"merged", "closed"}:
             live.append(task)
         else:
-            task.status = "merged" if pull.state == "merged" else "closed"
+            task.status = pull.state
             task.finished_at = datetime.now(UTC)
     return live
 
 
-async def active_work_task(
-    db: AsyncSession, *, scope: WorkTaskScope,
-) -> tuple[WorkTask, list[TaskSubmission]] | None:
-    """Return the unique live task in the requested scope."""
-    tasks = await active_work_tasks(db, scope=scope)
+async def list_repository_tasks(
+    db: AsyncSession, *, session: Session, session_repo_id: int,
+) -> list[WorkTask]:
+    """Ordinary repository work is independent of all plan worktrees."""
+    return await _live_tasks(db, _session_tasks(session).where(
+        WorkTask.session_repo_id == session_repo_id, WorkTask.plan_id.is_(None),
+    ))
+
+
+async def _unique_live_task(db: AsyncSession, query) -> WorkTask | None:
+    tasks = await _live_tasks(db, query)
     if len(tasks) > 1:
-        raise ValueError("查询范围内有多个活跃任务，请明确绑定目标。")
-    if not tasks:
-        return None
-    return tasks[0], await submissions_for(db, tasks[0].id)
+        ids = "、".join(f"#{task.id}" for task in tasks)
+        raise ValueError(f"目标匹配多个活跃任务（{ids}），请明确指定任务。")
+    return tasks[0] if tasks else None
+
+
+async def get_task_by_plan(
+    db: AsyncSession, *, session: Session, session_repo_id: int, plan_id: int,
+) -> WorkTask | None:
+    return await _unique_live_task(db, _session_tasks(session).where(
+        WorkTask.session_repo_id == session_repo_id, WorkTask.plan_id == plan_id,
+    ))
+
+
+async def get_task_by_pr(
+    db: AsyncSession, *, session: Session, session_repo_id: int, pull_request_id: int,
+) -> WorkTask | None:
+    return await _unique_live_task(db, _session_tasks(session).where(
+        WorkTask.session_repo_id == session_repo_id, WorkTask.pull_request_id == pull_request_id,
+        WorkTask.plan_id.is_(None),
+    ))
 
 
 def work_task_candidates(tasks: list[WorkTask]) -> list[dict[str, Any]]:
     return [{"task_id": task.id, "title": task.title, "branch": task.branch} for task in tasks]
 
 
+async def _validate_pull(db: AsyncSession, pull_id: int, platform: str, owner: str, repo: str) -> None:
+    pull = await db.get(PullRequest, pull_id)
+    if pull is None or (pull.platform, pull.repo_owner.lower(), pull.repo_name.lower()) != (
+        platform, owner.lower(), repo.lower(),
+    ):
+        raise ValueError("任务关联的 PR 不属于目标仓库。")
+
+
 async def create_work_task(
     db: AsyncSession,
     *,
-    scope: WorkTaskScope,
+    session: Session,
+    session_repo_id: int,
+    plan_id: int | None = None,
     title: str,
     requirement_summary: str,
     base_ref: str = "",
     branch: str = "",
     pull_request_id: int | None = None,
     status: str = "active",
-    session_id: int | None = None,
 ) -> WorkTask:
+    query = (
+        select(RepositoryIdentity)
+        .join(SessionRepository, SessionRepository.repository_id == RepositoryIdentity.id)
+        .join(AgentSession, AgentSession.id == SessionRepository.session_id)
+        .where(SessionRepository.id == session_repo_id, AgentSession.id == session.db_id,
+               AgentSession.user_id == session.user_id)
+    )
+    if plan_id is not None:
+        query = query.join(PlanRepository, PlanRepository.session_repo_id == SessionRepository.id).join(
+            Plan, Plan.id == PlanRepository.plan_id,
+        ).where(Plan.id == plan_id, Plan.session_id == session.db_id)
+    identity = await db.scalar(query)
+    if identity is None or session.user_id is None:
+        raise ValueError("任务目标仓库不属于指定用户、会话或方案。")
+    if pull_request_id is not None:
+        await _validate_pull(db, pull_request_id, identity.platform, identity.owner_key, identity.name_key)
     task = WorkTask(
-        user_id=scope.user_id,
-        git_platform=scope.git_platform,
-        owner=scope.owner,
-        repo=scope.repo,
-        plan_id=scope.plan_id,
-        session_id=session_id if session_id is not None else scope.session_id,
+        user_id=session.user_id,
+        git_platform=identity.platform,
+        owner=identity.owner_key,
+        repo=identity.name_key,
+        plan_id=plan_id,
+        session_id=session.db_id,
+        session_repo_id=session_repo_id,
         title=title,
         requirement_summary=requirement_summary,
         current_summary=requirement_summary,
@@ -178,7 +205,9 @@ async def create_work_task(
 async def update_work_task(
     db: AsyncSession,
     *,
-    scope: WorkTaskScope,
+    session: Session,
+    session_repo_id: int,
+    plan_id: int | None = None,
     task_id: int,
     current_summary: str | None = None,
     status: str | None = None,
@@ -187,13 +216,8 @@ async def update_work_task(
     base_ref: str | None = None,
     pull_request_id: int | None = None,
 ) -> WorkTask | None:
-    task = await db.scalar(
-        select(WorkTask).where(
-            WorkTask.id == task_id,
-            *scope.predicates(),
-        )
-    )
-    if task is None:
+    task = await get_task_by_id(db, session=session, session_repo_id=session_repo_id, task_id=task_id)
+    if task is None or task.plan_id != plan_id:
         return None
     if current_summary is not None:
         task.current_summary = current_summary
@@ -204,6 +228,7 @@ async def update_work_task(
     if base_ref is not None:
         task.base_ref = base_ref
     if pull_request_id is not None:
+        await _validate_pull(db, pull_request_id, task.git_platform, task.owner, task.repo)
         task.pull_request_id = pull_request_id
     if status is not None:
         task.status = status
@@ -218,7 +243,9 @@ async def update_work_task(
 async def append_task_submission(
     db: AsyncSession,
     *,
-    scope: WorkTaskScope,
+    session: Session,
+    session_repo_id: int,
+    plan_id: int | None = None,
     task_id: int,
     commit_sha: str,
     head_sha: str,
@@ -229,13 +256,8 @@ async def append_task_submission(
     changed_files: list[Any] | None = None,
     verification: list[Any] | None = None,
 ) -> tuple[WorkTask, TaskSubmission] | None:
-    task = await db.scalar(
-        select(WorkTask).where(
-            WorkTask.id == task_id,
-            *scope.predicates(),
-        )
-    )
-    if task is None:
+    task = await get_task_by_id(db, session=session, session_repo_id=session_repo_id, task_id=task_id)
+    if task is None or task.plan_id != plan_id:
         return None
     branch = branch.strip()
     base_ref = base_ref.strip()
@@ -290,13 +312,15 @@ async def append_task_submission(
 async def link_work_task_pull(
     db: AsyncSession,
     *,
-    scope: WorkTaskScope,
+    session: Session,
+    session_repo_id: int,
+    plan_id: int | None = None,
     task_id: int,
     pull_request_id: int,
 ) -> WorkTask | None:
     return await update_work_task(
         db,
-        scope=scope,
+        session=session, session_repo_id=session_repo_id, plan_id=plan_id,
         task_id=task_id,
         pull_request_id=pull_request_id,
         status="pr_open",
@@ -304,14 +328,7 @@ async def link_work_task_pull(
 
 
 __all__ = [
-    "ACTIVE_TASK_STATUSES",
-    "WorkTaskScope",
-    "active_work_task",
-    "append_task_submission",
-    "create_work_task",
-    "get_work_task",
-    "link_work_task_pull",
-    "submissions_for",
-    "update_work_task",
-    "work_task_payload",
+    "ACTIVE_TASK_STATUSES", "append_task_submission", "create_work_task", "get_task_by_id",
+    "get_task_by_plan", "get_task_by_pr", "link_work_task_pull", "list_repository_tasks",
+    "submissions_for", "update_work_task", "work_task_candidates", "work_task_payload",
 ]

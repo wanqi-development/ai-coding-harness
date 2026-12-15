@@ -5,6 +5,7 @@ from __future__ import annotations
 from types import SimpleNamespace
 
 from ai_coding_harness.session.manager import SessionManager
+from ai_coding_harness.session.workspace import WorkspaceManager
 
 
 async def test_capture_restart_recovery_writes_snapshot_under_git() -> None:
@@ -22,6 +23,7 @@ async def test_capture_restart_recovery_writes_snapshot_under_git() -> None:
 
     manager = object.__new__(SessionManager)
     manager._settings = SimpleNamespace(sandbox_project_dir="/ai_coding/project")
+    manager.workspaces = WorkspaceManager(settings=manager._settings, database=None, store=None, safety=None)
     manager._runtimes = {
         "session-1": SimpleNamespace(sandbox=Sandbox()),
     }

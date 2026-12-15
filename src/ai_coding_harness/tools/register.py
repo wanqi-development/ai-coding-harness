@@ -5,7 +5,6 @@ from __future__ import annotations
 from collections.abc import Callable
 from typing import Any
 
-from deepagents.backends.protocol import BackendProtocol
 from langchain_core.runnables import Runnable
 from langchain_core.tools import BaseTool
 from langgraph.checkpoint.base import BaseCheckpointSaver
@@ -18,12 +17,12 @@ from ai_coding_harness.agent.profiles import (
     SKILL_CREATOR_FORM,
 )
 from ai_coding_harness.config import Settings
-from ai_coding_harness.db import Database, dao
+from ai_coding_harness.db import Database
 from ai_coding_harness.infra.temporary_credentials import TemporaryCredentials
 from ai_coding_harness.server.pull_tracking import PullTracker
 from ai_coding_harness.tools.environment import build_environment_tools
 from ai_coding_harness.tools.execution_audit import build_execution_audit_tools
-from ai_coding_harness.tools.git import RepoSpec, build_git_client, build_pr_tools
+from ai_coding_harness.tools.git import build_git_client, build_pr_tools
 from ai_coding_harness.tools.handoff import HandoffContext, build_handoff_tools
 from ai_coding_harness.tools.memory import (
     QA_KINDS,
@@ -31,7 +30,10 @@ from ai_coding_harness.tools.memory import (
     MemoryContext,
     build_memory_tools,
 )
-from ai_coding_harness.tools.plan import PlanContext, build_plan_tools
+from ai_coding_harness.session.context import Session
+from ai_coding_harness.session.sandbox_runtime import SandboxRuntime
+from ai_coding_harness.session.workspace import Workspace, workspace_directory, workspace_task
+from ai_coding_harness.tools.plan import build_plan_tools
 from ai_coding_harness.tools.repo_sync import RepoSyncContext, build_repo_sync_tools
 from ai_coding_harness.tools.review import ReviewContext, build_review_tools
 from ai_coding_harness.tools.skills import (
@@ -110,24 +112,19 @@ def build_main_tools(
     settings: Settings,
     web_search_tool: BaseTool,
     fetch_url_tool: BaseTool,
-    repo: RepoSpec,
-    backend: BackendProtocol,
+    session: Session,
+    runtime: SandboxRuntime | Workspace,
     *,
     form: str = ORCHESTRATE_FORM,
     database: Database | None = None,
-    plan_ctx: PlanContext | None = None,
-    user_id: int | None = None,
     handoff: HandoffContext | None = None,
     review_only: bool = False,
-    repo_dir_override: str | None = None,
     store: BaseStore | None = None,
     skill_context: SkillToolContext | None = None,
     assigned_skill_script: BaseTool | None = None,
     audit_thread_id: str | None = None,
     audit_checkpointer: BaseCheckpointSaver | None = None,
     temporary_credentials: TemporaryCredentials | None = None,
-    needs_repository: bool = False,
-    multi_repository: bool = False,
 ) -> list[BaseTool | Callable[[Callable[..., Any] | Runnable[Any, Any]], BaseTool]]:
     """主智能体工具：联网 + 该形态该有的那几个（表见 ``_FORM_TOOLS``）。
 
@@ -136,12 +133,18 @@ def build_main_tools(
     交接工具由 ``handoff`` 提供。规划阶段保留本轮只读边界，关闭交接出口。
     """
     online = [web_search_tool, fetch_url_tool]
+    user_id = session.user_id
     if form == SKILL_CREATOR_FORM:
         if database is None or store is None or skill_context is None:
             raise ValueError("The skill-creator profile requires a database, store and skill context")
         return online + build_skill_creator_tools(
             database, store, skill_context, user_id, settings.github_access_token
         )
+    task = workspace_task(runtime)
+    repo = session.repo
+    backend = runtime.backend
+    repo_dir = workspace_directory(settings, session, runtime)
+    multi_repository = len(session.repositories) > 1
     if review_only:
         wanted = _REVIEWING_TOOLS
     elif form == PLAN_FORM:
@@ -153,50 +156,36 @@ def build_main_tools(
     review_ctx = (
         ReviewContext(
             database=database,
-            session_id=plan_ctx.session_db_id,
+            session_id=session.db_id,
             platform=repo.platform.value,
             owner=repo.owner,
             repo=repo.repo,
-            repo_dir=(repo_dir_override or f"{settings.sandbox_project_dir.rstrip('/')}/{repo.repo}"),
+            repo_dir=repo_dir,
             backend=backend,
-            plan_id=None,
+            plan_id=task.plan_id if task else None,
         )
-        if database is not None and plan_ctx is not None
-        else None
-    )
-    execution_runtime = handoff.runtime if handoff is not None else None
-    scope = (
-        dao.WorkTaskScope(
-            user_id, repo.platform.value, repo.owner, repo.repo,
-            plan_id=getattr(execution_runtime, "plan_id", None),
-            pull_request_id=getattr(execution_runtime, "pull_request_id", None),
-            session_id=plan_ctx.session_db_id if plan_ctx is not None else None,
-        )
-        if database is not None and user_id is not None
+        if database is not None
         else None
     )
     pulls = (
         PullTracker(
-            settings, database, repo, plan_ctx.session_db_id, build_git_client(settings, repo),
-            store=store, runtime=handoff.runtime if handoff is not None else None,
+            settings, database, repo, session.db_id, build_git_client(settings, repo),
+            store=store, runtime=runtime,
             repo_url=f"{repo.web_url}.git",
         )
-        if database is not None and plan_ctx is not None else None
+        if database is not None else None
     )
     work_task_ctx = (
         WorkTaskContext(
             database,
-            scope,
+            session,
             pulls=pulls,
-            branch=getattr(execution_runtime, "branch", None),
-            base_ref=getattr(execution_runtime, "base_ref", None),
-            session_id=plan_ctx.session_db_id if plan_ctx is not None else None,
+            workspace_task=task,
             temporary_credentials=temporary_credentials,
             bind_worktree=multi_repository or (handoff is not None and form == ORCHESTRATE_FORM and not review_only),
-            needs_repository=needs_repository,
             repository_only=form != ORCHESTRATE_FORM or review_only,
         )
-        if database is not None and scope is not None
+        if database is not None and user_id is not None
         else None
     )
 
@@ -206,7 +195,7 @@ def build_main_tools(
             settings,
             repo,
             database=database,
-            session_id=plan_ctx.session_db_id if plan_ctx is not None else None,
+            session_id=session.db_id,
             work_task_ctx=work_task_ctx,
             review_only=review_only,
             pull_tracker=pulls,
@@ -232,11 +221,9 @@ def build_main_tools(
     )
     pool.update({tool.name: tool for tool in memory_tools})
     if form in (ORCHESTRATE_FORM, PLAN_FORM):
-        pool.update(
-            {t.name: t for t in build_plan_tools(database, plan_ctx, reader="planner" if form == PLAN_FORM else "coding")}
-        )
+        reader = "planner" if form == PLAN_FORM else "coding"
+        pool.update({t.name: t for t in build_plan_tools(database, session, settings, reader=reader)})
     if form == PLAN_FORM:
-        repo_dir = (repo_dir_override or f"{settings.sandbox_project_dir.rstrip('/')}/{repo.repo}")
         pool.update({t.name: t for t in build_environment_tools(backend, repo_dir)})
     if review_ctx is not None:
         pool.update({t.name: t for t in build_review_tools(review_ctx)})
@@ -247,10 +234,10 @@ def build_main_tools(
     if form == QA_FORM:
         if database is not None:
             pool.update({tool.name: tool for tool in build_skill_queries(database)})
-            if plan_ctx is not None and audit_thread_id is not None:
+            if audit_thread_id is not None:
                 pool.update({
                     tool.name: tool for tool in build_execution_audit_tools(
-                        database, session_id=plan_ctx.session_db_id, thread_id=audit_thread_id,
+                        database, session_id=session.db_id, thread_id=audit_thread_id,
                         checkpointer=audit_checkpointer,
                     )
                 })
@@ -261,7 +248,7 @@ def build_main_tools(
                     RepoSyncContext(
                         backend=backend,
                         repo_url=f"{repo.web_url}.git",
-                        repo_dir=(repo_dir_override or f"{settings.sandbox_project_dir.rstrip('/')}/{repo.repo}"),
+                        repo_dir=repo_dir,
                     )
                 )
             }
@@ -280,13 +267,11 @@ def build_subagent_tools(
     settings: Settings,
     web_search_tool: BaseTool,
     fetch_url_tool: BaseTool,
-    repo: RepoSpec,
-    database: Database | None = None,
-    plan_ctx: PlanContext | None = None,
-    backend: BackendProtocol | None = None,
+    session: Session,
+    runtime: SandboxRuntime | Workspace,
     *,
+    database: Database | None = None,
     review_only: bool = False,
-    repo_dir_override: str | None = None,
     store: BaseStore | None = None,
     assigned_skill_script: BaseTool | None = None,
 ) -> list[BaseTool]:
@@ -297,35 +282,39 @@ def build_subagent_tools(
       （**只读**评论；写代码、commit、push 归 coder，建 PR 归主控）
     - reviewer: list_pr_comments + get_pr_info + 本地审查记录工具
     """
+    task = workspace_task(runtime)
+    repo = session.repo
+    backend = runtime.backend
+    repo_dir = workspace_directory(settings, session, runtime)
     pulls = (
-        PullTracker(settings, database, repo, plan_ctx.session_db_id, build_git_client(settings, repo), store)
-        if database is not None and plan_ctx is not None else None
+        PullTracker(settings, database, repo, session.db_id, build_git_client(settings, repo), store)
+        if database is not None else None
     )
     pr_tools = build_pr_tools(
         settings,
         repo,
         database=database,
-        session_id=plan_ctx.session_db_id if plan_ctx is not None else None,
+        session_id=session.db_id,
         pull_tracker=pulls,
     )
-    plan_tools = (build_plan_tools(database, plan_ctx, reader="coder" if role == "coder" else "planner")
-                  if database and plan_ctx else [])
+    plan_tools = (build_plan_tools(database, session, settings, reader="coder" if role == "coder" else "planner")
+                  if database is not None else [])
     review_tools = (
         build_review_tools(
             ReviewContext(
                 database=database,
-                session_id=plan_ctx.session_db_id,
+                session_id=session.db_id,
                 platform=repo.platform.value,
                 owner=repo.owner,
                 repo=repo.repo,
-                repo_dir=(repo_dir_override or f"{settings.sandbox_project_dir.rstrip('/')}/{repo.repo}"),
+                repo_dir=repo_dir,
                 backend=backend,
-                plan_id=None,
+                plan_id=task.plan_id if task else None,
                 pr_client=build_git_client(settings, repo) if review_only else None,
                 pull_tracker=pulls,
             )
         )
-        if database is not None and plan_ctx is not None and backend is not None
+        if database is not None and backend is not None and role == "reviewer"
         else []
     )
     memory_tools = (
@@ -345,10 +334,8 @@ def build_subagent_tools(
     )
     memory_reads = _by_name(memory_tools, "read_repo_memory")
     environment_tools = (
-        build_environment_tools(
-            backend, (repo_dir_override or f"{settings.sandbox_project_dir.rstrip('/')}/{repo.repo}")
-        )
-        if backend is not None
+        build_environment_tools(backend, repo_dir)
+        if backend is not None and role in {"planner", "coder"}
         else []
     )
 

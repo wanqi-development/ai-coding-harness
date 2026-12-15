@@ -71,8 +71,7 @@ async def list_repository_stages(
         identity = (binding.platform, binding.owner, binding.name)
         pull = next((
             pull for task, pull in pulls
-            if (task.git_platform, task.owner.lower(), task.repo.lower())
-            == identity
+            if task.session_id == session_id and task.session_repo_id == binding_id
             and (pull.platform, pull.repo_owner.lower(), pull.repo_name.lower())
             == identity
             and task.branch == pull.head_ref

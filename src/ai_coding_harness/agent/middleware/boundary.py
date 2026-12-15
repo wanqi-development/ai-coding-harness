@@ -100,10 +100,7 @@ class BoundaryMiddleware(AgentMiddleware):
         batch = next((message.tool_calls for message in reversed(messages)
                       if isinstance(message, AIMessage)
                       and any(item.get("id") == call.get("id") for item in message.tool_calls)), ())
-        bindings = [
-            item for item in batch if item["name"] == "openWorkTask"
-            and (item["args"].get("plan_id") is not None or item["args"].get("pr_number") is not None)
-        ]
+        bindings = [item for item in batch if item["name"] == "openWorkTask"]
         if bindings and (len(bindings) != 1 or bindings[0].get("id") != call.get("id")):
             return self._tool_error(request, "请先单独调用 openWorkTask 绑定工作区，再执行其他工具。")
         turn = get_configurable("turn_state")

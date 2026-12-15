@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 from datetime import UTC, datetime
-from typing import TYPE_CHECKING, Annotated, Literal
+from typing import Annotated, Literal
 
 from langchain_core.tools import BaseTool, tool
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints
@@ -12,17 +12,16 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ai_coding_harness.agent.turn_state import TurnState
+from ai_coding_harness.config import Settings
 from ai_coding_harness.db import Database, dao
 from ai_coding_harness.db.dao import structured_plans as structured
 from ai_coding_harness.db.dao.plan_conflicts import count_overlapping_plans, count_plan_overlaps
-from ai_coding_harness.db.dao.plan_repositories import sync_plan_repositories
+from ai_coding_harness.db.dao.plan_repositories import list_plan_repository_ids, sync_plan_repositories
 from ai_coding_harness.db.dao.session_repositories import list_bindings
 from ai_coding_harness.db.models import AgentSession, Plan, PlanStep
 from ai_coding_harness.server.plan_delivery import list_repository_stages, next_repository_stage
+from ai_coding_harness.session.context import Session
 from ai_coding_harness.tools.context import get_configurable
-
-if TYPE_CHECKING:
-    from ai_coding_harness.tools.plan import PlanContext
 
 DRAFT_TOOLS = ("listPlanRepositories", "create_plan", "get_plan", "updatePlanStatus")
 PLANNER_TOOLS = (*DRAFT_TOOLS, "deletePlan")
@@ -207,7 +206,7 @@ async def format_manifest(db, plan: Plan, *, max_step_retries: int = 3) -> str:
 
 
 def build_structured_plan_tools(
-    database: Database, ctx: PlanContext, *, can_publish: bool
+    database: Database, session: Session, settings: Settings, *, can_publish: bool
 ) -> list[BaseTool]:
     def resolve_target(bindings, binding_id, step_id):
         if binding_id is not None:
@@ -221,12 +220,10 @@ def build_structured_plan_tools(
     @tool
     async def listPlanRepositories() -> str:
         """列出本会话绑定的目标仓库及其 session_repo_id，不返回凭据。"""
-        async with database.session() as db:
-            bindings = await list_bindings(db, ctx.session_db_id)
-            return _json({"repositories": [{
-                "session_repo_id": binding.id, "full_name": binding.full_name,
-                "url": binding.url, "platform": binding.platform,
-            } for binding in bindings]})
+        return _json({"repositories": [{
+            "session_repo_id": binding.id, "full_name": binding.full_name,
+            "url": binding.url, "platform": binding.platform,
+        } for binding in session.repositories.values()]})
 
     @tool(args_schema=CreatePlanArgs)
     async def create_plan(
@@ -252,11 +249,11 @@ def build_structured_plan_tools(
             patches = {step.step_id: _revision_fields(step) for step in steps}
             async with database.session() as db:
                 await db.scalar(select(AgentSession.id).where(
-                    AgentSession.id == ctx.session_db_id,
+                    AgentSession.id == session.db_id,
                 ).with_for_update())
                 if plan_id is None:
                     plan = Plan(
-                        session_id=ctx.session_db_id, owner=ctx.owner, repo=ctx.repo,
+                        session_id=session.db_id,
                         title=title, content=content, parallel_execution=bool(parallel_execution),
                         format_version=structured.STRUCTURED_FORMAT, status="draft",
                     )
@@ -265,7 +262,7 @@ def build_structured_plan_tools(
                     rows = []
                 else:
                     if not await structured.lock_structured_plan(
-                        db, session_id=ctx.session_db_id, plan_id=plan_id,
+                        db, session_id=session.db_id, plan_id=plan_id,
                         statuses=("draft", "failed"), touch=False,
                     ):
                         return "仅可保存本会话草稿或修正本会话失败方案。"
@@ -283,7 +280,7 @@ def build_structured_plan_tools(
                 ) if value is not None and getattr(plan, key) != value}
                 for key, value in plan_fields.items():
                     setattr(plan, key, value)
-                bindings = await list_bindings(db, ctx.session_db_id)
+                bindings = await list_bindings(db, session.db_id)
                 existing = {row.step_id: row for row in rows}
                 for step_id, fields in patches.items():
                     if "session_repo_id" in fields or step_id not in existing:
@@ -324,7 +321,7 @@ def build_structured_plan_tools(
                 if not repairing:
                     result.update(replaces_plan_id=plan.replaces_plan_id, updated_fields=list(plan_fields))
                 overlap = await count_plan_overlaps(
-                    db, plan_id=plan.id, session_id=ctx.session_db_id,
+                    db, plan_id=plan.id, session_id=session.db_id,
                     targets=((row.session_repo_id, row.write_scope) for row in current),
                 )
                 if overlap:
@@ -344,10 +341,10 @@ def build_structured_plan_tools(
         """发布独立草稿供用户确认。仅当用户明确要求放弃旧方案时才传 replaces_plan_id。"""
         async with database.session() as db:
             await db.scalar(
-                select(AgentSession.id).where(AgentSession.id == ctx.session_db_id).with_for_update()
+                select(AgentSession.id).where(AgentSession.id == session.db_id).with_for_update()
             )
             if not await structured.lock_structured_plan(
-                db, session_id=ctx.session_db_id, plan_id=plan_id,
+                db, session_id=session.db_id, plan_id=plan_id,
                 statuses=("draft", structured.AWAITING_CONFIRMATION),
             ):
                 return "未找到可发布的草稿。"
@@ -362,7 +359,7 @@ def build_structured_plan_tools(
                     return f"仍缺正文或验收标准：{', '.join(missing)}。"
                 try:
                     structured.validate_dependencies({row.step_id: row.depends_on for row in rows})
-                    bindings = await list_bindings(db, ctx.session_db_id)
+                    bindings = await list_bindings(db, session.db_id)
                     await sync_plan_repositories(db, plan=plan, steps=rows, binding_ids={b.id for b in bindings})
                 except ValueError as exc:
                     return str(exc)
@@ -370,7 +367,7 @@ def build_structured_plan_tools(
                     if replaces_plan_id == plan_id:
                         return "不能用方案替代它自己。"
                     previous = await dao.get_plan(
-                        db, session_id=ctx.session_db_id, plan_id=replaces_plan_id
+                        db, session_id=session.db_id, plan_id=replaces_plan_id
                     )
                     if (
                         previous is None
@@ -379,7 +376,7 @@ def build_structured_plan_tools(
                     ):
                         return "指定方案当前状态不支持替代。"
                     if not await structured.lock_structured_plan(
-                        db, session_id=ctx.session_db_id, plan_id=replaces_plan_id,
+                        db, session_id=session.db_id, plan_id=replaces_plan_id,
                         statuses=(previous.status,),
                     ):
                         return "替代方案状态已变化，请重新核对后发布。"
@@ -394,7 +391,7 @@ def build_structured_plan_tools(
                     if running is not None:
                         return f"替代方案仍有运行中的步骤 {running}，请等待当前批次结束。"
                     await dao.set_plan_status(
-                        db, previous.id, "superseded", session_id=ctx.session_db_id
+                        db, previous.id, "superseded", session_id=session.db_id
                     )
                     plan.replaces_plan_id = previous.id
                 plan.status = structured.AWAITING_CONFIRMATION
@@ -429,7 +426,7 @@ def build_structured_plan_tools(
         }
         expected, status = transition[action]
         async with database.session() as db:
-            plan = await dao.get_plan(db, session_id=ctx.session_db_id, plan_id=plan_id, for_update=True)
+            plan = await dao.get_plan(db, session_id=session.db_id, plan_id=plan_id, for_update=True)
             if plan is None:
                 return "未找到本会话的方案。"
             if plan.status == status:
@@ -443,7 +440,7 @@ def build_structured_plan_tools(
                     ).limit(1))
                     if remaining is not None:
                         return f"还有步骤未验收（{remaining}），无法完成方案。"
-                    stages = await list_repository_stages(db, session_id=ctx.session_db_id, plan_id=plan_id)
+                    stages = await list_repository_stages(db, session_id=session.db_id, plan_id=plan_id)
                     if len(stages) > 1 and any(not stage.delivered for stage in stages):
                         return "还有仓库未登记与最新提交匹配的 PR，不能完成整个多仓方案。"
                 if action == "fail":
@@ -452,7 +449,7 @@ def build_structured_plan_tools(
                     ).limit(1))
                     if running is not None:
                         return f"请先记录正在执行的步骤 {running} 的结果和失败原因。"
-            await dao.set_plan_status(db, plan_id, status, session_id=ctx.session_db_id)
+            await dao.set_plan_status(db, plan_id, status, session_id=session.db_id)
         if isinstance(state, TurnState):
             state.plan_id = plan_id
         return f"方案 {plan_id} 状态已更新为 {status}。"
@@ -461,11 +458,11 @@ def build_structured_plan_tools(
     async def getPlanDelivery(plan_id: int) -> str:
         """查看本会话方案的合并顺序、各仓验收和 PR 状态，以及下一段目标。"""
         async with database.session() as db:
-            plan = await dao.get_plan(db, session_id=ctx.session_db_id, plan_id=plan_id)
+            plan = await dao.get_plan(db, session_id=session.db_id, plan_id=plan_id)
             if plan is None:
                 return "未找到本会话的方案。"
             try:
-                stages = await list_repository_stages(db, session_id=ctx.session_db_id, plan_id=plan_id)
+                stages = await list_repository_stages(db, session_id=session.db_id, plan_id=plan_id)
             except ValueError as exc:
                 return str(exc)
             next_stage = next_repository_stage(stages)
@@ -491,7 +488,7 @@ def build_structured_plan_tools(
         overlap = 0
         async with database.session() as db:
             if not await structured.lock_structured_plan(
-                db, session_id=ctx.session_db_id, plan_id=plan_id, statuses=("executing", "failed")
+                db, session_id=session.db_id, plan_id=plan_id, statuses=("executing", "failed")
             ):
                 return "未找到本会话正在执行的分步方案。"
             plan = await db.get(Plan, plan_id)
@@ -523,14 +520,14 @@ def build_structured_plan_tools(
                     return "只有待执行或待重试步骤可以开始。"
                 if plan.status == "failed" and step.status != "failed":
                     return "方案已失败，当前只能重试失败步骤。"
-                if attempts_this_turn >= ctx.max_step_retries + 1:
+                if attempts_this_turn >= settings.plan_step_max_retries + 1:
                     return _json({
                         "plan_id": plan_id,
                         "step_id": step_id,
                         "status": step.status,
                         "retry_available": False,
                         "attempts_used": attempts_this_turn,
-                        "max_retries": ctx.max_step_retries,
+                        "max_retries": settings.plan_step_max_retries,
                     })
                 upstream = await structured.upstream_results(db, plan_id, step.depends_on)
                 if missing := sorted(set(step.depends_on) - upstream.keys()):
@@ -550,16 +547,18 @@ def build_structured_plan_tools(
                 attempt_number = attempts_this_turn + 1
                 target_id = step.session_repo_id
                 if target_id is None and isinstance(state, TurnState) and state.execution_plan_id is not None:
-                    bindings = await list_bindings(db, ctx.session_db_id)
-                    target_id = bindings[0].id if len(bindings) == 1 else None
+                    targets = await list_plan_repository_ids(db, session_id=session.db_id, plan_id=plan_id)
+                    if len(targets) != 1:
+                        return f"步骤 {step_id} 缺少明确的方案仓库绑定。"
+                    target_id = targets[0]
                 if target_id is not None:
                     if not isinstance(state, TurnState) or (
                         state.execution_plan_id, state.execution_session_repo_id
                     ) != (plan_id, target_id):
                         return "步骤目标与本轮方案工作区不匹配，请按方案编号重新进入执行。"
                 overlap = await count_overlapping_plans(
-                    db, plan_id=plan_id, session_id=ctx.session_db_id, paths=step.write_scope,
-                    session_repo_id=step.session_repo_id,
+                    db, plan_id=plan_id, session_id=session.db_id, paths=step.write_scope,
+                    session_repo_id=target_id,
                 )
                 if isinstance(state, TurnState):
                     state.plan_step_attempts[attempt_key] = attempt_number
@@ -621,9 +620,9 @@ def build_structured_plan_tools(
             used = attempt_number
             result.update({
                 "attempts_used": used,
-                "max_retries": ctx.max_step_retries,
-                "retries_remaining": max(0, ctx.max_step_retries - used + 1),
-                "retry_available": used <= ctx.max_step_retries,
+                "max_retries": settings.plan_step_max_retries,
+                "retries_remaining": max(0, settings.plan_step_max_retries - used + 1),
+                "retry_available": used <= settings.plan_step_max_retries,
             })
         return _json(result)
 

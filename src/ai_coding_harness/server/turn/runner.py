@@ -36,11 +36,9 @@ from ai_coding_harness.observability.execution_audit import (
 from ai_coding_harness.observability.logging import MAIN_AGENT
 from ai_coding_harness.safety.redact import redact
 from ai_coding_harness.server.output_run_context import current_output_run
-from ai_coding_harness.session.manager import (
-    Session,
-    SessionManager,
-    SessionRuntime,
-)
+from ai_coding_harness.session.manager import Session, SessionManager
+from ai_coding_harness.session.sandbox_runtime import SandboxRuntime
+from ai_coding_harness.session.workspace import Workspace
 from ai_coding_harness.tools.review import SAVE_REVIEW_TOOL
 from ai_coding_harness.tools.work_task import WORK_TARGET_INTERRUPT
 
@@ -90,7 +88,7 @@ class TurnExecutor:
     async def execute(
         self,
         session: Session,
-        runtime: SessionRuntime,
+        runtime: SandboxRuntime | Workspace,
         message: str,
         intent: str,
         terms: tuple[str, ...],
@@ -101,6 +99,7 @@ class TurnExecutor:
         started_at: float | None = None,
         resume: Command | None = None,
         continuation: TurnContinuation | None = None,
+        agent: Any = None,
     ) -> AsyncIterator[dict[str, Any]]:
         audit = None
         if self._database is not None:
@@ -119,7 +118,7 @@ class TurnExecutor:
             async with aclosing(self._execute(
                 session, runtime, message, intent, terms, state=state,
                 clarification=clarification, initial_pr_refs=initial_pr_refs, started_at=started_at,
-                resume=resume, continuation=continuation,
+                resume=resume, continuation=continuation, agent=agent,
             )) as stream:
                 async for frame in stream:
                     if frame["type"] == "done" and frame.get("paused"):
@@ -143,7 +142,7 @@ class TurnExecutor:
     async def _execute(
         self,
         session: Session,
-        runtime: SessionRuntime,
+        runtime: SandboxRuntime | Workspace,
         message: str,
         intent: str,
         terms: tuple[str, ...],
@@ -154,6 +153,7 @@ class TurnExecutor:
         started_at: float | None = None,
         resume: Command | None = None,
         continuation: TurnContinuation | None = None,
+        agent: Any = None,
     ) -> AsyncIterator[dict[str, Any]]:
         # 装配形态按本轮意图定：qa / plan 单智能体，coding 挂三个子智能体
         # （表见 agent/profiles.py）。同一会话换形态不影响历史 —— thread 是共享的。
@@ -173,7 +173,8 @@ class TurnExecutor:
                     "本轮未能加载用户偏好，需要时用 get_user_preferences 重试。"
                 )
         profile = profile_for(intent)
-        agent = self._manager.get_agent(runtime, session, profile)
+        if agent is None:
+            agent = self._manager.get_agent(runtime, session, profile)
         if started_at is None:
             started_at = time.perf_counter()
         approval_turn = {"message": message, "intent": intent, "clarification": clarification}
@@ -363,8 +364,8 @@ class TurnExecutor:
                 else:
                     config["configurable"]["project_id"] = session.repo.full_name
                     agent = self._manager.get_agent(runtime, session, profile)
-                    result = {**(state.work_task_payload or {}), "worktree": runtime.repo_dir,
-                              "session_repo_id": runtime.session_repo_id}
+                    result = {**(state.work_task_payload or {}), "worktree": runtime.task.repo_dir,
+                              "session_repo_id": runtime.task.session_repo_id}
                 state.work_target_binding_failed = isinstance(result, str)
                 graph_input = Command(resume={item.id: result})
             get_output = getattr(stream, "output", None)

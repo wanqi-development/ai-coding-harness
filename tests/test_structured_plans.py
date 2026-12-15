@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import json
 import logging
-import re
 import uuid
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
@@ -18,7 +17,7 @@ from pydantic import Field
 
 from ai_coding_harness.agent.graph import build_agent
 from ai_coding_harness.agent.middleware.plan_step_context import PlanStepContextMiddleware
-from ai_coding_harness.agent.profiles import PLAN_FORM, profile_for
+from ai_coding_harness.agent.profiles import profile_for
 from ai_coding_harness.agent.subagents import build_subagents
 from ai_coding_harness.agent.turn_state import TurnState
 from ai_coding_harness.api.routes import sessions as session_routes
@@ -32,9 +31,10 @@ from ai_coding_harness.db.models import AgentSession, PlanStep
 from ai_coding_harness.server.service import HarnessService
 from ai_coding_harness.server.turn.common import load_plan_payload
 from ai_coding_harness.server.turn.records import TurnRecords
-from ai_coding_harness.session.manager import Session, SessionManager, SessionRuntime
-from ai_coding_harness.tools.plan import PlanContext, build_plan_tools
-from ai_coding_harness.tools.web_search import build_web_search_tool
+from ai_coding_harness.session.manager import Session, SessionManager
+from ai_coding_harness.session.sandbox_runtime import SandboxRuntime
+from ai_coding_harness.session.workspace import WorkspaceManager
+from ai_coding_harness.tools.plan import build_plan_tools
 from tests.agent_middleware import graph_middleware
 from tests.test_plan_events import FAKE_SETTINGS
 
@@ -56,10 +56,15 @@ async def plans(tmp_path):
         await database.dispose()
 
 
-def _tools(database, session_id, *, reader="planner"):
+def _tools(database, session_id, *, reader="planner", bindings=()):
+    repo = RepoSpec(owner="team", repo="project")
+    session = Session(
+        public_id=str(session_id), db_id=session_id, repo=repo, repo_url=repo.web_url,
+        repositories={b.id: b for b in bindings},
+    )
     return {
         tool.name: tool
-        for tool in build_plan_tools(database, PlanContext(session_id, "team", "project"), reader=reader)
+        for tool in build_plan_tools(database, session, Settings(_env_file=None), reader=reader)
     }
 
 
@@ -87,7 +92,7 @@ def _call(name: str, call_id: str, **args) -> AIMessage:
 
 
 def _close_test_manager(database):
-    manager = SimpleNamespace(_db=database, _checkpointer=InMemorySaver())
+    manager = SimpleNamespace(_db=database, _checkpointer=InMemorySaver(), settings_for=lambda _: Settings(_env_file=None))
     manager.thread_id = lambda _: "plan-session"
     manager.plan_close_graph = lambda session: SessionManager.plan_close_graph(manager, session)
     return manager
@@ -297,7 +302,9 @@ async def test_planner_returns_summary_and_preserves_prior_tool_history(plans, c
             middleware_for=lambda role, model: graph_middleware(role, model, profile=profile),
         ),
     )
-    state = TurnState(work_task_payload={"task_id": 1})
+    from ai_coding_harness.session.task_context import TaskContext
+
+    state = TurnState(task_context=TaskContext(1, 1, "/repo", task_id=1), work_task_payload={"task_id": 1})
     config = {"configurable": {
         "thread_id": "plan-session",
         "turn_state": state,
@@ -502,7 +509,10 @@ async def test_revision_resumes_same_plan_through_main_planner_and_coder(plans, 
             middleware_for=lambda role, model: graph_middleware(role, model, profile=profile),
         ),
     )
-    state = TurnState(confirmed_plan_id=1, work_task_payload={"task_id": 1})
+    from ai_coding_harness.session.task_context import TaskContext
+
+    state = TurnState(confirmed_plan_id=1, task_context=TaskContext(1, 1, "/repo", task_id=1),
+                      work_task_payload={"task_id": 1})
     state.plan_step_attempts[(1, "S2")] = 4
     result = await graph.ainvoke({"messages": [HumanMessage("修订受阻的步骤并继续")]}, config={
         "configurable": {"thread_id": "resume-original", "turn_state": state},
@@ -831,7 +841,9 @@ async def test_step_repository_scope_uses_canonical_identity(plans):
         primary, frontend = await list_bindings(db, session_id)
         other_primary, = await list_bindings(db, other_id)
 
-    tools = _tools(database, session_id)
+    tools = _tools(database, session_id, bindings=(primary, frontend))
+    listed = json.loads(await tools["listPlanRepositories"].ainvoke({}))["repositories"]
+    assert [item["session_repo_id"] for item in listed] == [primary.id, frontend.id]
     others = _tools(database, other_id)
     outline = {"title": "feature", "content": "scope"}
     step = {"step_id": "S1", "goal": "change", "write_scope": ["src/api"]}
@@ -859,6 +871,48 @@ async def test_step_repository_scope_uses_canonical_identity(plans):
     assert await TurnRecords(database=database).confirm_requested_plan(
         SimpleNamespace(db_id=session_id), f"确认实施 #{plan_id}",
     ) == plan_id
+
+
+async def test_revision_moves_repository_without_changing_plan_identity(plans):
+    from ai_coding_harness.db.dao.plan_repositories import list_plan_repository_ids
+    from ai_coding_harness.db.dao.session_repositories import add_binding, list_bindings
+
+    database, session_id, _ = plans
+    async with database.session() as db:
+        for name in ("backend", "frontend"):
+            await add_binding(
+                db, session_id=session_id, platform="github", owner="team", name=name,
+                url=f"https://github.com/team/{name}",
+            )
+        backend, frontend = await list_bindings(db, session_id)
+
+    async def targets(plan_id):
+        async with database.session() as db:
+            return await list_plan_repository_ids(db, session_id=session_id, plan_id=plan_id)
+
+    repo = RepoSpec(owner="legacy", repo="unrelated")
+    session = Session(
+        public_id="s", db_id=session_id, repo=repo, repo_url=repo.web_url,
+        repositories={b.id: b for b in (backend, frontend)},
+    )
+    settings = Settings(_env_file=None, plan_step_max_retries=7)
+    tools = {tool.name: tool for tool in build_plan_tools(database, session, settings)}
+    created = json.loads(await tools["create_plan"].ainvoke({
+        "title": "move", "content": "scope",
+        "steps": [{"step_id": "API", "goal": "fix", "session_repo_id": backend.id}],
+    }))
+    plan_id = created["plan_id"]
+    assert await targets(plan_id) == (backend.id,)
+    async with database.session() as db:
+        await dao.set_plan_status(db, plan_id, "failed", session_id=session_id)
+    revised = json.loads(await tools["create_plan"].ainvoke({
+        "plan_id": plan_id, "steps": [{"step_id": "API", "session_repo_id": frontend.id}],
+    }))
+    assert (revised["plan_id"], revised["status"]) == (plan_id, "pending")
+    assert await targets(plan_id) == (frontend.id,)
+    manifest = json.loads(await tools["get_plan"].ainvoke({"plan_id": plan_id, "key": "steps"}))
+    assert manifest["steps"][0]["session_repo_id"] == frontend.id
+    assert manifest["max_step_retries"] == 7
 
 
 async def test_prepare_plan_execution_reuses_sandbox_and_pins_repository_and_base(plans):
@@ -892,24 +946,26 @@ async def test_prepare_plan_execution_reuses_sandbox_and_pins_repository_and_bas
         SimpleNamespace(exit_code=0),
         SimpleNamespace(exit_code=0, stdout=f"main\n{'b' * 40}"),
     ]))
-    manager = object.__new__(SessionManager)
-    manager._db = database
-    manager._settings = Settings(_env_file=None)
-    manager._safety = None
-    manager._store = None
-    shared = SessionRuntime(sandbox=sandbox, backend=object())
-    _, first = await manager.prepare_plan_execution(session, shared, 1)
-    _, second = await manager.prepare_plan_execution(session, shared, 2)
+    workspaces = WorkspaceManager(settings=Settings(_env_file=None), database=database, store=None, safety=None)
+    shared = SandboxRuntime(sandbox=sandbox, backend=object())
+    # A missing plan binding cannot be inferred from the only repository in the session.
+    empty = json.loads(await tools["create_plan"].ainvoke({"title": "empty", "content": "draft"}))
+    with pytest.raises(ValueError, match="方案目标仓库"):
+        await workspaces.prepare_plan(session, shared, empty["plan_id"])
+    sandbox.run.assert_not_awaited()
+    _, first = await workspaces.prepare_plan(session, shared, 1)
+    _, second = await workspaces.prepare_plan(session, shared, 2)
     assert first.sandbox is second.sandbox is shared.sandbox
-    assert shared.repo_dir is None
-    assert first.repo_dir.endswith(f"/plans/plan-1/repo-{binding.id}")
-    assert second.repo_dir.endswith(f"/plans/plan-2/repo-{binding.id}")
-    assert first.branch != second.branch and first.base_ref == second.base_ref == "main"
-    assert first.session_repo_id == second.session_repo_id == binding.id
+    assert not hasattr(shared, "repo_dir")
+    assert first.backend is not second.backend and first.backend is not shared.backend
+    assert first.task.repo_dir.endswith(f"/plans/plan-1/repo-{binding.id}")
+    assert second.task.repo_dir.endswith(f"/plans/plan-2/repo-{binding.id}")
+    assert first.task.branch != second.task.branch and first.task.base_ref == second.task.base_ref == "main"
+    assert first.task.session_repo_id == second.task.session_repo_id == binding.id
     async with database.session() as db:
         assert (await db.get(PlanCheckout, (1, binding.id))).base_commit == sha
     with pytest.raises(ValueError, match="目标分支.*已变更"):
-        await manager.prepare_plan_execution(session, shared, 1, expected_binding=binding.id)
+        await workspaces.prepare_plan(session, shared, 1, expected_binding=binding.id)
     assert sandbox.run.await_count == 5
 
 
@@ -924,6 +980,7 @@ async def test_multi_repository_delivery_runs_backend_first_and_finishes_after_t
 
     database, session_id, _ = plans
     async with database.session() as db:
+        (await db.get(AgentSession, session_id)).user_id = 1
         await dao.create_repository(
             db, session_id=session_id, owner="team", name="backend",
             url="https://gitee.com/team/backend",
@@ -957,7 +1014,7 @@ async def test_multi_repository_delivery_runs_backend_first_and_finishes_after_t
 
     sha = "a" * 40
     session = Session(
-        public_id="session", db_id=session_id, repo=RepoSpec(owner="team", repo="backend"),
+        public_id="session", db_id=session_id, user_id=1, repo=RepoSpec(owner="team", repo="backend"),
         repo_url="https://gitee.com/team/backend",
     )
     sandbox = SimpleNamespace(run=AsyncMock(side_effect=[
@@ -966,24 +1023,21 @@ async def test_multi_repository_delivery_runs_backend_first_and_finishes_after_t
         SimpleNamespace(exit_code=0, stdout=f"main\n{sha}"),
         SimpleNamespace(exit_code=0),
     ]))
-    manager = object.__new__(SessionManager)
-    manager._db = database
-    manager._settings = Settings(_env_file=None)
-    manager._store = manager._safety = None
-    runtime = SessionRuntime(sandbox=sandbox, backend=object())
-    first_session, first_runtime = await manager.prepare_plan_execution(session, runtime, 1)
-    assert (first_session.repo.repo, first_runtime.session_repo_id) == ("backend", backend.id)
+    workspaces = WorkspaceManager(settings=Settings(_env_file=None), database=database, store=None, safety=None)
+    runtime = SandboxRuntime(sandbox=sandbox, backend=object())
+    first_session, first_runtime = await workspaces.prepare_plan(session, runtime, 1)
+    assert (first_session.repo.repo, first_runtime.task.session_repo_id) == ("backend", backend.id)
 
     async def deliver(binding, repo_name, step_id):
-        scope = dao.WorkTaskScope(1, "gitee", "team", repo_name, plan_id=1)
+        from ai_coding_harness.session.task_context import TaskContext
         branch = f"harness/plan-1-repo-{binding.id}"
         async with database.session() as db:
             task = await dao.create_work_task(
-                db, scope=scope, title=repo_name, requirement_summary="change",
+                db, session=session, session_repo_id=binding.id, plan_id=1, title=repo_name, requirement_summary="change",
                 branch=branch, base_ref="main",
             )
             await dao.append_task_submission(
-                db, scope=scope, task_id=task.id, commit_sha=sha, head_sha=sha,
+                db, session=session, session_repo_id=binding.id, plan_id=1, task_id=task.id, commit_sha=sha, head_sha=sha,
                 branch=branch, base_ref="main", summary="change", merged_summary="change",
                 changed_files=["src/change.py"], verification=["tests passed"],
             )
@@ -998,10 +1052,12 @@ async def test_multi_repository_delivery_runs_backend_first_and_finishes_after_t
         monkeypatch.setattr(git, "build_git_client", lambda *_: client)
         pr = next(tool for tool in git.build_pr_tools(
             Settings(_env_file=None), repo, database=database, session_id=session_id,
-            work_task_ctx=WorkTaskContext(database, scope, branch=branch, base_ref="main"),
+            work_task_ctx=WorkTaskContext(database, session),
         ) if tool.name == "create_pr")
         state = TurnState(plan_id=1, confirmed_plan_id=1)
-        state.execution_plan_id, state.execution_session_repo_id = 1, binding.id
+        state.task_context = TaskContext(
+            session_id, binding.id, "/worktree", task_id=task.id, plan_id=1, branch=branch, base_ref="main",
+        )
         args = {"task_id": task.id, "title": "change", "body": "tests passed"}
         config = {"configurable": {"turn_state": state}}
         assert "仍有步骤未验收" in await pr.ainvoke(args, config=config)
@@ -1024,8 +1080,8 @@ async def test_multi_repository_delivery_runs_backend_first_and_finishes_after_t
     blocked = json.loads(await tools["getPlanDelivery"].ainvoke({"plan_id": 1}))
     assert [repo["status"] for repo in blocked["repositories"]] == ["delivered", "blocked"]
     assert blocked["next_session_repo_id"] == frontend.id
-    resumed_session, resumed_runtime = await manager.prepare_plan_execution(session, runtime, 1)
-    assert (resumed_session.repo.repo, resumed_runtime.session_repo_id) == ("frontend", frontend.id)
+    resumed_session, resumed_runtime = await workspaces.prepare_plan(session, runtime, 1)
+    assert (resumed_session.repo.repo, resumed_runtime.task.session_repo_id) == ("frontend", frontend.id)
     assert resumed_runtime.sandbox is first_runtime.sandbox
 
     await deliver(frontend, "frontend", "UI")

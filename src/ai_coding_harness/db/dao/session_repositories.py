@@ -28,6 +28,11 @@ class RepositoryBinding:
         return f"repos/repo-{self.id}"
 
 
+def repository_index(bindings: tuple[RepositoryBinding, ...]) -> dict[int, RepositoryBinding]:
+    """Key by session_repositories.id, never the shared repository identity."""
+    return {binding.id: binding for binding in bindings}
+
+
 async def ensure_repository_identity(
     db: AsyncSession, *, platform: str, owner: str, name: str,
 ) -> int:

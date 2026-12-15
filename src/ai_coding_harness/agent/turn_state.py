@@ -18,6 +18,7 @@ if TYPE_CHECKING:
     from deepagents.backends.protocol import BackendProtocol
 
     from ai_coding_harness.observability.execution_audit import ExecutionRecorder
+    from ai_coding_harness.session.task_context import TaskContext
 
 
 #: 中止这一轮时写进记录正文的标记（与「〔已由用户终止〕」同一位置、同一口径）。
@@ -97,10 +98,31 @@ class TurnState:
     这些字段只活一轮，用于后续中间件判断“本轮是否已经建 PR / 正在执行哪份方案”。
     """
 
+    @property
+    def work_task_id(self) -> int | None:
+        return self.task_context.task_id if self.task_context else None
+
+    @property
+    def execution_session_repo_id(self) -> int | None:
+        return self.task_context.session_repo_id if self.task_context else None
+
+    @property
+    def execution_plan_id(self) -> int | None:
+        return self.task_context.plan_id if self.task_context else None
+
+    @property
+    def execution_pr_number(self) -> int | None:
+        return self.task_context.pr_number if self.task_context else None
+
+    @property
+    def delivery_only(self) -> bool:
+        return self.task_context is not None and self.task_context.delivery_only
+
     def __init__(
         self,
         *,
         message: str = "",
+        task_context: TaskContext | None = None,
         intent_context: TurnContext | None = None,
         repeats: int = 5,
         tool_call_limit: int = DEFAULT_TURN_TOOL_CALL_LIMIT,
@@ -153,17 +175,12 @@ class TurnState:
         self.review_snapshot_dirs: set[str] = set()
         self.pr_review_lock = asyncio.Lock()
         #: 本轮绑定 / 新建的代码任务；coder 派发与创建 PR 都以它为准。
-        self.execution_session_repo_id: int | None = None
-        self.execution_plan_id: int | None = None
-        self.execution_pr_number: int | None = None
-        self.delivery_only = False
-        self.work_task_id: int | None = None
+        self.task_context = task_context
         self.expired_credential_names: dict[str, list[str]] = {}
+        # Display facts are not authorization to run a task.
         self.work_task_payload: dict[str, Any] | None = (
             dict(work_task_payload) if work_task_payload is not None else None
         )
-        if self.work_task_payload is not None:
-            self.work_task_id = int(self.work_task_payload["task_id"])
         #: 重判意图的回调（``handoffTask`` 使用）。
         self._counts: dict[str, int] = {}
         self._handoffs = 0

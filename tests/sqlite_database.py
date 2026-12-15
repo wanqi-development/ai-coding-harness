@@ -23,5 +23,7 @@ class SQLiteTestDatabase(Database):
 
 
 async def _register_advisory_lock_functions(connection):
+    await connection.create_function("hashtext", 1, lambda _key: 1)
+    await connection.create_function("pg_advisory_xact_lock", 1, lambda _key: 1)
     await connection.create_function("hashtextextended", 2, lambda _key, _seed: 1)
     await connection.create_function("pg_try_advisory_xact_lock", 1, lambda _key: 1)

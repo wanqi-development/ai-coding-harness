@@ -1,9 +1,4 @@
-"""会话描述（``Session``）的解析：内存注册表优先，否则由库里的行组装。
-
-**不碰工作区**：本模块只回答「这个 session_id 是谁」，建沙箱是
-``SessionManager.ensure_runtime`` 的事。这样「消息含凭据被拒收」这类请求根本不会
-触发建容器（用户删掉的那个「先建沙箱再检查消息」的浪费就在这儿）。
-"""
+"""Resolve a request-local Session, verify access and refresh its repository bindings."""
 
 from __future__ import annotations
 
@@ -16,10 +11,8 @@ from sqlalchemy import select
 from ai_coding_harness.db import dao
 from ai_coding_harness.db.models import AgentSession
 from ai_coding_harness.observability.context import set_session_id
-from ai_coding_harness.db.dao.session_repositories import list_bindings
-from ai_coding_harness.session.manager import Session
+from ai_coding_harness.session.context import Session, refresh_session_context
 from ai_coding_harness.session.session_cache import SessionSnapshot
-from ai_coding_harness.session.user_runtime import load_user_runtime_settings
 
 
 def current_user_id(request: Request) -> int | None:
@@ -41,7 +34,7 @@ def can_read_session(request: Request, owner_id: int | None, *, allow_admin: boo
 async def resolve_session(
     request: Request, session_id: str, *, allow_admin_read: bool = False
 ) -> Session:
-    """取会话描述；不存在 / 已失效 / 缺仓库信息时抛对应的 HTTP 错误。
+    """校验会话权限与状态，加载本次请求的仓库索引和用户配置。
 
     内存注册表（``app.state.sessions``）只存本进程创建的会话，后端重启后会空；库里的
     会话仍可用 —— 这里据库里的行组装描述，工作区到真正要用时再按需重连/重建。
@@ -81,16 +74,9 @@ async def resolve_session(
                 )
             if status != "active":
                 raise HTTPException(status_code=409, detail="会话已失效，请打开活跃会话。")
-        if hasattr(state, "settings") and hasattr(state, "database"):
-            cached.runtime_settings = await load_user_runtime_settings(
-                state.settings,
-                state.database,
-                owner_id,
-            )
         session = copy(cached)
-        if cache is not None and hasattr(state, "database"):
-            async with state.database.session() as db:
-                session.repositories = await list_bindings(db, session.db_id)
+        if hasattr(state, "database") and isinstance(session, Session):
+            await refresh_session_context(session, state.database, getattr(state, "settings", None))
         session.request_actor_id = user_id
         return session
 
@@ -114,44 +100,10 @@ async def resolve_session(
     if repo is None:
         raise HTTPException(status_code=409, detail="会话缺少仓库信息，请新建会话。")
 
-    runtime_settings = None
-    state = request.app.state
-    if hasattr(state, "settings") and hasattr(state, "database"):
-        runtime_settings = await load_user_runtime_settings(
-            state.settings,
-            state.database,
-            getattr(row, "user_id", None),
-        )
-    session = request.app.state.manager.session_from_row(
-        public_id=str(row.public_id),
-        db_id=row.id,
-        repo_url=repo.url,
-        owner=repo.owner,
-        name=repo.name,
-        gitee_token=row.gitee_token,
-        gitee_username=row.gitee_username,
-        git_platform=row.git_platform,
-        user_id=getattr(row, "user_id", None),
-        runtime_settings=runtime_settings,
-        status=row.status,
-        credential_version=getattr(row, "credential_version", 0),
-        session_version=getattr(row, "session_version", 0),
-    )
-    async with db.session() as s:
-        session.repositories = await list_bindings(s, session.db_id)
+    session = Session.from_rows(row, repo)
+    await refresh_session_context(session, db, getattr(state, "settings", None))
     if cache is not None:
-        await cache.put_if_absent(
-            SessionSnapshot.from_parts(
-                public_id=session.public_id,
-                db_id=session.db_id,
-                user_id=session.user_id,
-                status=session.status,
-                repo_url=session.repo_url,
-                repo=session.repo,
-                credential_version=session.credential_version,
-                session_version=session.session_version,
-            )
-        )
+        await cache.put_if_absent(SessionSnapshot.from_session(session))
     elif isinstance(legacy, dict):
         legacy[session_id] = session
     result = copy(session)

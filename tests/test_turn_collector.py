@@ -17,6 +17,35 @@ def _collector(**kwargs) -> TurnStreamCollector:
     return TurnStreamCollector(terms=(), allow_todos=True, show_progress=True, **kwargs)
 
 
+def test_checkpoint_keeps_only_binding_identity_and_does_not_grant_execution():
+    import json
+    from types import SimpleNamespace
+
+    from ai_coding_harness.agent.turn_state import TurnState
+    from ai_coding_harness.config import Settings
+    from ai_coding_harness.server.turn.continuation import TurnContinuation
+    from ai_coding_harness.session.task_context import TaskContext
+
+    task = TaskContext(1, 4, "/old/checkout", task_id=9, plan_id=79, branch="feature/test",
+                       base_ref="main", operation="verify")
+    state = TurnState(task_context=task, plan_id=88, work_task_payload={"task_id": 9, "title": "old summary"})
+    assert state.work_task_id == 9 and state.execution_plan_id == 79 and state.delivery_only
+    assert state.execution_session_repo_id == 4 and state.confirmed_plan_id is None
+    collector = SimpleNamespace(
+        snapshot=lambda: SimpleNamespace(text="", parts=[], run_events=[]),
+        run_log=SimpleNamespace(usage_snapshot=lambda: {}),
+    )
+    snapshot = TurnContinuation.capture(state, collector, ()).to_details()
+    encoded = json.dumps(snapshot)
+    assert "/old/checkout" not in encoded and "old summary" not in encoded
+    assert "work_task_id" not in encoded and "execution_plan_id" not in encoded
+    saved = TurnContinuation.from_details(json.loads(encoded))
+    assert saved.workspace_checkpoint() == task.checkpoint()
+    resumed = saved.restore_state(message="continue", settings=Settings(_env_file=None))
+    assert resumed.plan_id == 88 and resumed.work_task_id is None and resumed.task_context is None
+    assert TurnState(work_task_payload={"task_id": 9}).work_task_id is None
+
+
 def test_parallel_tools_keep_their_names_and_emit_signals_after_their_frames():
     collector = _collector()
     events = [

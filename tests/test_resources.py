@@ -96,7 +96,7 @@ async def resources(tmp_path, monkeypatch):
         sql.add_all(sessions)
         await sql.flush()
         sql.add_all([
-            Plan(session_id=sessions[0].id, owner="acme", repo="demo", title=title,
+            Plan(session_id=sessions[0].id, title=title,
                  content=title, status=status)
             for title, status in [("原方案", "superseded"), ("新方案", "pending")]
         ])

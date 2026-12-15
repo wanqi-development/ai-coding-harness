@@ -14,13 +14,8 @@ from .collector import TurnStreamCollector
 from .common import _redacted_parts
 
 _RUNTIME_FIELDS = (
-    "work_task_id",
     "work_target_binding_failed",
     "expired_credential_names",
-    "execution_plan_id",
-    "execution_pr_number",
-    "delivery_only",
-    "execution_session_repo_id",
     "review_id",
     "review_payload",
     "awaiting_plan_confirmation_id",
@@ -65,7 +60,7 @@ class TurnContinuation:
                 "plan_id": state.plan_id,
                 "confirmed_plan_id": state.confirmed_plan_id,
                 "pr": state.pr,
-                "work_task_payload": state.work_task_payload,
+                "task_context": state.task_context.checkpoint() if state.task_context else None,
                 "intent_usage": dict(state.accounting.intent_usage),
                 "calls_by_role": dict(state.accounting.calls_by_role),
                 "counted_tool_calls": sorted(state.accounting.counted_tool_calls),
@@ -101,6 +96,33 @@ class TurnContinuation:
             **({"audit_run_id": self.audit_run_id} if self.audit_run_id is not None else {}),
         }
 
+    def workspace_checkpoint(self) -> dict[str, Any]:
+        """Return untrusted identifiers, never an executable TaskContext."""
+        if "task_context" in self.state:
+            checkpoint = self.state["task_context"]
+            if checkpoint is None:
+                return {}
+            if not isinstance(checkpoint, dict) or not {"session_id", "session_repo_id", "task_id"} <= checkpoint.keys():
+                raise ValueError("审批缺少任务绑定信息。")
+            return dict(checkpoint)
+        # Older approvals split the binding between runtime_state and the tool response.
+        runtime = self.state.get("runtime_state") or {}
+        payload = self.state.get("work_task_payload") or {}
+        if not isinstance(runtime, dict) or not isinstance(payload, dict):
+            raise ValueError("审批任务信息无效。")
+        result = {key: payload[key] for key in (
+            "session_id", "session_repo_id", "task_id", "plan_id", "pull_request_id", "branch", "base_ref",
+        ) if key in payload}
+        for key, old in (("task_id", "work_task_id"), ("session_repo_id", "execution_session_repo_id"),
+                         ("plan_id", "execution_plan_id"), ("pr_number", "execution_pr_number")):
+            if runtime.get(old) is not None:
+                if key in result and result[key] != runtime[old]:
+                    raise ValueError("审批任务信息不一致。")
+                result[key] = runtime[old]
+        if result:
+            result["operation"] = "deliver" if runtime.get("delivery_only") else "resume"
+        return result
+
     def restore_state(
         self,
         *,
@@ -128,6 +150,8 @@ class TurnContinuation:
         snapshot_dirs = saved.pop("review_snapshot_dirs", [])
         last_validation = saved.pop("last_validation", None)
         runtime_state = saved.pop("runtime_state", {})
+        saved.pop("task_context", None)
+        saved.pop("work_task_payload", None)
         review_targets = saved.pop("review_targets", {})
         saved.pop("delivery", None)
         saved.pop("history", None)
@@ -156,9 +180,9 @@ class TurnContinuation:
         state.handoff_approval = handoff_approval
         state.review_snapshot_dirs.update(snapshot_dirs)
         state.last_validation = last_validation
-        for name, value in runtime_state.items():
-            if hasattr(state, name):
-                setattr(state, name, value)
+        for name in _RUNTIME_FIELDS:
+            if name in runtime_state:
+                setattr(state, name, runtime_state[name])
         state.review_targets = {
             int(key): PrReviewTarget(**target) for key, target in review_targets.items()
         }

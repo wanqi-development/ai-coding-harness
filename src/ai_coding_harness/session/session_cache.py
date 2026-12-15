@@ -16,6 +16,7 @@ from dataclasses import asdict, dataclass, replace
 from typing import Any
 
 from ai_coding_harness.config import Settings
+from ai_coding_harness.session.context import Session
 from ai_coding_harness.core.codeplatform import Platform, RepoSpec
 
 logger = logging.getLogger(__name__)
@@ -63,6 +64,15 @@ class SessionSnapshot:
     git_token: str
 
     @classmethod
+    def from_session(cls, session: Session) -> SessionSnapshot:
+        # Bindings may be added without changing the cached session version.
+        return cls.from_parts(
+            public_id=session.public_id, db_id=session.db_id, user_id=session.user_id,
+            status=session.status, repo_url=session.repo_url, repo=session.repo,
+            credential_version=session.credential_version, session_version=session.session_version,
+        )
+
+    @classmethod
     def from_parts(
         cls,
         *,
@@ -100,9 +110,7 @@ class SessionSnapshot:
             session_version=self.session_version + 1,
         )
 
-    def to_session(self) -> Any:
-        from ai_coding_harness.session.manager import Session
-
+    def to_session(self) -> Session:
         return Session(
             public_id=self.public_id,
             db_id=self.db_id,

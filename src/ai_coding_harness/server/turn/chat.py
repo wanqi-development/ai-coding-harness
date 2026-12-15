@@ -18,6 +18,7 @@ from ai_coding_harness.session.manager import (
     SessionManager,
     WorkspaceError,
 )
+from ai_coding_harness.session.workspace import default_repo_dir
 from ai_coding_harness.tools.review import cleanup_pr_review_snapshots
 
 logger = logging.getLogger(__name__)
@@ -172,9 +173,7 @@ class ChatTurn:
             yield {"type": "done"}
             return
         state.validation_backend = getattr(runtime, "backend", None)
-        state.validation_repo_dir = getattr(runtime, "repo_dir", None) or (
-            f"{self._settings.sandbox_project_dir.rstrip('/')}/{session.repo.repo}"
-        )
+        state.validation_repo_dir = default_repo_dir(self._settings, session)
 
         paused = False
         try:

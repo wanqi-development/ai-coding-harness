@@ -46,8 +46,9 @@ if TYPE_CHECKING:
     from ai_coding_harness.session.manager import (
         Session,
         SessionManager,
-        SessionRuntime,
     )
+    from ai_coding_harness.session.sandbox_runtime import SandboxRuntime
+    from ai_coding_harness.session.workspace import Workspace
 
 logger = logging.getLogger(__name__)
 
@@ -64,14 +65,14 @@ EMPTY_RESULT = (
 
 @dataclass(frozen=True)
 class HandoffContext:
-    """交接工具绑定的会话上下文（与 ``PlanContext`` 同路子：构建时闭包捕获）。
+    """交接工具构建时捕获的会话和服务依赖。
 
     ``form`` 是**当前**形态：目标若还是这个形态就不交接（否则内层是同一个装配、
     同一件事，白跑一趟还可能自己套自己）。
     """
 
     manager: SessionManager
-    runtime: SessionRuntime
+    runtime: SandboxRuntime | Workspace
     session: Session
     settings: Settings
     form: str

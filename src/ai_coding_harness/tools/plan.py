@@ -10,7 +10,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Literal
 
@@ -20,23 +19,15 @@ from langgraph.types import interrupt
 from pydantic import BaseModel, Field
 
 from ai_coding_harness.agent.turn_state import TurnState
+from ai_coding_harness.config import Settings
 from ai_coding_harness.db import Database, dao
 from ai_coding_harness.db.dao import git_approvals
 from ai_coding_harness.db.dao import structured_plans as structured
 from ai_coding_harness.db.dao.plan_conflicts import count_overlapping_plans
 from ai_coding_harness.db.models import PlanStep
+from ai_coding_harness.session.context import Session
 from ai_coding_harness.tools.context import get_configurable
 from ai_coding_harness.tools.structured_plan import build_structured_plan_tools, format_manifest
-
-
-@dataclass(frozen=True)
-class PlanContext:
-    """方案工具绑定的会话上下文。"""
-
-    session_db_id: int  # sessions.id（内部主键）
-    owner: str
-    repo: str
-    max_step_retries: int = 3
 
 
 _PLAN_CLOSE_OPTIONS = [
@@ -49,6 +40,14 @@ class PlanCloseError(ValueError):
     """The plan or its suspended execution no longer matches the confirmation."""
 
 
+class PlanReferenceArgs(BaseModel):
+    plan_id: int | None = Field(default=None, description="本会话的方案编号，省略时读取当前方案引用。")
+
+
+class DeletePlanArgs(BaseModel):
+    plan_id: int = Field(description="需要用户确认关闭的方案编号。")
+
+
 class GetPlanArgs(BaseModel):
     plan_id: int | None = Field(default=None, gt=0, description="查询的方案编号。省略时读取本会话最新方案。")
     key: Literal["content", "steps"] = Field(default="content", description="content 读取全局正文和状态；steps 读取步骤清单或指定步骤。")
@@ -56,7 +55,7 @@ class GetPlanArgs(BaseModel):
 
 
 def build_plan_tools(
-    database: Database, ctx: PlanContext, *,
+    database: Database, session: Session, settings: Settings, *,
     reader: Literal["planner", "coding", "coder"] = "planner",
 ) -> list[BaseTool]:
     """构建绑定会话和读取权限的方案工具。"""
@@ -78,9 +77,9 @@ def build_plan_tools(
                 return "只能查询本轮绑定方案的步骤。"
             plan_id = execution_plan_id
         async with database.session() as db:
-            plan = (await dao.get_latest_plan(db, session_id=ctx.session_db_id, include_drafts=reader == "planner")
+            plan = (await dao.get_latest_plan(db, session_id=session.db_id, include_drafts=reader == "planner")
                     if plan_id is None else
-                    await dao.get_plan(db, session_id=ctx.session_db_id, plan_id=plan_id))
+                    await dao.get_plan(db, session_id=session.db_id, plan_id=plan_id))
             if plan is None:
                 return "未找到本会话的方案。"
             if key == "content":
@@ -95,7 +94,7 @@ def build_plan_tools(
             if reader == "coder" and plan.status not in {"pending", "executing", "done", "failed"}:
                 return "未找到本会话已确认且可执行的分步方案。"
             if step_id is None:
-                return await format_manifest(db, plan, max_step_retries=ctx.max_step_retries)
+                return await format_manifest(db, plan, max_step_retries=settings.plan_step_max_retries)
             step = await db.get(PlanStep, (plan.id, step_id))
             if step is None:
                 return "未找到指定步骤。"
@@ -106,7 +105,7 @@ def build_plan_tools(
             if reader == "coder" and (missing := sorted(set(step.depends_on) - upstream.keys())):
                 return f"前置步骤尚未验收：{', '.join(missing)}。"
             overlap = await count_overlapping_plans(
-                db, plan_id=plan.id, session_id=ctx.session_db_id, paths=step.write_scope,
+                db, plan_id=plan.id, session_id=session.db_id, paths=step.write_scope,
                 session_repo_id=step.session_repo_id,
             )
             return json.dumps({
@@ -118,12 +117,12 @@ def build_plan_tools(
                    if overlap else {}),
             }, ensure_ascii=False)
 
-    @tool
+    @tool(args_schema=PlanReferenceArgs)
     async def getPlanReference(plan_id: int | None = None) -> str:
         """查询方案编号、标题和状态。省略编号时读取当前方案的引用。"""
         async with database.session() as db:
             reference = await dao.get_plan_reference(
-                db, session_id=ctx.session_db_id, plan_id=plan_id,
+                db, session_id=session.db_id, plan_id=plan_id,
             )
         state = get_configurable("turn_state")
         if (
@@ -133,7 +132,7 @@ def build_plan_tools(
             state.awaiting_plan_confirmation_id = int(reference["plan_id"])
         return json.dumps(reference, ensure_ascii=False)
 
-    @tool
+    @tool(args_schema=DeletePlanArgs)
     async def deletePlan(plan_id: int, runtime: ToolRuntime = None) -> str:  # type: ignore[assignment]
         """删除方案（**软删**：状态改为 closed；方案行保留，聊天进度入口同步移除）。
 
@@ -143,7 +142,7 @@ def build_plan_tools(
             plan_id: 方案 ID。
         """
         async with database.session() as db:
-            plan = await dao.get_plan(db, session_id=ctx.session_db_id, plan_id=plan_id)
+            plan = await dao.get_plan(db, session_id=session.db_id, plan_id=plan_id)
             if plan is None:
                 return f"未找到方案 {plan_id}（或它不属于本会话）。"
             if plan.status == "closed":
@@ -164,7 +163,7 @@ def build_plan_tools(
             if git_id is not None:
                 reason += "此方案的待审批 Git 操作也会取消。"
             approval = await dao.create_or_get_approval(
-                db, session_id=ctx.session_db_id,
+                db, session_id=session.db_id,
                 request_hash=hashlib.sha256(repr((thread_id, call_id, "deletePlan", plan_id)).encode()).hexdigest(),
                 tool_call_id=call_id, command="", action=git_approvals.PLAN_DELETE_ACTION,
                 risk="plan_close", options=_PLAN_CLOSE_OPTIONS,
@@ -185,23 +184,23 @@ def build_plan_tools(
         try:
             async with database.session() as db:
                 # Consuming first serializes SQLite writers; PostgreSQL also locks the plan row.
-                if not await dao.consume_approval(db, session_id=ctx.session_db_id, approval_id=approval.id):
+                if not await dao.consume_approval(db, session_id=session.db_id, approval_id=approval.id):
                     return "关闭确认已失效，请重新发起。"
-                plan = await dao.get_plan(db, session_id=ctx.session_db_id, plan_id=plan_id, for_update=True)
+                plan = await dao.get_plan(db, session_id=session.db_id, plan_id=plan_id, for_update=True)
                 if (
                     plan is None or plan.status != approval.details["_plan_status"]
                     or plan.updated_at.isoformat() != approval.details["_plan_updated_at"]
                 ):
                     return "方案状态已变化，请重新发起关闭确认。"
                 if git_id := approval.details.get("_git_approval_id"):
-                    pending = await dao.get_approval(db, session_id=ctx.session_db_id, approval_id=git_id)
+                    pending = await dao.get_approval(db, session_id=session.db_id, approval_id=git_id)
                     if (
                         pending is None or git_approvals.paused_git_plan_id(pending) != plan_id
                         or not await git_approvals.abandon_plan_git_approval(db, row=pending)
                     ):
                         raise PlanCloseError("原 Git 审批已变化，请刷新后重新关闭方案。")
-                await dao.set_plan_status(db, plan_id, "closed", session_id=ctx.session_db_id)
-                await dao.delete_plan_record(db, session_id=ctx.session_db_id, plan_id=plan_id)
+                await dao.set_plan_status(db, plan_id, "closed", session_id=session.db_id)
+                await dao.delete_plan_record(db, session_id=session.db_id, plan_id=plan_id)
         except PlanCloseError as exc:
             return str(exc)
         state = get_configurable("turn_state")
@@ -211,5 +210,5 @@ def build_plan_tools(
 
     return [
         get_plan, getPlanReference, deletePlan,
-        *build_structured_plan_tools(database, ctx, can_publish=reader == "planner"),
+        *build_structured_plan_tools(database, session, settings, can_publish=reader == "planner"),
     ]

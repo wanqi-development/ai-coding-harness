@@ -206,6 +206,15 @@ def store(monkeypatch: pytest.MonkeyPatch) -> FakeStore:
             )
         )
 
+    async def list_bindings(db, session_id):
+        from ai_coding_harness.db.dao.session_repositories import RepositoryBinding
+
+        return tuple(
+            RepositoryBinding(session_id, session_id, r.url, r.platform, r.owner.lower(), r.name.lower())
+            for r in db.repos if r.session_id == session_id
+        )
+
+    monkeypatch.setattr("ai_coding_harness.session.manager.list_bindings", list_bindings)
     monkeypatch.setattr(dao, "lock_repo", lock_repo)
     monkeypatch.setattr(dao, "find_active_session_by_repo", find_active_session_by_repo)
     monkeypatch.setattr(dao, "create_session", create_session)

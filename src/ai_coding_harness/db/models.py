@@ -438,8 +438,6 @@ class Plan(Base):
         nullable=False,
         comment="所属会话 ID（外键 → sessions.id）",
     )
-    owner: Mapped[str] = mapped_column(Text, nullable=False, comment="仓库 owner（冗余）")
-    repo: Mapped[str] = mapped_column(Text, nullable=False, comment="仓库名（冗余）")
     title: Mapped[str | None] = mapped_column(Text, nullable=True, comment="方案标题")
     content: Mapped[str] = mapped_column(
         Text, nullable=False, comment="方案全文（Markdown，含分步骤）"
@@ -639,6 +637,10 @@ class WorkTask(Base):
     )
     session_id: Mapped[int | None] = mapped_column(
         BigInteger, ForeignKey("sessions.id", ondelete="SET NULL"), index=True,
+    )
+    session_repo_id: Mapped[int | None] = mapped_column(
+        BigInteger, ForeignKey("session_repositories.id", ondelete="SET NULL"), index=True,
+        comment="创建任务的会话仓库；无法定位的历史任务保留为 NULL",
     )
     owner: Mapped[str] = mapped_column(Text, nullable=False, comment="仓库 owner")
     repo: Mapped[str] = mapped_column(Text, nullable=False, comment="仓库名")

@@ -10,7 +10,8 @@ from httpx import ASGITransport, AsyncClient
 from ai_coding_harness.api.routes import chat, repo, repository_catalog, sessions
 from ai_coding_harness.config import Settings
 from ai_coding_harness.db import dao
-from ai_coding_harness.session.manager import SessionManager
+from ai_coding_harness.session.session_cache import MemorySessionCache
+from ai_coding_harness.server.session_loader import load_worker_session
 from tests.sqlite_database import SQLiteTestDatabase
 from ai_coding_harness.db.models import AgentSession, SessionRecord, User
 
@@ -19,7 +20,7 @@ from ai_coding_harness.db.models import AgentSession, SessionRecord, User
 async def test_session_owner_and_read_only_admin_access(tmp_path, monkeypatch):
     settings = Settings(
         _env_file=None,
-        database_url=f"sqlite+aiosqlite:///{(tmp_path / "harness.sqlite3").as_posix()}",
+        database_url=f"sqlite+aiosqlite:///{(tmp_path / 'harness.sqlite3').as_posix()}",
     )
     db = SQLiteTestDatabase(settings)
     await db.prepare()
@@ -50,9 +51,8 @@ async def test_session_owner_and_read_only_admin_access(tmp_path, monkeypatch):
         app.include_router(repo.router)
         app.state.database = db
         app.state.settings = settings
-        app.state.manager = SimpleNamespace(
-            session_from_row=SessionManager.session_from_row, settings_for=lambda _: settings,
-        )
+        app.state.manager = SimpleNamespace(settings_for=lambda _: settings)
+        app.state.session_cache = MemorySessionCache()
         settings.verify_repo_access = False
         cached_status = AsyncMock(return_value=repo.RepoSyncResult(
             cloned=False, cloned_now=False, default_branch="", branches=[], git="git",
@@ -76,6 +76,7 @@ async def test_session_owner_and_read_only_admin_access(tmp_path, monkeypatch):
             repository_url = f"{base}/repositories"
             initial = (await client.get(repository_url, headers=owner)).json()
             assert len(initial) == 1 and initial[0]["full_name"] == "owner/repo"
+            assert (await client.get(f"{base}/repo", headers=owner)).status_code == 200
             registered = await client.post("/me/repositories", headers=owner, json={
                 "url": "https://github.com/owner/frontend.git",
             })
@@ -90,6 +91,13 @@ async def test_session_owner_and_read_only_admin_access(tmp_path, monkeypatch):
             assert repositories[1]["checkout_subdir"] == f"repos/repo-{repositories[1]['id']}"
             assert (await client.post(repository_url, headers=owner, json=binding)).status_code == 409
             assert (await client.get(repository_url, headers=owner)).json() == repositories
+            worker = await load_worker_session(
+                settings=settings, database=db, cache=app.state.session_cache, public_id=str(public_id),
+            )
+            assert [repo.full_name for repo in worker.repositories.values()] == [
+                item["full_name"] for item in repositories
+            ]
+            assert (await client.get(f"{base}/repo", headers=owner)).status_code == 422
             assert (await client.get(f"{base}/repo?repo_id={repositories[1]['id']}", headers=owner)).status_code == 200
             assert cached_status.await_args.args[1].repo == "frontend"
             assert (await client.get(f"{base}/repo?repo_id=999999", headers=owner)).status_code == 404

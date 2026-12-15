@@ -70,7 +70,7 @@ class TurnChanges:
             ],
         }
         binding = next((
-            item for item in getattr(session, "repositories", ())
+            item for item in getattr(session, "repositories", {}).values()
             if (item.platform, item.full_name.casefold())
             == (session.repo.platform.value, session.repo.full_name.casefold())
         ), None)
