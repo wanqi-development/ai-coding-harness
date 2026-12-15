@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from types import SimpleNamespace
+from tests.session_factory import single_repo_session
 from unittest.mock import AsyncMock, Mock
 
 import httpx
@@ -194,11 +195,7 @@ def test_all_roles_receive_tools_only_for_identified_sessions(monkeypatch):
         database=None,
     )
     runtime = SimpleNamespace(backend=None, sandbox=None)
-    session = SimpleNamespace(
-        db_id=1, public_id="session-1", user_id=1,
-        repo=RepoSpec(owner="o", repo="r", platform=Platform.GITHUB),
-        repo_url="https://github.com/o/r.git",
-    )
+    session = single_repo_session(db_id=1, public_id="session-1", user_id=1, repo=RepoSpec(owner="o", repo="r", platform=Platform.GITHUB),)
     for intent in ("qa", "plan", "coding"):
         assembly = manager.get_agent(runtime, session, profile_for(intent))
         assert _TOOL_NAMES <= {tool.name for tool in assembly["tools"] if tool is not None}
@@ -228,11 +225,7 @@ def test_credential_execute_is_registered_for_qa_coder_and_coding_main(monkeypat
         database=None,
     )
     runtime = SimpleNamespace(backend=SimpleNamespace(default=OpenSandboxBackend(None)), sandbox=None)
-    session = SimpleNamespace(
-        db_id=1, public_id="session-1", user_id=1, request_actor_id=1,
-        repo=RepoSpec(owner="o", repo="r", platform=Platform.GITHUB),
-        repo_url="https://github.com/o/r.git",
-    )
+    session = single_repo_session(db_id=1, public_id="session-1", user_id=1, request_actor_id=1, repo=RepoSpec(owner="o", repo="r", platform=Platform.GITHUB),)
 
     def credential_tool(agent):
         return next((tool for tool in agent["tools"] if getattr(tool, "name", None) == "execute"), None)

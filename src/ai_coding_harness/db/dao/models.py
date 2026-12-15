@@ -14,7 +14,6 @@ from ai_coding_harness.db.models import (
     ModelEndpoint,
     ModelProvider,
     ProviderModel,
-    Repository,
     UserSetting,
 )
 
@@ -248,23 +247,6 @@ async def upsert_provider_model(
     row.source = source
     row.status = status
     row.updated_at = _now()
-
-
-async def get_session_with_repo(
-    db: AsyncSession, *, public_id: uuid.UUID
-) -> tuple[AgentSession, Repository | None] | None:
-    """按对外 ID 取会话 + 其仓库（没有该会话返回 ``None``）。
-
-    取会话描述（重建工作区、销毁、详情页）都要这两行，分两次查容易漏掉仓库那一半。
-    """
-    row = (
-        await db.execute(
-            select(AgentSession, Repository)
-            .outerjoin(Repository, Repository.session_id == AgentSession.id)
-            .where(AgentSession.public_id == public_id)
-        )
-    ).first()
-    return None if row is None else (row[0], row[1])
 
 
 async def set_session_sandbox(

@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from contextlib import asynccontextmanager
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import httpx
@@ -17,21 +18,29 @@ from fastapi import FastAPI
 from ai_coding_harness.api.routes import repo as repo_route
 from ai_coding_harness.config import Settings
 from ai_coding_harness.tools.git import GiteeRepo
+from tests.session_factory import single_repo_session
 from tests.git_repo import make_origin, requires_git
 
 #: 本机没装 git 时整个文件跳过（与夹具模块同一个判据）
 pytestmark = requires_git
 
 
-class _Session:
-    """``repo_cache`` 只看这几个字段（``RepoSpec.from_session``）。"""
+@pytest.fixture(autouse=True)
+def local_checkout(monkeypatch):
+    # Keep the real binding lookup, replacing the remote Git URL only for local fixtures.
+    original = repo_route.repository_spec_for
 
-    public_id = "s-1"
-    repositories = ()
-    repo = GiteeRepo(owner="acme", repo="demo", token="")
+    def local_spec(session, binding):
+        spec = original(session, binding)
+        return SimpleNamespace(**vars(spec), web_url=session.local_origin)
 
-    def __init__(self, url: str) -> None:
-        self.repo_url = url
+    monkeypatch.setattr(repo_route, "repository_spec_for", local_spec)
+
+
+def _session(url: str):
+    session = single_repo_session("s-1", 1, GiteeRepo(owner="acme", repo="demo", token=""))
+    session.local_origin = url
+    return session
 
 
 def _app(settings: Settings, session: Any = None) -> FastAPI:
@@ -45,7 +54,7 @@ def _app(settings: Settings, session: Any = None) -> FastAPI:
 
 def _client(app: FastAPI) -> httpx.AsyncClient:
     return httpx.AsyncClient(
-        transport=httpx.ASGITransport(app=app), base_url="http://test"
+        transport=httpx.ASGITransport(app=app), base_url="http://test", params={"repo_id": 1}
     )
 
 
@@ -57,7 +66,7 @@ def settings(tmp_path: Path) -> Settings:
 @pytest.fixture
 def app(settings: Settings, tmp_path: Path) -> FastAPI:
     origin = make_origin(tmp_path)
-    return _app(settings, _Session(str(origin)))
+    return _app(settings, _session(str(origin)))
 
 
 class TestStatusAndSync:
@@ -198,7 +207,7 @@ class TestTreeAndFile:
 
     async def test_too_big_is_not_an_error_but_a_flag(self, tmp_path, settings):
         settings.repo_view_file_max_bytes = 10
-        app = _app(settings, _Session(str(make_origin(tmp_path))))
+        app = _app(settings, _session(str(make_origin(tmp_path))))
         await self._synced(app)
 
         async with _client(app) as client:
@@ -248,7 +257,7 @@ class TestErrors:
 
     async def test_the_switch_turns_the_whole_thing_off(self, settings, tmp_path):
         settings.repo_view_enabled = False
-        app = _app(settings, _Session(str(make_origin(tmp_path))))
+        app = _app(settings, _session(str(make_origin(tmp_path))))
 
         async with _client(app) as client:
             resp = await client.get("/sessions/s-1/repo")
@@ -267,7 +276,7 @@ class TestErrors:
             yield object()
 
         monkeypatch.setattr(
-            "ai_coding_harness.api.session_lookup.dao.get_session_with_repo", _missing
+            "ai_coding_harness.api.session_lookup.dao.get_session_by_public_id", _missing
         )
         app.state.database = type("_Db", (), {"session": staticmethod(_session)})()
         app.state.sessions = {}

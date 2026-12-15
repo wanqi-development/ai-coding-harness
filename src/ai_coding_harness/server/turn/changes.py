@@ -42,7 +42,7 @@ class TurnChanges:
         """
         base = pr_refs.get("base", "")
         head = pr_refs.get("head", "")
-        if not base or not head:
+        if not base or not head or session.repo is None:
             return None
         spec = RepoSpec.from_session(session)
         settings = (

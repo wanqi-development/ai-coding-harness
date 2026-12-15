@@ -13,6 +13,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from tests.session_factory import single_repo_session
 from ai_coding_harness.agent.profiles import (
     ORCHESTRATE_FORM,
     PLAN_FORM,
@@ -21,7 +22,6 @@ from ai_coding_harness.agent.profiles import (
 from ai_coding_harness.config import Settings
 from ai_coding_harness.tools.git import GiteeRepo
 from ai_coding_harness.tools.handoff import HandoffContext
-from ai_coding_harness.session.context import Session
 from ai_coding_harness.session.sandbox_runtime import SandboxRuntime
 from ai_coding_harness.session.task_context import TaskContext
 from ai_coding_harness.session.workspace import Workspace
@@ -52,7 +52,7 @@ def _subagent(role: str, *, review_only: bool = False) -> list[str]:
             web_search_tool=_fake("web_search_tool"),  # type: ignore[arg-type]
             fetch_url_tool=_fake("fetch_url_tool"),  # type: ignore[arg-type]
             database=object(),  # type: ignore[arg-type]  # 只为通过 build_plan_tools 的真值判断
-            session=Session(public_id="s", db_id=1, repo=REPO, repo_url=REPO.web_url),
+            session=single_repo_session(public_id="s", db_id=1, repo=REPO),
             runtime=SandboxRuntime(None, _fake_backend()),  # type: ignore[arg-type]
             review_only=review_only,
         )
@@ -65,7 +65,7 @@ def _main() -> list[str]:
             Settings(),
             _fake("web_search_tool"),  # type: ignore[arg-type]
             _fake("fetch_url_tool"),  # type: ignore[arg-type]
-            Session("s", 1, REPO, REPO.web_url),
+            single_repo_session("s", 1, REPO),
             SandboxRuntime(None, _fake_backend()),  # type: ignore[arg-type]
         )
     )
@@ -88,7 +88,7 @@ def _main_with_handoff(form: str) -> list[str]:
             Settings(),
             _fake("web_search_tool"),  # type: ignore[arg-type]
             _fake("fetch_url_tool"),  # type: ignore[arg-type]
-            Session("s", 1, REPO, REPO.web_url),
+            single_repo_session("s", 1, REPO),
             SandboxRuntime(None, _fake_backend()),  # type: ignore[arg-type]
             form=form,
             handoff=_handoff(form),
@@ -99,7 +99,7 @@ def _main_with_handoff(form: str) -> list[str]:
 def test_registry_uses_bound_workspace_for_all_roles(monkeypatch):
     from ai_coding_harness.tools import register
 
-    session = Session("s", 1, REPO, REPO.web_url, user_id=1)
+    session = single_repo_session("s", 1, REPO, user_id=1)
     task = TaskContext(1, 8, "/project/plans/plan-79/repo-8", task_id=12, plan_id=79)
     runtime = Workspace(None, _fake_backend(), task)  # type: ignore[arg-type]
     args = (Settings(_env_file=None), _fake("search"), _fake("fetch"), session, runtime)

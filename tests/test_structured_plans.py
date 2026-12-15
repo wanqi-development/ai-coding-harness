@@ -15,6 +15,7 @@ from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.types import Command
 from pydantic import Field
 
+from tests.session_factory import single_repo_session
 from ai_coding_harness.agent.graph import build_agent
 from ai_coding_harness.agent.middleware.plan_step_context import PlanStepContextMiddleware
 from ai_coding_harness.agent.profiles import profile_for
@@ -24,6 +25,7 @@ from ai_coding_harness.api.routes import sessions as session_routes
 from ai_coding_harness.config import Settings
 from ai_coding_harness.core.codeplatform import RepoSpec
 from ai_coding_harness.db import dao
+from ai_coding_harness.db.dao.session_repositories import add_binding
 from ai_coding_harness.db.dao.git_approvals import REQUEST_PLAN_CLOSE
 from ai_coding_harness.db.dao.structured_plans import validate_dependencies
 from ai_coding_harness.db.models import AgentSession, PlanStep
@@ -57,9 +59,8 @@ async def plans(tmp_path):
 
 
 def _tools(database, session_id, *, reader="planner", bindings=()):
-    repo = RepoSpec(owner="team", repo="project")
     session = Session(
-        public_id=str(session_id), db_id=session_id, repo=repo, repo_url=repo.web_url,
+        public_id=str(session_id), db_id=session_id,
         repositories={b.id: b for b in bindings},
     )
     return {
@@ -465,7 +466,7 @@ async def test_revision_resumes_same_plan_through_main_planner_and_coder(plans, 
     database, session_id, _ = plans
     tools = await _published_revision_fixture(database, session_id)
     repo = RepoSpec(owner="team", repo="project")
-    session = Session(str(uuid.uuid4()), session_id, repo, repo.web_url)
+    session = single_repo_session(str(uuid.uuid4()), session_id, repo)
     records = TurnRecords(database=database)
     await records.record_plan_once(session, await records.plan_snapshot(session))
     async with database.session() as db:
@@ -756,8 +757,8 @@ async def test_plan_conflict_counts_same_and_cross_session_without_details(plans
     database, session_id, other_id = plans
     async with database.session() as db:
         for sid, owner in ((session_id, "team"), (other_id, "TEAM")):
-            await dao.create_repository(
-                db, session_id=sid, owner=owner, name="project",
+            await add_binding(
+                db, session_id=sid, platform="gitee", owner=owner, name="project",
                 url="https://gitee.com/team/project",
             )
 
@@ -830,8 +831,8 @@ async def test_step_repository_scope_uses_canonical_identity(plans):
     database, session_id, other_id = plans
     async with database.session() as db:
         for sid, name in ((session_id, "backend"), (other_id, "frontend")):
-            await dao.create_repository(
-                db, session_id=sid, owner="team", name=name,
+            await add_binding(
+                db, session_id=sid, platform="gitee", owner="team", name=name,
                 url=f"https://gitee.com/team/{name}",
             )
         await add_binding(
@@ -890,9 +891,8 @@ async def test_revision_moves_repository_without_changing_plan_identity(plans):
         async with database.session() as db:
             return await list_plan_repository_ids(db, session_id=session_id, plan_id=plan_id)
 
-    repo = RepoSpec(owner="legacy", repo="unrelated")
     session = Session(
-        public_id="s", db_id=session_id, repo=repo, repo_url=repo.web_url,
+        public_id="s", db_id=session_id,
         repositories={b.id: b for b in (backend, frontend)},
     )
     settings = Settings(_env_file=None, plan_step_max_retries=7)
@@ -923,8 +923,8 @@ async def test_prepare_plan_execution_reuses_sandbox_and_pins_repository_and_bas
 
     database, session_id, _ = plans
     async with database.session() as db:
-        await dao.create_repository(
-            db, session_id=session_id, owner="team", name="project",
+        await add_binding(
+            db, session_id=session_id, platform="gitee", owner="team", name="project",
             url="https://gitee.com/team/project",
         )
         binding, = await list_bindings(db, session_id)
@@ -935,8 +935,7 @@ async def test_prepare_plan_execution_reuses_sandbox_and_pins_repository_and_bas
         })
 
     session = Session(
-        public_id="session", db_id=session_id, repo=RepoSpec(owner="team", repo="project"),
-        repo_url="https://gitee.com/team/project",
+        public_id="session", db_id=session_id, repositories={binding.id: binding},
     )
     sha = "a" * 40
     sandbox = SimpleNamespace(run=AsyncMock(side_effect=[
@@ -981,8 +980,8 @@ async def test_multi_repository_delivery_runs_backend_first_and_finishes_after_t
     database, session_id, _ = plans
     async with database.session() as db:
         (await db.get(AgentSession, session_id)).user_id = 1
-        await dao.create_repository(
-            db, session_id=session_id, owner="team", name="backend",
+        await add_binding(
+            db, session_id=session_id, platform="gitee", owner="team", name="backend",
             url="https://gitee.com/team/backend",
         )
         await add_binding(
@@ -1014,8 +1013,7 @@ async def test_multi_repository_delivery_runs_backend_first_and_finishes_after_t
 
     sha = "a" * 40
     session = Session(
-        public_id="session", db_id=session_id, user_id=1, repo=RepoSpec(owner="team", repo="backend"),
-        repo_url="https://gitee.com/team/backend",
+        public_id="session", db_id=session_id, user_id=1, repositories={b.id: b for b in (backend, frontend)},
     )
     sandbox = SimpleNamespace(run=AsyncMock(side_effect=[
         SimpleNamespace(exit_code=0, stdout=f"main\n{sha}"),

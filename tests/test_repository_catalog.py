@@ -34,11 +34,13 @@ async def test_only_registered_repositories_can_be_used_in_sessions(tmp_path, mo
     monkeypatch.setattr(sessions, "resolve_session", resolve_session)
 
     class Manager:
-        async def create_session(self, url, *, user_id, additional_repositories):
-            assert url == "https://github.com/team/backend"
+        def start_provisioning(self, created):
+            assert created is session
+
+        async def create_session(self, repositories, *, user_id):
+            assert repositories == ["https://github.com/team/backend", "https://github.com/team/web"]
             assert user_id == 1
-            assert additional_repositories == ("https://github.com/team/web",)
-            return SimpleNamespace(session=session, reused=True, workspace_status="ready")
+            return SimpleNamespace(session=session, workspace_status="provisioning")
 
         def settings_for(self, session):
             return settings
@@ -70,15 +72,13 @@ async def test_only_registered_repositories_can_be_used_in_sessions(tmp_path, mo
 
             other = {"x-test-user": "2"}
             assert (await client.get(route, headers=other)).json() == []
-            assert (await client.post("/sessions", headers=other, json={"repository_id": backend_id})).status_code == 404
+            assert (await client.post("/sessions", headers=other, json={"repositories": [{"repository_id": backend_id}]})).status_code == 404
             assert (await client.post("/sessions", json={"repo_url": backend.json()["url"]})).status_code == 422
             assert (await client.post("/sessions", json={
-                "repository_id": backend_id,
-                "additional_repositories": [{"repository_id": backend_id}],
+                "repositories": [{"repository_id": backend_id}, {"repository_id": backend_id}],
             })).status_code == 422
             created = await client.post("/sessions", json={
-                "repository_id": backend_id,
-                "additional_repositories": [{"repository_id": web_id}],
+                "repositories": [{"repository_id": backend_id}, {"repository_id": web_id}],
             })
             assert created.status_code == 200
             binding_route = f"/sessions/{public_id}/repositories"

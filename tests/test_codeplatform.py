@@ -123,7 +123,7 @@ def test_platform_label_accepts_every_shape_and_never_raises() -> None:
     assert platform_label(repo) == "Gitee"
     assert platform_label(gh_repo) == "GitHub"
     assert platform_label(Platform.GITHUB) == "GitHub"
-    # 库里的字符串（``sessions.git_platform``）与 HTTP 入参都可能走到这里
+    # 数据库存储的平台字符串与 HTTP 入参都可能走到这里
     assert platform_label("github") == "GitHub"
     assert platform_label("GITEE") == "Gitee"
     # 空值与认不出的取值一律按 Gitee（与 Platform.of 同一口径），不抛

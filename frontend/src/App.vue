@@ -77,7 +77,7 @@ import { applyRunTrace, createRunTree, handoffNarration, type RunTree } from './
 import { shouldShowTodos } from './lib/todos'
 import { readView, watchView, writeView, type AppView, type SettingsPanel } from './lib/viewState'
 import { draftFor, withDraft, type SessionDrafts } from './lib/sessionDrafts'
-import { parseResourceLink, resourceKey, resourceTitle, type ResourceLink } from './lib/resourceLinks'
+import { selectedRepositoryId, repositoryResource, sessionResourceLink, resourceKey, resourceTitle, type ResourceLink } from './lib/resourceLinks'
 import { formatMessageTime } from './lib/messageTime'
 
 type ReasoningPart = { kind: 'reasoning'; id: number; agent: string; content: string }
@@ -187,6 +187,9 @@ function selectResource(key: string) {
 }
 
 function openResource(link: ResourceLink) {
+  if (repositoryResource(link) && link.repositoryId === undefined) {
+    link = { ...link, repositoryId: selectedRepoId.value }
+  }
   const key = resourceKey(link)
   const existing = resourceTabs.value.find((tab) => tab.key === key)
   if (existing) existing.link = link
@@ -956,12 +959,14 @@ let catalogRevision = 0
 const newRepositories = ref<RepositoryBindingInput[]>([{ repository_id: 0 }])
 const sessionRepositories = ref<SessionRepository[]>([])
 const browseRepositoryId = ref<number>()
+const selectedRepoId = computed(() => selectedRepositoryId(sessionRepositories.value, browseRepositoryId.value))
 const browsedRepositories = new Map<string, number>()
 
 function selectBrowseRepository(id: number) {
   browseRepositoryId.value = id
   if (currentId.value) browsedRepositories.set(currentId.value, id)
 }
+const repositoriesLoaded = ref(false)
 const repositoryListError = ref('')
 let repositoryListRevision = 0
 const repositoryDialog = ref<{
@@ -973,13 +978,20 @@ const repositoryDialog = ref<{
 
 watch(currentId, async (id) => {
   const revision = ++repositoryListRevision
+  repositoriesLoaded.value = false
   sessionRepositories.value = []
-  browseRepositoryId.value = browsedRepositories.get(id)
+  browseRepositoryId.value = undefined
   repositoryListError.value = ''
   if (!id) return
   try {
     const result = await getSessionRepositories(id)
-    if (id === currentId.value && revision === repositoryListRevision) sessionRepositories.value = result
+    if (id === currentId.value && revision === repositoryListRevision) {
+      repositoriesLoaded.value = true
+      sessionRepositories.value = result
+      const saved = browsedRepositories.get(id)
+      if (result.some(repo => repo.id === saved)) browseRepositoryId.value = saved
+      else browsedRepositories.delete(id)
+    }
   } catch (error) {
     if (id === currentId.value && revision === repositoryListRevision) {
       repositoryListError.value = (error as Error).message
@@ -1006,6 +1018,7 @@ async function saveRepositoryBinding() {
     })
     if (currentId.value === dialog.sessionId) {
       repositoryListRevision += 1
+      repositoriesLoaded.value = true
       sessionRepositories.value = result
       repositoryListError.value = ''
     }
@@ -1340,9 +1353,6 @@ async function confirmNewChat() {
   loading.value = true
   try {
     const created = await createSession(newRepositories.value)
-    if (created.reused) {
-      throw new Error('服务端返回了已有会话，未创建新会话。请确认后端已更新。')
-    }
     writePref(LAST_SESSION_KEY, created.sessionId)
     writePref(NEW_CHAT_KEY, '')
     currentId.value = created.sessionId
@@ -1575,7 +1585,7 @@ async function removeSession(id: string) {
 }
 
 function sessionTitle(s: SessionItem): string {
-  return s.title || (s.owner && s.repo ? `${s.owner}/${s.repo}` : '未命名会话')
+  return s.title || s.repositories.map(repo => repo.full_name).join(' · ') || '未命名会话'
 }
 
 async function startSessionRename(session: SessionItem) {
@@ -1612,11 +1622,6 @@ async function saveSessionRename() {
   }
 }
 
-/** 仓库地址压成 `host/owner/repo` 展示（去掉协议与 .git，两个平台通用）。 */
-function repoLabel(s: SessionItem): string {
-  const url = s.repo_url || ''
-  return url.replace(/^https?:\/\//, '').replace(/\.git$/, '') || '无仓库地址'
-}
 
 // ---------------- 计划面板 ----------------
 
@@ -1829,17 +1834,6 @@ async function copyReply(message: Message) {
   }, 1200)
 }
 
-// 复制会话的仓库地址（地址行短暂显示 ✓）
-const copiedId = ref('')
-
-async function copyRepo(s: SessionItem) {
-  if (!s.repo_url || !(await copyText(s.repo_url))) return
-  copiedId.value = s.session_id
-  setTimeout(() => {
-    if (copiedId.value === s.session_id) copiedId.value = ''
-  }, 1200)
-}
-
 /**
  * 代码块复制按钮的点击委托。
  *
@@ -1872,8 +1866,7 @@ function onResourceLink(event: MouseEvent) {
       event.shiftKey || event.altKey || !currentId.value) return
   const anchor = (event.target as Element | null)?.closest<HTMLAnchorElement>('a[href]')
   if (!anchor || anchor.hasAttribute('download') || anchor.hasAttribute('data-open-original')) return
-  const repoUrl = sessions.value.find((session) => session.session_id === currentId.value)?.repo_url
-  const link = parseResourceLink(anchor.getAttribute('href') ?? '', currentId.value, repoUrl, location.origin)
+  const link = sessionResourceLink(anchor.getAttribute('href') ?? '', currentId.value, location.origin, sessionRepositories.value)
   if (!link) return
   event.preventDefault()
   openResource(link)
@@ -2500,12 +2493,8 @@ onUnmounted(() => {
                 <span v-if="sessionRename.error" class="session-rename-error" role="alert">{{ sessionRename.error }}</span>
               </form>
               <span v-else class="session-title">{{ sessionTitle(s) }}<template v-if="showAllSessions && s.read_only && s.user_id"> · 用户 {{ s.user_id }}</template></span>
-              <span
-                class="session-repo"
-                :title="s.repo_url ? `点击复制：${s.repo_url}` : ''"
-                @click.stop="copyRepo(s)"
-              >
-                {{ copiedId === s.session_id ? '已复制 ✓' : repoLabel(s) }}
+              <span class="session-repo" :title="s.repositories.map(repo => repo.url).join('\n')">
+                {{ s.repositories.map(repo => repo.full_name).join(' · ') || '无仓库' }}
               </span>
             </div>
             <span v-if="s.status === 'archived'" class="session-archive-label">已归档</span>
@@ -3178,20 +3167,22 @@ onUnmounted(() => {
           :changes="changesPage"
           @close="changesPage = null"
         />
-        <!-- 代码：本机那份只读缓存（与沙箱无关）。方案不再是标签 —— 它进了聊天流 -->
-        <RepoPanel
-          v-else-if="!activeResource && activeTab === 'code'"
-          :key="`${currentId}:${browseRepositoryId ?? 'default'}`"
-          :session-id="currentId"
-          :repositories="sessionRepositories"
-          :repository-id="browseRepositoryId"
-          :repository-error="repositoryListError"
-          @select-repository="selectBrowseRepository"
-        />
-        <!-- 记忆：StoreBackend 上那份仓库记忆（只读；正文由 coding / review 收尾写） -->
-        <MemoryPanel v-else-if="!activeResource && activeTab === 'memory'" :session-id="currentId" />
-        <!-- PR：本仓库的 PR 列表（查不到会显示成错误，不是空列表） -->
-        <PrPanel v-else-if="!activeResource && activeTab === 'pulls'" :session-id="currentId" />
+        <template v-else-if="!activeResource && ['code', 'memory', 'pulls'].includes(activeTab)">
+          <div v-if="sessionRepositories.length > 0" class="repo-bar">
+            <select class="repo-branch" aria-label="仓库" :value="selectedRepoId ?? ''"
+              @change="selectBrowseRepository(Number(($event.target as HTMLSelectElement).value))">
+              <option value="" disabled>请选择仓库</option>
+              <option v-for="repo in sessionRepositories" :key="repo.id" :value="repo.id">
+                {{ repo.full_name }} · {{ repo.platform === 'github' ? 'GitHub' : 'Gitee' }}
+              </option>
+            </select>
+          </div>
+          <p v-if="repositoryListError" class="repo-error">{{ repositoryListError }}</p>
+          <template v-else-if="selectedRepoId || sessionRepositories.length === 0 && repositoriesLoaded">
+            <component :is="activeTab === 'code' ? RepoPanel : activeTab === 'memory' ? MemoryPanel : PrPanel"
+              :key="currentId + ':' + selectedRepoId" :session-id="currentId" :repository-id="selectedRepoId" />
+          </template>
+        </template>
         <!-- Token：本会话消耗（只读聚合；缺数据的轮次会如实说出来，不显示成 0） -->
         <SessionEnvironmentPanel v-else-if="!activeResource && activeTab === 'environment'"
           :key="currentId" :session-id="currentId" :repositories="sessionRepositories"

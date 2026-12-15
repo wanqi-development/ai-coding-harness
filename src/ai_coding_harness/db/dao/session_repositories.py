@@ -55,14 +55,24 @@ async def add_binding(
     await db.flush()
 
 
-async def list_bindings(db: AsyncSession, session_id: int) -> tuple[RepositoryBinding, ...]:
+async def bindings_by_session(
+    db: AsyncSession, session_ids: list[int],
+) -> dict[int, tuple[RepositoryBinding, ...]]:
+    if not session_ids:
+        return {}
     rows = await db.execute(
         select(SessionRepository, RepositoryIdentity)
         .join(RepositoryIdentity, RepositoryIdentity.id == SessionRepository.repository_id)
-        .where(SessionRepository.session_id == session_id)
+        .where(SessionRepository.session_id.in_(session_ids))
         .order_by(SessionRepository.id)
     )
-    return tuple(
-        RepositoryBinding(row.id, row.repository_id, row.url, identity.platform, identity.owner_key, identity.name_key)
-        for row, identity in rows
-    )
+    grouped: dict[int, list[RepositoryBinding]] = {}
+    for row, identity in rows:
+        grouped.setdefault(row.session_id, []).append(RepositoryBinding(
+            row.id, row.repository_id, row.url, identity.platform, identity.owner_key, identity.name_key,
+        ))
+    return {key: tuple(items) for key, items in grouped.items()}
+
+
+async def list_bindings(db: AsyncSession, session_id: int) -> tuple[RepositoryBinding, ...]:
+    return (await bindings_by_session(db, [session_id])).get(session_id, ())

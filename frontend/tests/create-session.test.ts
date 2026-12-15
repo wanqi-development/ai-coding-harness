@@ -11,7 +11,7 @@ test('explicit new session requests do not reuse an existing repository session'
     assert.equal(url, '/sessions')
     assert.equal(init.method, 'POST')
     calls.push(JSON.parse(String(init.body)))
-    return Response.json({ session_id: `session-${calls.length}`, reused: false })
+    return Response.json({ session_id: `session-${calls.length}`, workspace_status: 'provisioning' })
   })
 
   const repo = { repository_id: 12 }
@@ -19,7 +19,7 @@ test('explicit new session requests do not reuse an existing repository session'
   assert.equal((await createSession([repo])).sessionId, 'session-1')
   assert.equal((await createSession([repo, frontend])).sessionId, 'session-2')
   assert.deepEqual(calls, [
-    { repositories: [repo], reuse_existing: false },
-    { repositories: [repo, frontend], reuse_existing: false },
+    { repositories: [repo] },
+    { repositories: [repo, frontend] },
   ])
 })

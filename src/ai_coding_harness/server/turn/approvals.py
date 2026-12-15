@@ -18,12 +18,13 @@ from ai_coding_harness.db.models import GitApproval
 from ai_coding_harness.safety.credential_pii import credential_detector, credential_terms, redact_credentials
 from ai_coding_harness.safety.redact import redact, secret_terms
 from ai_coding_harness.server.output_run_context import current_output_run
-from ai_coding_harness.session.manager import Session, SessionManager
+from ai_coding_harness.session.manager import Session, SessionManager, WorkspaceError
 from ai_coding_harness.session.sandbox_runtime import SandboxRuntime
 from ai_coding_harness.session.workspace import Workspace, default_repo_dir
 from ai_coding_harness.tools.review import cleanup_pr_review_snapshots
 
 from .collector import redact_run_payload
+from .common import WORKSPACE_ERROR_MESSAGE
 from .continuation import TurnContinuation
 from .records import TurnRecords
 from .task_target import WorkTarget, bind_work_target
@@ -87,7 +88,7 @@ class ApprovalStore:
             if row.action == git_approvals.COMMAND_ENV_ACTION and (run_id := row.details.get("_credential_run_id")):
                 payload["run_id"] = run_id
         terms = secret_terms(
-            session.repo.token,
+            session.repo.token if session.repo else None,
             *self._settings.code_platform_secret_values(),
             *self._settings.model_secret_values(),
         )
@@ -207,7 +208,12 @@ class ApprovalFlow:
             yield {"type": "error", "error": "审批缺少恢复所需的轮次信息。"}
             yield {"type": "done"}
             return
-        runtime = await self._manager.ensure_runtime(session)
+        try:
+            runtime = await self._manager.ensure_runtime(session)
+        except WorkspaceError:
+            yield {"type": "error", "error": WORKSPACE_ERROR_MESSAGE}
+            yield {"type": "done"}
+            return
         continuation = TurnContinuation.from_details(turn)
         try:
             execution = continuation.workspace_checkpoint()
@@ -382,7 +388,7 @@ class ApprovalFlow:
         if confirmation is not None:
             await self._approvals.finish_resume(session, confirmation[0])
         terms = secret_terms(
-            session.repo.token,
+            session.repo.token if session.repo else None,
             *self._settings.code_platform_secret_values(),
             *self._settings.model_secret_values(),
         )

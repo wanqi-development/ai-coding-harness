@@ -17,12 +17,14 @@ from ai_coding_harness.agent.llm import effective_for, model_rows_for
 from ai_coding_harness.api.routes import me as me_routes
 from ai_coding_harness.config import Settings
 from ai_coding_harness.db import dao
+from ai_coding_harness.db.dao.session_repositories import add_binding
 from ai_coding_harness.db.models import (
     AgentSession,
     AuthSession,
     LocalCredential,
     ModelEndpoint,
-    Repository,
+    RepositoryIdentity,
+    SessionRepository,
     User,
     UserSetting,
 )
@@ -61,7 +63,8 @@ async def scoped_db():
         await conn.run_sync(UserSetting.__table__.create)
         await conn.run_sync(ModelEndpoint.__table__.create)
         await conn.run_sync(AgentSession.__table__.create)
-        await conn.run_sync(Repository.__table__.create)
+        await conn.run_sync(RepositoryIdentity.__table__.create)
+        await conn.run_sync(SessionRepository.__table__.create)
     db = _Db(engine)
     async with db.session() as session:
         session.add_all(
@@ -201,22 +204,13 @@ async def test_token_update_rewrites_user_sessions_and_cache(scoped_db, monkeypa
             public_id=public_id,
             user_id=1,
             status="active",
-            gitee_token="old-token",
-            gitee_username="alice",
-            git_platform="gitee",
             workspace_status="ready",
         )
         db.add(session)
         await db.flush()
-        db.add(
-            Repository(
-                id=1,
-                session_id=session.id,
-                owner="acme",
-                name="demo",
-                url="https://gitee.com/acme/demo.git",
-                platform="gitee",
-            )
+        await add_binding(
+            db, session_id=session.id, platform="gitee", owner="acme", name="demo",
+            url="https://gitee.com/acme/demo.git",
         )
 
     async def allowed(settings, repo):
@@ -252,7 +246,7 @@ async def test_token_update_rewrites_user_sessions_and_cache(scoped_db, monkeypa
 
         cached = await app.state.session_cache.get(str(public_id))
         assert cached is not None
-        assert cached.git_token == "new-secret"
+        assert "new-secret" not in str(cached.payload())
         assert cached.credential_version == 1
 
         cleared = await client.put("/me/settings", json={"clear_gitee_token": True})
@@ -262,7 +256,6 @@ async def test_token_update_rewrites_user_sessions_and_cache(scoped_db, monkeypa
     async with scoped_db.session() as db:
         row = await db.get(AgentSession, 1)
         settings = await dao.get_user_settings(db, user_id=1)
-        assert row.gitee_token is None
         assert row.credential_version == 2
         assert not settings.gitee_access_token
 
@@ -273,6 +266,7 @@ async def test_token_update_is_rejected_when_an_active_repo_loses_access(
     app = FastAPI()
     auth_session_id = uuid.uuid4()
     async with scoped_db.session() as db:
+        await dao.upsert_user_settings(db, user_id=1, gitee_access_token="old-token")
         db.add(
             AuthSession(
                 id=auth_session_id,
@@ -287,22 +281,13 @@ async def test_token_update_is_rejected_when_an_active_repo_loses_access(
             public_id=uuid.uuid4(),
             user_id=1,
             status="active",
-            gitee_token="old-token",
-            gitee_username="alice",
-            git_platform="gitee",
             workspace_status="ready",
         )
         db.add(session)
         await db.flush()
-        db.add(
-            Repository(
-                id=1,
-                session_id=session.id,
-                owner="acme",
-                name="demo",
-                url="https://gitee.com/acme/demo.git",
-                platform="gitee",
-            )
+        await add_binding(
+            db, session_id=session.id, platform="gitee", owner="acme", name="demo",
+            url="https://gitee.com/acme/demo.git",
         )
 
     async def denied(settings, repo):
@@ -333,5 +318,6 @@ async def test_token_update_is_rejected_when_an_active_repo_loses_access(
 
     async with scoped_db.session() as db:
         row = await db.get(AgentSession, 1)
-        assert row.gitee_token == "old-token"
+        settings = await dao.get_user_settings(db, user_id=1)
+        assert settings.gitee_access_token == "old-token"
         assert row.credential_version == 0

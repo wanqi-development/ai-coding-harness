@@ -160,15 +160,10 @@ class ChatTurn:
             tool_call_warning=self._settings.turn_tool_call_warning,
             accounting=accounting,
         )
+        # 工作区到这一跳才准备：拒收的消息上面就 return 了，不会白建一个容器
         try:
-            # 工作区到这一跳才准备：拒收的消息上面就 return 了，不会白建一个容器
             runtime = await self._manager.ensure_runtime(session)
-        except WorkspaceError as exc:
-            logger.error(
-                "代码工作区不可用：public_id=%s 原因=%s",
-                session.public_id,
-                redact(str(exc), terms),
-            )
+        except WorkspaceError:
             yield {"type": "error", "error": WORKSPACE_ERROR_MESSAGE}
             yield {"type": "done"}
             return

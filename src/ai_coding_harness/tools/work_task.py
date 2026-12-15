@@ -49,7 +49,7 @@ class WorkTaskContext:
 
     @property
     def needs_repository(self) -> bool:
-        return len(self.session.repositories) > 1 and self.task is None
+        return self.task is None and self.session.target_binding is None
 
     @property
     def task(self) -> TaskContext | None:
@@ -62,7 +62,10 @@ class WorkTaskContext:
     def session_repo_id(self) -> int:
         if self.task is not None:
             return self.task.session_repo_id
-        return self.session.get_repository().id
+        binding = self.session.target_binding
+        if binding is None:
+            raise ValueError("请明确指定本会话的仓库绑定 ID。")
+        return binding.id
 
     @property
     def plan_id(self) -> int | None:
@@ -409,7 +412,10 @@ class OpenWorkTaskArgs(BaseModel):
         default=None,
         description="本轮要实施、续跑、验收或交付的方案编号；与 PR 二选一。",
     )
-    session_repo_id: int | None = Field(default=None, description="多仓时选择目标会话仓库绑定 ID。")
+    session_repo_id: int | None = Field(
+        default=None, gt=0,
+        description="目标会话仓库绑定 ID。只指定 PR 编号或绑定普通仓库任务时必填；方案或任务 ID 已能确定仓库时可省略。",
+    )
     operation: Literal["execute", "resume", "verify", "deliver"] = Field(
         default="verify",
         description="方案操作。实施或续跑时分别指定 execute 或 resume，验收或交付沿用现有工作区。",
@@ -599,7 +605,11 @@ def build_work_task_tools(ctx: WorkTaskContext) -> list[BaseTool]:
             return "请明确指定本轮的方案、PR 或会话仓库 ID。"
         # Consume the same interrupt on replay, even when the rebuilt agent is already scoped.
         if ctx.bind_worktree:
-            if all(value is None for value in (task_id, plan_id, pr_number, session_repo_id)):
+            if pr_number is not None and session_repo_id is None and ctx.task is None:
+                return "PR 编号只在仓库内唯一，请同时指定会话仓库绑定 ID。"
+            if session_repo_id is None and ctx.task is not None and (pr_number is not None or all(
+                value is None for value in (task_id, plan_id)
+            )):
                 session_repo_id = ctx.session_repo_id
             if plan_id is not None and (plan_id <= 0 or pr_number is not None):
                 return "请指定一个正整数方案编号，不要同时指定方案和 PR。"
@@ -620,6 +630,8 @@ def build_work_task_tools(ctx: WorkTaskContext) -> list[BaseTool]:
                 }
             )
             return result if isinstance(result, str) else _json(result)
+        if session_repo_id is not None and session_repo_id != ctx.session_repo_id:
+            return "目标仓库与本轮工作区不一致。"
         if plan_id is not None:
             if plan_id <= 0 or pr_number is not None:
                 return "请指定一个正整数方案编号，不要同时指定方案和 PR。"

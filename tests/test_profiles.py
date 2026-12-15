@@ -6,6 +6,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from tests.session_factory import single_repo_session
 from ai_coding_harness.agent import profiles as profiles_module
 from ai_coding_harness.agent.middleware.assembly import MiddlewareContext, get_middleware
 from ai_coding_harness.agent.profiles import PLAN_FORM
@@ -22,7 +23,6 @@ from ai_coding_harness.config import Settings
 from ai_coding_harness.server.intent import TASK_TYPES
 from ai_coding_harness.tools.git import GiteeRepo
 from ai_coding_harness.tools.handoff import HandoffContext
-from ai_coding_harness.session.context import Session
 from ai_coding_harness.session.sandbox_runtime import SandboxRuntime
 from ai_coding_harness.tools.register import build_main_tools
 
@@ -45,7 +45,7 @@ def _main_tools(form: str, *, review_only: bool = False) -> list[str]:
         Settings(),
         _fake("web_search_tool"),  # type: ignore[arg-type]
         _fake("fetch_url_tool"),  # type: ignore[arg-type]
-        Session("s", 1, REPO, REPO.web_url, user_id=1),
+        single_repo_session("s", 1, REPO, user_id=1),
         SandboxRuntime(None, SimpleNamespace(awrite=None)),  # type: ignore[arg-type]
         form=form,
         database=object(),  # type: ignore[arg-type]
@@ -195,7 +195,7 @@ class TestMainTools:
         assert set(_main_tools(PLAN_FORM)) == {
             "web_search_tool", "fetch_url_tool", "get_pr_info", "list_pr_comments",
             "getPlanReference", "read_repo_memory", "save_repo_memory",
-            "create_plan", "get_plan",
+            "openWorkTask", "create_plan", "get_plan",
             "deletePlan", "updatePlanStatus", "getExecutionEnvironment", "listPlanRepositories",
         }
 
@@ -219,7 +219,7 @@ class TestMainTools:
     def test_review_main_has_only_review_and_comment_tools(self) -> None:
         assert set(_main_tools(ORCHESTRATE_FORM, review_only=True)) == {
             "web_search_tool", "fetch_url_tool", "get_pr_info", "list_pr_comments",
-            "latestReview", "comment_pr", "read_repo_memory",
+            "openWorkTask", "latestReview", "comment_pr", "read_repo_memory",
         }
 
     @pytest.mark.parametrize("form", [QA_FORM, ORCHESTRATE_FORM])

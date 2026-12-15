@@ -14,7 +14,6 @@ from langgraph.types import Command
 
 from ai_coding_harness.agent.profiles import QA_FORM
 from ai_coding_harness.config import Settings
-from ai_coding_harness.core.codeplatform import RepoSpec
 from ai_coding_harness.db import dao
 from ai_coding_harness.db.dao.session_repositories import (
     add_binding,
@@ -54,8 +53,8 @@ async def test_target_is_bound_inside_executor_ignoring_old_task_9(tmp_path, mon
             old = await dao.create_session(db, public_id=uuid4(), user_id=1)
             child = await dao.create_session(db, public_id=uuid4(), user_id=1)
             for row in (old, child):
-                await dao.create_repository(
-                    db, session_id=row.id, owner="team", name="backend",
+                await add_binding(
+                    db, session_id=row.id, platform="gitee", owner="team", name="backend",
                     url="https://gitee.com/team/backend",
                 )
             db.add(WorkTask(
@@ -80,7 +79,7 @@ async def test_target_is_bound_inside_executor_ignoring_old_task_9(tmp_path, mon
                 db.add(PlanCheckout(
                     plan_id=79, session_repo_id=binding.id, base_ref="master", base_commit=sha,
                 ))
-                owner = Session(str(source.public_id), source.id, RepoSpec(owner="team", repo="frontend"), binding.url, user_id=1)
+                owner = Session(str(source.public_id), source.id, user_id=1, repositories={binding.id: binding})
                 task = await dao.create_work_task(
                     db, session=owner, session_repo_id=binding.id, plan_id=79, title="frontend", requirement_summary="existing",
                     base_ref="master", branch=f"harness/plan-79-repo-{binding.id}",
@@ -97,8 +96,7 @@ async def test_target_is_bound_inside_executor_ignoring_old_task_9(tmp_path, mon
 
         session = Session(
             public_id=str(source.public_id), db_id=source.id, user_id=1,
-            repo=RepoSpec(owner="team", repo="backend"),
-            repo_url="https://gitee.com/team/backend", repositories=repositories,
+            repositories=repositories,
         )
         sandbox = SimpleNamespace(run=AsyncMock(side_effect=(
             [SimpleNamespace(exit_code=0, stdout=f"master\n{sha}"), SimpleNamespace(exit_code=0)]
@@ -264,8 +262,8 @@ async def test_direct_repository_target_scopes_runtime_without_mutating_session(
     try:
         async with database.session() as db:
             row = await dao.create_session(db, public_id=uuid4(), user_id=1)
-            await dao.create_repository(
-                db, session_id=row.id, owner="team", name="backend",
+            await add_binding(
+                db, session_id=row.id, platform="gitee", owner="team", name="backend",
                 url="https://gitee.com/team/backend",
             )
             await add_binding(
@@ -274,8 +272,8 @@ async def test_direct_repository_target_scopes_runtime_without_mutating_session(
             )
             backend, frontend = await list_bindings(db, row.id)
         session = Session(
-            public_id=str(row.public_id), db_id=row.id, user_id=row.user_id, repo=RepoSpec(owner="team", repo="backend"),
-            repo_url=backend.url, repositories={backend.id: backend, frontend.id: frontend},
+            public_id=str(row.public_id), db_id=row.id, user_id=row.user_id,
+            repositories={backend.id: backend, frontend.id: frontend},
         )
         sandbox = SimpleNamespace(run=AsyncMock(return_value=SimpleNamespace(exit_code=0)))
         runtime = SandboxRuntime(sandbox=sandbox, backend=object())
@@ -302,7 +300,7 @@ async def test_direct_repository_target_scopes_runtime_without_mutating_session(
         assert selected_runtime.sandbox is runtime.sandbox
         assert selected_runtime.backend is not runtime.backend
         assert frontend.url in sandbox.run.await_args.args[0]
-        assert session.repo.repo == "backend"
+        assert session.repo is None
         assert not hasattr(runtime, "task")
         _, other = await manager.workspaces.prepare_repository(session, runtime, binding_id=backend.id)
         assert other.sandbox is selected_runtime.sandbox
@@ -336,8 +334,8 @@ async def test_plain_task_is_bound_once_and_reopened_by_exact_id(tmp_path, multi
     try:
         async with database.session() as db:
             row = await dao.create_session(db, public_id=uuid4(), user_id=1)
-            await dao.create_repository(
-                db, session_id=row.id, owner="team", name="backend", url="https://gitee.com/team/backend",
+            await add_binding(
+                db, session_id=row.id, platform="gitee", owner="team", name="backend", url="https://gitee.com/team/backend",
             )
             if multi:
                 await add_binding(
@@ -347,7 +345,7 @@ async def test_plain_task_is_bound_once_and_reopened_by_exact_id(tmp_path, multi
             bindings = await list_bindings(db, row.id)
         binding = bindings[-1]
         session = Session(
-            str(row.public_id), row.id, RepoSpec(owner="team", repo="backend"), bindings[0].url,
+            str(row.public_id), row.id,
             user_id=1, repositories=repository_index(bindings),
         )
         manager = SimpleNamespace(workspaces=WorkspaceManager(

@@ -41,7 +41,7 @@ from ai_coding_harness.tools.skills import (
     build_skill_creator_tools,
     build_skill_queries,
 )
-from ai_coding_harness.tools.structured_plan import DRAFT_TOOLS, PLANNER_TOOLS
+from ai_coding_harness.tools.structured_plan import DRAFT_TOOLS, PLANNER_TOOLS, build_list_plan_repositories_tool
 from ai_coding_harness.tools.work_task import WorkTaskContext, build_work_task_tools
 
 # 形态 → 主控除联网工具外还能拿到什么。形态名与 ``agent/profiles.py`` 一一对应：
@@ -144,15 +144,18 @@ def build_main_tools(
     repo = session.repo
     backend = runtime.backend
     repo_dir = workspace_directory(settings, session, runtime)
-    multi_repository = len(getattr(session, "repositories", {})) > 1
+    needs_repository = session.target_binding is None
     if review_only:
         wanted = _REVIEWING_TOOLS
     elif form == PLAN_FORM:
         wanted = _PLAN_MAIN_TOOLS
     else:
         wanted = _FORM_TOOLS[form]
-    if multi_repository and "openWorkTask" not in wanted:
+    if (needs_repository or handoff is not None) and "openWorkTask" not in wanted:
+        # The tool must still exist when a bound graph replays its interrupt.
         wanted = (*wanted, "openWorkTask")
+    if needs_repository and "listPlanRepositories" not in wanted:
+        wanted = (*wanted, "listPlanRepositories")
     review_ctx = (
         ReviewContext(
             database=database,
@@ -164,16 +167,16 @@ def build_main_tools(
             backend=backend,
             plan_id=task.plan_id if task else None,
         )
-        if database is not None
+        if database is not None and repo is not None
         else None
     )
     pulls = (
         PullTracker(
             settings, database, repo, session.db_id, build_git_client(settings, repo),
             store=store, runtime=runtime,
-            repo_url=f"{repo.web_url}.git",
+            repo_url=f"{repo.web_url}.git", repo_dir=repo_dir,
         )
-        if database is not None else None
+        if database is not None and repo is not None else None
     )
     work_task_ctx = (
         WorkTaskContext(
@@ -182,7 +185,7 @@ def build_main_tools(
             pulls=pulls,
             workspace_task=task,
             temporary_credentials=temporary_credentials,
-            bind_worktree=multi_repository or (handoff is not None and form == ORCHESTRATE_FORM and not review_only),
+            bind_worktree=needs_repository or handoff is not None,
             repository_only=form != ORCHESTRATE_FORM or review_only,
         )
         if database is not None and user_id is not None
@@ -200,7 +203,7 @@ def build_main_tools(
             review_only=review_only,
             pull_tracker=pulls,
         )
-    }
+    } if repo is not None else {}
     memory_kinds = (
         QA_KINDS
         if form in (QA_FORM, PLAN_FORM)
@@ -218,11 +221,14 @@ def build_main_tools(
             allowed_kinds=memory_kinds,
             persist_migration=form != PLAN_FORM and not review_only,
         )
-    )
+    ) if repo is not None else []
     pool.update({tool.name: tool for tool in memory_tools})
     if form in (ORCHESTRATE_FORM, PLAN_FORM):
         reader = "planner" if form == PLAN_FORM else "coding"
         pool.update({t.name: t for t in build_plan_tools(database, session, settings, reader=reader)})
+    if "listPlanRepositories" in wanted and "listPlanRepositories" not in pool:
+        tool = build_list_plan_repositories_tool(session)
+        pool[tool.name] = tool
     if form == PLAN_FORM:
         pool.update({t.name: t for t in build_environment_tools(backend, repo_dir)})
     if review_ctx is not None:
@@ -241,18 +247,19 @@ def build_main_tools(
                         checkpointer=audit_checkpointer,
                     )
                 })
-        pool.update(
-            {
-                tool.name: tool
-                for tool in build_repo_sync_tools(
-                    RepoSyncContext(
-                        backend=backend,
-                        repo_url=f"{repo.web_url}.git",
-                        repo_dir=repo_dir,
+        if repo is not None:
+            pool.update(
+                {
+                    tool.name: tool
+                    for tool in build_repo_sync_tools(
+                        RepoSyncContext(
+                            backend=backend,
+                            repo_url=f"{repo.web_url}.git",
+                            repo_dir=repo_dir,
+                        )
                     )
-                )
-            }
-        )
+                }
+            )
     handoff_tools = (
         build_handoff_tools(handoff)
         if handoff is not None and form != PLAN_FORM and not review_only
@@ -288,7 +295,7 @@ def build_subagent_tools(
     repo_dir = workspace_directory(settings, session, runtime)
     pulls = (
         PullTracker(settings, database, repo, session.db_id, build_git_client(settings, repo), store)
-        if database is not None else None
+        if database is not None and repo is not None else None
     )
     pr_tools = build_pr_tools(
         settings,
@@ -296,7 +303,7 @@ def build_subagent_tools(
         database=database,
         session_id=session.db_id,
         pull_tracker=pulls,
-    )
+    ) if repo is not None else []
     plan_tools = (build_plan_tools(database, session, settings, reader="coder" if role == "coder" else "planner")
                   if database is not None else [])
     review_tools = (
@@ -314,7 +321,7 @@ def build_subagent_tools(
                 pull_tracker=pulls,
             )
         )
-        if database is not None and backend is not None and role == "reviewer"
+        if repo is not None and database is not None and backend is not None and role == "reviewer"
         else []
     )
     memory_tools = (
@@ -329,7 +336,7 @@ def build_subagent_tools(
                 persist_migration=False,
             )
         )
-        if backend is not None
+        if backend is not None and repo is not None
         else []
     )
     memory_reads = _by_name(memory_tools, "read_repo_memory")

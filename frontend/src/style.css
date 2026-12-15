@@ -523,7 +523,7 @@ body.resizing {
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-/* 仓库地址：点击即复制（完整 URL 见 title 提示） */
+/* 会话仓库摘要 */
 .session-repo {
   min-width: 0;
   overflow: hidden;
@@ -531,11 +531,6 @@ body.resizing {
   white-space: nowrap;
   font-size: 12px;
   color: var(--text-muted);
-  cursor: pointer;
-}
-.session-repo:hover {
-  color: var(--accent);
-  text-decoration: underline;
 }
 
 .session-btn {

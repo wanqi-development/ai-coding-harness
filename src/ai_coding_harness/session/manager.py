@@ -7,9 +7,10 @@ create_session 只保存会话。ensure_runtime 合并同一 public_id 的并发
 from __future__ import annotations
 
 import asyncio
+import functools
 import inspect
 import logging
-from collections.abc import Callable, Coroutine
+from collections.abc import Callable, Coroutine, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 from uuid import uuid4
@@ -34,7 +35,7 @@ from ai_coding_harness.backends.opensandbox_backend import OpenSandboxBackend
 from ai_coding_harness.backends.user_preferences import UserPreferenceStore
 from ai_coding_harness.config import Settings
 from ai_coding_harness.constants.paths import draft_root, import_root
-from ai_coding_harness.core.codeplatform import RepoSpec, parse_repo_url
+from ai_coding_harness.core.codeplatform import Platform, RepoSpec
 from ai_coding_harness.db import Database, dao
 from ai_coding_harness.infra.circuit import CircuitStore
 from ai_coding_harness.observability.logging import MAIN_AGENT
@@ -43,6 +44,7 @@ from ai_coding_harness.safety.permissions import CommandSafety
 from ai_coding_harness.sandbox.client import SandboxClient
 from ai_coding_harness.sandbox.factory import build_sandbox_provider
 from ai_coding_harness.sandbox.skill_scripts import build_script_runner
+from ai_coding_harness.session import sandbox_runtime
 from ai_coding_harness.session.context import Session, git_credentials_for
 from ai_coding_harness.session.sandbox_runtime import SandboxRuntime
 from ai_coding_harness.session.workspace import Workspace, WorkspaceManager, workspace_directory, workspace_task
@@ -59,7 +61,7 @@ from ai_coding_harness.infra.temporary_credentials import TemporaryCredentials
 from ai_coding_harness.tools.command_execute import build_execute_tool, build_invalidate_task_env_tool
 from ai_coding_harness.tools.register import build_main_tools, build_subagent_tools
 from ai_coding_harness.tools.repo_access import repository_spec, verify_repo_access
-from ai_coding_harness.db.dao.session_repositories import add_binding, list_bindings, repository_index
+from ai_coding_harness.db.dao.session_repositories import add_binding, list_bindings
 from ai_coding_harness.tools.skills import SkillToolContext, build_assigned_script_tool
 from ai_coding_harness.tools.user_preferences import build_user_preference_tools
 
@@ -108,15 +110,9 @@ class WorkspaceError(RuntimeError):
 
 @dataclass(frozen=True)
 class CreatedSession:
-    """建会话的结果。
-
-    ``reused`` 为真表示这个仓库已经有活跃会话，本次没有新建、也没建工作区：调用方
-    不要再踢 ``start_provisioning``（工作区可能早就是 ready，再踢一次等于白等一趟重连），
-    直接打开既有会话即可。
-    """
+    """新会话及其初始工作区状态。"""
 
     session: Session
-    reused: bool
     workspace_status: str
 
 
@@ -125,7 +121,7 @@ class _Pending:
     """一次在飞的工作区构建。
 
     既是合流的把手（多个调用方 await 同一个 ``task``），也是**软取消**的通道：删除
-    会话或整体超时时把 ``cancelled`` 置上，构建任务拿到容器后自己回收。刻意不用
+    会话或归档时把 ``cancelled`` 置上，构建任务拿到容器后自己回收。刻意不用
     ``task.cancel()`` 硬砍 —— 砍在 ``create`` 中途就永远不知道容器 id，等于漏一个容器。
     也正因为回收由构建任务自己完成，这里不必记 ``sandbox_id``。
     """
@@ -137,6 +133,10 @@ class _Pending:
 
     def start(self, coro: Coroutine[Any, Any, SandboxRuntime]) -> None:
         self.task = asyncio.create_task(coro)
+
+
+class _SandboxCreationError(WorkspaceError):
+    """仅标识 provider.create 失败，供构建流程重试。"""
 
 
 class SessionManager:
@@ -200,120 +200,39 @@ class SessionManager:
 
     # -- 会话（只落库）-----------------------------------------------------
     async def create_session(
-        self,
-        repo_url: str,
-        *,
-        user_id: int | None = None,
-        reuse_existing: bool = True,
-        additional_repositories: tuple[str, ...] = (),
+        self, repositories: Sequence[str], *, user_id: int | None = None,
     ) -> CreatedSession:
-        """创建会话：只写库（拿 id + 关联仓库），工作区交给 ``ensure_runtime``。
-
-        默认复用该用户现有的活跃会话；显式关闭复用可为同一仓库新建独立会话。
-
-        **平台由仓库地址判定**（gitee.com / github.com），令牌取该平台在设置页
-        「代码平台」那一栏配的那份（``Settings.token_for``，``.env`` 只是初始值）。
-        创建时保存 Git 凭据快照，复用时读取库中最新的凭据版本。
-        """
-        platform, owner, repo = parse_repo_url(repo_url)
-        user_runtime = await load_user_runtime_settings(
-            self._settings, self._db, user_id
-        )
-        user_settings = settings_for_user(self._settings, user_runtime)
-
-        repo_spec = RepoSpec(
-            platform=platform,
-            owner=owner,
-            repo=repo,
-            token=user_settings.token_for(platform),
-            git_username=user_settings.username_for(platform),
-        )
-        if self._settings.verify_repo_access:
-            await verify_repo_access(user_settings, repo_spec)
-
-        extra = []
-        identities = {(platform.value, owner.lower(), repo.lower())}
-        for url in additional_repositories:
-            spec = repository_spec(user_settings, url)
-            identity = (spec.platform.value, spec.owner.lower(), spec.repo.lower())
+        """统一校验仓库，在同一事务内新建会话并绑定全部仓库。"""
+        if isinstance(repositories, (str, bytes)) or not repositories:
+            raise ValueError("至少选择一个仓库。")
+        runtime = await load_user_runtime_settings(self._settings, self._db, user_id)
+        settings = settings_for_user(self._settings, runtime)
+        specs: list[RepoSpec] = []
+        identities = set()
+        for url in repositories:
+            spec = repository_spec(settings, url)
+            identity = (spec.platform, spec.owner.lower(), spec.repo.lower())
             if identity in identities:
                 raise ValueError("同一个会话不能重复绑定仓库。")
-            if self._settings.verify_repo_access:
-                await verify_repo_access(user_settings, spec)
             identities.add(identity)
-            extra.append(spec)
+            specs.append(spec)
+        if settings.verify_repo_access:
+            for spec in specs:
+                await verify_repo_access(settings, spec)
 
+        public_id = uuid4()
         async with self._db.session() as db:
-            # 先拿锁再查：两个并发请求（双击、两个标签页）否则会双双查空、各建一个会话
-            await dao.lock_repo(
-                db,
-                owner=owner,
-                name=repo,
-                user_id=user_id,
-                platform=platform.value,
-            )
-            existing = await dao.find_active_session_by_repo(
-                db,
-                owner=owner,
-                name=repo,
-                user_id=user_id,
-                platform=platform.value,
-            ) if reuse_existing and not extra else None
-            if existing is not None:
-                row, stored = existing
-                logger.info(
-                    "仓库已有活跃会话，直接复用：public_id=%s", row.public_id
-                )
-                session = Session.from_rows(row, stored)
-                session.runtime_settings = user_runtime
-                session.repositories = repository_index(await list_bindings(db, row.id))
-                return CreatedSession(
-                    session=session,
-                    reused=True,
-                    workspace_status=row.workspace_status,
-                )
-
-            public_id = uuid4()
-
-            row = await dao.create_session(
-                db,
-                public_id=public_id,
-                gitee_token=repo_spec.token or None,
-                gitee_username=repo_spec.git_username,
-                git_platform=repo_spec.platform.value,
-                user_id=user_id,
-            )
-            await dao.create_repository(
-                # 存用户给的原地址（代码面板按它 clone；不在这里改写他的输入）
-                db,
-                session_id=row.id,
-                owner=owner,
-                name=repo,
-                url=repo_url,
-                platform=platform.value,
-            )
-            db_id = row.id
-            for spec in extra:
+            row = await dao.create_session(db, public_id=public_id, user_id=user_id)
+            for spec in specs:
                 await add_binding(
-                    db, session_id=db_id, platform=spec.platform.value, owner=spec.owner,
+                    db, session_id=row.id, platform=spec.platform.value, owner=spec.owner,
                     name=spec.repo, url=spec.web_url,
                 )
-            repositories = repository_index(await list_bindings(db, db_id))
-        logger.info("会话已落库：public_id=%s db_id=%s", public_id, db_id)
-        return CreatedSession(
-            session=Session(
-                public_id=str(public_id),
-                db_id=db_id,
-                user_id=user_id,
-                repo=repo_spec,
-                repositories=repositories,
-                repo_url=repo_url,
-                runtime_settings=user_runtime,
-            ),
-            reused=False,
-            # 新建的会话下一步就进 provisioning（路由随即 start_provisioning）
-            workspace_status=WORKSPACE_PROVISIONING,
-        )
+            session = Session.from_row(row)
+            session.runtime_settings = runtime
+            session.set_repositories(await list_bindings(db, row.id))
+        logger.info("会话已落库：public_id=%s db_id=%s", public_id, session.db_id)
+        return CreatedSession(session=session, workspace_status=WORKSPACE_PROVISIONING)
 
     @staticmethod
     def thread_id(session: Session) -> str:
@@ -326,55 +245,29 @@ class SessionManager:
         self._pending_for(session)
 
     async def ensure_runtime(self, session: Session) -> SandboxRuntime:
-        """取会话的工作区运行时；没有就建（并等它建好）。
-
-        已有运行时直接返回。否则合流到在飞的构建上；**失败会重建一次**（首次多是
-        OpenSandbox 侧瞬时故障），仍失败才抛 ``WorkspaceError`` —— 「重试」的语义只
-        在这一处，构建任务自身不重试，避免对着挂掉的基础设施猛敲。
-        """
+        """复用已有运行时，或等待共享构建任务并直接传递构建异常。"""
         public_id = session.public_id
         runtime = self._runtimes.get(public_id)
-        if runtime is not None:
+        if runtime:
             # 轮首续期：用户隔一阵回来时先把沙箱寿命续上（按 SANDBOX_RENEW_INTERVAL_SECONDS
             # 节流，失败只记日志）。运行中那一侧由代理在每次沙箱调用前兜住 —— 一轮可能跑很久，
             # 只靠这一处续期不够（见 ``sandbox/proxy.py::_maybe_renew``）。
             await runtime.sandbox.renew_if_due()
-            if runtime.credential_version < session.credential_version:
-                try:
-                    await self._refresh_sandbox_credentials(session, runtime)
-                except Exception:
-                    logger.exception(
-                        "沙箱凭据原地刷新失败，转为重建：public_id=%s", public_id
-                    )
-                    await self._destroy_quietly_proxy(runtime.sandbox)
-                    self._runtimes.pop(public_id, None)
-                    runtime = None
-            if runtime is not None:
+            if runtime.credential_version >= session.credential_version:
                 return runtime
-
-        loop = asyncio.get_running_loop()
-        deadline = loop.time() + _ENSURE_TIMEOUT_SECONDS
-        error: Exception | None = None
-        for _ in range(2):  # 首次 + 重试一次
-            remaining = deadline - loop.time()
-            if remaining <= 0:
-                break
-            pending = self._pending_for(session)
             try:
-                # shield：超时只放弃等待，任务继续跑（它会自己回收建出来的容器）；
-                # 直接 wait_for 会在超时时 cancel 任务，正好是软取消要避免的那件事。
-                runtime = await asyncio.wait_for(
-                    asyncio.shield(pending.task), timeout=remaining
-                )
-            except TimeoutError:
-                error = WorkspaceError("代码工作区创建超时")
-            except WorkspaceError as exc:
-                error = exc
-            else:
-                self._runtimes[public_id] = runtime
+                await self._refresh_sandbox_credentials(session, runtime)
                 return runtime
-            self._abandon(pending)
-        raise error or WorkspaceError("代码工作区创建失败")
+            except Exception:
+                logger.exception("沙箱凭据原地刷新失败，转为重建：public_id=%s", public_id)
+                await self._destroy_quietly_proxy(runtime.sandbox)
+                self._runtimes.pop(public_id, None)
+
+        pending = self._pending_for(session)
+        try:
+            return await asyncio.wait_for(asyncio.shield(pending.task), _ENSURE_TIMEOUT_SECONDS)
+        except TimeoutError as exc:
+            raise WorkspaceError("等待代码工作区超时") from exc
 
     async def capture_restart_recovery(self, session: Session) -> str | None:
         runtime = self._runtimes.get(session.public_id)
@@ -439,8 +332,7 @@ class SessionManager:
                 published_root=settings.sandbox_skills_dir,
             )
 
-        multi_repository = not is_skill_creator and len(getattr(session, "repositories", ())) > 1
-        needs_repository = multi_repository and binding_id is None
+        needs_repository = not is_skill_creator and binding_id is None
         middleware_context = MiddlewareContext(
             needs_repository=needs_repository,
             settings=settings,
@@ -573,8 +465,8 @@ class SessionManager:
                 f"\n本轮唯一可写 Git 工作区：{repo_dir}。"
                 "不要切换到其他目录、仓库或分支；Git 任务与 PR 必须使用本轮绑定的工作区。"
                 if repo_dir else
-                "\n本会话有多个仓库。本轮尚未选定仓库。规划时可列出仓库并给步骤指定归属；"
-                "需要操作仓库时，先明确目标并用 openWorkTask 绑定；仅查看仓库时只传仓库 ID，不传方案或 PR。" if needs_repository else ""
+                "\n本轮尚未绑定仓库。规划时可列出会话仓库并给步骤指定归属；"
+                "用 listPlanRepositories 获取仓库绑定 ID；需要操作或查看仓库时，用 openWorkTask 绑定对应仓库。" if needs_repository else ""
             ),
             middleware=middleware_for(MAIN_AGENT, main_model),
             subagents=subagents,
@@ -615,82 +507,68 @@ class SessionManager:
             return pending
         pending = _Pending(public_id=session.public_id)
         pending.start(self._build_runtime(session, pending))
-        pending.task.add_done_callback(self._on_build_done)
+        pending.task.add_done_callback(
+            functools.partial(self._on_build_done, pending)
+        )
         self._pending[session.public_id] = pending
         return pending
 
-    def _on_build_done(self, task: asyncio.Task[SandboxRuntime]) -> None:
-        """构建结束后：清掉在飞记录、把建成的运行时收进缓存、消费掉没人 await 的异常。
-
-        没人 await 的情况是常态：``POST /sessions`` 起了构建就不管了，调用方只靠
-        ``GET /sessions/{id}`` 看状态。不消费异常会让 asyncio 在任务被回收时打
-        「exception was never retrieved」。
-
-        **收进缓存这一步必须在这里做**：后台建成的运行时若没人接，容器虽在、库里也有
-        ``sandbox_id``，但 ``_runtimes`` 里没有，下一次 ``ensure_runtime`` 会当成本进程
-        没建过而重走一遍 ``reconnect`` —— 实测那趟要 6~7s，等于白建一次。
-        """
-        pending: _Pending | None = None
-        for public_id, record in list(self._pending.items()):
-            if record.task is task:
-                del self._pending[public_id]
-                pending = record
-                break
+    def _on_build_done(self, pending: _Pending, task: asyncio.Task[SandboxRuntime]) -> None:
+        public_id = pending.public_id
+        is_current = self._pending.get(public_id) is pending
+        if is_current:
+            del self._pending[public_id]
 
         if task.cancelled():
             return
-        exc = task.exception()
-        if exc is not None:
-            logger.info("工作区构建未成功（详情见 _build_runtime 的日志）")
+        if task.exception() is not None:
+            logger.info("工作区构建失败：public_id=%s", public_id)
             return
-        if pending is None or pending.cancelled:
-            # 等待方已放弃（超时/删会话）：容器由构建任务自己回收，收进缓存等于留个死句柄
-            return
-        if pending.public_id not in self._runtimes:
-            self._runtimes[pending.public_id] = task.result()
-
-    def _abandon(self, pending: _Pending) -> None:
-        """放弃等待一次构建（超时/失败）：置软取消标志并让位给下一次重试。"""
-        pending.cancelled = True
-        if self._pending.get(pending.public_id) is pending:
-            del self._pending[pending.public_id]
+        runtime = task.result()
+        if is_current and not pending.cancelled:
+            self._runtimes.setdefault(public_id, runtime)
 
     async def _build_runtime(
         self, session: Session, pending: _Pending
     ) -> SandboxRuntime:
-        """建工作区并落库状态；失败时把原因写进 ``workspace_error``。
-
-        失败一律转成 ``WorkspaceError``：重试判定只认这一种，provider 抛什么类型的
-        异常都要落到「重建一次、仍失败就报固定措辞」这条路上，而不是穿成 500。
-        """
-        try:
-            runtime = await self._provision(session, pending)
-        except WorkspaceError as exc:
-            await self._mark(session, WORKSPACE_FAILED, error=str(exc))
-            raise
-        except Exception as exc:
-            # 原始原因只进库（ops 看）与日志，对调用方统一成 WorkspaceError
-            await self._mark(session, WORKSPACE_FAILED, error=str(exc))
-            raise WorkspaceError(str(exc)) from exc
-        await self._mark(session, WORKSPACE_READY, error=None)
-        return runtime
+        """沙箱创建失败时最多尝试三次，只记录最终的构建结果。"""
+        await self._mark(session, WORKSPACE_PROVISIONING, error=None)
+        for attempt in range(1, 4):
+            if pending.cancelled:
+                raise WorkspaceError("代码工作区创建已取消")
+            try:
+                runtime = await self._provision(session, pending)
+                await self._mark(session, WORKSPACE_READY, error=None)
+                return runtime
+            except Exception as exc:
+                if pending.cancelled:
+                    raise WorkspaceError("代码工作区创建已取消") from exc
+                if isinstance(exc, _SandboxCreationError) and attempt < 3:
+                    logger.warning(
+                        "沙箱创建失败，准备重试：public_id=%s attempt=%d/3",
+                        session.public_id, attempt, exc_info=True,
+                    )
+                    continue
+                await self._mark(session, WORKSPACE_FAILED, error=str(exc))
+                logger.exception("工作区构建失败：public_id=%s", session.public_id)
+                if isinstance(exc, WorkspaceError):
+                    raise
+                raise WorkspaceError(str(exc)) from exc
 
     async def _provision(self, session: Session, pending: _Pending) -> SandboxRuntime:
-        await self._mark(session, WORKSPACE_PROVISIONING, error=None)
         async with self._db.session() as db:
             row = await dao.get_session(db, session.db_id)
-            stored = row.sandbox_id if row is not None else None
+            if row is None:
+                raise WorkspaceError("会话不存在")
+            stored = row.sandbox_id
         workspace_id = str(row.workspace_id)
         volumes, volume_name, env = self._runtime_inputs(session, workspace_id=workspace_id)
         client = await self._create_sandbox_client(
             volumes, env, workspace_id, session.public_id, sandbox_id=stored
         )
-        if pending.cancelled:
-            # 等待方已经放弃（删会话/超时）：这个容器刚建出来就没主了，就地回收
-            await self._destroy_quietly(client)
-            raise WorkspaceError("代码工作区创建已取消")
-
         try:
+            if pending.cancelled:
+                raise WorkspaceError("工作区构建已取消")
             sandbox = self._wrap_sandbox(
                 client,
                 public_id=session.public_id,
@@ -704,15 +582,17 @@ class SessionManager:
                 self._store,
                 self._settings.memories_prefix,
             )
+
+            # 回填 sandbox_id / 卷名：既是「下次优先重连」的依据，也是删会话时的回收线索
+            async with self._db.session() as db:
+                await dao.set_session_sandbox(
+                    db, session.db_id, sandbox_id=sandbox.id, workspace_volume=volume_name
+                )
+            if pending.cancelled:
+                raise WorkspaceError("工作区构建已取消")
         except Exception:
             await self._destroy_quietly(client)
             raise
-
-        # 回填 sandbox_id / 卷名：既是「下次优先重连」的依据，也是删会话时的回收线索
-        async with self._db.session() as db:
-            await dao.set_session_sandbox(
-                db, session.db_id, sandbox_id=sandbox.id, workspace_volume=volume_name
-            )
         logger.info("代码工作区就绪：public_id=%s sandbox=%s", session.public_id, sandbox.id)
         return SandboxRuntime(
             sandbox=sandbox,
@@ -721,21 +601,31 @@ class SessionManager:
         )
 
 
-    async def _create_sandbox_client(self, volumes, env, workspace_id, public_id, sandbox_id: str | None = None) -> SandboxClient | None:
-        client = None
+    async def _create_sandbox_client(
+        self, volumes, env, workspace_id, public_id, sandbox_id: str | None = None,
+    ) -> SandboxClient:
         if sandbox_id:
             client = await self._provider.reconnect(sandbox_id, session_id=workspace_id, env=env)
             if client is not None:
                 logger.info("工作区重连成功：public_id=%s sandbox=%s", public_id, client.id)
-        if client is None:
-            client = await self._provider.create(
-                volumes,
-                env,
-                session_id=workspace_id,
-            )
-            logger.info("工作区创建完成：public_id=%s sandbox=%s", public_id, client.id)
+                return client
+        try:
+            client = await self._provider.create(volumes, env, session_id=workspace_id)
+        except Exception as exc:
+            raise _SandboxCreationError(str(exc)) from exc
+        logger.info("工作区创建完成：public_id=%s sandbox=%s", public_id, client.id)
         return client
 
+
+    @staticmethod
+    def _sandbox_credentials(session: Session) -> tuple[str, str]:
+        if session.repo is not None:
+            return git_credentials_for(session, session.repo.platform)
+        platforms = {binding.platform for binding in session.repositories.values()}
+        if len(platforms) != 1:
+            return "", ""
+        platform, = platforms
+        return git_credentials_for(session, Platform.of(platform))
 
     def _runtime_inputs(
         self, session: Session, *, workspace_id: str
@@ -768,7 +658,7 @@ class SessionManager:
             "GIT_ASKPASS": self._settings.git_askpass_path,
             "GIT_TERMINAL_PROMPT": "0",
         }
-        token, username = git_credentials_for(session, session.repo.platform)
+        token, username = self._sandbox_credentials(session)
         env[self._settings.sandbox_git_token_env] = token
         env[self._settings.sandbox_git_username_env] = username
         env["HARNESS_SESSION_ID"] = workspace_id
@@ -791,7 +681,9 @@ class SessionManager:
 
     def forget_archived_runtime(self, public_id: str) -> None:
         self._runtimes.pop(public_id, None)
-        self._pending.pop(public_id, None)
+        pending = self._pending.pop(public_id, None)
+        if pending is not None:
+            pending.cancelled = True
 
     async def _refresh_sandbox_credentials(
         self, session: Session, runtime: SandboxRuntime
@@ -800,7 +692,7 @@ class SessionManager:
         # Push current askpass/setup scripts first: after a service upgrade an already
         # running sandbox may still have the old username-via-env implementation.
         await self._provider.install_runtime_assets(runtime.sandbox)  # type: ignore[arg-type]
-        token, username = git_credentials_for(session, session.repo.platform)
+        token, username = self._sandbox_credentials(session)
         result = await runtime.sandbox.run(
             self._settings.sandbox_setup_command,
             envs={

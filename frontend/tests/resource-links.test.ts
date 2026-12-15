@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 
-import { parseResourceLink, resourceKey, resourceUrl } from '../src/lib/resourceLinks.ts'
+import { parseResourceLink, resourceKey, resourceUrl, selectedRepositoryId, sessionResourceLink } from '../src/lib/resourceLinks.ts'
 
 const origin = 'http://localhost:5173'
 const repo = 'https://github.com/acme/demo.git'
@@ -37,4 +37,27 @@ test('PR, pinned repository links, memory and published artifacts stay scoped to
   assert.equal(parse('/sessions/here/resources/artifact/uuid?download=true'), null)
   assert.equal(parse('https://github.com/another/demo/blob/main/app.py'), null)
   assert.equal(parse('https://example.test/docs/page.html'), null)
+})
+
+const repos = [{ id: 41, url: 'https://github.com/team/api' }, { id: 56, url: 'https://github.com/team/ui' }]
+
+test('multiple repositories require a valid session selection regardless of order', () => {
+  for (const list of [repos, [...repos].reverse()]) {
+    assert.equal(selectedRepositoryId(list), undefined)
+    assert.equal(selectedRepositoryId(list, 82), undefined)
+    assert.equal(selectedRepositoryId(list, 56), 56)
+  }
+  assert.equal(selectedRepositoryId(repos.slice(1)), undefined)
+})
+
+test('same PR number in two repositories opens distinct resources pinned to the binding', () => {
+  const resolve = (href: string) => sessionResourceLink(href, 'here', 'https://app.test', repos)
+  const api = resolve('https://github.com/team/api/pull/39')!
+  const ui = resolve('https://github.com/team/ui/pull/39')!
+  assert.notEqual(resourceKey(api), resourceKey(ui))
+  assert.equal(resourceUrl('here', ui), '/sessions/here/resources/pr/39?session_repo_id=56')
+  assert.deepEqual(resolve(resourceUrl('here', api)), api)
+  assert.equal(resolve('/resources/pr/39?session_repo_id=82'), null)
+  assert.equal(resolve('/ai_coding/project/repos/repo-56/src/index.ts')?.repositoryId, 56)
+  assert.equal(resolve('src/index.ts')?.repositoryId, undefined)
 })

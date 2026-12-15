@@ -17,7 +17,7 @@ from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from ai_coding_harness.agent.turn_state import TurnState
 from ai_coding_harness.config import Settings
 from ai_coding_harness.db import Base, dao
-from ai_coding_harness.db.dao.session_repositories import list_bindings, repository_index
+from ai_coding_harness.db.dao.session_repositories import add_binding, list_bindings, repository_index
 from ai_coding_harness.db.models import (
     AgentSession,
     PullRequest,
@@ -65,12 +65,13 @@ async def _database(tmp_path: Path):
         session.add(row)
         await session.flush()
         session_id = row.id
-        repo = await dao.create_repository(
-            session, session_id=row.id, owner="owner", name="repo", url="https://gitee.com/owner/repo",
+        await add_binding(
+            session, session_id=row.id, platform="gitee", owner="owner", name="repo", url="https://gitee.com/owner/repo",
         )
-        db.owner = Session.from_rows(row, repo)
+        db.owner = Session.from_row(row)
         db.owner.repositories = repository_index(await list_bindings(session, row.id))
-        db.binding_id = db.owner.get_repository().id
+        (db.binding_id,) = db.owner.repositories
+        db.owner = db.owner.for_repository(db.binding_id)
     try:
         yield db, session_id
     finally:
@@ -404,10 +405,10 @@ async def test_create_pr_uses_only_task_and_submission_from_current_session(
             resumed = AgentSession(public_id=uuid.uuid4(), user_id=1)
             session.add(resumed)
             await session.flush()
-            other_repo = await dao.create_repository(
-                session, session_id=resumed.id, owner="owner", name="repo", url="https://gitee.com/owner/repo",
+            await add_binding(
+                session, session_id=resumed.id, platform="gitee", owner="owner", name="repo", url="https://gitee.com/owner/repo",
             )
-            other = Session.from_rows(resumed, other_repo)
+            other = Session.from_row(resumed)
             other.repositories = repository_index(await list_bindings(session, resumed.id))
             assert await dao.get_task_by_id(session, session=other, task_id=task_id) is None
 

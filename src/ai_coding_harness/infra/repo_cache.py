@@ -90,14 +90,17 @@ class RepoSpec:
 
     @classmethod
     def from_session(cls, session: Session) -> RepoSpec:
-        """从会话描述组装（没有仓库的会话到不了这里）。"""
+        """Build a cache target from a request-local session explicitly bound to a repository."""
+        repo = session.repo
+        if repo is None:
+            raise ValueError("请先明确绑定目标会话仓库。")
         return cls(
-            owner=session.repo.owner,
-            repo=session.repo.repo,
-            url=session.repo_url,
-            token=session.repo.token or "",
-            git_username=session.repo.git_username or "oauth2",
-            platform=session.repo.platform,
+            owner=repo.owner,
+            repo=repo.repo,
+            url=repo.web_url,
+            token=repo.token or "",
+            git_username=repo.git_username or "oauth2",
+            platform=repo.platform,
         )
 
 

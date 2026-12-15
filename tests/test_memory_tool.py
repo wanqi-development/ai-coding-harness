@@ -6,10 +6,10 @@ from types import SimpleNamespace
 
 import pytest
 
+from tests.session_factory import single_repo_session
 from ai_coding_harness.agent.profiles import ORCHESTRATE_FORM, PLAN_FORM, QA_FORM
 from ai_coding_harness.backends.composite import memory_path
 from ai_coding_harness.config import Settings
-from ai_coding_harness.session.context import Session
 from ai_coding_harness.session.sandbox_runtime import SandboxRuntime
 from ai_coding_harness.tools import memory as memory_mod
 from ai_coding_harness.tools.git import GiteeRepo
@@ -83,7 +83,7 @@ def _tools(backend: _FakeBackend, form: str = ORCHESTRATE_FORM):
         Settings(_env_file=None),
         SimpleNamespace(name="web_search_tool"),  # type: ignore[arg-type]
         SimpleNamespace(name="fetch_url_tool"),  # type: ignore[arg-type]
-        Session("s", 1, REPO, REPO.web_url),
+        single_repo_session("s", 1, REPO),
         SandboxRuntime(None, backend),  # type: ignore[arg-type]
         form=form,
     )
@@ -99,7 +99,7 @@ def _planning_tools(backend: _FakeBackend, role: str):
         if role == PLAN_FORM
         else build_subagent_tools(
             role, Settings(_env_file=None), SimpleNamespace(name="search"),
-            SimpleNamespace(name="fetch"), Session("s", 1, REPO, REPO.web_url),
+            SimpleNamespace(name="fetch"), single_repo_session("s", 1, REPO),
             SandboxRuntime(None, backend),  # type: ignore[arg-type]
         )
     )

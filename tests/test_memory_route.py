@@ -29,6 +29,7 @@ from ai_coding_harness.backends.composite import (
 )
 from ai_coding_harness.config import Settings
 from ai_coding_harness.db import dao
+from ai_coding_harness.db.dao.session_repositories import RepositoryBinding
 
 SESSION_ID = "6f1a7c58-0000-4000-8000-000000000001"
 PUBLIC_ID = UUID(SESSION_ID)
@@ -87,28 +88,27 @@ def _app_with_store(store: Any) -> FastAPI:
 async def _get(app: FastAPI, path: str) -> httpx.Response:
     transport = httpx.ASGITransport(app=app)
     async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
-        return await client.get(path)
+        return await client.get(path + ("&" if "?" in path else "?") + "session_repo_id=1")
 
 
 def _patch_session(monkeypatch: pytest.MonkeyPatch, repo: Any) -> None:
-    async def get_session_with_repo(db: Any, *, public_id: UUID) -> Any:
+    async def get_session_by_public_id(db: Any, *, public_id: UUID) -> Any:
         assert public_id == PUBLIC_ID
         row = SimpleNamespace(
             id=1,
             public_id=public_id,
             status="active",
-            gitee_token=None,
-            gitee_username=None,
-            git_platform="gitee",
             user_id=None,
         )
-        return row, repo
+        return row
 
     async def list_bindings(db: Any, session_id: int) -> tuple:
         assert session_id == 1
-        return ()
+        if repo is None:
+            return ()
+        return (RepositoryBinding(1, 1, repo.url, PLATFORM, repo.owner, repo.name),)
 
-    monkeypatch.setattr(dao, "get_session_with_repo", get_session_with_repo)
+    monkeypatch.setattr(dao, "get_session_by_public_id", get_session_by_public_id)
     monkeypatch.setattr("ai_coding_harness.session.context.list_bindings", list_bindings)
 
 
@@ -223,7 +223,7 @@ async def test_a_bad_id_is_400_and_a_missing_session_is_404(monkeypatch) -> None
     async def missing(db: Any, *, public_id: UUID) -> Any:
         return None
 
-    monkeypatch.setattr(dao, "get_session_with_repo", missing)
+    monkeypatch.setattr(dao, "get_session_by_public_id", missing)
     assert (await _get(_app(store), f"/sessions/{SESSION_ID}/memory")).status_code == 404
     assert store.reads == [], "会话都没找到，不该去读 store"
 

@@ -26,18 +26,19 @@ async def load_worker_session(
         except ValueError:
             return None
         async with database.session() as db:
-            found = await dao.get_session_with_repo(db, public_id=parsed)
-        if found is None:
+            row = await dao.get_session_by_public_id(db, public_id=parsed)
+        if row is None:
             return None
-        row, repo = found
-        if repo is None or row.status != "active":
+        if row.status != "active":
             return None
-        session = Session.from_rows(row, repo)
-        if cache is not None:
-            await cache.put_if_absent(SessionSnapshot.from_session(session))
+        session = Session.from_row(row)
     if session.status != "active":
         return None
     await refresh_session_context(session, database, settings)
+    if not session.repositories:
+        return None
+    if cached is None and cache is not None:
+        await cache.put_if_absent(SessionSnapshot.from_session(session))
     return session
 
 

@@ -25,7 +25,7 @@ import {
 } from '../../lib/memoryTree'
 import MarkdownContent from '../MarkdownContent.vue'
 
-const props = defineProps<{ sessionId: string }>()
+const props = defineProps<{ sessionId: string; repositoryId: number }>()
 
 const snapshot = ref<MemorySnapshot | null>(null)
 const selectedPath = ref('')
@@ -43,7 +43,7 @@ async function load() {
   loading.value = true
   error.value = ''
   try {
-    const result = await getMemory(id)
+    const result = await getMemory(id, props.repositoryId)
     // 用户可能已经切走：旧会话的记忆不许盖到新会话上
     if (props.sessionId === id) {
       snapshot.value = result
@@ -72,7 +72,7 @@ async function openDocument(path: string) {
   documentLoading.value = true
   error.value = ''
   try {
-    const result = await getMemoryDocument(id, path)
+    const result = await getMemoryDocument(id, path, props.repositoryId)
     if (props.sessionId === id) {
       selectedPath.value = path
       selectedContent.value = result.content

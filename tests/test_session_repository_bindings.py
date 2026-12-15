@@ -30,7 +30,7 @@ async def test_worker_refreshes_bindings_even_on_session_cache_hit(tmp_path):
             db.add_all(rows)
             await db.flush()
             for row in rows:
-                await dao.create_repository(
+                await add_binding(
                     db, session_id=row.id, platform="github", owner="Team", name="Backend",
                     url="https://github.com/Team/Backend",
                 )
@@ -40,7 +40,7 @@ async def test_worker_refreshes_bindings_even_on_session_cache_hit(tmp_path):
             settings=settings, database=database, cache=cache, public_id=str(first),
         )
         assert [repo.name for repo in session.repositories.values()] == ["backend"]
-        backend = session.get_repository()
+        (backend,) = session.repositories.values()
         assert await cache.get(str(first)) is not None
 
         async with database.session() as db:
@@ -56,11 +56,11 @@ async def test_worker_refreshes_bindings_even_on_session_cache_hit(tmp_path):
         assert [repo.name for repo in refreshed.repositories.values()] == ["backend", "frontend"]
         assert refreshed.get_repository(backend.id).repository_id == second_repos[0].repository_id
         assert refreshed.get_repository(backend.id).id != second_repos[0].id
-        with pytest.raises(ValueError, match="多个仓库"):
+        with pytest.raises(ValueError, match="明确指定"):
             refreshed.get_repository()
         with pytest.raises(ValueError, match="未绑定"):
             refreshed.get_repository(second_repos[0].id)
-        assert refreshed.repo.repo == "Backend"
+        assert refreshed.repo is None and not refreshed.repo_url
     finally:
         await database.dispose()
 
@@ -73,23 +73,33 @@ def test_migration_backfills_shared_identity_for_existing_sessions():
     from alembic.operations import Operations
     from sqlalchemy import create_engine, text
 
-    from ai_coding_harness.db.models import Repository, RepositoryIdentity, SessionRepository
+    from ai_coding_harness.db.models import RepositoryIdentity, SessionRepository, User
 
     migration = runpy.run_path(str(Path(__file__).resolve().parents[1] /
                                    "alembic/versions/19f4c7e526a8_session_repository_bindings.py"))
     engine = create_engine(postgres_url())
     try:
         with engine.begin() as connection:
+            User.__table__.create(connection)
             AgentSession.__table__.create(connection)
-            Repository.__table__.create(connection)
+            connection.exec_driver_sql("""
+                CREATE TABLE repositories (
+                    id BIGSERIAL PRIMARY KEY,
+                    session_id BIGINT NOT NULL UNIQUE REFERENCES sessions(id),
+                    owner TEXT NOT NULL,
+                    name TEXT NOT NULL,
+                    url TEXT NOT NULL,
+                    platform TEXT NOT NULL
+                )
+            """)
             for session_id, owner in ((1, "team"), (2, "TEAM")):
                 connection.execute(AgentSession.__table__.insert().values(
                     id=session_id, public_id=uuid4(),
                 ))
-                connection.execute(Repository.__table__.insert().values(
-                    session_id=session_id, platform="github", owner=owner, name="backend",
-                    url="https://github.com/team/backend",
-                ))
+                connection.execute(text("""
+                    INSERT INTO repositories (session_id, platform, owner, name, url)
+                    VALUES (:sid, 'github', :owner, 'backend', 'https://github.com/team/backend')
+                """), {"sid": session_id, "owner": owner})
             with Operations.context(MigrationContext.configure(connection)):
                 migration["upgrade"]()
             identities = connection.execute(RepositoryIdentity.__table__.select()).all()
@@ -107,7 +117,7 @@ def test_migration_backfills_shared_identity_for_existing_sessions():
 
 
 @pytest.mark.asyncio
-async def test_create_session_with_additional_repositories_is_atomic(tmp_path):
+async def test_create_session_with_equal_repositories_is_atomic(tmp_path):
     from sqlalchemy import select
 
     settings = Settings(
@@ -121,18 +131,17 @@ async def test_create_session_with_additional_repositories_is_atomic(tmp_path):
     try:
         with pytest.raises(ValueError, match="重复"):
             await manager.create_session(
-                "https://github.com/team/backend",
-                additional_repositories=("https://github.com/TEAM/Backend.git",),
+                ["https://github.com/team/backend", "https://github.com/TEAM/Backend.git"],
             )
         async with database.session() as db:
             assert await db.scalar(select(AgentSession.id)) is None
         created = await manager.create_session(
-            "https://github.com/team/backend",
-            additional_repositories=("https://github.com/team/frontend",),
+            ["https://github.com/team/backend", "https://github.com/team/frontend"],
         )
         session = created.session
-        reused = await manager.create_session("https://github.com/team/backend")
-        assert reused.reused and reused.session.repositories == session.repositories
+        another = await manager.create_session(["https://github.com/team/backend"])
+        assert another.session.db_id != session.db_id
+        assert session.repo is None
         async with database.session() as db:
             bindings = await list_bindings(db, created.session.db_id)
             assert created.session.repositories == {repo.id: repo for repo in bindings}
@@ -163,8 +172,7 @@ async def test_credentials_follow_user_and_target_platform_without_entering_bind
                 gitee_access_token="owner-gitee-token", gitee_username="owner-gitee",
             )
         created = await manager.create_session(
-            "https://github.com/team/backend", user_id=1,
-            additional_repositories=("https://gitee.com/team/backend",),
+            ["https://github.com/team/backend", "https://gitee.com/team/backend"], user_id=1,
         )
         session = created.session
         targets = {b.platform: repository_spec_for(session, b) for b in session.repositories.values()}
@@ -173,7 +181,7 @@ async def test_credentials_follow_user_and_target_platform_without_entering_bind
         assert targets["gitee"].git_username == "owner-gitee"
         assert "-token" not in repr(session)
         assert "-token" not in repr(session.repositories)
-        cleared = replace(session, repo=replace(session.repo, token=""))
+        cleared = replace(session, runtime_settings=replace(session.runtime_settings, github_access_token=""))
         assert git_credentials_for(cleared, Platform.GITHUB)[0] == ""
         mismatched = replace(session, runtime_settings=replace(session.runtime_settings, user_id=2))
         assert git_credentials_for(mismatched, Platform.GITEE)[0] == ""

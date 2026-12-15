@@ -5,9 +5,9 @@
 - **合流**：并发 ensure 只建一次；已有运行时直接复用；
 - **缓存**：不管谁等的结果，建成的运行时都收进 ``_runtimes``（后台建的若不收，下一次
   ensure 会当成本进程没建过而重连一趟）；失败或被放弃的构建不收；
-- **重试**：构建失败只重试一次，两次都失败才抛 ``WorkspaceError``（对用户说固定措辞），
-  且任何异常类型都走这条路径（不能穿成 500）；
-- **软取消**：等待方放弃（超时/删会话）后，构建任务自己回收刚建出来的容器；
+- **重试**：仅创建沙箱失败时重试，三次都失败才抛 ``WorkspaceError``（对用户说固定措辞），
+  其他异常直接转为 WorkspaceError（不能穿成 500）；
+- **软取消**：会话归档或删除后，构建任务自己回收刚建出来的容器；
 - **回收**：删会话时进程里没有运行时，就按库里记的 sandbox_id 调 ``terminate``；
 - **重连优先**：库里记着 sandbox_id 且重连成功时，不新建容器。
 """
@@ -19,6 +19,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from tests.session_factory import single_repo_session
 from ai_coding_harness.config import Settings
 from ai_coding_harness.db import dao
 from ai_coding_harness.session import manager as manager_module
@@ -38,11 +39,10 @@ STORED_SANDBOX = "sb-stored"
 
 
 def make_session() -> Session:
-    return Session(
+    return single_repo_session(
         public_id=PUBLIC_ID,
         db_id=DB_ID,
         repo=GiteeRepo(owner="owner", repo="repo", token="tok", git_username="oauth2"),
-        repo_url="https://gitee.com/owner/repo.git",
     )
 
 
@@ -165,7 +165,7 @@ def recorder(monkeypatch: pytest.MonkeyPatch) -> Recorder:
         rec.session_status.append(status)
 
     async def get_session(db, session_id):
-        return SimpleNamespace(sandbox_id=rec.stored_sandbox_id)
+        return SimpleNamespace(sandbox_id=rec.stored_sandbox_id, workspace_id="00000000-0000-4000-8000-000000000123")
 
     monkeypatch.setattr(dao, "set_workspace_status", set_workspace_status)
     monkeypatch.setattr(dao, "set_session_sandbox", set_session_sandbox)
@@ -237,19 +237,17 @@ async def test_ensure_reuses_ready_runtime(recorder: Recorder) -> None:
 async def test_changed_credentials_refresh_the_existing_sandbox(recorder: Recorder) -> None:
     provider = FakeProvider()
     mgr = make_manager(provider)
-    original = Session(
+    original = single_repo_session(
         public_id=PUBLIC_ID,
         db_id=DB_ID,
         repo=GiteeRepo(owner="owner", repo="repo", token="old", git_username="alice"),
-        repo_url="https://gitee.com/owner/repo.git",
         credential_version=1,
     )
     runtime = await mgr.ensure_runtime(original)
-    updated = Session(
+    updated = single_repo_session(
         public_id=PUBLIC_ID,
         db_id=DB_ID,
         repo=GiteeRepo(owner="owner", repo="repo", token="new", git_username="alice2"),
-        repo_url=original.repo_url,
         credential_version=2,
     )
 
@@ -312,24 +310,27 @@ async def test_retry_once_then_success(recorder: Recorder) -> None:
     assert runtime.sandbox.id == "sb-new-2"
     assert recorder.workspace_status == [
         (WORKSPACE_PROVISIONING, None),
-        (WORKSPACE_FAILED, "opensandbox 503"),
-        (WORKSPACE_PROVISIONING, None),
         (WORKSPACE_READY, None),
     ]
 
 
-async def test_two_failures_raise_workspace_error(recorder: Recorder) -> None:
-    """两次都失败：抛 ``WorkspaceError``（调用方据此说固定措辞），不无限重试。"""
-    provider = FakeProvider(fail_times=2)
+async def test_three_failures_raise_workspace_error(recorder: Recorder) -> None:
+    """连续三次失败后抛出异常，后续请求可以重新构建。"""
+    provider = FakeProvider(fail_times=3)
     mgr = make_manager(provider)
 
     with pytest.raises(WorkspaceError):
         await mgr.ensure_runtime(make_session())
 
-    assert len(provider.created) == 2
+    assert len(provider.created) == 3
     assert recorder.workspace_status[-1] == (WORKSPACE_FAILED, "opensandbox 503")
     await settle()
     assert mgr._pending == {}
+    assert mgr._runtimes == {}
+    session = make_session()
+    runtime = await mgr.ensure_runtime(session)
+    assert await mgr.ensure_runtime(session) is runtime
+    assert len(provider.created) == 4
 
 
 async def test_provider_failure_becomes_workspace_error(recorder: Recorder) -> None:
@@ -445,3 +446,33 @@ async def test_reconnect_failure_falls_back_to_create(recorder: Recorder) -> Non
     assert provider.created == ["sb-new-1"]
     assert runtime.sandbox.id == "sb-new-1"
     assert recorder.sandbox_writes[-1][0] == "sb-new-1"
+
+
+async def test_cancelled_waiter_does_not_cancel_shared_build(recorder: Recorder) -> None:
+    provider = FakeProvider()
+    provider.gate = asyncio.Event()
+    mgr = make_manager(provider)
+    session = make_session()
+    waiter = asyncio.create_task(mgr.ensure_runtime(session))
+    await settle()
+    waiter.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await waiter
+    provider.gate.set()
+    runtime = await mgr.ensure_runtime(session)
+    assert runtime.sandbox.id == "sb-new-1"
+    assert len(provider.created) == 1
+
+
+async def test_backend_failure_reclaims_client_without_retry(recorder, monkeypatch):
+    provider = FakeProvider()
+    mgr = make_manager(provider)
+
+    def fail_backend(*args, **kwargs):
+        raise RuntimeError("backend failed")
+
+    monkeypatch.setattr(manager_module, "build_composite_backend", fail_backend)
+    with pytest.raises(WorkspaceError, match="backend failed"):
+        await mgr.ensure_runtime(make_session())
+    assert provider.created == provider.destroyed == ["sb-new-1"]
+    assert recorder.workspace_status[-1] == (WORKSPACE_FAILED, "backend failed")

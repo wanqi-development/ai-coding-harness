@@ -9,7 +9,7 @@ from httpx import ASGITransport, AsyncClient
 
 from ai_coding_harness.api.routes import chat, repo, repository_catalog, sessions
 from ai_coding_harness.config import Settings
-from ai_coding_harness.db import dao
+from ai_coding_harness.db.dao.session_repositories import add_binding
 from ai_coding_harness.db.models import AgentSession, SessionRecord, User
 from ai_coding_harness.server.session_loader import load_worker_session
 from ai_coding_harness.session.session_cache import MemorySessionCache
@@ -32,7 +32,7 @@ async def test_session_owner_and_read_only_admin_access(tmp_path, monkeypatch):
             row = AgentSession(public_id=public_id, user_id=1)
             session.add(row)
             await session.flush()
-            await dao.create_repository(
+            await add_binding(
                 session, session_id=row.id, owner="owner", name="repo",
                 url="https://github.com/owner/repo", platform="github",
             )
@@ -76,7 +76,8 @@ async def test_session_owner_and_read_only_admin_access(tmp_path, monkeypatch):
             repository_url = f"{base}/repositories"
             initial = (await client.get(repository_url, headers=owner)).json()
             assert len(initial) == 1 and initial[0]["full_name"] == "owner/repo"
-            assert (await client.get(f"{base}/repo", headers=owner)).status_code == 200
+            assert (await client.get(f"{base}/repo", headers=owner)).status_code == 422
+            assert (await client.get(f"{base}/repo?repo_id={initial[0]['id']}", headers=owner)).status_code == 200
             registered = await client.post("/me/repositories", headers=owner, json={
                 "url": "https://github.com/owner/frontend.git",
             })

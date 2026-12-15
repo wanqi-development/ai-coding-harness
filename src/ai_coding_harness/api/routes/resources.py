@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+
 import asyncio
 import codecs
 import hashlib
@@ -17,7 +18,9 @@ from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi.responses import FileResponse, Response, StreamingResponse
 from pydantic import BaseModel
 
-from ai_coding_harness.api.routes.sessions import _archive_source, get_memory, get_memory_document
+from ai_coding_harness.api.routes.sessions import (
+    _archive_source, _target_binding, get_memory, get_memory_document,
+)
 from ai_coding_harness.api.session_lookup import current_user_id, resolve_session
 from ai_coding_harness.db import dao
 from ai_coding_harness.db.dao import skill_drafts as drafts
@@ -30,6 +33,8 @@ from ai_coding_harness.infra.repo_cache import (
 )
 from ai_coding_harness.safety.redact import redact, secret_terms
 from ai_coding_harness.server.pull_tracking import PullTracker
+from ai_coding_harness.server.turn.common import WORKSPACE_ERROR_MESSAGE
+from ai_coding_harness.session.manager import WorkspaceError
 from ai_coding_harness.server.resources import (
     IMAGE_TYPES,
     PREVIEW_BYTES,
@@ -136,7 +141,7 @@ def _stream_artifact(store, key, size, start, stop):
 
 async def _artifact_resource(request, session_id, name, offset, download, inline):
     # Archived sessions retain their published resources without re-creating a sandbox.
-    session, _ = await _archive_source(request, session_id, allow_admin=True)
+    session = await _archive_source(request, session_id, allow_admin=True)
     settings = request.app.state.settings
     key = artifact_key(str(session.public_id), name)
     store, item = await asyncio.to_thread(read_artifact, settings, key)
@@ -182,10 +187,10 @@ async def _artifact_resource(request, session_id, name, offset, download, inline
 
 
 async def _sandbox_resource(
-    request, session, settings, kind, name, *, offset, line, version, inline,
+    request, session, settings, kind, name, *, offset, line, version, inline, repo_dir,
 ):
     root, path = workspace_path(
-        settings, session.repo.repo, kind, name, session_id=str(session.public_id),
+        settings, repo_dir, kind, name, session_id=str(session.public_id),
     )
     if kind == "sandbox" and name.startswith("skill-creator/drafts/"):
         parts = path.split("/", 3)
@@ -220,12 +225,15 @@ async def _sandbox_resource(
                 version=digest, first_line=first_line,
             )
             preview.content = redact(preview.content, secret_terms(
-                session.repo.token, *settings.code_platform_secret_values(), *settings.model_secret_values(),
+                session.repo.token if session.repo else None, *settings.code_platform_secret_values(), *settings.model_secret_values(),
             ))
             return preview
         if await drafts.has_draft(db, session.db_id, actor, draft_name):
             raise ResourceError("本会话中没有该 Skill 草稿文件。", 404)
-    runtime = await request.app.state.manager.ensure_runtime(session)
+    try:
+        runtime = await request.app.state.manager.ensure_runtime(session)
+    except WorkspaceError as exc:
+        raise ResourceError(WORKSPACE_ERROR_MESSAGE, 409) from exc
     media = mime_for(path)
     chunk = await read_sandbox_chunk(
         runtime.sandbox, root, path, offset=offset, line=max(1, line - 12) if not offset else 1,
@@ -254,8 +262,9 @@ async def _sandbox_resource(
                 headers={**_CACHE_HEADERS, "Content-Length": str(chunk.size)},
             )
         url = f"/sessions/{session.public_id}/resources/{kind}/{quote(name, safe='/')}"
+        target = f"&session_repo_id={session.target_binding.id}" if kind == "workspace" else ""
         return ResourcePreview(
-            title=title, format="image", size=chunk.size, source_url=f"{url}?inline=true&version={revision}",
+            title=title, format="image", size=chunk.size, source_url=f"{url}?inline=true&version={revision}{target}",
         )
     if inline:
         raise ResourceError("该文件不支持内嵌显示。")
@@ -265,7 +274,7 @@ async def _sandbox_resource(
         message="二进制文件可发布后下载。" if b"\x00" in chunk.data else None,
     )
     preview.content = redact(preview.content, secret_terms(
-        session.repo.token, *settings.code_platform_secret_values(), *settings.model_secret_values()
+        session.repo.token if session.repo else None, *settings.code_platform_secret_values(), *settings.model_secret_values()
     ))
     return preview
 
@@ -298,6 +307,7 @@ async def read_resource(
     ref: str = Query("", max_length=256), offset: int = Query(0, ge=0, le=2**53 - 1),
     line: int = Query(1, ge=1, le=10_000_000),
     version: str = Query("", max_length=160), download: bool = False, inline: bool = False,
+    session_repo_id: int | None = None,
 ):
     kind, _, name = resource_ref.partition("/")
     try:
@@ -309,6 +319,11 @@ async def read_resource(
         manager = request.app.state.manager
         settings = manager.settings_for(session)
         db = request.app.state.database
+        repo_dir = ""
+        if kind in {"repo", "repo-link", "workspace", "pr"}:
+            binding = _target_binding(session, session_repo_id)
+            repo_dir = binding.checkout_subdir
+            session = session.for_repository(binding.id)
         if kind == "plan":
             async with db.session() as sql:
                 plan = await dao.get_plan(sql, session_id=session.db_id, plan_id=_number(name))
@@ -334,9 +349,9 @@ async def read_resource(
             return ResourcePreview(title=f"评审 #{review.id}", format="markdown", content=body)
         if kind == "memory":
             if name in {"", "index.md"}:
-                index = await get_memory(session_id, request)
+                index = await get_memory(session_id, request, session_repo_id)
                 return ResourcePreview(title="仓库记忆", format="markdown", content=index.content or "")
-            document = await get_memory_document(session_id, relative_path(name), request)
+            document = await get_memory_document(session_id, relative_path(name), request, session_repo_id)
             return ResourcePreview(title=name, format="markdown", content=document.content)
         if kind == "pr":
             number = _number(name)
@@ -372,7 +387,7 @@ async def read_resource(
         if kind in {"workspace", "sandbox"}:
             return await _sandbox_resource(
                 request, session, settings, kind, name, offset=0 if inline else offset,
-                line=1 if inline else line, version=version, inline=inline,
+                line=1 if inline else line, version=version, inline=inline, repo_dir=repo_dir,
             )
         if kind in {"repo", "repo-link"}:
             return await _repo_resource(settings, session, name, ref, linked=kind == "repo-link")

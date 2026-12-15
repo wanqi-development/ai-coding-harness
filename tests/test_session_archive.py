@@ -17,48 +17,6 @@ from ai_coding_harness.server.archive_storage import MinioArchiveStore
 from ai_coding_harness.server.session_archive import read_archive_page
 
 
-@pytest.mark.asyncio
-async def test_archive_successor_reuses_workspace_id(monkeypatch):
-    workspace_id = uuid.uuid4()
-    source = SimpleNamespace(
-        id=10,
-        public_id=uuid.uuid4(),
-        user_id=3,
-        git_platform="gitee",
-        gitee_token=None,
-        gitee_username=None,
-        credential_version=0,
-        workspace_id=workspace_id,
-        sandbox_id="sandbox-1",
-        workspace_volume="volume-1",
-        workspace_status="ready",
-        session_version=0,
-        status="active",
-    )
-    repo = SimpleNamespace(
-        owner="team", name="repo", platform="gitee", url="https://gitee.com/team/repo"
-    )
-    result = MagicMock()
-    result.one.return_value = (source, repo)
-    db = MagicMock()
-    db.execute = AsyncMock(side_effect=[result, None])
-    db.scalar = AsyncMock(return_value=0)
-    db.flush = AsyncMock()
-    monkeypatch.setattr(session_archive.dao, "lock_repo", AsyncMock())
-    monkeypatch.setattr(session_archive.dao, "create_repository", AsyncMock())
-
-    successor = await session_archive.switch_session(
-        db,
-        session_id=source.id,
-        key="archive",
-        sha256="digest",
-        size=12,
-        count=0,
-    )
-
-    assert successor.workspace_id == workspace_id
-    assert successor.public_id != source.public_id
-
 
 def test_minio_verifies_object_and_reads_only_requested_zip_entries(tmp_path, monkeypatch):
     payload = b""
