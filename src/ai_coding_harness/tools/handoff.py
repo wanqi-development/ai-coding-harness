@@ -20,7 +20,7 @@ from langchain_core.tools import BaseTool, tool
 from langgraph.errors import GraphInterrupt
 from langgraph.types import Command, interrupt
 
-from ai_coding_harness.agent.profiles import TASK_TYPES, IntentKind, profile_for
+from ai_coding_harness.agent.profiles import SKILL_CREATOR_FORM, TASK_TYPES, IntentKind, profile_for
 from ai_coding_harness.agent.turn_context import TurnContext, current_turn
 from ai_coding_harness.core.stream import (
     RUN_EVENT_KIND,
@@ -163,6 +163,8 @@ def build_handoff_tools(ctx: HandoffContext) -> list[BaseTool]:
             if ordinal is None:
                 return ALREADY
 
+        if not resuming and target.form == SKILL_CREATOR_FORM:
+            await ctx.manager.prepare_skill_drafts(turn_context.session, turn_context.runtime)
         inner = ctx.manager.get_agent(turn_context.runtime, turn_context.session, target)
         thread = f"{ctx.manager.thread_id(turn_context.session)}::handoff-{ordinal}"
         if resuming:

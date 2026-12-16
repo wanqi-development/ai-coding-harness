@@ -169,11 +169,12 @@ async def test_initialization_installs_authoring_assets_and_preserves_session_fi
         f"{root}/imports/session/download.txt": "import",
         f"{root}/dependencies/session/bin/tool": "dependency",
     }
-    client = FakeClient({**session_files, f"{root}/guides/core.md": "old core"})
+    client = FakeClient({**session_files, f"{root}/guides/test-cases.md": "old cases"})
 
     await make_provider()._install_assets(client)
 
     source = REPO / "sandbox" / "skill-creator"
+    assert f"{root}/INDEX.md" not in client.files
     for path in source.rglob("*.md"):
         assert client.files[f"{root}/{path.relative_to(source).as_posix()}"] == path.read_text(
             encoding="utf-8"

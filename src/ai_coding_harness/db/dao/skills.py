@@ -91,27 +91,61 @@ async def catalog(database, name=None, *, roles=None) -> list[PublishedSkill]:
 
 
 async def load_package(database, version_id: int) -> SkillDraft:
+    return (await load_packages(database, {version_id}))[version_id]
+
+
+async def load_packages(database, version_ids: set[int]) -> dict[int, SkillDraft]:
+    if not version_ids:
+        return {}
+    grouped = {version_id: [] for version_id in version_ids}
     async with database.session() as db:
-        rows = (await db.scalars(select(File).where(File.version_id == version_id))).all()
-    return restore_package(rows)
+        rows = (await db.scalars(select(File).where(File.version_id.in_(version_ids)))).all()
+    for row in rows:
+        grouped[row.version_id].append(row)
+    return {version_id: restore_package(rows) for version_id, rows in grouped.items()}
 
 
-async def sync_manifests(database, *, draft_owner: tuple[int, int] | None = None):
+@dataclass(frozen=True, slots=True)
+class PublishedManifest:
+    version: Version
+    roles: tuple[str, ...]
+    paths: tuple[str, ...]
+
+
+async def published_manifests(
+    database, *, version_ids: set[int] | None = None, name: str | None = None,
+) -> list[PublishedManifest]:
+    """Read current publications with their roles, or exact published versions for resume."""
+    if version_ids is not None and not version_ids:
+        return []
+    paths = select(func.array_agg(File.path)).where(File.version_id == Version.id).scalar_subquery()
+    query = select(Version, paths).where(Version.status == PUBLISHED).order_by(Version.name, Version.id)
+    if version_ids is None:
+        roles = select(func.array_agg(Role.role)).where(Role.skill_id == Version.skill_id).scalar_subquery()
+        query = query.join(Skill, Skill.current_version_id == Version.id).add_columns(roles)
+    else:
+        query = query.where(Version.id.in_(version_ids))
+    if name is not None:
+        query = query.where(Version.name == name)
+    async with database.session() as db:
+        rows = (await db.execute(query)).all()
+    return [
+        PublishedManifest(
+            row[0], tuple(sorted(row[2] or ())) if version_ids is None else (),
+            tuple(sorted({"SKILL.md", *(row[1] or ())})),
+        )
+        for row in rows
+    ]
+
+
+async def draft_manifests(database, *, session_id: int, user_id: int) -> list[tuple[Version, list[str]]]:
     """Read version metadata and paths without loading file contents."""
     query = (
         select(Version, File.path)
         .outerjoin(File, File.version_id == Version.id)
+        .where(Version.status == DRAFT, Version.session_id == session_id, Version.user_id == user_id)
         .order_by(Version.name, File.path)
     )
-    if draft_owner is None:
-        query = query.join(Skill, Skill.current_version_id == Version.id).where(
-            Version.status == PUBLISHED,
-        )
-    else:
-        session_id, user_id = draft_owner
-        query = query.where(
-            Version.status == DRAFT, Version.session_id == session_id, Version.user_id == user_id,
-        )
     async with database.session() as db:
         rows = (await db.execute(query)).all()
     entries: dict[int, tuple[Version, list[str]]] = {}

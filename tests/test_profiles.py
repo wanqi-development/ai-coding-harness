@@ -96,14 +96,15 @@ class TestMiddlewareAssembly:
     )
     def test_order_and_policy_per_intent(self, intent, role, policy_name, memory_writable):
         safety, approval = SimpleNamespace(), SimpleNamespace()
+        profile = profiles_module.profile_for(intent)
         context = MiddlewareContext(
             settings=Settings(_env_file=None, context_summary_enabled=False),
             repo=REPO,
             backend=SimpleNamespace(),
             safety=safety,
             git_approval=approval,
+            main_skill_role="planner" if profile.form == profiles_module.PLAN_FORM else profile.form,
         )
-        profile = profiles_module.profile_for(intent)
         stack = get_middleware(profile, role=role, model=SimpleNamespace(), context=context)
 
         expected = [
@@ -121,7 +122,7 @@ class TestMiddlewareAssembly:
             expected.append("PlanStepContextMiddleware")
         expected.extend([
             "ReasoningHistoryMiddleware", "StreamUsageMiddleware", "ExecutionModelAuditMiddleware",
-            "LoggingMiddleware", "ModelRetryMiddleware",
+            "LoggingMiddleware", "RoleSkillsMiddleware", "ModelRetryMiddleware",
         ])
 
         assert [type(middleware).__name__ for middleware in stack] == expected

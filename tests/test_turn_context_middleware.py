@@ -188,19 +188,14 @@ def test_no_clarification_means_no_block() -> None:
 
 
 async def test_native_context_shared_with_subagent_and_isolated_between_turns(monkeypatch):
-    from unittest.mock import AsyncMock
 
     from langgraph.store.memory import InMemoryStore
 
-    from ai_coding_harness.agent.middleware import role_skills
     from ai_coding_harness.backends.user_preferences import UserPreferenceStore
 
     store = InMemoryStore()
     for user_id in (1, 2):
         await UserPreferenceStore(store, user_id).save("git.branch", f"branch-rule-{user_id}")
-    queries = AsyncMock(return_value=[])
-    monkeypatch.setattr(role_skills, "catalog", queries)
-    skills = role_skills.TurnSkills(None, None, "/skills", {"coder"})
     prompts = []
     seen = {}
     tasks = {}
@@ -208,8 +203,7 @@ async def test_native_context_shared_with_subagent_and_isolated_between_turns(mo
     class Probe(AgentMiddleware):
         async def abefore_agent(self, state, runtime):
             seen.setdefault(runtime.context.request.message, []).append(runtime.context)
-            await skills.prepare()
-            assert runtime.context.skills.catalog == {"coder": []}
+            assert runtime.context.skills.catalog == {}
 
         async def awrap_model_call(self, request, handler):
             prompts.append((request.runtime.context.session.user_id, request.system_message.text))
@@ -269,7 +263,6 @@ async def test_native_context_shared_with_subagent_and_isolated_between_turns(mo
         assert tasks[message] is task
 
     await asyncio.gather(run("one"), run("two"))
-    assert queries.await_count == 2
     assert len(prompts) == 10
     for user_id, text in prompts:
         assert f"branch-rule-{user_id}" in text

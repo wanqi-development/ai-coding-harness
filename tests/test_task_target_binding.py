@@ -45,6 +45,7 @@ async def test_target_is_bound_inside_executor_ignoring_old_task_9(tmp_path, mon
     settings = Settings(
         _env_file=None, database_url=postgres_url(),
     )
+    monkeypatch.setattr("ai_coding_harness.server.turn.runner.sync_skill_workspace", AsyncMock())
     database = PostgresTestDatabase(settings)
     await database.prepare()
     sha = "a" * 40

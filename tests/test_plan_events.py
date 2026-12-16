@@ -720,3 +720,66 @@ class TestUserVisibleStream:
             "kind": "todos",
             "items": [{"content": "用 [已脱敏] 登录", "status": "pending"}],
         }
+
+
+@pytest.mark.parametrize("intent", ["qa", "skill-manager"])
+async def test_executor_prepares_skills_before_graph(monkeypatch, intent):
+    from unittest.mock import AsyncMock
+
+    from ai_coding_harness.agent.skill_snapshot import SkillSnapshot
+
+    snapshot = SkillSnapshot()
+    sync = AsyncMock(return_value=snapshot)
+    monkeypatch.setattr("ai_coding_harness.server.turn.runner.sync_skill_workspace", sync)
+
+    class Manager(_FakeManager):
+        def get_agent(self, runtime, session, profile):
+            sync.assert_awaited_once()
+            return super().get_agent(runtime, session, profile)
+
+    database = _FakeDb()
+    svc = HarnessService(settings=FAKE_SETTINGS, manager=Manager([]), database=database)
+    session = SimpleNamespace(public_id=uuid.uuid4(), db_id=42, request_actor_id=7)
+    runtime = SimpleNamespace(sandbox=object(), backend=None, agents={})
+    context = TurnContext(session, runtime, TurnRequest(message="开始"))
+    async for _ in svc._executor.execute(context, intent, ()):
+        pass
+
+    sync.assert_awaited_once_with(
+        database, runtime.sandbox, session, 7,
+        published_root=FAKE_SETTINGS.sandbox_skills_dir, include_drafts=intent == "skill-manager",
+    )
+    assert context.skills is snapshot
+
+
+async def test_removed_skill_ends_turn_before_resuming_graph(monkeypatch):
+    from unittest.mock import AsyncMock
+
+    from langgraph.types import Command
+
+    from ai_coding_harness.server.turn.continuation import TurnContinuation
+
+    query = AsyncMock(return_value=[])
+    monkeypatch.setattr("ai_coding_harness.db.dao.skills.published_manifests", query)
+
+    class Manager(_FakeManager):
+        def get_agent(self, runtime, session, profile):
+            raise AssertionError("Graph must not run without the pinned Skill version")
+
+    svc = HarnessService(settings=FAKE_SETTINGS, manager=Manager([]), database=_FakeDb())
+    session = SimpleNamespace(public_id=uuid.uuid4(), db_id=42)
+    runtime = SimpleNamespace(sandbox=object(), backend=None, agents={})
+    continuation = TurnContinuation.from_details({
+        "state": {"runtime_state": {"skill_snapshot": {
+            "catalog": {}, "versions": [["coder", "compile", 7]],
+        }}},
+    })
+    context = continuation.restore_context(session, runtime, message="继续")
+    events = [event async for event in svc._executor.execute(
+        context, "coding", (), continuation=continuation, resume=Command(resume="approved"),
+    )]
+
+    query.assert_awaited_once_with(svc._executor._database, version_ids={7})
+    assert [event["type"] for event in events] == ["error"]
+    assert "版本 ID 7" in events[0]["error"]
+    assert "本轮已结束" in events[0]["error"]

@@ -36,16 +36,15 @@ from ai_coding_harness.db.dao import skills as library
 from ai_coding_harness.observability.execution_audit import current_recorder
 from ai_coding_harness.sandbox.skill_dependencies import build_skill_dependency_preparer
 from ai_coding_harness.sandbox.skill_packages import (
-    clear_published_draft,
     read_draft,
     write_package,
 )
 from ai_coding_harness.sandbox.skill_scripts import ScriptRunner
+from ai_coding_harness.sandbox.skill_sync import SkillManifest, SkillSynchronizer
 from ai_coding_harness.server.skill_trials import ModelFor, run_trials
 from ai_coding_harness.session.skill_drafts import (
     draft_ready_path,
     draft_ready_value,
-    published_location,
 )
 from ai_coding_harness.tools.github_import import build_github_download_tool
 from ai_coding_harness.tools.skill_args import (
@@ -413,15 +412,19 @@ def build_skill_management(
         result = {"name": item.name, "version": item.version, "roles": roles}
         try:
             # Replay returns the original receipt. Only refresh the live platform version.
-            current = await library.catalog(database, item.name)
+            current = await library.published_manifests(database, name=item.name)
             if current and current[0].version.id == item.id:
-                directory, marker = published_location(published_root, item.name, item.digest)
-                package = bundle or await library.load_package(database, item.id)
-                await write_package(sandbox, directory, package)
-                await sandbox.write_file(marker, item.digest)
-                await clear_published_draft(
-                    sandbox, f"{root}/{item.name}", draft_ready_path(session_id, item.name),
-                    draft_ready_value(item),
+                manifest = SkillManifest.published(
+                    published_root, version_id=item.id, name=item.name,
+                    digest=item.digest, paths=current[0].paths,
+                )
+                draft = SkillManifest.draft(
+                    session_id, version_id=item.id, name=item.name,
+                    revision=item.revision, digest=item.digest, paths=(),
+                )
+                await SkillSynchronizer(database, sandbox, published_root).sync(
+                    [manifest], packages={item.id: bundle} if bundle is not None else None,
+                    published_drafts=[draft],
                 )
         except Exception:
             logger.exception("Skill 已发布，沙箱刷新待重试：name=%s version=%s", item.name, item.version)
@@ -497,7 +500,7 @@ def build_skill_management(
 def build_authoring_guide_tool(sandbox: Any) -> BaseTool:
     @tool(args_schema=AuthoringGuideArgs)
     async def load_skill_creator_guide(section: GuideSection) -> str:
-        """Load authoring guidance for description, references, or test-cases."""
+        """Load a local Skill guide for description, references, test-cases, or specification."""
         return await sandbox.read_file(f"{SKILL_CREATOR_GUIDES_DIR}/{section}.md")
 
     return load_skill_creator_guide

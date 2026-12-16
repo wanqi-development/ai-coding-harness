@@ -1,14 +1,9 @@
 """Sync current published Skills and a session owner's saved drafts."""
 
-from uuid import uuid4
-
+from ai_coding_harness.agent.skill_snapshot import SkillSnapshot
 from ai_coding_harness.constants.paths import SANDBOX_SKILLS_DIR, draft_root
 from ai_coding_harness.db.dao import skills
-from ai_coding_harness.sandbox.skill_packages import (
-    clear_published_draft,
-    stale_packages,
-    write_package,
-)
+from ai_coding_harness.sandbox.skill_sync import SkillManifest, SkillSynchronizer
 
 
 def draft_ready_path(session_id: str, name: str) -> str:
@@ -19,55 +14,82 @@ def draft_ready_value(version) -> str:
     return f"{version.id}:{version.revision}:{version.digest}"
 
 
-def published_location(root: str, name: str, digest: str) -> tuple[str, str]:
-    cache = f"{root.rstrip('/')}/_platform/{digest}"
-    return f"{cache}/{name}", f"{cache}/.ready"
-
-
 async def sync_skill_workspace(
-    database, sandbox, session, actor_id: int | None, *, published_root: str | None = None,
-) -> None:
-    """Check both namespaces in one shell call, and load only stale packages."""
-    entries = []
-    cleanup = {}
-    can_edit = actor_id is not None and actor_id == session.user_id
-    drafts_root = draft_root(session.public_id)
+    database, sandbox, session, actor_id: int | None, *,
+    published_root: str | None = None, include_drafts: bool = True,
+) -> SkillSnapshot:
+    """Prepare published Skills and optionally this session owner's saved drafts."""
+    manifests = []
+    cleanup = []
+    snapshot = SkillSnapshot()
+    can_edit = include_drafts and actor_id is not None and actor_id == session.user_id
     if published_root is not None:
-        for version, paths in await skills.sync_manifests(database):
-            directory, marker = published_location(published_root, version.name, version.digest)
-            entries.append((version.id, directory, marker, version.digest, paths))
+        for publication in await skills.published_manifests(database):
+            version = publication.version
+            manifest = SkillManifest.published(
+                published_root, version_id=version.id, name=version.name,
+                digest=version.digest, paths=publication.paths,
+            )
+            manifests.append(manifest)
+            snapshot.published_versions.add(version.id)
+            for role in publication.roles:
+                snapshot.catalog.setdefault(role, []).append({
+                    "name": version.name,
+                    "description": version.description,
+                    "path": f"{manifest.directory}/SKILL.md",
+                    "license": None,
+                    "compatibility": None,
+                    "metadata": {},
+                    "allowed_tools": [],
+                })
+                snapshot.versions[role, version.name] = version.id
             if (
                 can_edit and version.session_id == session.db_id
                 and version.user_id == actor_id and version.revision is not None
             ):
-                cleanup[version.id] = (
-                    f"{drafts_root}/{version.name}",
-                    draft_ready_path(session.public_id, version.name), draft_ready_value(version),
-                )
+                cleanup.append(SkillManifest.draft(
+                    session.public_id, version_id=version.id, name=version.name,
+                    revision=version.revision, digest=version.digest, paths=(),
+                ))
     if can_edit:
-        for version, paths in await skills.sync_manifests(
-            database, draft_owner=(session.db_id, actor_id),
+        for version, paths in await skills.draft_manifests(
+            database, session_id=session.db_id, user_id=actor_id,
         ):
-            entries.append((
-                version.id, f"{drafts_root}/{version.name}",
-                draft_ready_path(session.public_id, version.name), draft_ready_value(version), paths,
+            manifests.append(SkillManifest.draft(
+                session.public_id, version_id=version.id, name=version.name,
+                revision=version.revision, digest=version.digest, paths=paths,
             ))
 
-    manifest_root = (published_root or SANDBOX_SKILLS_DIR).rstrip("/")
-    manifest_path = f"{manifest_root}/_platform/.sync-{uuid4().hex}.json"
-    stale, pending_cleanup = await stale_packages(
-        sandbox, manifest_path, entries,
-        [(version_id, marker, expected) for version_id, (_, marker, expected) in cleanup.items()],
+    result = await SkillSynchronizer(database, sandbox, published_root or SANDBOX_SKILLS_DIR).sync(
+        manifests, published_drafts=cleanup,
     )
-    for version_id, directory, marker, expected, _ in entries:
-        if version_id not in stale:
-            continue
-        package = await skills.load_package(database, version_id)
-        await write_package(sandbox, directory, package)
-        await sandbox.write_file(marker, expected)
-    for version_id in pending_cleanup:
-        await clear_published_draft(sandbox, *cleanup[version_id])
+    snapshot.packages.update(result.packages)
+    return snapshot
 
 
 async def restore_session_drafts(database, sandbox, session, actor_id: int | None) -> None:
     await sync_skill_workspace(database, sandbox, session, actor_id)
+
+
+class MissingResumeSkills(ValueError):
+    """An exact published package required by a paused turn is unavailable."""
+
+
+async def restore_published_skills(database, sandbox, root: str, snapshot: SkillSnapshot) -> None:
+    expected = snapshot.published_versions | set(snapshot.versions.values())
+    if not expected:
+        return
+    publications = await skills.published_manifests(database, version_ids=expected)
+    missing = expected - {item.version.id for item in publications}
+    if missing:
+        ids = "、".join(str(version_id) for version_id in sorted(missing))
+        raise MissingResumeSkills(f"本轮依赖的 Skill 原版本已不可用（版本 ID {ids}）。本轮已结束，请重新发起请求。")
+    manifests = [
+        SkillManifest.published(
+            root, version_id=item.version.id, name=item.version.name,
+            digest=item.version.digest, paths=item.paths,
+        )
+        for item in publications
+    ]
+    result = await SkillSynchronizer(database, sandbox, root).sync(manifests, packages=snapshot.packages)
+    snapshot.packages.update(result.packages)

@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import json
 import shlex
-from collections.abc import Awaitable, Callable
 from datetime import timedelta
 
 from ai_coding_harness.core.skill_spec import (
@@ -97,20 +96,6 @@ async def write_package(sandbox, directory: str, draft: SkillDraft) -> None:
             mode=0o755 if file.executable else 0o644,
         )
 
-
-async def materialize_package(
-    sandbox,
-    directory: str,
-    ready_path: str,
-    digest: str,
-    load: Callable[[], Awaitable[SkillDraft]],
-) -> SkillDraft | None:
-    if await sandbox.read_optional_file(ready_path) == digest:
-        return None
-    draft = await load()
-    await write_package(sandbox, directory, draft)
-    await sandbox.write_file(ready_path, digest)
-    return draft
 
 _SYNC_CHECK = """# skill-sync-manifest
 import json, sys

@@ -28,7 +28,7 @@ from sqlalchemy import create_engine, inspect, select
 
 from ai_coding_harness.agent.middleware import role_skills
 from ai_coding_harness.agent.middleware.assembly import MiddlewareContext, get_middleware
-from ai_coding_harness.agent.middleware.role_skills import TurnSkills
+from ai_coding_harness.agent.middleware.role_skills import package_for_role
 from ai_coding_harness.agent.middleware.skill_validation import SkillToolValidationMiddleware
 from ai_coding_harness.agent.profiles import SKILL_CREATOR_FORM, profile_for
 from ai_coding_harness.agent.turn_context import TurnContext, TurnRequest
@@ -46,11 +46,11 @@ from ai_coding_harness.db.models import (
 from ai_coding_harness.db.skill_schema import _normalized_tables
 from ai_coding_harness.db.skill_version_schema import upgrade_unified_skill_schema
 from ai_coding_harness.sandbox import skill_scripts as scripts
+from ai_coding_harness.sandbox.skill_sync import SkillManifest
 from ai_coding_harness.sandbox.types import CommandResult
 from ai_coding_harness.server.service import HarnessService
 from ai_coding_harness.session.manager import SessionManager
 from ai_coding_harness.session.skill_drafts import (
-    published_location,
     restore_session_drafts,
     sync_skill_workspace,
 )
@@ -492,16 +492,31 @@ async def test_complete_skill_package_runs_script_and_preserves_resources(
     await manager["save_skill_draft"].ainvoke({"name": "release-notes", "expected_revision": 2})
     assert (await manager["run_skill_trial"].ainvoke(trial))["passed"]
     assert (await publish_tested(database, manager, 3))["version"] == 1
-    next_turn = TurnSkills(database, sandbox, "/skills", {"planner", "coder"})
-    identifiers = await next_turn.for_role("planner")
+    snapshot = await sync_skill_workspace(
+        database, sandbox, SimpleNamespace(), None, published_root="/skills", include_drafts=False,
+    )
+    identifiers = snapshot.catalog["planner"]
     version = next(item for item in identifiers if item["name"] == "release-notes")
     loaded = version["path"].removesuffix("/SKILL.md")
     assert await sandbox.read_bytes(f"{loaded}/assets/logo.png") == binary
     assert sandbox.modes[f"{loaded}/scripts/render.py"] == 0o755
     assert await sandbox.read_file(f"{loaded}/LICENSE") == "Example license"
-    assert await next_turn.package_for_role("coder", "release-notes") is None
+    assert ("coder", "release-notes") not in snapshot.versions
     checkout = await tools("next")["checkout_skill_draft"].ainvoke({"name": "release-notes"})
     assert await sandbox.read_bytes(f"{checkout['path']}/assets/logo.png") == binary
+
+
+async def test_skill_creator_loads_local_specification(tmp_path: Path):
+    from ai_coding_harness.constants.paths import ROOT_DIR
+
+    sandbox = SandboxFiles(tmp_path)
+    source = ROOT_DIR / "sandbox" / "skill-creator" / "guides" / "specification.md"
+    specification = source.read_text(encoding="utf-8")
+    assert specification.startswith("# Specification\n")
+    await sandbox.write_file("/ai_coding/skill-creator/guides/specification.md", specification)
+
+    guide = build_authoring_guide_tool(sandbox)
+    assert await guide.ainvoke({"section": "specification"}) == specification
 
 
 async def test_skill_creator_graph_uses_the_chat_checkpoint_and_loads_guides(
@@ -510,7 +525,6 @@ async def test_skill_creator_graph_uses_the_chat_checkpoint_and_loads_guides(
     database, sandbox, _ = skill_env
     checkpointer = InMemorySaver()
     settings = Settings(_env_file=None, context_summary_enabled=False)
-    await sandbox.write_file("/ai_coding/skill-creator/guides/core.md", "Preinstalled core")
     await sandbox.write_file("/ai_coding/skill-creator/guides/test-cases.md", "Preinstalled cases")
 
     @tool
@@ -684,7 +698,7 @@ async def test_skill_publish_resumes_through_chat_approval(skill_env, legacy):
         middleware=[SkillToolValidationMiddleware()],
         checkpointer=InMemorySaver(),
     )
-    runtime = SimpleNamespace(backend=None)
+    runtime = SimpleNamespace(backend=None, sandbox=sandbox)
     profile = profile_for("skill-manager")
 
     def get_agent(_runtime, _session, selected_profile):
@@ -828,25 +842,30 @@ async def test_global_draft_name_and_in_place_publish_repair_with_one_batch(skil
     await sandbox.write_file(f"{pending}/assets/pending.bin", b"pending")
     assert (await tools()["save_skill_draft"].ainvoke({"name": "next-notes"}))["revision"] == 1
     # A matching marker alone cannot hide missing files.
-    published, marker = published_location(SANDBOX_SKILLS_DIR, name, official.digest)
+    manifest = SkillManifest.published(
+        SANDBOX_SKILLS_DIR, version_id=official.id, name=name, digest=official.digest, paths=(),
+    )
+    published, marker = manifest.directory, manifest.ready_path
     assert await sandbox.read_file(marker) == official.digest
     sandbox.local(f"{published}/assets/file.bin").unlink()
     sandbox.local(f"{pending}/assets/pending.bin").unlink()
     run = AsyncMock(wraps=sandbox.run)
     monkeypatch.setattr(sandbox, "run", run)
-    load_package = AsyncMock(wraps=skills.load_package)
-    monkeypatch.setattr(skills, "load_package", load_package)
+    from ai_coding_harness.sandbox import skill_sync
+
+    load_packages = AsyncMock(wraps=skills.load_packages)
+    monkeypatch.setattr(skill_sync, "load_packages", load_packages)
     session = SimpleNamespace(public_id="work", db_id=1, user_id=1)
     # Fill built-ins before checking selective repair.
     await sync_skill_workspace(database, sandbox, session, 1, published_root=SANDBOX_SKILLS_DIR)
     assert run.await_count == 1
     assert await sandbox.read_bytes(f"{published}/assets/file.bin") == b"bytes"
     assert await sandbox.read_bytes(f"{pending}/assets/pending.bin") == b"pending"
-    load_package.reset_mock()
+    load_packages.reset_mock()
     run.reset_mock()
     await sync_skill_workspace(database, sandbox, session, 1, published_root=SANDBOX_SKILLS_DIR)
     assert run.await_count == 1
-    assert load_package.await_count == 0
+    load_packages.assert_not_awaited()
     assert (await tools("other")["save_skill_draft"].ainvoke({"name": name, "base_version": 1}))["revision"] == 1
 
 
@@ -872,7 +891,10 @@ async def test_skill_publish_defers_draft_cleanup_until_sandbox_refresh_succeeds
     session = SimpleNamespace(public_id="work", db_id=1, user_id=1)
     await sync_skill_workspace(database, sandbox, session, 1, published_root=SANDBOX_SKILLS_DIR)
     [official] = await skills.catalog(database, name)
-    directory, marker = published_location(SANDBOX_SKILLS_DIR, name, official.version.digest)
+    manifest = SkillManifest.published(
+        SANDBOX_SKILLS_DIR, version_id=official.version.id, name=name, digest=official.version.digest, paths=(),
+    )
+    directory, marker = manifest.directory, manifest.ready_path
     assert await sandbox.read_file(f"{directory}/SKILL.md") == DOCUMENT
     assert await sandbox.read_file(marker) == official.version.digest
     assert await sandbox.read_optional_file(f"{work}/SKILL.md") is None
@@ -947,19 +969,22 @@ async def test_role_loading_refreshes_from_database_after_assignment_and_delete(
     )["passed"]
     assert (await publish_tested(database, tools(), 1))["version"] == 1
 
-    def new_turn():
-        return TurnSkills(database, sandbox, "/skills", {"planner", "coder"})
+    async def new_turn():
+        return await sync_skill_workspace(
+            database, sandbox, SimpleNamespace(), None, published_root="/skills", include_drafts=False,
+        )
 
-    catalog_query = AsyncMock(wraps=role_skills.catalog)
-    load_package = AsyncMock(wraps=role_skills.load_package)
-    monkeypatch.setattr(role_skills, "catalog", catalog_query)
-    monkeypatch.setattr(role_skills, "load_package", load_package)
+    catalog_query = AsyncMock(wraps=skills.published_manifests)
+    monkeypatch.setattr(skills, "published_manifests", catalog_query)
+    from tests.turn_context import turn_context
+
+    runtime = SimpleNamespace(context=turn_context())
+    runtime.context.skills = await new_turn()
     profile = profile_for("coding")
     model = _TrialModel(role=profile.form, calls=[])
     context = MiddlewareContext(
         settings=Settings(_env_file=None, context_summary_enabled=False),
         backend=OpenSandboxBackend(sandbox),
-        turn_skills=new_turn(),
         main_skill_role=profile.form,
     )
     main, planner, coder = [
@@ -971,15 +996,13 @@ async def test_role_loading_refreshes_from_database_after_assignment_and_delete(
         )
         for kwargs in ({}, {"role": "planner"}, {"role": "coder"})
     ]
-    await main.abefore_agent({}, None, {})
-    planner_state = await planner.abefore_agent({}, None, {})
-    await coder.abefore_agent({}, None, {})
+    await main.abefore_agent({}, runtime, {})
+    planner_state = await planner.abefore_agent({}, runtime, {})
+    await coder.abefore_agent({}, runtime, {})
     catalog_query.assert_awaited_once()
     assert {"release-notes", "repo-bootstrap-analysis"} <= {
         item["name"] for item in planner_state["skills_metadata"]
     }
-    assert load_package.await_count > 0
-    load_package.reset_mock()
     change = await tools()["assign_skill_roles"].ainvoke(
         {
             "name": "release-notes",
@@ -988,38 +1011,48 @@ async def test_role_loading_refreshes_from_database_after_assignment_and_delete(
         }
     )
     assert change["roles"] == ["coder"]
-    refreshed = new_turn()
-    assert "release-notes" not in {item["name"] for item in await refreshed.for_role("planner")}
-    assert "release-notes" in {item["name"] for item in await refreshed.for_role("coder")}
+    refreshed = await new_turn()
+    assert "release-notes" not in {item["name"] for item in refreshed.catalog.get("planner", [])}
+    assert "release-notes" in {item["name"] for item in refreshed.catalog["coder"]}
     assert catalog_query.await_count == 2
-    load_package.assert_not_awaited()
 
     result = await tools()["delete_skill"].ainvoke({"name": "release-notes", "expected_version": 1})
     assert result["deleted"]
-    assert "release-notes" not in {item["name"] for item in await new_turn().for_role("coder")}
+    assert "release-notes" not in {item["name"] for item in (await new_turn()).catalog.get("coder", [])}
 
 
-async def test_turn_skill_snapshot_extends_on_handoff_and_restores_versions(monkeypatch):
+async def test_turn_skill_snapshot_reuses_all_publications_across_roles(monkeypatch):
     from ai_coding_harness.server.turn.continuation import TurnContinuation
     from tests.turn_context import turn_context
 
     context = turn_context()
     monkeypatch.setattr(role_skills, "current_turn", lambda: context)
-    version = SimpleNamespace(id=7, description="build", digest="digest")
-    skill = SimpleNamespace(name="compile", roles=["coder"], version=version)
-    query = AsyncMock(side_effect=[[], [skill], []])
-    materialize = AsyncMock(return_value=object())
-    monkeypatch.setattr(role_skills, "catalog", query)
-    monkeypatch.setattr(role_skills, "materialize_package", materialize)
-    qa = TurnSkills(None, None, "/skills", {"qa"})
-    coding = TurnSkills(None, None, "/skills", {"qa", "coder", "planner"})
-    await qa.prepare()
-    await asyncio.gather(coding.prepare(), coding.prepare())
-    assert [c.kwargs["roles"] for c in query.await_args_list] == [{"qa"}, {"planner", "coder"}]
-    assert coding.cached_for_role("coder")[0]["name"] == "compile"
-    assert coding.cached_for_role("planner") == []
-    assert await qa.package_for_role("coder", "compile") is None
-    assert await coding.package_for_role("coder", "compile") is materialize.return_value
+    version = SimpleNamespace(id=7, name="compile", description="build", digest="digest")
+    unassigned = SimpleNamespace(id=8, name="other", description="test", digest="other")
+    query = AsyncMock(return_value=[
+        skills.PublishedManifest(version, ("coder",), ("SKILL.md",)),
+        skills.PublishedManifest(unassigned, (), ("SKILL.md",)),
+    ])
+    drafts = AsyncMock()
+    monkeypatch.setattr(skills, "published_manifests", query)
+    monkeypatch.setattr(skills, "draft_manifests", drafts)
+    sandbox = SimpleNamespace(
+        write_file=AsyncMock(), run=AsyncMock(return_value=SimpleNamespace(ok=True, stdout="[{},[]]")),
+    )
+    context.skills = await sync_skill_workspace(
+        None, sandbox, context.session, 1, published_root="/skills", include_drafts=False,
+    )
+    assert [entry[1] for entry in json.loads(sandbox.write_file.call_args.args[1])[0]] == [
+        "/skills/_platform/digest/compile", "/skills/_platform/other/other",
+    ]
+    runtime = SimpleNamespace(context=context)
+    for role in ("qa", "orchestrate", "planner", "coder"):
+        middleware = role_skills.RoleSkillsMiddleware(None, "/skills", role)
+        state = await middleware.abefore_agent({}, runtime, {})
+        assert [item["name"] for item in state["skills_metadata"]] == (["compile"] if role == "coder" else [])
+    query.assert_awaited_once()
+    drafts.assert_not_awaited()
+    sandbox.run.assert_awaited_once()
     collector = SimpleNamespace(
         snapshot=lambda: SimpleNamespace(text="", parts=[], run_events=[]),
         run_log=SimpleNamespace(usage_snapshot=dict),
@@ -1027,13 +1060,70 @@ async def test_turn_skill_snapshot_extends_on_handoff_and_restores_versions(monk
     checkpoint = TurnContinuation.capture(context, collector, ())
     restored = TurnContinuation.from_details(json.loads(json.dumps(checkpoint.to_details())))
     context = restored.restore_context(context.session, context.runtime, message="继续")
-    rebuilt = TurnSkills(None, None, "/skills", {"coder", "planner"})
-    await rebuilt.prepare()
-    assert query.await_count == 2
     package = AsyncMock(return_value=object())
     monkeypatch.setattr(role_skills, "load_package", package)
-    assert await rebuilt.package_for_role("coder", "compile") is package.return_value
+    assert await package_for_role(None, "qa", "compile") is None
+    assert await package_for_role(None, "coder", "compile") is package.return_value
     package.assert_awaited_once_with(None, 7)
-    context = turn_context()
-    assert await coding.for_role("coder") == []
-    assert query.await_count == 3
+
+
+async def test_published_manifests_keep_old_versions_addressable(skill_env):
+    from ai_coding_harness.db.models import PlatformSkill, PlatformSkillRole
+
+    database, *_ = skill_env
+    name = "manifest-test"
+    async with database.session() as db:
+        skill = PlatformSkill(name=name)
+        db.add(skill)
+        await db.flush()
+        old = PlatformSkillVersion(
+            skill_id=skill.id, name=name, version=1, description="Old", digest="a" * 64,
+        )
+        current = PlatformSkillVersion(
+            skill_id=skill.id, name=name, version=2, description="Current", digest="b" * 64,
+        )
+        db.add_all([old, current, PlatformSkillRole(skill_id=skill.id, role="coder")])
+        await db.flush()
+        skill.current_version_id = current.id
+        old_id, current_id = old.id, current.id
+        for item in (old, current):
+            db.add(PlatformSkillVersionFile(
+                version_id=item.id, path="SKILL.md", kind="skill",
+                content=DOCUMENT.encode("utf-8"), executable=False,
+            ))
+
+    matches = [item for item in await skills.published_manifests(database) if item.version.name == name]
+    current, = matches
+    assert current.version.id == current_id
+    assert current.roles == ("coder",)
+    assert current.paths == ("SKILL.md",)
+    old, = await skills.published_manifests(database, version_ids={old_id})
+    assert old.version.id == old_id
+    assert old.paths == current.paths
+    assert set(await skills.load_packages(database, {old_id, current_id})) == {old_id, current_id}
+
+
+async def test_batch_sync_repairs_missing_file_on_disk(tmp_path, monkeypatch):
+    from ai_coding_harness.core.skill_spec import SkillDraft, SkillFile
+    from ai_coding_harness.sandbox import skill_sync
+
+    sandbox = SandboxFiles(tmp_path / "sandbox")
+    manifest = SkillManifest.published(
+        "/skills", version_id=12, name="release-notes", digest="published",
+        paths=("SKILL.md", "assets/file.bin"),
+    )
+    await sandbox.write_file(manifest.ready_path, manifest.ready_value)
+    await sandbox.write_file(f"{manifest.directory}/SKILL.md", DOCUMENT)
+    package = SkillDraft(document=DOCUMENT, files={"assets/file.bin": SkillFile(content=b"file")})
+    load = AsyncMock(return_value={12: package})
+    monkeypatch.setattr(skill_sync, "load_packages", load)
+    synchronizer = skill_sync.SkillSynchronizer(None, sandbox, "/skills")
+
+    repaired = await synchronizer.sync([manifest])
+    assert repaired.installed == {manifest}
+    assert await sandbox.read_bytes(f"{manifest.directory}/assets/file.bin") == b"file"
+    assert await sandbox.read_file(manifest.ready_path) == manifest.ready_value
+
+    warm = await synchronizer.sync([manifest])
+    assert warm.cached == {manifest}
+    load.assert_awaited_once_with(None, {12})

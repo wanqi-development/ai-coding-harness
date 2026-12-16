@@ -493,3 +493,18 @@ async def test_configured_handoff_limit_allocates_separate_threads(ambient):
     assert [config["configurable"]["thread_id"] for config in inner.configs] == [
         "thread-1::handoff-1", "thread-1::handoff-2",
     ]
+
+
+async def test_handoff_to_skill_manager_prepares_only_drafts(ambient):
+    from unittest.mock import AsyncMock
+
+    context = ambient(TurnRequest(message="管理技能"))
+    inner = _Inner([AIMessage("已完成")])
+    ctx = _context(inner)
+    prepare = AsyncMock()
+    ctx.manager.prepare_skill_drafts = prepare
+
+    await _call(build_handoff_tools(ctx)[0], target_intent="skill-manager")
+
+    prepare.assert_awaited_once_with(context.session, context.runtime)
+    assert inner.context.skills is context.skills
