@@ -10,6 +10,7 @@ from types import SimpleNamespace
 import pytest
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
+from ai_coding_harness.agent.turn_context import TurnRequest
 from ai_coding_harness.config import Settings
 from ai_coding_harness.db import Base, dao
 from ai_coding_harness.db.models import (
@@ -18,7 +19,7 @@ from ai_coding_harness.db.models import (
     SessionRecordDetail,
 )
 from ai_coding_harness.server.intent import _user_prompt
-from ai_coding_harness.server.turn.intent import TurnContext, TurnIntent
+from ai_coding_harness.server.turn.intent import TurnIntent
 from tests.postgres_database import postgres_url
 
 
@@ -190,12 +191,12 @@ async def test_turn_context_shares_session_and_recovers_after_one_failed_query(m
     )
 
     context = await service.load_context(SimpleNamespace(db_id=1))
-    assert context == TurnContext(
+    assert context == TurnRequest(
         dialogue=[{"role": "user", "content": "问题"}],
     )
     assert events == ["open", "intent", "rollback", "dialogue", "close"]
 
     service._settings.intent_history_turns = 0
     events.clear()
-    assert await service.load_context(SimpleNamespace(db_id=1)) == TurnContext()
+    assert await service.load_context(SimpleNamespace(db_id=1)) == TurnRequest()
     assert not events

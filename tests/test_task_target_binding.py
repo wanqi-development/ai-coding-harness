@@ -13,6 +13,7 @@ from langgraph.prebuilt import ToolNode
 from langgraph.types import Command
 
 from ai_coding_harness.agent.profiles import QA_FORM
+from ai_coding_harness.agent.turn_context import TurnRequest, current_turn
 from ai_coding_harness.config import Settings
 from ai_coding_harness.db import dao
 from ai_coding_harness.db.dao.session_repositories import (
@@ -24,7 +25,6 @@ from ai_coding_harness.db.models import Plan, PlanCheckout, PlanRepository, Plan
 from ai_coding_harness.server.intent import SOURCE_LLM, IntentDecision
 from ai_coding_harness.server.turn.approvals import ApprovalFlow
 from ai_coding_harness.server.turn.chat import ChatTurn
-from ai_coding_harness.server.turn.intent import TurnContext
 from ai_coding_harness.server.turn.records import TurnRecords
 from ai_coding_harness.server.turn.runner import TurnExecutor
 from ai_coding_harness.server.turn.usage import TurnUsage
@@ -114,7 +114,7 @@ async def test_target_is_bound_inside_executor_ignoring_old_task_9(tmp_path, mon
         previous = "方案 #79 已完成，A：继续验收，B：先暂停。" if delivery else "PR #39 待续接"
         message = "选 A" if delivery else "继续处理 39 号 PR 上的合并冲突"
         intents = SimpleNamespace(
-            load_context=AsyncMock(return_value=TurnContext(
+            load_context=AsyncMock(return_value=TurnRequest(
                 dialogue=[{"role": "assistant", "content": previous}],
             )),
             detect=AsyncMock(return_value=(
@@ -129,10 +129,10 @@ async def test_target_is_bound_inside_executor_ignoring_old_task_9(tmp_path, mon
         def get_agent(runtime, scoped_session, profile):
             assemblies.append((runtime, scoped_session))
             if qa_handoff and profile.form == QA_FORM:
-                handoff_tools = build_handoff_tools(HandoffContext(manager, runtime, scoped_session, settings, QA_FORM))
+                handoff_tools = build_handoff_tools(HandoffContext(manager, settings, QA_FORM))
 
                 def choose_handoff(state, config: RunnableConfig):
-                    assert config["configurable"]["turn_state"].work_task_id is None
+                    assert current_turn().task is None
                     return {"messages": [AIMessage(content="", tool_calls=[{
                         "id": "target-form", "name": "handoffTask",
                         "args": {"target_intent": "coding", "reason": "用户选择验收方案 #79"},
@@ -152,10 +152,10 @@ async def test_target_is_bound_inside_executor_ignoring_old_task_9(tmp_path, mon
             tools = build_work_task_tools(WorkTaskContext(database, scoped_session, bind_worktree=True))
 
             def select_tool(state, config: RunnableConfig):
-                assert config["configurable"]["turn_state"].work_task_id is None
-                assert config["configurable"]["turn_state"].work_task_payload is None
+                assert current_turn().task is None
+                assert current_turn().workspace is None
                 assert message in state["messages"][-1].content
-                assert previous == config["configurable"]["turn_state"].intent_context.dialogue[-1]["content"]
+                assert previous == current_turn().request.dialogue[-1]["content"]
                 args = {"requirement_summary": "continue", "relation": "same", "session_repo_id": binding.id}
                 args.update({"plan_id": 79, "operation": "verify"} if delivery else {"pr_number": 39})
                 if by_task:
@@ -166,24 +166,23 @@ async def test_target_is_bound_inside_executor_ignoring_old_task_9(tmp_path, mon
                 }])]}
 
             def report(state, config: RunnableConfig):
-                turn = config["configurable"]["turn_state"]
-                assert turn.work_task_id not in (None, 9)
-                assert turn.task_context.task_id == turn.work_task_id
-                assert turn.task_context.session_repo_id == turn.work_task_payload["session_repo_id"] == binding.id
-                assert turn.task_context is runtime.task
+                turn = current_turn()
+                assert turn.runtime is runtime
+                assert turn.task.task_id not in (None, 9)
+                payload = turn.workspace.task_payload()
+                assert turn.task.session_repo_id == payload["session_repo_id"] == binding.id
                 assert runtime.sandbox is sandbox
-                assert turn.validation_backend is runtime.backend
-                assert turn.work_task_payload["branch"] == runtime.task.branch
-                assert turn.work_task_payload["base_ref"] == runtime.task.base_ref
+                assert payload["branch"] == runtime.task.branch
+                assert payload["base_ref"] == runtime.task.base_ref
                 if delivery:
                     assert scoped_session.repo.repo == "frontend"
                     assert runtime.task.repo_dir.endswith(f"/plans/plan-79/repo-{binding.repository_id}")
-                    assert turn.work_task_id == expected_task_id
+                    assert turn.task.task_id == expected_task_id
                 else:
-                    assert turn.work_task_id != 10
+                    assert turn.task.task_id != 10
                     assert runtime.task.repo_dir.endswith(f"/pulls/repo-{binding.repository_id}/pr-39")
-                    assert turn.execution_pr_number == 39
-                    assert turn.work_task_payload["session_id"] == child.id
+                    assert turn.task.pr_number == 39
+                    assert payload["session_id"] == child.id
                 assert '"task_id"' in state["messages"][-1].content
                 assert runtime.task.repo_dir in state["messages"][-1].content
                 return {"messages": [AIMessage(content="bound")]}
@@ -251,7 +250,6 @@ async def test_direct_repository_target_scopes_runtime_without_mutating_session(
     import json
     from dataclasses import asdict
 
-    from ai_coding_harness.agent.turn_state import TurnState
     from ai_coding_harness.server.turn.task_target import WorkTarget, bind_work_target
     from ai_coding_harness.session.task_context import TaskContext
 
@@ -288,12 +286,11 @@ async def test_direct_repository_target_scopes_runtime_without_mutating_session(
         sandbox.run.assert_not_awaited()
 
         target = WorkTarget(requirement="检查", session_repo_id=frontend.id)
-        state = TurnState()
         selected_session, selected_runtime = await bind_work_target(
-            manager, database, None, session, runtime, state, target,
+            manager, database, None, session, runtime, target,
         )
-        assert state.task_context == TaskContext(session.db_id, frontend.id, selected_runtime.task.repo_dir)
-        assert TaskContext(**json.loads(json.dumps(asdict(state.task_context)))) == state.task_context
+        assert selected_runtime.task == TaskContext(session.db_id, frontend.id, selected_runtime.task.repo_dir)
+        assert TaskContext(**json.loads(json.dumps(asdict(selected_runtime.task)))) == selected_runtime.task
         assert selected_session.repo.repo == "frontend"
         assert selected_runtime.task.session_repo_id == frontend.id
         assert selected_runtime.task.repo_dir.endswith(f"/repos/repo-{frontend.repository_id}")
@@ -310,7 +307,7 @@ async def test_direct_repository_target_scopes_runtime_without_mutating_session(
         for workspace in (selected_runtime, other, selected_runtime):
             await workspace.backend.default.aexecute("pwd")
         assert [call.kwargs["cwd"] for call in sandbox.run.await_args_list] == [
-            selected_runtime.task.repo_dir, f"{manager._settings.sandbox_project_dir}/backend",
+            selected_runtime.task.repo_dir, f"{manager._settings.sandbox_project_dir}/{backend.checkout_subdir}",
             selected_runtime.task.repo_dir,
         ]
         async with database.session() as db:
@@ -325,7 +322,6 @@ async def test_plain_task_is_bound_once_and_reopened_by_exact_id(tmp_path, multi
     import json
     from dataclasses import replace
 
-    from ai_coding_harness.agent.turn_state import TurnState
     from ai_coding_harness.server.turn.task_target import WorkTarget, bind_work_target
 
     settings = Settings(_env_file=None, database_url=postgres_url())
@@ -354,8 +350,7 @@ async def test_plain_task_is_bound_once_and_reopened_by_exact_id(tmp_path, multi
         sandbox = SimpleNamespace(run=AsyncMock(return_value=SimpleNamespace(exit_code=0)))
         runtime = SandboxRuntime(sandbox=sandbox, backend=object())
         saver = InMemorySaver()
-        state = TurnState()
-        config = {"configurable": {"thread_id": session.public_id, "turn_state": state}}
+        config = {"configurable": {"thread_id": session.public_id}}
 
         def graph(scoped):
             tools = build_work_task_tools(WorkTaskContext(
@@ -371,28 +366,26 @@ async def test_plain_task_is_bound_once_and_reopened_by_exact_id(tmp_path, multi
         agent = graph(session)
         await agent.ainvoke({"messages": [call]}, config)
         pending, = (await agent.aget_state(config)).interrupts
-        assert state.task_context is None
         scoped, workspace = await bind_work_target(
-            manager, database, None, session, runtime, state, WorkTarget.model_validate(pending.value),
+            manager, database, None, session, runtime, WorkTarget.model_validate(pending.value),
         )
-        assert state.task_context is workspace.task
-        assert state.work_task_id and state.execution_session_repo_id == binding.id
-        assert state.work_task_payload["title"] == "example" and workspace.task.base_ref == "main"
-        result = {**state.work_task_payload, "worktree": workspace.task.repo_dir}
+        assert workspace.task.task_id and workspace.task.session_repo_id == binding.id
+        assert workspace.task_payload()["title"] == "example" and workspace.task.base_ref == "main"
+        result = {**workspace.task_payload(), "worktree": workspace.task.repo_dir}
         replay = await graph(scoped).ainvoke(Command(resume={pending.id: result}), config)
         assert json.loads(replay["messages"][-1].content) == result
         async with database.session() as db:
             task, = await dao.list_repository_tasks(db, session=session, session_repo_id=binding.id)
-            assert task.id == state.work_task_id
+            assert task.id == workspace.task.task_id
             task.current_summary = "updated"
         flow = ApprovalFlow(settings=settings, database=database, manager=manager,
                             approvals=None, records=None, executor=None)
         execution = workspace.task.checkpoint()
-        _, restored = await flow._restore_workspace(session, runtime, execution, state=state)
-        assert restored.task == workspace.task and state.task_context is restored.task
-        assert state.work_task_payload["current_summary"] == "updated"
+        _, restored = await flow._restore_workspace(session, runtime, execution)
+        assert restored.task == workspace.task
+        assert restored.task_payload()["current_summary"] == "updated"
         _, resumed = await bind_work_target(
-            manager, database, None, session, runtime, TurnState(),
+            manager, database, None, session, runtime,
             WorkTarget(session_repo_id=binding.id, relation="same", requirement="continue"),
         )
         assert resumed.task.task_id == task.id
@@ -408,3 +401,46 @@ async def test_plain_task_is_bound_once_and_reopened_by_exact_id(tmp_path, multi
             assert not await dao.list_repository_tasks(db, session=session, session_repo_id=binding.id)
     finally:
         await database.dispose()
+
+
+async def test_task_updates_use_native_workspace_and_checkpoint_latest_binding():
+    from ai_coding_harness.session.task_context import TaskContext
+    from ai_coding_harness.tools.work_task import _set_task
+    from tests.turn_context import turn_context
+
+    session = SimpleNamespace(db_id=1)
+    original = TaskContext(1, 8, "/plans/79/repo-8", task_id=12, plan_id=79, operation="verify")
+    context = turn_context(task=original, session=session)
+    tools = WorkTaskContext(None, session, workspace=context.workspace)
+    backend = context.runtime.backend
+
+    def update(state):
+        assert current_turn() is context
+        _set_task(tools, {
+            "task_id": 12, "session_repo_id": 8, "plan_id": 79, "pull_request_id": 39,
+            "branch": "feature/test", "base_ref": "main", "current_summary": "updated",
+        })
+        assert tools.task is context.task
+        other = turn_context(task=TaskContext(1, 9, "/other", task_id=15), session=session)
+        stale = WorkTaskContext(None, session, workspace=other.workspace)
+        assert not stale.matches(12) and not stale.matches(15)
+        assert context.task.delivery_only
+        assert context.task.checkpoint()["pull_request_id"] == 39
+        assert context.workspace.task_payload()["current_summary"] == "updated"
+        assert context.workspace.backend is backend
+        assert original.pull_request_id is None
+        return {"messages": []}
+
+    graph = StateGraph(MessagesState).add_node("update", update).add_edge(START, "update").compile()
+    await graph.ainvoke({"messages": []}, context=context)
+
+
+def test_workspace_payload_cannot_override_verified_identity():
+    from ai_coding_harness.session.task_context import TaskContext
+    from tests.turn_context import turn_context
+
+    bound = TaskContext(1, 8, "/repo", task_id=12, plan_id=79)
+    context = turn_context(task=bound, details={"task_id": 9, "plan_id": 7, "session_repo_id": 4})
+    payload = context.workspace.task_payload()
+    assert (payload["task_id"], payload["plan_id"], payload["session_repo_id"]) == (12, 79, 8)
+    assert turn_context(task=TaskContext(1, 8, "/repo"), details=payload).workspace.task_payload() is None

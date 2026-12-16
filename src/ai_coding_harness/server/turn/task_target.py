@@ -127,10 +127,10 @@ async def _task_payload(database, session, workspace, target, selected_pull_id, 
     return payload
 
 
-def _apply_workspace(state, workspace, target, payload, *, restoring):
+def _apply_workspace(workspace, target, payload):
     prepared = workspace.task
     plan_id, pr_number = target.plan_id, target.pr_number
-    state.task_context = replace(
+    bound = replace(
         prepared,
         pr_number=pr_number,
         task_id=payload["task_id"] if payload else None, plan_id=plan_id,
@@ -139,19 +139,10 @@ def _apply_workspace(state, workspace, target, payload, *, restoring):
         base_ref=prepared.base_ref or (payload["base_ref"] if payload else None) or None,
         operation=target.operation if plan_id is not None or pr_number is not None else None,
     )
-    if plan_id is not None and not restoring:
-        state.plan_id = plan_id
-        if not state.task_context.delivery_only:
-            state.confirmed_plan_id = plan_id
-    state.work_task_payload = payload
-    state.validation_backend = workspace.backend
-    state.validation_repo_dir = prepared.repo_dir
-    if prepared.pull_request_id is not None:
-        state.pr_refs = {"head": prepared.branch, "base": prepared.base_ref}
-    return replace(workspace, task=state.task_context)
+    return workspace.with_task(bound, payload)
 
 
-async def bind_work_target(manager, database, records, session, runtime, state, target: WorkTarget, *, saved=None):
+async def bind_work_target(manager, database, records, session, runtime, target: WorkTarget, *, saved=None):
     """Prepare, validate and publish the workspace together before assembling its tools."""
     if session.user_id is None:
         raise ValueError("工作目标缺少所属用户，不能绑定任务。")
@@ -159,7 +150,7 @@ async def bind_work_target(manager, database, records, session, runtime, state, 
     target, pull_id = await _resolve_task(database, session, target, restoring=restoring)
     if isinstance(runtime, Workspace):
         if (target.task_id not in (None, runtime.task.task_id) and runtime.task.task_id is not None
-                or target.plan_id != state.execution_plan_id or target.pr_number != state.execution_pr_number
+                or target.plan_id != runtime.task.plan_id or target.pr_number != runtime.task.pr_number
                 or target.session_repo_id not in (None, runtime.task.session_repo_id)):
             raise ValueError("本轮已绑定其他工作区，请沿用当前目标。")
         if runtime.task.task_id is not None or (target.task_id is None and target.relation is None):
@@ -174,7 +165,7 @@ async def bind_work_target(manager, database, records, session, runtime, state, 
         if target.relation is not None and not restoring:
             ctx = WorkTaskContext(
                 database, scoped, pulls=manager.workspaces.pull_tracker(scoped),
-                workspace_task=workspace.task, bind_worktree=True,
+                workspace=workspace, bind_worktree=True,
             )
             payload = await open_repository_task(
                 ctx, None, relation=target.relation, requirement=target.requirement,
@@ -187,4 +178,4 @@ async def bind_work_target(manager, database, records, session, runtime, state, 
             database, session, workspace, target, pull_id, restoring=restoring,
             saved=saved,
         )
-    return scoped, _apply_workspace(state, workspace, target, payload, restoring=restoring)
+    return scoped, _apply_workspace(workspace, target, payload)

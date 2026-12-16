@@ -41,10 +41,9 @@ from langchain.agents.middleware import AgentMiddleware, ToolCallRequest
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from langgraph.types import Command
 
-from ai_coding_harness.agent.turn_state import TurnState
+from ai_coding_harness.agent.turn_context import current_plan, current_task
 from ai_coding_harness.core.stream import TASK_TOOL, TODO_TOOL, subagent_name
 from ai_coding_harness.observability.logging import MAIN_AGENT
-from ai_coding_harness.tools.context import get_configurable
 
 logger = logging.getLogger(__name__)
 
@@ -84,11 +83,11 @@ class DelegationGateMiddleware(AgentMiddleware):
             )
 
         role = subagent_name(call.get("args"))
-        state = get_configurable("turn_state")
+        state = current_plan()
         if role == "coder":
-            if isinstance(state, TurnState) and state.awaiting_plan_confirmation_id is not None:
+            if state is not None and state.awaiting_confirmation_id is not None:
                 return ToolMessage(
-                    content=f"方案 #{state.awaiting_plan_confirmation_id} 等待用户确认，本轮未派发 coder。",
+                    content=f"方案 #{state.awaiting_confirmation_id} 等待用户确认，本轮未派发 coder。",
                     name=name,
                     tool_call_id=call.get("id") or "",
                     status="error",
@@ -109,7 +108,8 @@ class DelegationGateMiddleware(AgentMiddleware):
                     tool_call_id=current_call_id,
                     status="error",
                 )
-            if not isinstance(state, TurnState) or state.work_task_id is None:
+            task = current_task()
+            if task is None or task.task_id is None:
                 logger.warning(
                     "委派闸门拦下 coder：本轮尚未绑定代码任务",
                     extra={"agent": MAIN_AGENT},

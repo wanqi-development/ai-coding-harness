@@ -15,18 +15,17 @@ from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.types import Command
 from pydantic import Field
 
-from tests.session_factory import single_repo_session
 from ai_coding_harness.agent.graph import build_agent
 from ai_coding_harness.agent.middleware.plan_step_context import PlanStepContextMiddleware
 from ai_coding_harness.agent.profiles import profile_for
 from ai_coding_harness.agent.subagents import build_subagents
-from ai_coding_harness.agent.turn_state import TurnState
+from ai_coding_harness.agent.turn_context import TurnContext, TurnEvents, TurnRequest
 from ai_coding_harness.api.routes import sessions as session_routes
 from ai_coding_harness.config import Settings
 from ai_coding_harness.core.codeplatform import RepoSpec
 from ai_coding_harness.db import dao
-from ai_coding_harness.db.dao.session_repositories import add_binding
 from ai_coding_harness.db.dao.git_approvals import REQUEST_PLAN_CLOSE
+from ai_coding_harness.db.dao.session_repositories import add_binding
 from ai_coding_harness.db.dao.structured_plans import validate_dependencies
 from ai_coding_harness.db.models import AgentSession, PlanStep
 from ai_coding_harness.server.service import HarnessService
@@ -38,7 +37,9 @@ from ai_coding_harness.session.workspace import WorkspaceManager
 from ai_coding_harness.tools.plan import build_plan_tools
 from tests.agent_middleware import graph_middleware
 from tests.postgres_database import PostgresTestDatabase, postgres_url
+from tests.session_factory import single_repo_session
 from tests.test_plan_events import FAKE_SETTINGS
+from tests.turn_context import tool_config, turn_context
 
 
 @pytest.fixture
@@ -124,9 +125,9 @@ async def test_delete_plan_requires_confirmed_interrupt(plans, status, admitted,
     await _create_close_test_plan(database, session_id, status)
     session = SimpleNamespace(db_id=session_id, repo=SimpleNamespace(owner="team", repo="project"))
     graph = _close_test_manager(database).plan_close_graph(session)
-    state = TurnState()
+    events = TurnEvents()
     config = {"configurable": {
-        "thread_id": "plan-session", "allow_stopped_plan_close": admitted, "turn_state": state,
+        "thread_id": "plan-session", "allow_stopped_plan_close": admitted, "turn_events": events,
     }}
     result = await graph.ainvoke({"messages": [_call("deletePlan", "delete-plan", plan_id=1)]}, config)
     snapshot = await graph.aget_state(config)
@@ -158,7 +159,7 @@ async def test_delete_plan_requires_confirmed_interrupt(plans, status, admitted,
         assert plan.status == final_status and plan.content == "实施细节"
         assert step is not None and step.goal == "保留步骤记录"
         assert await dao.plan_record_exists(db, session_id=session_id, plan_id=1) == (final_status != "closed")
-    assert state.closed_plan_ids == ([1] if final_status == "closed" else [])
+    assert [e["plan_id"] for e in events.drain()] == ([1] if final_status == "closed" else [])
     if final_status == "closed":
         assert "已删除" in result["messages"][-1].text
 
@@ -247,7 +248,7 @@ async def test_plan_delete_resumes_through_turn_approval(plans):
         repo=SimpleNamespace(owner="team", repo="project", token=""),
     )
     before = [event async for event in service._executor.execute(
-        session, runtime, "关闭方案 #1", "plan", (), state=TurnState(),
+        TurnContext(session, runtime, TurnRequest(message="关闭方案 #1")), "plan", (),
     )]
     [approval] = [event["approval"] for event in before if event["type"] == "approval"]
     assert approval["kind"] == "plan_delete"
@@ -303,12 +304,9 @@ async def test_planner_returns_summary_and_preserves_prior_tool_history(plans, c
             middleware_for=lambda role, model: graph_middleware(role, model, profile=profile),
         ),
     )
-    from ai_coding_harness.session.task_context import TaskContext
-
-    state = TurnState(task_context=TaskContext(1, 1, "/repo", task_id=1), work_task_payload={"task_id": 1})
+    context = turn_context()
     config = {"configurable": {
         "thread_id": "plan-session",
-        "turn_state": state,
         "log_outer_turn_calls": True,
     }}
     old = _call("updatePlanStatus", "prior", plan_id=9, status="executing")
@@ -317,12 +315,11 @@ async def test_planner_returns_summary_and_preserves_prior_tool_history(plans, c
             HumanMessage("旧方案"), old,
             ToolMessage(receipt, name="updatePlanStatus", tool_call_id="prior"),
             HumanMessage("只出新方案"),
-        ]}, config=config)
-    assert state.accounting.calls_by_role == {"main": (3, 2), "planner": (4, 3)}
+        ]}, config=config, context=context)
+    assert context.accounting.calls_by_role == {"main": (3, 2), "planner": (4, 3)}
     [summary] = [record.message for record in caplog.records if "本轮调用汇总" in record.message]
     assert "模型 7 次 · 工具 5 次" in summary
-    config["configurable"]["turn_state"] = TurnState()
-    await graph.ainvoke({"messages": [HumanMessage("继续讨论")]}, config=config)
+    await graph.ainvoke({"messages": [HumanMessage("继续讨论")]}, config=config, context=turn_context())
 
     transitions = [message for message in result["messages"] if isinstance(message, ToolMessage)]
     brief = next(message for message in transitions if message.tool_call_id == "plan")
@@ -448,9 +445,10 @@ async def test_revise_published_plan_validates_entire_patch_before_writing(plans
     assert "方案没有实际变更" in await revise({
         **selected, "steps": [{"step_id": "S2", "goal": "更新实现"}],
     })
-    other_state = TurnState(confirmed_plan_id=19)
+    other = turn_context()
+    other.plan.bind(19)
     assert "本轮已获授权的方案编号不一致" in await revise(
-        selected, config={"configurable": {"turn_state": other_state}},
+        selected, config=tool_config(other),
     )
     async with database.session() as db:
         pending = await db.get(PlanStep, (1, "S3"))
@@ -512,12 +510,12 @@ async def test_revision_resumes_same_plan_through_main_planner_and_coder(plans, 
     )
     from ai_coding_harness.session.task_context import TaskContext
 
-    state = TurnState(confirmed_plan_id=1, task_context=TaskContext(1, 1, "/repo", task_id=1),
-                      work_task_payload={"task_id": 1})
-    state.plan_step_attempts[(1, "S2")] = 4
+    context = turn_context(task=TaskContext(1, 1, "/repo", task_id=1))
+    context.plan.bind(1)
+    context.plan.record_attempt(1, "S2", 4)
     result = await graph.ainvoke({"messages": [HumanMessage("修订受阻的步骤并继续")]}, config={
-        "configurable": {"thread_id": "resume-original", "turn_state": state},
-    })
+        "configurable": {"thread_id": "resume-original"},
+    }, context=context)
     manifest = next(m for m in result["messages"] if isinstance(m, ToolMessage)
                     and m.tool_call_id == "manifest")
     payload = json.loads(manifest.content)
@@ -537,9 +535,9 @@ async def test_revision_resumes_same_plan_through_main_planner_and_coder(plans, 
     assert body["content_md"] == "修订正文 S2"
     assert body["done_criteria"] == ["兼容测试通过"]
     assert body["evidence"]["reset_history"][0]["evidence"] == failure
-    assert state.plan_id == state.confirmed_plan_id == 1
-    assert state.awaiting_plan_confirmation_id is None
-    assert state.plan_step_attempts[(1, "S2")] == 1
+    assert context.plan.plan_id == context.plan.confirmed_plan_id == 1
+    assert context.plan.awaiting_confirmation_id is None
+    assert context.plan.attempt_count(1, "S2") == 1
     async with database.session() as db:
         plan = await dao.get_latest_plan(db, session_id=session_id)
         assert (plan.id, plan.status, plan.replaces_plan_id) == (1, "executing", None)
@@ -1053,12 +1051,13 @@ async def test_multi_repository_delivery_runs_backend_first_and_finishes_after_t
             Settings(_env_file=None), repo, database=database, session_id=session_id,
             work_task_ctx=WorkTaskContext(database, session),
         ) if tool.name == "create_pr")
-        state = TurnState(plan_id=1, confirmed_plan_id=1)
-        state.task_context = TaskContext(
+        bound = TaskContext(
             session_id, binding.id, "/worktree", task_id=task.id, plan_id=1, branch=branch, base_ref="main",
         )
         args = {"task_id": task.id, "title": "change", "body": "tests passed"}
-        config = {"configurable": {"turn_state": state}}
+        context = turn_context(task=bound, session=session)
+        context.plan.bind(1)
+        config = tool_config(context)
         assert "仍有步骤未验收" in await pr.ainvoke(args, config=config)
         client.create_pr.assert_not_awaited()
         async with database.session() as db:

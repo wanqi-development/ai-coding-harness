@@ -18,10 +18,10 @@ from unittest.mock import AsyncMock
 import pytest
 from langchain.agents import create_agent
 from langchain.agents.middleware import (
-    PIIMiddleware,
     ExtendedModelResponse,
     ModelRequest,
     ModelResponse,
+    PIIMiddleware,
 )
 from langchain_core.language_models.chat_models import BaseChatModel
 from langchain_core.messages import AIMessage, BaseMessage, ToolMessage
@@ -35,11 +35,14 @@ from ai_coding_harness.agent.graph import build_agent
 from ai_coding_harness.agent.middleware import (
     ModelRedactionMiddleware,
     RedactionMiddleware,
-    TurnState,
 )
 from ai_coding_harness.agent.subagents import build_subagents
+from ai_coding_harness.agent.turn_context import TurnContext, TurnRequest
 from ai_coding_harness.config import Settings
-from ai_coding_harness.safety.credential_pii import CREDENTIAL_REDACTION, build_credential_middleware
+from ai_coding_harness.safety.credential_pii import (
+    CREDENTIAL_REDACTION,
+    build_credential_middleware,
+)
 from ai_coding_harness.safety.redact import (
     CRED_TERM,
     REDACTED,
@@ -449,9 +452,8 @@ class TestServiceOutputs:
         out = [
             e
             async for e in svc._executor.execute(
-                session, SimpleNamespace(sandbox=None, backend=None),
-                "做点事", "coding", (FAKE,),
-                state=TurnState(message="做点事"),
+                TurnContext(session, SimpleNamespace(sandbox=None, backend=None), TurnRequest(message="做点事")),
+                "coding", (FAKE,),
             )
         ]
 
@@ -612,7 +614,7 @@ class TestEntryRedaction:
         # Wrap execution to inspect the exact message passed into the graph.
         original = service._executor.execute
         async def execute(*args, **kwargs):
-            await graph(args[2])
+            await graph(args[0].request.message)
             async for frame in original(*args, **kwargs):
                 yield frame
 

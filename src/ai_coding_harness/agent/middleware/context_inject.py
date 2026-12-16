@@ -28,9 +28,9 @@ from langchain.agents.middleware import AgentMiddleware, ModelRequest, ModelResp
 from langchain_core.messages import SystemMessage
 
 from ai_coding_harness.agent.clarification import CLARIFY_CLOSE, CLARIFY_INTENTS, CLARIFY_OPEN
+from ai_coding_harness.agent.turn_context import TurnContext
 from ai_coding_harness.tools.context import (
     get_clarification,
-    get_configurable,
 )
 
 # 平台面向国内 Gitee 用户，日志与记忆里的日期都按这个时区口径
@@ -71,9 +71,8 @@ def clarification_block(info: Mapping[str, Any] | None) -> str:
     return "\n".join(lines)
 
 
-def work_task_block(state: Any) -> str:
+def work_task_block(task: Any) -> str:
     """Current durable code task; no abstract intent label is injected."""
-    task = getattr(state, "work_task_payload", None) if state is not None else None
     if not isinstance(task, Mapping):
         return ""
     submissions = task.get("submissions")
@@ -125,14 +124,19 @@ class PromptContextMiddleware(AgentMiddleware):
         request: ModelRequest,
         handler: Callable[[ModelRequest], Awaitable[ModelResponse]],
     ) -> ModelResponse:
-        state = get_configurable("turn_state")
-        preferences = getattr(state, "user_preferences", None)
+        context = request.runtime.context
+        preferences = None
+        if isinstance(context, TurnContext):
+            preferences = await context.preferences.load(
+                request.runtime.store, getattr(context.session, "user_id", None),
+            )
         blocks = []
         if preferences is not None:
             blocks.extend((_USER_PREFERENCE_RULES, preferences))
         if self._is_main:
-            blocks.append(work_task_block(state))
-            confirmed_plan_id = getattr(state, "confirmed_plan_id", None)
+            if isinstance(context, TurnContext) and context.workspace:
+                blocks.append(work_task_block(context.workspace.task_payload()))
+            confirmed_plan_id = context.plan.confirmed_plan_id if isinstance(context, TurnContext) else None
             if confirmed_plan_id is not None:
                 blocks.append(
                     f"## 本轮已确认实施方案\n本轮已获授权实施 plan_id={confirmed_plan_id}。"

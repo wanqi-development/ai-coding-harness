@@ -8,7 +8,7 @@ from typing import Any
 
 from ai_coding_harness.agent.llm import resolve_window
 from ai_coding_harness.agent.subagents import ROLE_NAMES
-from ai_coding_harness.agent.turn_state import TurnAccounting
+from ai_coding_harness.agent.turn_context import TurnAccounting
 from ai_coding_harness.config import Settings
 from ai_coding_harness.observability.logging import MAIN_AGENT
 from ai_coding_harness.observability.run_log import INTENT_ACTOR, AgentRunLog

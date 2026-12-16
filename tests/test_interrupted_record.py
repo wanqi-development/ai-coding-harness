@@ -24,9 +24,9 @@ from langchain_core.messages import AIMessage, ToolMessage
 from ai_coding_harness.agent.middleware import (
     ABORT_REASON,
     LOOP_ABORT_MARKER,
-    TurnState,
     TurnStop,
 )
+from ai_coding_harness.agent.turn_context import TurnContext, TurnRequest
 from ai_coding_harness.config import Settings
 from ai_coding_harness.safety.redact import REDACTED
 from ai_coding_harness.server import service as service_mod
@@ -87,15 +87,7 @@ def records(monkeypatch) -> list[dict]:
     return written
 
 
-async def _drive(
-    agent, terms: tuple[str, ...] = (), *, state: TurnState | None = None
-) -> list[dict]:
-    """跑一轮，把 ``_run_agent`` 发出的事件收下来（抛不抛由用例自己接）。
-
-    ``TurnState`` 平时由 ``chat()`` 每轮新建（循环守卫数重复、``handoffTask`` 重判都用
-    它），这里直接调 ``_run_agent`` 就绕过了那一层，得自己补一个同形状的 —— 否则守卫
-    整层直通，这几个用例测的就不是真实路径了。
-    """
+async def _drive(agent, terms: tuple[str, ...] = ()) -> list[dict]:
     svc = HarnessService(
         settings=Settings(), manager=_FakeManager(agent), database=_FakeDb()
     )
@@ -104,8 +96,7 @@ async def _drive(
     return [
         event
         async for event in svc._executor.execute(
-            session, runtime, "做点事", "coding", terms,
-            state=state if state is not None else TurnState(message="做点事"),
+            TurnContext(session, runtime, TurnRequest(message="做点事")), "coding", terms,
         )
     ]
 
@@ -278,7 +269,7 @@ class TestLoopAbortRecord:
     """空转刹车：守卫判定原地打转，本轮提前收尾（``middleware/guard.py``）。
 
     两个入口都要钉住 —— 守卫抛出 ``TurnStop`` 是一条，另一条更隐蔽：异常被某层吃成了
-    ``ToolMessage``，``async for`` 正常跑完，于是收尾那步必须**再看一眼** ``state.aborted``。
+    ``ToolMessage``，``async for`` 正常跑完，于是收尾那步必须**再看一眼** ``context.guard.aborted``。
     不补这一眼的话这一轮会落进「智能体完成」那条正常记录里，被刹停得无声无息。
     """
 
@@ -321,12 +312,15 @@ class TestLoopAbortRecord:
     async def test_swallowed_stop_still_ends_the_turn(self, records):
         """异常没抛到这一层（被吃成了 ToolMessage）：收尾看标记，照样提前收尾。
 
-        假件把整段正文吐完、一帧不落地正常结束 —— 只有 ``state.aborted`` 上留着守卫的
+        假件把整段正文吐完、一帧不落地正常结束 —— 只有 ``context.guard.aborted`` 上留着守卫的
         痕迹。没有那一眼，这一轮就会以「智能体完成」记进库、用户看到一句没有下文的正文。
         """
-        state = TurnState(message="做点事")
-        state.aborted = _stop()
-        events = await _drive(FakeAgent(_with_text("整段正文")), state=state)
+        class SwallowingAgent(FakeAgent):
+            async def astream_events(self, *args, **kwargs):
+                kwargs["context"].guard.aborted = _stop()
+                return await super().astream_events(*args, **kwargs)
+
+        events = await _drive(SwallowingAgent(_with_text("整段正文")))
 
         assert len(records) == 1
         rec = records[0]
@@ -391,3 +385,36 @@ async def test_tool_output_without_terminal_reply_remains_progress(records):
     assert records[0]["extra"]["parts"] == [
         {"kind": "progress_text", "content": "准备检查。"},
     ]
+
+
+async def test_resume_injects_rebuilt_context_with_restored_request(records):
+    from langgraph.types import Command
+
+    from ai_coding_harness.agent.turn_context import TurnContext
+    from ai_coding_harness.server.turn.continuation import TurnContinuation
+
+    class Agent(FakeAgent):
+        async def astream_events(self, *args, **kwargs):
+            self.context = kwargs["context"]
+            assert "turn_state" not in kwargs["config"]["configurable"]
+            return await super().astream_events(*args, **kwargs)
+
+    agent = Agent([])
+    settings = Settings(_env_file=None)
+    svc = HarnessService(settings=settings, manager=_FakeManager(agent), database=_FakeDb())
+    session = SimpleNamespace(public_id=uuid.uuid4(), db_id=42)
+    runtime = SimpleNamespace(sandbox=None, backend=None, agents={})
+    continuation = TurnContinuation.from_details({
+        "state": {"intent_context": {"previous_intent": "qa", "dialogue": []}},
+    })
+    context = continuation.restore_context(session, runtime, message="继续")
+    async for _ in svc._executor.execute(
+        context, "coding", (),
+        resume=Command(resume="approved"), continuation=continuation,
+    ):
+        pass
+    assert isinstance(agent.context, TurnContext)
+    assert agent.context is context
+    assert agent.context.session is session and agent.context.runtime is runtime
+    assert agent.context.request.message == "继续"
+    assert agent.context.request.previous_intent == "qa"

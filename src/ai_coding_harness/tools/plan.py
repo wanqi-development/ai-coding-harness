@@ -18,7 +18,7 @@ from langchain_core.tools import BaseTool, tool
 from langgraph.types import interrupt
 from pydantic import BaseModel, Field
 
-from ai_coding_harness.agent.turn_state import TurnState
+from ai_coding_harness.agent.turn_context import current_plan, current_task, current_turn
 from ai_coding_harness.config import Settings
 from ai_coding_harness.db import Database, dao
 from ai_coding_harness.db.dao import git_approvals
@@ -69,8 +69,9 @@ def build_plan_tools(
         if step_id is not None and key != "steps":
             return "只有 key=steps 时才能指定 step_id。"
 
-        state = get_configurable("turn_state")
-        execution_plan_id = getattr(state, "execution_plan_id", None)
+        state = current_plan()
+        bound = current_task()
+        execution_plan_id = bound.plan_id if bound else None
         if reader == "coder" and execution_plan_id is not None:
             if plan_id not in (None, execution_plan_id):
                 return "只能查询本轮绑定方案的步骤。"
@@ -82,7 +83,7 @@ def build_plan_tools(
             if plan is None:
                 return "未找到本会话的方案。"
             if key == "content":
-                if isinstance(state, TurnState) and reader == "coding":
+                if state is not None and reader == "coding":
                     state.plan_id = plan.id
                 return json.dumps({
                     "plan_id": plan.id, "title": plan.title, "status": plan.status,
@@ -97,7 +98,7 @@ def build_plan_tools(
             step = await db.get(PlanStep, (plan.id, step_id))
             if step is None:
                 return "未找到指定步骤。"
-            binding = getattr(state, "execution_session_repo_id", None)
+            binding = bound.session_repo_id if bound else None
             if reader == "coder" and binding is not None and step.session_repo_id not in (None, binding):
                 return "该步骤不属于本轮绑定的仓库。"
             upstream = await structured.upstream_results(db, plan.id, step.depends_on)
@@ -123,12 +124,12 @@ def build_plan_tools(
             reference = await dao.get_plan_reference(
                 db, session_id=session.db_id, plan_id=plan_id,
             )
-        state = get_configurable("turn_state")
+        state = current_plan()
         if (
-            isinstance(state, TurnState) and reference
+            state is not None and reference
             and reference["status"] == structured.AWAITING_CONFIRMATION
         ):
-            state.awaiting_plan_confirmation_id = int(reference["plan_id"])
+            state.awaiting_confirmation_id = int(reference["plan_id"])
         return json.dumps(reference, ensure_ascii=False)
 
     @tool(args_schema=DeletePlanArgs)
@@ -202,9 +203,10 @@ def build_plan_tools(
                 await dao.delete_plan_record(db, session_id=session.db_id, plan_id=plan_id)
         except PlanCloseError as exc:
             return str(exc)
-        state = get_configurable("turn_state")
-        if isinstance(state, TurnState):
-            state.closed_plan_ids.append(plan_id)
+        context = current_turn()
+        events = context.events if context else get_configurable("turn_events")
+        if events is not None:
+            events.plan_closed(plan_id)
         return f"方案 {plan_id} 已删除（状态改为 closed）。"
 
     return [

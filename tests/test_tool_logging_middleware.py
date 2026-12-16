@@ -10,10 +10,10 @@ from langchain_core.messages import HumanMessage, ToolMessage
 from langgraph.errors import GraphBubbleUp
 from langgraph.types import Command
 
+from ai_coding_harness.agent.guard_state import TurnStop
 from ai_coding_harness.agent.middleware import logging as middleware_logging
 from ai_coding_harness.agent.middleware.boundary import BoundaryMiddleware
 from ai_coding_harness.agent.middleware.logging import LoggingMiddleware
-from ai_coding_harness.agent.turn_state import TurnStop
 from ai_coding_harness.safety.policy import policy_for
 from ai_coding_harness.safety.redact import REDACTED
 

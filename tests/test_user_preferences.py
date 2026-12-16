@@ -4,8 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from types import SimpleNamespace
-from tests.session_factory import single_repo_session
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import AsyncMock
 
 import httpx
 from fastapi import FastAPI
@@ -13,7 +12,6 @@ from langgraph.store.memory import InMemoryStore
 from langgraph.store.postgres.aio import AsyncPostgresStore
 
 from ai_coding_harness.agent.profiles import profile_for
-from ai_coding_harness.agent.turn_state import TurnState
 from ai_coding_harness.api.routes.users import router
 from ai_coding_harness.auth.middleware import AuthMiddleware
 from ai_coding_harness.backends.user_preferences import (
@@ -24,10 +22,11 @@ from ai_coding_harness.backends.user_preferences import (
 )
 from ai_coding_harness.config import Settings
 from ai_coding_harness.core.codeplatform import Platform, RepoSpec
-from ai_coding_harness.server.turn.runner import TurnExecutor
 from ai_coding_harness.session import manager as manager_module
 from ai_coding_harness.tools.user_preferences import build_user_preference_tools
 from tests.postgres_database import postgres_dsn
+from tests.session_factory import single_repo_session
+from tests.turn_context import turn_context
 
 _KEY = "git.feature_branch_prefix"
 _RULE = "功能需求的分支使用 `feature/` 前缀。"
@@ -141,46 +140,38 @@ async def test_markdown_endpoint_reads_only_current_account():
         assert (await client.get("/users/1/preferences", headers=admin)).status_code == 404
 
 
-async def test_runner_reloads_next_turn_across_repositories():
+async def test_preference_cache_shared_concurrently_and_refreshed_next_turn(monkeypatch):
     store = InMemoryStore()
     preferences = UserPreferenceStore(store, 1)
     await preferences.save(_KEY, _RULE)
-    snapshots = []
+    await UserPreferenceStore(store, 2).save(_KEY, "another account")
+    search = AsyncMock(wraps=store.asearch)
+    monkeypatch.setattr(type(store), "asearch", search)
+    context = turn_context(session=SimpleNamespace(user_id=1))
+    first, child = await asyncio.gather(*(context.preferences.load(store, 1) for _ in range(2)))
+    assert first == child and _RULE in first
+    await preferences.save(_KEY, _NEW_RULE)
+    await preferences.save(LEGACY_PLAN_REVISION_KEY, "false")
+    assert await context.preferences.load(store, 1) == first
+    search.assert_awaited_once()
+    second = await turn_context().preferences.load(store, 1)
+    assert _NEW_RULE in second and _RULE not in second
+    assert LEGACY_PLAN_REVISION_KEY not in second and "修订版" not in second
+    other = await turn_context().preferences.load(store, 2)
+    assert "another account" in other and _NEW_RULE not in other
 
-    async def stream(*args, config, **kwargs):
-        state = config["configurable"]["turn_state"]
-        snapshots.append(state.user_preferences)
-        await preferences.save(_KEY, _NEW_RULE)
-        await preferences.save(LEGACY_PLAN_REVISION_KEY, "false")
-        assert state.user_preferences == snapshots[-1]
-        return aiter_empty()
 
-    async def aiter_empty():
-        for item in ():
-            yield item
-
-    runner = TurnExecutor(
-        manager=SimpleNamespace(
-            store=store,
-            get_agent=lambda *_args: SimpleNamespace(astream_events=stream),
-            thread_id=lambda session: session.public_id,
-        ),
-        settings=SimpleNamespace(agent_recursion_limit=10),
-        approvals=SimpleNamespace(),
-        changes=SimpleNamespace(),
-        clarifications=SimpleNamespace(),
-        usage=SimpleNamespace(snapshot=Mock(return_value={}), log_cost=Mock()),
-        records=SimpleNamespace(record=AsyncMock()),
-    )
-
-    for repo in ("first", "second"):
-        session = SimpleNamespace(public_id=repo, user_id=1, repo=repo)
-        async for _ in runner.execute(session, None, "继续", "qa", (), state=TurnState()):
-            pass
-
-    assert _RULE in snapshots[0] and _NEW_RULE not in snapshots[0]
-    assert _NEW_RULE in snapshots[1] and _RULE not in snapshots[1]
-    assert LEGACY_PLAN_REVISION_KEY not in snapshots[1] and "修订版" not in snapshots[1]
+async def test_preference_load_failure_is_cached_only_for_current_turn(monkeypatch):
+    lookup = AsyncMock(side_effect=[RuntimeError("unavailable"), []])
+    monkeypatch.setattr(UserPreferenceStore, "list", lookup)
+    store = InMemoryStore()
+    context = turn_context()
+    assert await context.preferences.load(store, None) is None
+    assert await context.preferences.load(None, 1) is None
+    for _ in range(2):
+        assert "get_user_preferences" in await context.preferences.load(store, 1)
+    lookup.assert_awaited_once()
+    assert await turn_context().preferences.load(store, 1) == ""
 
 
 def test_all_roles_receive_tools_only_for_identified_sessions(monkeypatch):

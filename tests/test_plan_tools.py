@@ -2,24 +2,23 @@
 
 from __future__ import annotations
 
+import json
 from contextlib import asynccontextmanager
 from types import SimpleNamespace
-
-import json
 
 import pytest
 from langchain_core.runnables.config import var_child_runnable_config
 
-from tests.session_factory import single_repo_session
-from ai_coding_harness.agent.turn_state import TurnState
 from ai_coding_harness.config import Settings
+from ai_coding_harness.session.context import Session
+from ai_coding_harness.session.sandbox_runtime import SandboxRuntime
 from ai_coding_harness.tools import git as git_mod
 from ai_coding_harness.tools import plan as plan_mod
 from ai_coding_harness.tools.git import GiteeRepo, build_pr_tools
-from ai_coding_harness.session.sandbox_runtime import SandboxRuntime
-from ai_coding_harness.session.context import Session
 from ai_coding_harness.tools.plan import build_plan_tools
 from ai_coding_harness.tools.register import build_subagent_tools
+from tests.session_factory import single_repo_session
+from tests.turn_context import tool_config, turn_context
 
 
 def _session() -> Session:
@@ -161,17 +160,15 @@ class TestPlanCrud:
 
 
 class TestRoundStateCapture:
-    async def test_coding_get_plan_writes_plan_id_to_turn_state(
+    async def test_coding_get_plan_writes_plan_id_to_turn_context(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         async def fake_get(db, *, session_id, include_drafts=False):
             return _plan(id=11, content="方案正文", steps=[])
 
         monkeypatch.setattr(plan_mod.dao, "get_latest_plan", fake_get)
-        state = TurnState()
-        token = var_child_runnable_config.set(
-            {"configurable": {"turn_state": state}}
-        )
+        context = turn_context()
+        token = var_child_runnable_config.set(tool_config(context))
         try:
             tool = next(
                 t
@@ -182,7 +179,7 @@ class TestRoundStateCapture:
         finally:
             var_child_runnable_config.reset(token)
 
-        assert state.plan_id == 11
+        assert context.plan.plan_id == 11
 
     async def test_create_pr_records_the_reused_number(
         self, monkeypatch: pytest.MonkeyPatch
@@ -192,10 +189,8 @@ class TestRoundStateCapture:
                 return {"number": 88, "html_url": "https://example/pr/88"}
 
         monkeypatch.setattr(git_mod, "build_git_client", lambda *_a, **_kw: _Client())
-        state = TurnState()
-        token = var_child_runnable_config.set(
-            {"configurable": {"turn_state": state}}
-        )
+        context = turn_context()
+        token = var_child_runnable_config.set(tool_config(context))
         try:
             tool = next(
                 t
@@ -211,7 +206,7 @@ class TestRoundStateCapture:
         finally:
             var_child_runnable_config.reset(token)
 
-        assert state.pr == 88
+        assert context.pr.number == 88
 
     async def test_create_pr_records_a_new_number(
         self, monkeypatch: pytest.MonkeyPatch
@@ -224,10 +219,8 @@ class TestRoundStateCapture:
                 return {"number": 99, "html_url": "https://example/pr/99"}
 
         monkeypatch.setattr(git_mod, "build_git_client", lambda *_a, **_kw: _Client())
-        state = TurnState()
-        token = var_child_runnable_config.set(
-            {"configurable": {"turn_state": state}}
-        )
+        context = turn_context()
+        token = var_child_runnable_config.set(tool_config(context))
         try:
             tool = next(
                 t
@@ -243,7 +236,7 @@ class TestRoundStateCapture:
         finally:
             var_child_runnable_config.reset(token)
 
-        assert state.pr == 99
+        assert context.pr.number == 99
 
     async def test_create_pr_registers_agent_pull_with_plan(
         self, monkeypatch: pytest.MonkeyPatch
@@ -271,10 +264,9 @@ class TestRoundStateCapture:
 
         monkeypatch.setattr(git_mod, "build_git_client", lambda *_a, **_kw: _Client())
         monkeypatch.setattr(git_mod.dao, "upsert_pull_request", fake_upsert)
-        state = TurnState(plan_id=57)
-        token = var_child_runnable_config.set(
-            {"configurable": {"turn_state": state}}
-        )
+        context = turn_context()
+        context.plan.plan_id = 57
+        token = var_child_runnable_config.set(tool_config(context))
         try:
             tool = next(
                 t

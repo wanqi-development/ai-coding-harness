@@ -2,31 +2,28 @@
 
 from __future__ import annotations
 
-import json
 from collections.abc import Mapping
-from dataclasses import asdict, dataclass
-from typing import Any
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Any
 
-from ai_coding_harness.agent.turn_state import (
-    PrReviewTarget,
+from ai_coding_harness.agent.guard_state import GuardState
+from ai_coding_harness.agent.handoff_state import HandoffState
+from ai_coding_harness.agent.plan_state import PlanState
+from ai_coding_harness.agent.pr_state import PrState
+from ai_coding_harness.agent.skill_snapshot import SkillSnapshot
+from ai_coding_harness.agent.turn_context import (
     TurnAccounting,
     TurnContext,
-    TurnState,
+    TurnRequest,
 )
-from ai_coding_harness.config import Settings
 
 from .collector import TurnStreamCollector
 from .common import _redacted_parts
 
-_RUNTIME_FIELDS = (
-    "work_target_binding_failed",
-    "expired_credential_names",
-    "review_id",
-    "review_payload",
-    "awaiting_plan_confirmation_id",
-    "validation_version",
-    "skill_snapshot",
-)
+if TYPE_CHECKING:
+    from ai_coding_harness.session.context import Session
+    from ai_coding_harness.session.sandbox_runtime import SandboxRuntime
+    from ai_coding_harness.session.workspace import Workspace
 
 
 @dataclass(frozen=True, slots=True)
@@ -54,37 +51,41 @@ class TurnContinuation:
     @classmethod
     def capture(
         cls,
-        state: TurnState,
+        context: TurnContext,
         collector: TurnStreamCollector,
         terms: tuple[str, ...],
     ) -> TurnContinuation:
+        task = context.task
+        plan, pr = context.plan, context.pr
         result = collector.snapshot()
+        guard_fields = context.guard.checkpoint()
+        validation_version = guard_fields.pop("validation_version")
         return cls(
             state={
-                "intent_context": asdict(state.intent_context),
-                "plan_id": state.plan_id,
-                "confirmed_plan_id": state.confirmed_plan_id,
-                "pr": state.pr,
-                "task_context": state.task_context.checkpoint() if state.task_context else None,
-                "intent_usage": dict(state.accounting.intent_usage),
-                "calls_by_role": dict(state.accounting.calls_by_role),
-                "counted_tool_calls": sorted(state.accounting.counted_tool_calls),
-                "tool_attempts": state.tool_attempts,
-                "tool_attempt_ids": sorted(state.tool_attempt_ids),
-                "repeat_call_ids": sorted(state.repeat_call_ids),
-                "tool_budget_notified": sorted(state.tool_budget_notified),
-                "counts": dict(state._counts),
-                "handoffs": state._handoffs,
-                "handoff_approval": state.handoff_approval,
-                "review_snapshot_dirs": sorted(state.review_snapshot_dirs),
-                "last_validation": state.last_validation,
-                "runtime_state": {name: getattr(state, name) for name in _RUNTIME_FIELDS},
-                "review_targets": {
-                    str(key): asdict(target) for key, target in state.review_targets.items()
+                "intent_context": {
+                    "previous_intent": context.request.previous_intent,
+                    "dialogue": [dict(item) for item in context.request.dialogue],
+                },
+                **plan.checkpoint(),
+                **pr.checkpoint(),
+                "task_context": task.checkpoint() if task else None,
+                "intent_usage": dict(context.accounting.intent_usage),
+                "calls_by_role": dict(context.accounting.calls_by_role),
+                "counted_tool_calls": sorted(context.accounting.counted_tool_calls),
+                **guard_fields,
+                **context.handoff.checkpoint(),
+                "runtime_state": {
+                    "review_id": pr.review_id,
+                    "review_payload": pr.review_payload,
+                    "expired_credential_names": context.expired_credential_names,
+                    "awaiting_plan_confirmation_id": plan.awaiting_confirmation_id,
+                    "work_target_binding_failed": context.binding_failed,
+                    "validation_version": validation_version,
+                    "skill_snapshot": context.skills.checkpoint(),
                 },
             },
-            pr_refs=state.pr_refs,
-            audit_run_id=state.execution_audit.run_id if state.execution_audit is not None else None,
+            pr_refs=pr.refs,
+            audit_run_id=context.execution_audit.run_id if context.execution_audit is not None else None,
             stream={
                 "text": result.text,
                 "parts": _redacted_parts(result.parts, terms),
@@ -100,6 +101,10 @@ class TurnContinuation:
             **self.stream,
             **({"audit_run_id": self.audit_run_id} if self.audit_run_id is not None else {}),
         }
+
+    @property
+    def binding_failed(self) -> bool:
+        return bool((self.state.get("runtime_state") or {}).get("work_target_binding_failed"))
 
     def workspace_checkpoint(self) -> dict[str, Any]:
         """Return untrusted identifiers, never an executable TaskContext."""
@@ -128,67 +133,32 @@ class TurnContinuation:
             result["operation"] = "deliver" if runtime.get("delivery_only") else "resume"
         return result
 
-    def restore_state(
-        self,
-        *,
-        message: str,
-        settings: Settings,
-    ) -> TurnState:
-        saved = dict(self.state)
-        saved.pop("open_prs", None)
-        saved.pop("pr_state_known", None)
+    def restore_context(
+        self, session: Session, runtime: SandboxRuntime | Workspace, *, message: str,
+    ) -> TurnContext:
+        """Rebuild a turn using the validated workspace and fresh runtime resources."""
+        saved = self.state
         accounting = TurnAccounting(
-            intent_usage=dict(saved.pop("intent_usage", {}) or {}),
+            intent_usage=dict(saved.get("intent_usage") or {}),
             calls_by_role={
                 role: (models, tools)
-                for role, (models, tools) in saved.pop("calls_by_role", {}).items()
+                for role, (models, tools) in saved.get("calls_by_role", {}).items()
             },
-            counted_tool_calls=set(saved.pop("counted_tool_calls", ())),
+            counted_tool_calls=set(saved.get("counted_tool_calls", ())),
         )
-        attempts = saved.pop("tool_attempts", 0)
-        attempt_ids = set(saved.pop("tool_attempt_ids", []))
-        repeat_ids = set(saved.pop("repeat_call_ids", []))
-        budget_notified = set(saved.pop("tool_budget_notified", []))
-        counts = saved.pop("counts", {})
-        handoffs = saved.pop("handoffs", 0)
-        handoff_approval = saved.pop("handoff_approval", None)
-        snapshot_dirs = saved.pop("review_snapshot_dirs", [])
-        last_validation = saved.pop("last_validation", None)
-        runtime_state = saved.pop("runtime_state", {})
-        saved.pop("task_context", None)
-        saved.pop("work_task_payload", None)
-        review_targets = saved.pop("review_targets", {})
-        saved.pop("delivery", None)
-        saved.pop("history", None)
-        context = TurnContext(**(saved.pop("intent_context", None) or {}))
-        state = TurnState(
-            message=message,
-            repeats=settings.loop_guard_repeats,
-            tool_call_limit=settings.turn_tool_call_limit,
-            tool_call_warning=settings.turn_tool_call_warning,
-            accounting=accounting,
-            intent_context=context,
-            **saved,
-        )
-        state.tool_attempts = attempts
-        state.tool_attempt_ids = attempt_ids
-        state.repeat_call_ids = repeat_ids
-        state.replaying_tool_attempts = attempt_ids.copy()
-        state.replaying_repeat_calls = repeat_ids.copy()
-        state.tool_budget_notified = budget_notified
-        # Older continuations can still contain NUL-delimited keys.
-        state._counts = {
-            json.dumps(key.split("\x00", 3)) if "\x00" in key else key: count
-            for key, count in counts.items()
+        runtime_state = saved.get("runtime_state", {})
+        request = TurnRequest(**(saved.get("intent_context") or {}))
+        request.message = message
+        context = TurnContext(session, runtime, request, accounting)
+        context.expired_credential_names = {
+            key: list(names) for key, names in runtime_state.get("expired_credential_names", {}).items()
         }
-        state._handoffs = handoffs
-        state.handoff_approval = handoff_approval
-        state.review_snapshot_dirs.update(snapshot_dirs)
-        state.last_validation = last_validation
-        for name in _RUNTIME_FIELDS:
-            if name in runtime_state:
-                setattr(state, name, runtime_state[name])
-        state.review_targets = {
-            int(key): PrReviewTarget(**target) for key, target in review_targets.items()
-        }
-        return state
+        context.binding_failed = self.binding_failed
+        context.guard = GuardState.restore({
+            **saved, "validation_version": runtime_state.get("validation_version", ""),
+        })
+        context.handoff = HandoffState.restore(saved)
+        context.plan = PlanState.restore(saved)
+        context.pr = PrState.restore(saved, self.pr_refs)
+        context.skills = SkillSnapshot.restore(runtime_state.get("skill_snapshot"))
+        return context

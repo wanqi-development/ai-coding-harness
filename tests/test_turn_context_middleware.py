@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import asyncio
 from typing import Any
 
+from langchain.agents.middleware import AgentMiddleware
+from langchain.tools import ToolRuntime, tool
 from langchain_core.language_models.chat_models import BaseChatModel
 from langchain_core.messages import AIMessage, BaseMessage
 from langchain_core.outputs import ChatGeneration, ChatResult
@@ -14,7 +17,7 @@ from ai_coding_harness.agent.middleware.context_inject import (
     clarification_block,
     work_task_block,
 )
-from ai_coding_harness.agent.turn_state import TurnState
+from ai_coding_harness.agent.turn_context import TurnContext, current_task
 from tests.agent_middleware import graph_middleware
 
 _SYSTEM_PROMPT = "SYS-PROMPT-哨兵"
@@ -51,7 +54,8 @@ def _first_system_text(model: _Recorder) -> str:
 
 async def _run(
     *,
-    state: TurnState | None = None,
+    context: TurnContext | None = None,
+    store=None,
     clarification: dict[str, Any] | None = None,
 ) -> _Recorder:
     model = _Recorder()
@@ -59,7 +63,7 @@ async def _run(
         model=model,
         backend=None,  # type: ignore[arg-type]
         tools=[],
-        store=None,
+        store=store,
         checkpointer=None,
         system_prompt=_SYSTEM_PROMPT,
         middleware=graph_middleware("main", model),
@@ -69,13 +73,12 @@ async def _run(
     configurable: dict[str, Any] = {
         # Kept in configurable for run bookkeeping, but it must not reach the prompt.
         "intent": "coding",
-        "turn_state": state or TurnState(),
     }
     if clarification is not None:
         configurable["clarification"] = clarification
     await agent.ainvoke(
         {"messages": [{"role": "user", "content": "帮我做点什么"}]},
-        config={"configurable": configurable},
+        config={"configurable": configurable}, context=context,
     )
     return model
 
@@ -94,17 +97,29 @@ class TestPromptContextMiddleware:
         assert "## 当前时间" not in text
 
     async def test_user_preferences_are_present_only_for_the_current_turn(self) -> None:
-        state = TurnState()
-        state.user_preferences = "# 用户偏好\n\n- 功能分支用 feature/ 前缀。"
-        text = _first_system_text(await _run(state=state))
+        from types import SimpleNamespace
+
+        from langgraph.store.memory import InMemoryStore
+
+        from ai_coding_harness.backends.user_preferences import UserPreferenceStore
+        from tests.turn_context import turn_context
+
+        store = InMemoryStore()
+        await UserPreferenceStore(store, 1).save("git.branch", "功能分支用 feature/ 前缀。")
+        context = turn_context(session=SimpleNamespace(user_id=1))
+        text = _first_system_text(await _run(context=context, store=store))
 
         assert "当轮用户明确要求优先" in text
         assert "- 功能分支用 feature/ 前缀。" in text
         assert "用户长期偏好" not in _first_system_text(await _run())
 
     async def test_active_work_task_facts_are_injected(self) -> None:
-        state = TurnState(
-            work_task_payload={
+        from ai_coding_harness.session.task_context import TaskContext
+        from tests.turn_context import turn_context
+
+        context = turn_context(
+            task=TaskContext(1, 1, "/repo", task_id=7, branch="feat/model-adapter", base_ref="main"),
+            details={
                 "task_id": 7,
                 "status": "active",
                 "current_summary": "实现模型协议适配",
@@ -118,7 +133,7 @@ class TestPromptContextMiddleware:
             }
         )
 
-        text = _first_system_text(await _run(state=state))
+        text = _first_system_text(await _run(context=context))
 
         assert "## 当前代码任务" in text
         assert "task_id：7" in text
@@ -134,25 +149,23 @@ class TestPromptContextMiddleware:
 
 def test_work_task_block_contains_cumulative_summary_and_submissions() -> None:
     text = work_task_block(
-        TurnState(
-            work_task_payload={
-                "task_id": 9,
-                "status": "pr_open",
-                "current_summary": "累计改动：接口、测试与文档",
-                "requirement_summary": "实现接口",
-                "branch": "feat/api",
-                "base_ref": "main",
-                "latest_commit_sha": "b" * 40,
-                "latest_head_sha": "b" * 40,
-                "pull_request_id": 12,
-                "submissions": [
-                    {
-                        "commit_sha": "b" * 40,
-                        "summary": "补齐测试",
-                    }
-                ],
-            }
-        )
+        {
+            "task_id": 9,
+            "status": "pr_open",
+            "current_summary": "累计改动：接口、测试与文档",
+            "requirement_summary": "实现接口",
+            "branch": "feat/api",
+            "base_ref": "main",
+            "latest_commit_sha": "b" * 40,
+            "latest_head_sha": "b" * 40,
+            "pull_request_id": 12,
+            "submissions": [
+                {
+                    "commit_sha": "b" * 40,
+                    "summary": "补齐测试",
+                }
+            ],
+        }
     )
 
     assert "累计摘要：累计改动：接口、测试与文档" in text
@@ -172,3 +185,92 @@ def test_clarification_block_supports_direct_handoff_or_a_question() -> None:
 
 def test_no_clarification_means_no_block() -> None:
     assert clarification_block(None) == ""
+
+
+async def test_native_context_shared_with_subagent_and_isolated_between_turns(monkeypatch):
+    from unittest.mock import AsyncMock
+
+    from langgraph.store.memory import InMemoryStore
+
+    from ai_coding_harness.agent.middleware import role_skills
+    from ai_coding_harness.backends.user_preferences import UserPreferenceStore
+
+    store = InMemoryStore()
+    for user_id in (1, 2):
+        await UserPreferenceStore(store, user_id).save("git.branch", f"branch-rule-{user_id}")
+    queries = AsyncMock(return_value=[])
+    monkeypatch.setattr(role_skills, "catalog", queries)
+    skills = role_skills.TurnSkills(None, None, "/skills", {"coder"})
+    prompts = []
+    seen = {}
+    tasks = {}
+
+    class Probe(AgentMiddleware):
+        async def abefore_agent(self, state, runtime):
+            seen.setdefault(runtime.context.request.message, []).append(runtime.context)
+            await skills.prepare()
+            assert runtime.context.skills.catalog == {"coder": []}
+
+        async def awrap_model_call(self, request, handler):
+            prompts.append((request.runtime.context.session.user_id, request.system_message.text))
+            return await handler(request)
+
+    @tool
+    def inspect_turn(runtime: ToolRuntime[TurnContext]) -> str:
+        """Report the current turn."""
+        seen[runtime.context.request.message].append(runtime.context)
+        tasks[runtime.context.request.message] = current_task()
+        return "ok"
+
+    class Script(_Recorder):
+        child: bool = False
+
+        def _generate(self, messages, stop=None, run_manager=None, **kwargs):
+            if not self.child and messages[-1].type == "human":
+                todo = AIMessage(content="", tool_calls=[{
+                    "name": "write_todos", "id": "todo",
+                    "args": {"todos": [{"content": "inspect", "status": "in_progress"}]},
+                }])
+                return ChatResult(generations=[ChatGeneration(message=todo)])
+            if messages[-1].type == "tool" and messages[-1].tool_call_id != "todo":
+                return super()._generate(messages)
+            call = {"name": "inspect_turn", "args": {}} if self.child else {
+                "name": "task", "args": {"description": "inspect", "subagent_type": "probe"},
+            }
+            message = AIMessage(content="", tool_calls=[dict(call, id="probe-call")])
+            return ChatResult(generations=[ChatGeneration(message=message)])
+
+    model, child = Script(), Script(child=True)
+    agent = build_agent(
+        model=model, backend=None, tools=[], store=store, checkpointer=None, system_prompt="main",
+        middleware=[*graph_middleware("main", model), Probe()],
+        subagents=[{
+            "name": "probe", "description": "probe", "system_prompt": "probe", "model": child,
+            "tools": [inspect_turn], "middleware": [*graph_middleware("coder", child), Probe()],
+        }],
+    )
+
+    async def run(message):
+        from ai_coding_harness.session.task_context import TaskContext
+        from tests.turn_context import turn_context
+
+        repo = 1 if message == "one" else 2
+        task = TaskContext(1, repo, f"/repo/{repo}", task_id=repo)
+        context = turn_context(task=task)
+        context.request.message = message
+        context.session.user_id = repo
+        stream = await agent.astream_events(
+            {"messages": [{"role": "user", "content": message}]},
+            context=context, version="v3",
+        )
+        async for _ in stream:
+            pass
+        assert seen[message] == [context, context, context]
+        assert tasks[message] is task
+
+    await asyncio.gather(run("one"), run("two"))
+    assert queries.await_count == 2
+    assert len(prompts) == 10
+    for user_id, text in prompts:
+        assert f"branch-rule-{user_id}" in text
+        assert f"branch-rule-{3 - user_id}" not in text

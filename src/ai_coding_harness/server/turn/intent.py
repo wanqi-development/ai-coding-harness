@@ -6,7 +6,7 @@ import logging
 from langchain_core.language_models.chat_models import BaseChatModel
 
 from ai_coding_harness.agent.llm import build_classifier_model
-from ai_coding_harness.agent.turn_state import TurnAccounting, TurnContext
+from ai_coding_harness.agent.turn_context import TurnAccounting, TurnRequest
 from ai_coding_harness.config import Settings
 from ai_coding_harness.db import Database, dao
 from ai_coding_harness.server.intent import (
@@ -57,9 +57,9 @@ class TurnIntent:
                 return None
         return cached
 
-    async def load_context(self, session: Session) -> TurnContext:
+    async def load_context(self, session: Session) -> TurnRequest:
         """Read the previous intent and dialogue for the current turn."""
-        context = TurnContext()
+        context = TurnRequest()
         limit = self._settings.intent_history_turns
         if limit <= 0:
             return context
@@ -85,7 +85,7 @@ class TurnIntent:
 
 
     async def detect(
-        self, message: str, context: TurnContext, *, user_id: int | None = None,
+        self, message: str, context: TurnRequest, *, user_id: int | None = None,
         accounting: TurnAccounting,
     ) -> IntentDecision:
         return await detect_intent(

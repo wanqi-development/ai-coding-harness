@@ -36,6 +36,7 @@ from langchain_core.messages import AIMessage, SystemMessage, ToolMessage
 from langchain_core.tools import BaseTool
 from langgraph.types import Command
 
+from ai_coding_harness.agent.guard_state import TurnStop
 from ai_coding_harness.agent.middleware.compaction_controller import (
     CompactionPolicy,
     CompactionRequest,
@@ -43,7 +44,7 @@ from ai_coding_harness.agent.middleware.compaction_controller import (
 )
 from ai_coding_harness.agent.middleware.context_calibration import CalibratedTokenCounter
 from ai_coding_harness.agent.reasoning_history import strip_reasoning_history
-from ai_coding_harness.agent.turn_state import TurnStop
+from ai_coding_harness.agent.turn_context import current_task
 from ai_coding_harness.config import Settings
 from ai_coding_harness.observability.execution_audit import current_recorder
 from ai_coding_harness.observability.logging import MAIN_AGENT
@@ -158,7 +159,7 @@ class HarnessSummarizationMiddleware(SummarizationMiddleware):
                 actor=self._agent, kind="decision", name="context_compaction",
                 status=stage, detail=fields,
             )
-        turn = get_configurable("turn_state")
+        task = current_task()
         logger.info(
             "CONTEXT_COMPACTION %s %s",
             stage,
@@ -166,7 +167,7 @@ class HarnessSummarizationMiddleware(SummarizationMiddleware):
                 {
                     "project_id": get_configurable("project_id"),
                     "session_id": get_configurable("session_id") or get_configurable("thread_id"),
-                    "task_id": getattr(turn, "work_task_id", None),
+                    "task_id": task.task_id if task else None,
                     "agent_name": self._agent,
                     **fields,
                 },

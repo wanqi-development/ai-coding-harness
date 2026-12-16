@@ -21,7 +21,7 @@ from langgraph.errors import GraphInterrupt
 from langgraph.types import Command, interrupt
 
 from ai_coding_harness.agent.profiles import TASK_TYPES, IntentKind, profile_for
-from ai_coding_harness.agent.turn_state import TurnState
+from ai_coding_harness.agent.turn_context import TurnContext, current_turn
 from ai_coding_harness.core.stream import (
     RUN_EVENT_KIND,
     ToolNames,
@@ -43,19 +43,14 @@ from ai_coding_harness.tools.context import (
 
 if TYPE_CHECKING:
     from ai_coding_harness.config import Settings
-    from ai_coding_harness.session.manager import (
-        Session,
-        SessionManager,
-    )
-    from ai_coding_harness.session.sandbox_runtime import SandboxRuntime
-    from ai_coding_harness.session.workspace import Workspace
+    from ai_coding_harness.session.manager import SessionManager
 
 logger = logging.getLogger(__name__)
 
 # 拒绝交接时回给模型的话。都不是错误，是「这件事该你自己做」——
 # 所以不给 status="error"（模型据此换做法，而不是当成环境故障）。
 NO_STATE = "当前没有轮次上下文，无法交接：请把做不了的原因和已掌握的情况直接讲给用户。"
-ALREADY = "本轮已经交接过一次了：同一个请求只能交出去一次，别来回甩锅，把已知情况讲给用户。"
+ALREADY = "本轮无法继续交接，请将已知情况告知用户。"
 SAME_FORM = "目标就是当前形态，请在当前形态处理。"
 EMPTY_RESULT = (
     "交接的形态这一轮跑完了但没有给出正文。别替它编内容 —— "
@@ -65,15 +60,13 @@ EMPTY_RESULT = (
 
 @dataclass(frozen=True)
 class HandoffContext:
-    """交接工具构建时捕获的会话和服务依赖。
+    """交接工具的固定依赖。会话和工作区由本轮 TurnContext 提供。
 
     ``form`` 是**当前**形态：目标若还是这个形态就不交接（否则内层是同一个装配、
     同一件事，白跑一趟还可能自己套自己）。
     """
 
     manager: SessionManager
-    runtime: SandboxRuntime | Workspace
-    session: Session
     settings: Settings
     form: str
 
@@ -149,12 +142,13 @@ def build_handoff_tools(ctx: HandoffContext) -> list[BaseTool]:
             reason: 为什么交给目标形态，说明用户已明确的请求。
             notes: 交给对方接手的补充说明：已查清的情况、要改的文件、注意事项。
         """
-        state = get_configurable("turn_state")
-        if not isinstance(state, TurnState):
+        turn_context = getattr(runtime, "context", None) or current_turn()
+        if not isinstance(turn_context, TurnContext):
             return NO_STATE
-        pending = state.handoff_approval
+        handoff = turn_context.handoff
         tool_call_id = getattr(runtime, "tool_call_id", None)
-        resuming = pending is not None and pending["tool_call_id"] == tool_call_id
+        pending = handoff.pending_for(tool_call_id)
+        resuming = pending is not None
         if resuming:
             target_intent = pending["intent"]
         if target_intent not in TASK_TYPES:
@@ -165,12 +159,12 @@ def build_handoff_tools(ctx: HandoffContext) -> list[BaseTool]:
         else:
             if target.form == ctx.form and not target.review_only:
                 return SAME_FORM
-            ordinal = state.note_handoff()
+            ordinal = handoff.reserve(ctx.settings.max_handoffs)
             if ordinal is None:
                 return ALREADY
 
-        inner = ctx.manager.get_agent(ctx.runtime, ctx.session, target)
-        thread = f"{ctx.manager.thread_id(ctx.session)}::handoff-{ordinal}"
+        inner = ctx.manager.get_agent(turn_context.runtime, turn_context.session, target)
+        thread = f"{ctx.manager.thread_id(turn_context.session)}::handoff-{ordinal}"
         if resuming:
             for previous in pending.get("previous", []):
                 interrupt(previous)
@@ -234,8 +228,6 @@ def build_handoff_tools(ctx: HandoffContext) -> list[BaseTool]:
                 "session_id": get_configurable("session_id"),
                 "project_id": get_configurable("project_id"),
                 "redact_terms": get_redact_terms(),
-                # 同一个 TurnState：内层的重复计数与外层合账，``handoffTask`` 的额度也共用
-                "turn_state": state,
                 "log_outer_turn_calls": False,
                 "git_approval_turn": get_configurable("git_approval_turn"),
             },
@@ -246,7 +238,7 @@ def build_handoff_tools(ctx: HandoffContext) -> list[BaseTool]:
                 {
                     "role": "user",
                     "content": _inner_input(
-                        state.message, state.intent_context.dialogue,
+                        turn_context.request.message, turn_context.request.dialogue,
                         form=ctx.form, reason=reason, notes=notes,
                     ),
                 }
@@ -260,7 +252,7 @@ def build_handoff_tools(ctx: HandoffContext) -> list[BaseTool]:
         #
         # 但「不混进外层流」不等于「什么日志都没有」：这里自己消费内层的 v3 事件流，
         # 用一份**带 ``handoff `` 前缀**的 AgentRunLog 记摘要和流式产出，并把
-        # 用量交回外层（``state.usage_sink``）；内层正文 / 思考 / 工具过程改走
+        # 用量交回外层（``handoff.usage_sink``）；内层正文 / 思考 / 工具过程改走
         # ``runtime.stream_writer`` 的 run trace，内嵌在 handoff 卡片里。
         token = var_child_runnable_config.set({})
         started = time.monotonic()
@@ -269,7 +261,7 @@ def build_handoff_tools(ctx: HandoffContext) -> list[BaseTool]:
             "[run=%s parent=%s] 能力交接开始：public_id=%s %s→%s 线程=%s",
             handoff_run,
             outer_run,
-            ctx.session.public_id,
+            turn_context.session.public_id,
             ctx.form,
             target_intent,
             thread,
@@ -282,9 +274,9 @@ def build_handoff_tools(ctx: HandoffContext) -> list[BaseTool]:
             streamer = getattr(inner, "astream_events", None)
             if streamer is None:
                 # 单测 / 脚本里的假 agent 可能只有 ainvoke：退回旧路径，日志与账就不记。
-                result = await inner.ainvoke(payload, config=config)
+                result = await inner.ainvoke(payload, config=config, context=turn_context)
             else:
-                stream = await streamer(payload, config=config, version="v3")
+                stream = await streamer(payload, config=config, context=turn_context, version="v3")
                 names = ToolNames()
                 async for event in stream:
                     method = method_of(event)
@@ -369,7 +361,7 @@ def build_handoff_tools(ctx: HandoffContext) -> list[BaseTool]:
                 interrupts = await stream.interrupts() if callable(getattr(stream, "interrupts", None)) else []
                 if interrupts:
                     item = interrupts[0]
-                    state.handoff_approval = {
+                    handoff.approval = {
                         "tool_call_id": tool_call_id,
                         "ordinal": ordinal,
                         "intent": target_intent,
@@ -381,7 +373,7 @@ def build_handoff_tools(ctx: HandoffContext) -> list[BaseTool]:
                     var_child_runnable_config.reset(token)
                     token = None
                     interrupt(item.value)
-                state.handoff_approval = None
+                handoff.approval = None
                 snapshot = await inner.aget_state(config)
                 result = snapshot.values
         except GraphInterrupt:
@@ -410,14 +402,14 @@ def build_handoff_tools(ctx: HandoffContext) -> list[BaseTool]:
             if token is not None:
                 var_child_runnable_config.reset(token)
             usage = run_log.usage_snapshot()
-            if state.usage_sink is not None:
-                state.usage_sink(usage)
+            if handoff.usage_sink is not None:
+                handoff.usage_sink(usage)
         body = final_text(result)
         logger.info(
             "[run=%s parent=%s] 能力交接：public_id=%s %s→%s 线程=%s 用时=%.1fs 回正文 %d 字",
             handoff_run,
             outer_run,
-            ctx.session.public_id, ctx.form, target_intent, thread,
+            turn_context.session.public_id, ctx.form, target_intent, thread,
             time.monotonic() - started, len(body),
         )
         if not body:

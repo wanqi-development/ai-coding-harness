@@ -15,18 +15,14 @@ from ai_coding_harness.agent.clarification import (
     clarification_fallback_text,
     parse_clarification,
 )
+from ai_coding_harness.agent.guard_state import TurnStop
 from ai_coding_harness.agent.middleware.logging import log_turn_calls
 from ai_coding_harness.agent.profiles import (
     PLAN_FORM,
     QA_FORM,
     profile_for,
 )
-from ai_coding_harness.agent.turn_state import TurnState, TurnStop
-from ai_coding_harness.backends.user_preferences import (
-    PREFERENCE_CONTEXT_MAX_CHARS,
-    UserPreferenceStore,
-    render_preferences,
-)
+from ai_coding_harness.agent.turn_context import TurnContext
 from ai_coding_harness.config import Settings
 from ai_coding_harness.db import Database
 from ai_coding_harness.observability.execution_audit import (
@@ -36,10 +32,8 @@ from ai_coding_harness.observability.execution_audit import (
 from ai_coding_harness.observability.logging import MAIN_AGENT
 from ai_coding_harness.safety.redact import redact
 from ai_coding_harness.server.output_run_context import current_output_run
-from ai_coding_harness.session.manager import Session, SessionManager
-from ai_coding_harness.session.sandbox_runtime import SandboxRuntime
-from ai_coding_harness.session.workspace import Workspace
-from ai_coding_harness.tools.review import SAVE_REVIEW_TOOL
+from ai_coding_harness.session.manager import SessionManager
+from ai_coding_harness.tools.review import SAVE_REVIEW_TOOL, cleanup_pr_review_snapshots
 from ai_coding_harness.tools.work_task import WORK_TARGET_INTERRUPT
 
 logger = logging.getLogger(__name__)
@@ -87,41 +81,40 @@ class TurnExecutor:
 
     async def execute(
         self,
-        session: Session,
-        runtime: SandboxRuntime | Workspace,
-        message: str,
+        context: TurnContext,
         intent: str,
         terms: tuple[str, ...],
         *,
-        state: TurnState,
         clarification: dict[str, Any] | None = None,
-        initial_pr_refs: dict[str, Any] | None = None,
         started_at: float | None = None,
         resume: Command | None = None,
         continuation: TurnContinuation | None = None,
         agent: Any = None,
     ) -> AsyncIterator[dict[str, Any]]:
+        session = context.session
         audit = None
         if self._database is not None:
             audit = ExecutionRecorder(
                 self._database, session_id=session.db_id,
                 thread_id=self._manager.thread_id(session),
                 project=getattr(getattr(session, "repo", None), "full_name", ""),
-                intent=intent, terms=terms, task_id=state.work_task_id,
+                intent=intent, terms=terms, task_id=context.task.task_id if context.task else None,
                 run_id=continuation.audit_run_id if continuation is not None else None,
             )
             await audit.start()
-        state.execution_audit = audit
+        context.execution_audit = audit
+        paused = False
         status = "completed"
         detail: dict[str, Any] = {}
         try:
             async with aclosing(self._execute(
-                session, runtime, message, intent, terms, state=state,
-                clarification=clarification, initial_pr_refs=initial_pr_refs, started_at=started_at,
+                context, intent, terms,
+                clarification=clarification, started_at=started_at,
                 resume=resume, continuation=continuation, agent=agent,
             )) as stream:
                 async for frame in stream:
-                    if frame["type"] == "done" and frame.get("paused"):
+                    if frame["type"] == "approval" or (frame["type"] == "done" and frame.get("paused")):
+                        paused = True
                         status = "paused"
                     yield frame
         except (asyncio.CancelledError, GeneratorExit):
@@ -132,53 +125,41 @@ class TurnExecutor:
             detail = {"error_type": type(exc).__name__, "message": redact(str(exc), terms)[:800]}
             raise
         finally:
-            state.execution_audit = None
+            if not paused and context.pr.review_snapshot_dirs:
+                try:
+                    await cleanup_pr_review_snapshots(context.runtime.backend, context.pr)
+                except Exception:
+                    logger.exception("回收 PR 审查快照失败")
+            context.execution_audit = None
             if audit is not None:
-                if state.aborted is not None:
+                if context.guard.aborted is not None:
                     status = "interrupted"
-                    detail = {"message": state.aborted.marker, **state.aborted.extra}
-                await audit.finish(status, detail, task_id=state.work_task_id)
+                    detail = {"message": context.guard.aborted.marker, **context.guard.aborted.extra}
+                task = context.task
+                await audit.finish(status, detail, task_id=task.task_id if task else None)
 
     async def _execute(
         self,
-        session: Session,
-        runtime: SandboxRuntime | Workspace,
-        message: str,
+        context: TurnContext,
         intent: str,
         terms: tuple[str, ...],
         *,
-        state: TurnState,
         clarification: dict[str, Any] | None = None,
-        initial_pr_refs: dict[str, str] | None = None,
         started_at: float | None = None,
         resume: Command | None = None,
         continuation: TurnContinuation | None = None,
         agent: Any = None,
     ) -> AsyncIterator[dict[str, Any]]:
+        session, runtime, message = context.session, context.runtime, context.request.message
         # 装配形态按本轮意图定：qa / plan 单智能体，coding 挂三个子智能体
         # （表见 agent/profiles.py）。同一会话换形态不影响历史 —— thread 是共享的。
-        user_id = getattr(session, "user_id", None)
-        store = getattr(self._manager, "store", None)
-        if user_id is not None and store is not None:
-            try:
-                entries = await UserPreferenceStore(store, user_id).list()
-                state.user_preferences = (
-                    render_preferences(entries, max_chars=PREFERENCE_CONTEXT_MAX_CHARS)
-                    if entries
-                    else ""
-                )
-            except Exception:  # noqa: BLE001 - a store failure must not interrupt the turn
-                logger.warning("加载用户偏好失败（本轮继续）")
-                state.user_preferences = (
-                    "本轮未能加载用户偏好，需要时用 get_user_preferences 重试。"
-                )
         profile = profile_for(intent)
         if agent is None:
             agent = self._manager.get_agent(runtime, session, profile)
         if started_at is None:
             started_at = time.perf_counter()
         approval_turn = {"message": message, "intent": intent, "clarification": clarification}
-        audit = state.execution_audit
+        audit = context.execution_audit
         config = RunnableConfig(
             metadata={AUDIT_RUN_METADATA_KEY: audit.run_id} if audit is not None else {},
             configurable={
@@ -189,8 +170,7 @@ class TurnExecutor:
                 "clarification": clarification,
                 # 智能体是长期存活对象，词表只能逐轮经 config 注入（脱敏中间件读它）
                 "redact_terms": terms,
-                # 同上是逐轮的东西：循环守卫数重复、handoffTask 重判与交接都用它
-                "turn_state": state,
+                # 仅由外层汇总整轮调用次数。
                 "log_outer_turn_calls": True,
                 # RunHub grants one turn at a time. A planning turn has no active coder.
                 "allow_stopped_plan_close": profile.form == PLAN_FORM,
@@ -213,11 +193,9 @@ class TurnExecutor:
         )
         run_log = collector.run_log
         # Handoff's isolated stream contributes usage to the same turn.
-        state.usage_sink = run_log.merge_usage
+        context.handoff.usage_sink = run_log.merge_usage
         last_plan: dict[str, Any] | None = None
         # 恢复时沿用审批快照里的参照；本轮新绑定或创建的目标由工具登记。
-        if initial_pr_refs is not None and state.pr_refs is None:
-            state.pr_refs = dict(initial_pr_refs)
 
         async def record_interrupted(
             *,
@@ -225,7 +203,7 @@ class TurnExecutor:
             stop: TurnStop | None = None,
             include_changes: bool = False,
         ) -> dict[str, Any] | None:
-            log_turn_calls(state.accounting, interrupted=True)
+            log_turn_calls(context.accounting, interrupted=True)
             result = collector.snapshot()
             progress = result.progress
             if stop is not None and result.text:
@@ -234,11 +212,11 @@ class TurnExecutor:
                 session,
                 intent,
                 run_log,
-                accounting=state.accounting,
+                accounting=context.accounting,
                 interrupted=True,
                 model_role=profile.form,
             )
-            refs = state.pr_refs
+            refs = context.pr.refs
             changes = (
                 await self._changes.for_round(session, refs) if include_changes and refs else None
             )
@@ -273,7 +251,7 @@ class TurnExecutor:
                 return
             result = collector.snapshot(include_draft=True)
             usage = self._usage.snapshot(
-                session, intent, run_log, accounting=state.accounting,
+                session, intent, run_log, accounting=context.accounting,
                 commit_context=False, model_role=profile.form,
             )
             extra = {
@@ -312,6 +290,7 @@ class TurnExecutor:
                 stream = await agent.astream_events(
                     graph_input,
                     config=config,
+                    context=context,
                     version="v3",
                 )
                 async for event in stream:
@@ -321,14 +300,14 @@ class TurnExecutor:
                                 session,
                                 intent,
                                 run_log,
-                                accounting=state.accounting,
+                                accounting=context.accounting,
                                 model_role=profile.form,
                             )
                             if live is not None:
                                 yield {"type": "usage", "usage": live}
                         elif isinstance(item, ToolFinished):
-                            if item.name == SAVE_REVIEW_TOOL and state.review_payload:
-                                yield {"type": "review", "review": state.review_payload}
+                            if item.name == SAVE_REVIEW_TOOL and context.pr.review_payload:
+                                yield {"type": "review", "review": context.pr.review_payload}
                             if item.name in _PLAN_TOOLS:
                                 latest = await self._records.plan_snapshot(session)
                                 if latest != last_plan:
@@ -336,13 +315,12 @@ class TurnExecutor:
                                     if latest is not None:
                                         await self._records.record_plan_once(session, latest)
                                     yield {"type": "plan", "plan": latest}
-                                while state.closed_plan_ids:
-                                    yield {
-                                        "type": "plan_closed",
-                                        "plan_id": state.closed_plan_ids.pop(0),
-                                    }
+                            for event in context.events.drain():
+                                yield event
                         else:
                             yield item
+                for event in context.events.drain():
+                    yield event
                 interrupts = await stream.interrupts() if callable(getattr(stream, "interrupts", None)) else ()
                 internal = [item for item in interrupts if isinstance(item.value, dict)
                             and item.value.get("kind") == WORK_TARGET_INTERRUPT]
@@ -354,7 +332,7 @@ class TurnExecutor:
                 try:
                     target = WorkTarget.model_validate(item.value)
                     session, runtime = await bind_work_target(
-                        self._manager, self._database, self._records, session, runtime, state, target,
+                        self._manager, self._database, self._records, session, context.runtime, target,
                     )
                 except ValueError as exc:
                     result = "绑定工作区失败：" + redact(str(exc), terms)
@@ -362,11 +340,16 @@ class TurnExecutor:
                     logger.exception("绑定任务工作区失败")
                     result = "无法安全准备目标工作区。"
                 else:
+                    context.bind_workspace(session, runtime)
+                    if runtime.task.pull_request_id is not None:
+                        context.pr.refs = {"head": runtime.task.branch, "base": runtime.task.base_ref}
+                    if runtime.task.plan_id is not None:
+                        context.plan.bind(runtime.task.plan_id, delivery_only=runtime.task.delivery_only)
                     config["configurable"]["project_id"] = session.repo.full_name
                     agent = self._manager.get_agent(runtime, session, profile)
-                    result = {**(state.work_task_payload or {}), "worktree": runtime.task.repo_dir,
+                    result = {**(runtime.task_payload() or {}), "worktree": runtime.task.repo_dir,
                               "session_repo_id": runtime.task.session_repo_id}
-                state.work_target_binding_failed = isinstance(result, str)
+                context.binding_failed = isinstance(result, str)
                 graph_input = Command(resume={item.id: result})
             get_output = getattr(stream, "output", None)
             if callable(get_output):
@@ -388,7 +371,7 @@ class TurnExecutor:
                         payload["approval_id"],
                         item.id,
                         **approval_turn,
-                        **TurnContinuation.capture(state, collector, terms).to_details(),
+                        **TurnContinuation.capture(context, collector, terms).to_details(),
                     )
                     yield {"type": "approval", "approval": redact_run_payload(approval, terms)}
                 if checkpoint is not None:
@@ -404,7 +387,7 @@ class TurnExecutor:
         except TurnStop as stop:
             collector.close_draft()
             # An inner guard can also mark the state without propagating its exception.
-            state.aborted = stop
+            context.guard.aborted = stop
         except Exception as exc:
             collector.close_draft()
             await record_interrupted(exc=exc, include_changes=True)
@@ -415,8 +398,8 @@ class TurnExecutor:
                 await asyncio.gather(checkpoint, return_exceptions=True)
 
         result = collector.snapshot()
-        if state.aborted is not None:
-            stop = state.aborted
+        if context.guard.aborted is not None:
+            stop = context.guard.aborted
             changes = await record_interrupted(stop=stop, include_changes=True)
             if changes is not None:
                 yield {"type": "changes", "changes": changes}
@@ -445,12 +428,12 @@ class TurnExecutor:
             "智能体完成：public_id=%s intent=%s 工具请求 %d 次 / 输出 %d 字",
             session.public_id,
             intent,
-            state.tool_attempts,
+            context.guard.tool_attempts,
             len(text),
             extra={"agent": MAIN_AGENT},
         )
         usage = self._usage.snapshot(
-            session, intent, run_log, accounting=state.accounting, model_role=profile.form
+            session, intent, run_log, accounting=context.accounting, model_role=profile.form
         )
         self._usage.log_cost(
             session,
@@ -469,7 +452,7 @@ class TurnExecutor:
             extra["parts"] = parts
         # 「这一轮改了什么」：只有本轮**建过 PR** 才算数（用户口径：这就是「写完 + 提了 PR」的场景）。
         # 算不出来（本地没缓存过这个仓库 / 缺分支）就整块不出现 —— 宁可不显示，也不显示半份。
-        refs = state.pr_refs
+        refs = context.pr.refs
         changes = await self._changes.for_round(session, refs) if refs else None
         if changes is not None:
             extra["changes"] = changes

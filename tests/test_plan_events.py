@@ -12,7 +12,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from ai_coding_harness.agent.middleware import TurnState
+from ai_coding_harness.agent.turn_context import TurnContext, TurnRequest
 from ai_coding_harness.config import ModelConfig, Settings
 from ai_coding_harness.core.stream import RUN_EVENT_KIND
 
@@ -204,22 +204,28 @@ async def _run(
     terms: tuple[str, ...] = (),
     *,
     intent: str = "coding",
-    initial_pr_refs: dict[str, str] | None = None,
-    state: TurnState | None = None,
+    pr_refs: dict[str, str] | None = None,
+    review: dict | None = None,
 ) -> list[dict]:
+    class Agent(FakeAgent):
+        async def astream_events(self, *args, context, **kwargs):
+            context.pr.refs = pr_refs
+            context.pr.review_payload = review
+            return await super().astream_events(*args, context=context, **kwargs)
+
+    class Manager(_FakeManager):
+        def get_agent(self, runtime, session, profile):
+            return Agent(self._events)
+
     svc = HarnessService(
-        settings=FAKE_SETTINGS, manager=_FakeManager(events), database=_FakeDb()
+        settings=FAKE_SETTINGS, manager=Manager(events), database=_FakeDb()
     )
     session = SimpleNamespace(public_id=uuid.uuid4(), db_id=42)
     runtime = SimpleNamespace(sandbox=None, backend=None, agents={})
-    # 逐轮状态平时由 ``chat()`` 新建（循环守卫数重复、``handoffTask`` 重判都用它），
-    # 这里直接调私有方法就绕过那一层，得自己补一个同形状的
     return [
         e
         async for e in svc._executor.execute(
-            session, runtime, "做点事", intent, terms,
-            state=state or TurnState(message="做点事"),
-            initial_pr_refs=initial_pr_refs,
+            TurnContext(session, runtime, TurnRequest(message="做点事")), intent, terms,
         )
     ]
 
@@ -227,10 +233,7 @@ async def _run(
 class TestPlanEventWiring:
     async def test_save_review_emits_the_structured_review_card(self):
         review = {"review_id": 7, "status": "completed", "findings": []}
-        state = TurnState(message="做点事")
-        state.review_payload = review
-
-        out = await _run(_tool_call("save_review"), state=state)
+        out = await _run(_tool_call("save_review"), review=review)
 
         assert [event for event in out if event["type"] == "review"] == [
             {"type": "review", "review": review}

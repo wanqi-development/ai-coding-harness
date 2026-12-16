@@ -222,8 +222,11 @@ async def test_invalidate_task_env_is_scoped_idempotent_and_preserves_ttl(tmp_pa
             message = AIMessage(content="", tool_calls=[{
                 "id": "command", "name": tool_name, "args": args,
             }])
-            config = {"configurable": {"turn_state": SimpleNamespace(work_task_id=current.id)}}
-            result = await agent.ainvoke({"messages": [message]}, config)
+            from ai_coding_harness.session.task_context import TaskContext
+            from tests.turn_context import turn_context
+
+            context = turn_context(task=TaskContext(session.id, web.id, "/worktree/web", task_id=current.id))
+            result = await agent.ainvoke({"messages": [message]}, context=context)
             return result["messages"][-1].content
 
         refused = await invoke(graph(primary.id), "invalidateTaskEnv", name="API_TOKEN")

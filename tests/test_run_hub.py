@@ -19,6 +19,7 @@ import httpx
 import pytest
 from fastapi import FastAPI
 
+from ai_coding_harness.agent.turn_context import TurnContext, TurnRequest
 from ai_coding_harness.api.routes import sessions as sessions_route
 from ai_coding_harness.server.runs import RUN_ERROR_MESSAGE, RunHub, RunInProgress
 from tests.run_fakes import (
@@ -398,7 +399,6 @@ async def test_persistent_redis_write_failure_does_not_stop_or_replay_tool(tmp_p
 
     from sqlalchemy import select
 
-    from ai_coding_harness.agent.middleware import TurnState
     from ai_coding_harness.db import dao
     from ai_coding_harness.db.models import SessionRecord, SessionRecordDetail
     from ai_coding_harness.server.run_store import RunOutputUnavailable
@@ -470,7 +470,7 @@ async def test_persistent_redis_write_failure_does_not_stop_or_replay_tool(tmp_p
         async def chat(self, session, message):
             runtime = SimpleNamespace(sandbox=None, backend=None, agents={})
             async for frame in harness._executor.execute(
-                session, runtime, message, "coding", (), state=TurnState(message=message),
+                TurnContext(session, runtime, TurnRequest(message=message)), "coding", (),
             ):
                 yield frame
             saved_final.set()

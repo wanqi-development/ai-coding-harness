@@ -1,0 +1,36 @@
+"""Role assignments pinned for one turn. Only metadata and version IDs survive a pause."""
+
+from __future__ import annotations
+
+import asyncio
+from dataclasses import dataclass, field
+from typing import Any
+
+from deepagents.middleware.skills import SkillMetadata
+
+from ai_coding_harness.core.skill_spec import SkillDraft
+
+
+@dataclass(slots=True)
+class SkillSnapshot:
+    catalog: dict[str, list[SkillMetadata]] = field(default_factory=dict)
+    versions: dict[tuple[str, str], int] = field(default_factory=dict)
+    packages: dict[int, SkillDraft] = field(default_factory=dict)
+    lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+
+    def checkpoint(self) -> dict[str, Any] | None:
+        if not self.catalog:
+            return None
+        return {
+            "catalog": dict(self.catalog),
+            "versions": [[role, name, version] for (role, name), version in self.versions.items()],
+        }
+
+    @classmethod
+    def restore(cls, snapshot: dict[str, Any] | None) -> SkillSnapshot:
+        if not snapshot:
+            return cls()
+        return cls(
+            catalog=dict(snapshot["catalog"]),
+            versions={(role, name): version for role, name, version in snapshot["versions"]},
+        )

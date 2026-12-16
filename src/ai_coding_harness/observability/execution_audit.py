@@ -267,7 +267,7 @@ class ExecutionRecorder:
 
 
 def current_recorder() -> ExecutionRecorder | None:
-    # Read the same turn state shared by the graph and its delegated tools.
-    from ai_coding_harness.tools.context import get_configurable
+    from ai_coding_harness.agent.turn_context import current_turn
 
-    return getattr(get_configurable("turn_state"), "execution_audit", None)
+    turn = current_turn()
+    return turn.execution_audit if turn else None

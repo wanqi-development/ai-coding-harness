@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+import logging
 import re
 from collections.abc import Iterable
 from dataclasses import dataclass
@@ -109,3 +111,24 @@ def render_preferences(
             size += len(addition)
             header = ""
     return "".join(parts)
+
+
+class TurnPreferences:
+    """One lazy preference read shared by the agents in a single turn."""
+
+    def __init__(self) -> None:
+        self._lock = asyncio.Lock()
+        self._text: str | None = None
+
+    async def load(self, store: BaseStore | None, user_id: int | None) -> str | None:
+        if store is None or user_id is None:
+            return None
+        async with self._lock:
+            if self._text is None:
+                try:
+                    entries = await UserPreferenceStore(store, user_id).list()
+                    self._text = render_preferences(entries, max_chars=PREFERENCE_CONTEXT_MAX_CHARS) if entries else ""
+                except Exception:  # noqa: BLE001 - preferences must not block the turn
+                    logging.getLogger(__name__).warning("加载用户偏好失败（本轮继续）")
+                    self._text = "本轮未能加载用户偏好，需要时用 get_user_preferences 重试。"
+            return self._text

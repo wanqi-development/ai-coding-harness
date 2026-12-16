@@ -10,18 +10,21 @@ from langchain_core.messages import AIMessage, HumanMessage
 from langgraph.types import Command
 
 from ai_coding_harness.agent.profiles import TASK_TYPES, profile_for
-from ai_coding_harness.agent.turn_state import TurnState
+from ai_coding_harness.agent.turn_context import TurnEvents
 from ai_coding_harness.config import Settings
 from ai_coding_harness.db import Database, dao
 from ai_coding_harness.db.dao import git_approvals
 from ai_coding_harness.db.models import GitApproval
-from ai_coding_harness.safety.credential_pii import credential_detector, credential_terms, redact_credentials
+from ai_coding_harness.safety.credential_pii import (
+    credential_detector,
+    credential_terms,
+    redact_credentials,
+)
 from ai_coding_harness.safety.redact import redact, secret_terms
 from ai_coding_harness.server.output_run_context import current_output_run
 from ai_coding_harness.session.manager import Session, SessionManager, WorkspaceError
 from ai_coding_harness.session.sandbox_runtime import SandboxRuntime
-from ai_coding_harness.session.workspace import Workspace, default_repo_dir
-from ai_coding_harness.tools.review import cleanup_pr_review_snapshots
+from ai_coding_harness.session.workspace import Workspace
 
 from .collector import redact_run_payload
 from .common import WORKSPACE_ERROR_MESSAGE
@@ -122,7 +125,7 @@ class ApprovalFlow:
         self._executor = executor
 
     async def _restore_workspace(
-        self, session: Session, runtime: SandboxRuntime, execution: dict[str, Any], *, state: TurnState | None = None,
+        self, session: Session, runtime: SandboxRuntime, execution: dict[str, Any],
     ) -> tuple[Session, SandboxRuntime | Workspace]:
         """Only reopen the saved target. Never choose another task or confirm a plan."""
         if not execution:
@@ -150,7 +153,7 @@ class ApprovalFlow:
             ).model_copy(update={"plan_id": plan_id, "pr_number": pr_number})
             return await bind_work_target(
                 self._manager, self._db, self._records, session, runtime,
-                state if state is not None else TurnState(), target, saved=execution,
+                target, saved=execution,
             )
         except ValueError as exc:
             raise ValueError(f"无法核对审批对应的{kind}工作区，未执行 Git 操作。") from exc
@@ -217,8 +220,7 @@ class ApprovalFlow:
         continuation = TurnContinuation.from_details(turn)
         try:
             execution = continuation.workspace_checkpoint()
-            state = continuation.restore_state(message=message or "", settings=self._settings)
-            session, runtime = await self._restore_workspace(session, runtime, execution, state=state)
+            session, runtime = await self._restore_workspace(session, runtime, execution)
         except ValueError as exc:
             yield {"type": "error", "error": str(exc)}
             yield {"type": "done"}
@@ -269,39 +271,26 @@ class ApprovalFlow:
         terms = credential_terms(settings, session.repo)
         detector = credential_detector(terms)
         message = redact_credentials(message, detector)
-        state.message = message
-        state.intent_context.dialogue = [
+        context = continuation.restore_context(session, runtime, message=message)
+        context.request.dialogue = [
             {**item, "content": redact_credentials(item["content"], detector)}
-            for item in state.intent_context.dialogue
+            for item in context.request.dialogue
         ]
-        if not isinstance(runtime, Workspace):
-            state.validation_backend = runtime.backend
-            state.validation_repo_dir = default_repo_dir(self._settings, session)
         paused = False
-        try:
-            async for event in self._executor.execute(
-                session,
-                runtime,
-                message,
-                intent,
-                terms,
-                state=state,
-                clarification=turn.get("clarification"),
-                initial_pr_refs=continuation.pr_refs,
-                continuation=continuation,
-                agent=agent,
-                resume=Command(
-                    resume={interrupt_id: resume_payload}
-                ),
-            ):
-                paused |= event["type"] == "approval"
-                yield event
-            await self._approvals.finish_resume(session, approval_id)
-            if paused:
-                return
-        finally:
-            if not paused and state.review_snapshot_dirs:
-                await cleanup_pr_review_snapshots(state.validation_backend, state)
+        async for event in self._executor.execute(
+            context, intent, terms,
+            clarification=turn.get("clarification"),
+            continuation=continuation,
+            agent=agent,
+            resume=Command(
+                resume={interrupt_id: resume_payload}
+            ),
+        ):
+            paused |= event["type"] == "approval"
+            yield event
+        await self._approvals.finish_resume(session, approval_id)
+        if paused:
+            return
         yield {"type": "done"}
 
     async def _run_paused_plan_close(
@@ -314,11 +303,11 @@ class ApprovalFlow:
     ) -> AsyncIterator[dict[str, Any]]:
         # Keep the original Git checkpoint intact until deletePlan commits.
         thread_id = f"{self._manager.thread_id(session)}:plan-close:{git_id}"
-        state = TurnState()
+        events = TurnEvents()
         config = {
             "configurable": {
                 "thread_id": thread_id,
-                "turn_state": state,
+                "turn_events": events,
                 "allow_stopped_plan_close": True,
                 "plan_close_git_approval": git_id,
             }
@@ -395,8 +384,8 @@ class ApprovalFlow:
         reply = redact(result["messages"][-1].text, terms)
         await self._records.record(session, type="assistant", summary=reply[:200], content=reply)
         yield {"type": "ai", "content": reply}
-        for closed_plan_id in state.closed_plan_ids:
-            yield {"type": "plan_closed", "plan_id": closed_plan_id}
+        for event in events.drain():
+            yield event
         if pending := await self._approvals.pending(session):
             yield {"type": "approval", "approval": pending}
         yield {"type": "done"}

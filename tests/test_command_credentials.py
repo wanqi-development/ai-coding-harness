@@ -14,7 +14,6 @@ from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
 from langgraph.graph import START, MessagesState, StateGraph
 from langgraph.prebuilt import ToolNode
 
-from ai_coding_harness.agent.turn_state import TurnState
 from ai_coding_harness.api.routes import command_environment, repository_catalog, sessions
 from ai_coding_harness.backends.composite import build_composite_backend
 from ai_coding_harness.backends.opensandbox_backend import OpenSandboxBackend
@@ -190,8 +189,12 @@ async def test_credentials_are_submitted_once_and_restored_by_replacement_worker
             task_id = task.id
 
         restore_config = {"configurable": {"thread_id": session.public_id}}
-        input_config = {"configurable": {**restore_config["configurable"],
-                                         "turn_state": SimpleNamespace(work_task_id=task_id)}}
+        from tests.turn_context import tool_config, turn_context
+
+        initial_context = turn_context(
+            task=TaskContext(session.db_id, binding.id, opening_cwd, task_id=task_id), session=session,
+        )
+        input_config = restore_config
 
         def graph(target=binding):
             cwd = opening_cwd if target.id == binding.id else "/worktree/api"
@@ -225,7 +228,7 @@ async def test_credentials_are_submitted_once_and_restored_by_replacement_worker
             },
         }])
         original_graph = graph()
-        await original_graph.ainvoke({"messages": [request]}, input_config)
+        await original_graph.ainvoke({"messages": [request]}, input_config, context=initial_context)
         pending, = (await original_graph.aget_state(restore_config)).interrupts
         assert pending.value["kind"] == "command_environment"
         approval_id = pending.value["approval_id"]
@@ -309,21 +312,22 @@ async def test_credentials_are_submitted_once_and_restored_by_replacement_worker
 
         restored_tasks = []
 
-        async def execute(loaded, runtime, *_args, state, resume, **_kwargs):
+        async def execute(context, *_args, resume, **_kwargs):
+            loaded, runtime = context.session, context.runtime
             assert loaded.db_id == session.db_id and runtime.task.session_repo_id == binding.id
-            assert state.task_context is runtime.task and runtime.task.task_id == task_id
-            assert state.task_context.plan_id == 17
+            assert runtime.task.task_id == task_id
+            assert runtime.task.plan_id == 17
             if mode != "consumed-before-restart":
-                assert state.task_context.operation == "execute"
-            restored_tasks.append(state.task_context)
+                assert runtime.task.operation == "execute"
+            restored_tasks.append(runtime.task)
             resume_payload = resume.resume[pending.id]
             assert resume_payload == (
                 {"approval_id": approval_id, "choice": "expired"} if timed_out else
                 {"approval_id": approval_id, "choice": "provide", "credential_ref": approval_id}
             )
-            config = {"configurable": {"thread_id": session.public_id, "turn_state": state}}
+            config = {"configurable": {"thread_id": session.public_id}}
             agent = _kwargs["agent"]
-            result = await agent.ainvoke(resume, config)
+            result = await agent.ainvoke(resume, config, context=context)
             interrupts = (await agent.aget_state(config)).interrupts
             if interrupts:
                 item, = interrupts
@@ -338,7 +342,7 @@ async def test_credentials_are_submitted_once_and_restored_by_replacement_worker
                     retry = request.model_copy(update={"tool_calls": [{
                         **request.tool_calls[0], "id": "call-after-timeout",
                     }]})
-                    retried = await agent.ainvoke({"messages": [retry]}, config)
+                    retried = await agent.ainvoke({"messages": [retry]}, config, context=context)
                     assert "本轮已停止等待凭证" in retried["messages"][-1].content
                     assert not (await agent.aget_state(config)).interrupts
                 yield {"type": "ai", "content": result["messages"][-1].content}
@@ -419,7 +423,7 @@ async def test_credentials_are_submitted_once_and_restored_by_replacement_worker
             again = request.model_copy(update={"tool_calls": [{
                 "name": "execute", "id": "call-2", "args": {"command": "pytest", "required_env": ["TEST_TOKEN", "CONFIG_TOKEN", "SHARED_FLAG"]},
             }]})
-            await graph().ainvoke({"messages": [again]}, input_config)
+            await graph().ainvoke({"messages": [again]}, input_config, context=initial_context)
             sandbox.run.assert_awaited_once()
             assert sandbox.run.await_args.kwargs["envs"]["TEST_TOKEN"] == secret
             # Even using the same task ID, the other repository must request its own TEST_TOKEN.
@@ -427,7 +431,7 @@ async def test_credentials_are_submitted_once_and_restored_by_replacement_worker
                 **again.tool_calls[0], "id": "call-other-repository",
             }]})
             other_graph = graph(primary)
-            await other_graph.ainvoke({"messages": [other]}, input_config)
+            await other_graph.ainvoke({"messages": [other]}, input_config, context=initial_context)
             sandbox.run.assert_awaited_once()
             other_interrupt, = (await other_graph.aget_state(restore_config)).interrupts
             other_payload = other_interrupt.value
@@ -445,10 +449,9 @@ async def test_credentials_are_submitted_once_and_restored_by_replacement_worker
                 temporary_credentials=temp,
             ))
             update_task = next(tool for tool in task_tools if tool.name == "updateWorkTask")
-            active = TurnState()
-            active.task_context = restored_tasks[-1]
+            active = turn_context(task=restored_tasks[-1], session=session)
             closed = await update_task.ainvoke(
-                {"task_id": task_id, "status": "closed"}, config={"configurable": {"turn_state": active}},
+                {"task_id": task_id, "status": "closed"}, config=tool_config(active),
             )
             assert json.loads(closed)["status"] == "closed"
         assert await redis.get(task_key) is None

@@ -14,7 +14,6 @@ import pytest
 from langchain_core.runnables.config import var_child_runnable_config
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
-from ai_coding_harness.agent.turn_state import TurnState
 from ai_coding_harness.config import Settings
 from ai_coding_harness.core.codeplatform import Platform, RepoSpec
 from ai_coding_harness.db import Base, dao
@@ -28,6 +27,7 @@ from ai_coding_harness.server.pull_tracking import PullTracker
 from ai_coding_harness.session.context import Session
 from ai_coding_harness.tools.work_task import WorkTaskContext, build_work_task_tools
 from tests.postgres_database import postgres_url
+from tests.turn_context import tool_config, turn_context
 
 
 @asynccontextmanager
@@ -68,7 +68,7 @@ async def _database(tmp_path: Path):
         await engine.dispose()
 
 
-def _tool(db, user_id: int, name: str, state: TurnState):
+def _tool(db, user_id: int, name: str):
     ctx = WorkTaskContext(
         database=db,
         session=db.owner, repo_dir="/repo",
@@ -122,12 +122,12 @@ async def test_target_pr_rework_and_new_work_after_remote_completion(tmp_path, t
         open_task = next(t for t in build_work_task_tools(
             WorkTaskContext(db, db.owner, pulls=tracker, repo_dir="/repo"),
         ) if t.name == "openWorkTask")
-        state = TurnState()
-        token = var_child_runnable_config.set({"configurable": {"turn_state": state}})
+        context = turn_context(session=db.owner)
+        token = var_child_runnable_config.set(tool_config(context))
         try:
             args = {"requirement_summary": "继续补测试", "relation": "same", "pr_number": 34}
             assert "未提交" in await open_task.ainvoke(args)
-            assert state.work_task_id is None
+            assert context.task is None
             local_head = "b" * 40
             runtime.sandbox.run.return_value = SimpleNamespace(
                 exit_code=0, stdout=f"__HARNESS_SYNCED__ {local_head}\n", stderr="",
@@ -136,10 +136,10 @@ async def test_target_pr_rework_and_new_work_after_remote_completion(tmp_path, t
             assert payload["pr_number"] == 34
             assert payload["pr_head_sha"] == raw["head"]["sha"]
             assert payload["local_head_sha"] == local_head
-            assert state.work_task_payload == payload
-            task_id = state.work_task_id
+            assert context.workspace.task_payload() == payload
+            task_id = context.task.task_id
             assert task_id is not None
-            assert state.pr_refs == {"base": "main", "head": "feature/topic"}
+            assert context.pr.refs == {"base": "main", "head": "feature/topic"}
             runtime.sandbox.run.reset_mock()
             client.get_pull.reset_mock()
             args_new = {"requirement_summary": "开始无关的新需求", "relation": "new"}
@@ -149,7 +149,7 @@ async def test_target_pr_rework_and_new_work_after_remote_completion(tmp_path, t
             client.get_pull.reset_mock()
             client.get_pull.return_value = {**raw, "state": terminal}
             assert '"task_id"' in await open_task.ainvoke(args_new)
-            assert state.work_task_id != task_id
+            assert context.task.task_id != task_id
             client.get_pull.assert_awaited_once_with(owner="owner", repo="repo", number=34)
             runtime.sandbox.run.assert_not_awaited()
         finally:
@@ -166,12 +166,12 @@ async def test_open_task_and_reject_a_new_task_until_current_is_finished(
     tmp_path: Path,
 ) -> None:
     async with _database(tmp_path) as (db, user_id):
-        state = TurnState()
+        context = turn_context(session=db.owner)
         token = var_child_runnable_config.set(
-            {"configurable": {"turn_state": state}}
+            tool_config(context)
         )
         try:
-            opened = await _tool(db, user_id, "openWorkTask", state).ainvoke(
+            opened = await _tool(db, user_id, "openWorkTask").ainvoke(
                 {
                     "requirement_summary": "实现模型协议适配",
                     "relation": "new",
@@ -179,7 +179,7 @@ async def test_open_task_and_reject_a_new_task_until_current_is_finished(
                     "base_ref": "main",
                 }
             )
-            rejected = await _tool(db, user_id, "openWorkTask", state).ainvoke(
+            rejected = await _tool(db, user_id, "openWorkTask").ainvoke(
                 {
                     "requirement_summary": "顺手再做一个无关功能",
                     "relation": "new",
@@ -191,7 +191,7 @@ async def test_open_task_and_reject_a_new_task_until_current_is_finished(
         assert '"task_id"' in opened
         assert "当前工作区不能开始新的写代码任务" in rejected
         assert "创建并合并 PR" in rejected
-        assert state.work_task_id is not None
+        assert context.task.task_id is not None
 
 
 @pytest.mark.asyncio
@@ -199,12 +199,12 @@ async def test_same_relation_binds_existing_task_and_submissions_accumulate(
     tmp_path: Path,
 ) -> None:
     async with _database(tmp_path) as (db, user_id):
-        state = TurnState()
+        context = turn_context(session=db.owner)
         token = var_child_runnable_config.set(
-            {"configurable": {"turn_state": state}}
+            tool_config(context)
         )
         try:
-            opened = await _tool(db, user_id, "openWorkTask", state).ainvoke(
+            opened = await _tool(db, user_id, "openWorkTask").ainvoke(
                 {
                     "requirement_summary": "实现接口",
                     "relation": "new",
@@ -212,26 +212,26 @@ async def test_same_relation_binds_existing_task_and_submissions_accumulate(
                     "base_ref": "main",
                 }
             )
-            task_id = state.work_task_id
+            task_id = context.task.task_id
             assert task_id is not None
 
         finally:
             var_child_runnable_config.reset(token)
 
         # A fresh turn can bind and update the durable task without any prior state.
-        resumed_state = TurnState()
+        context = turn_context(session=db.owner)
         token = var_child_runnable_config.set(
-            {"configurable": {"turn_state": resumed_state}}
+            tool_config(context)
         )
         try:
-            rebound = await _tool(db, user_id, "openWorkTask", resumed_state).ainvoke(
+            rebound = await _tool(db, user_id, "openWorkTask").ainvoke(
                 {
                     "requirement_summary": "补上同一接口的边界处理",
                     "relation": "same",
                 }
             )
             recorded = await _tool(
-                db, user_id, "recordTaskSubmission", resumed_state
+                db, user_id, "recordTaskSubmission"
             ).ainvoke(
                 {
                     "task_id": task_id,
@@ -252,7 +252,7 @@ async def test_same_relation_binds_existing_task_and_submissions_accumulate(
         assert f'"task_id": {task_id}' in rebound
         assert "实现接口并补齐边界处理" in recorded
         assert '"changed_files"' in recorded or '"changed_files": [' in recorded
-        assert resumed_state.work_task_id == task_id
+        assert context.task.task_id == task_id
         async with db.session() as session:
             current = await dao.list_repository_tasks(session, session=db.owner, session_repo_id=db.binding_id)
             assert [task.id for task in current] == [task_id]
@@ -274,22 +274,22 @@ async def test_same_relation_binds_existing_task_and_submissions_accumulate(
 @pytest.mark.asyncio
 async def test_submission_requires_pushed_same_head(tmp_path: Path) -> None:
     async with _database(tmp_path) as (db, user_id):
-        state = TurnState()
+        context = turn_context(session=db.owner)
         token = var_child_runnable_config.set(
-            {"configurable": {"turn_state": state}}
+            tool_config(context)
         )
         try:
-            await _tool(db, user_id, "openWorkTask", state).ainvoke(
+            await _tool(db, user_id, "openWorkTask").ainvoke(
                 {
                     "requirement_summary": "实现接口",
                     "relation": "new",
                     "base_ref": "main",
                 }
             )
-            task_id = state.work_task_id
+            task_id = context.task.task_id
             assert task_id is not None
             message = await _tool(
-                db, user_id, "recordTaskSubmission", state
+                db, user_id, "recordTaskSubmission"
             ).ainvoke(
                 {
                     "task_id": task_id,
@@ -312,22 +312,22 @@ async def test_submission_repairs_a_task_that_saved_head_as_base(
     tmp_path: Path,
 ) -> None:
     async with _database(tmp_path) as (db, user_id):
-        state = TurnState()
+        context = turn_context(session=db.owner)
         token = var_child_runnable_config.set(
-            {"configurable": {"turn_state": state}}
+            tool_config(context)
         )
         try:
-            await _tool(db, user_id, "openWorkTask", state).ainvoke(
+            await _tool(db, user_id, "openWorkTask").ainvoke(
                 {
                     "requirement_summary": "实现检索契约",
                     "relation": "new",
                     "base_ref": "feature/retrieval-result-contract",
                 }
             )
-            task_id = state.work_task_id
+            task_id = context.task.task_id
             assert task_id is not None
             recorded = await _tool(
-                db, user_id, "recordTaskSubmission", state
+                db, user_id, "recordTaskSubmission"
             ).ainvoke(
                 {
                     "task_id": task_id,
@@ -351,21 +351,21 @@ async def test_same_relation_repairs_legacy_invalid_base_from_submission(
     tmp_path: Path,
 ) -> None:
     async with _database(tmp_path) as (db, user_id):
-        state = TurnState()
+        context = turn_context(session=db.owner)
         token = var_child_runnable_config.set(
-            {"configurable": {"turn_state": state}}
+            tool_config(context)
         )
         try:
-            await _tool(db, user_id, "openWorkTask", state).ainvoke(
+            await _tool(db, user_id, "openWorkTask").ainvoke(
                 {
                     "requirement_summary": "实现检索契约",
                     "relation": "new",
                     "base_ref": "main",
                 }
             )
-            task_id = state.work_task_id
+            task_id = context.task.task_id
             assert task_id is not None
-            await _tool(db, user_id, "recordTaskSubmission", state).ainvoke(
+            await _tool(db, user_id, "recordTaskSubmission").ainvoke(
                 {
                     "task_id": task_id,
                     "commit_sha": "a" * 40,
@@ -384,7 +384,7 @@ async def test_same_relation_repairs_legacy_invalid_base_from_submission(
                     base_ref="feature/retrieval-result-contract",
                 )
             repaired = await _tool(
-                db, user_id, "openWorkTask", state
+                db, user_id, "openWorkTask"
             ).ainvoke(
                 {
                     "requirement_summary": "继续修复审查问题",
@@ -403,13 +403,13 @@ async def test_same_relation_without_a_task_or_pr_is_rejected(
     tmp_path: Path,
 ) -> None:
     async with _database(tmp_path) as (db, user_id):
-        state = TurnState()
+        context = turn_context(session=db.owner)
         token = var_child_runnable_config.set(
-            {"configurable": {"turn_state": state}}
+            tool_config(context)
         )
         try:
             message = await _tool(
-                db, user_id, "openWorkTask", state
+                db, user_id, "openWorkTask"
             ).ainvoke(
                 {
                     "requirement_summary": "继续一个不存在的任务",
@@ -420,7 +420,7 @@ async def test_same_relation_without_a_task_or_pr_is_rejected(
             var_child_runnable_config.reset(token)
 
         assert "当前没有可续接的活跃任务" in message
-        assert state.work_task_id is None
+        assert context.task is None
 
 
 @pytest.mark.asyncio
@@ -465,17 +465,17 @@ async def test_same_repository_tasks_require_a_unique_or_explicit_target(tmp_pat
             )
 
         tools = {item.name: item for item in build_work_task_tools(WorkTaskContext(db, db.owner, repo_dir="/repo"))}
-        state = TurnState()
-        config = {"configurable": {"turn_state": state}}
+        context = turn_context(session=db.owner)
+        config = tool_config(context)
         candidates = json.loads(await tools["getActiveWorkTask"].ainvoke({}, config=config))
         assert {task["task_id"] for task in candidates["tasks"]} == {earlier.id, later.id}
         args = {"requirement_summary": "继续修复付款失败", "relation": "same"}
         ambiguous = json.loads(await tools["openWorkTask"].ainvoke(args, config=config))
         assert ambiguous["tasks"] == candidates["tasks"]
-        assert state.work_task_id is None and state.work_task_payload is None
+        assert context.task is None
 
         selected = json.loads(await tools["openWorkTask"].ainvoke({**args, "task_id": earlier.id}, config=config))
-        assert selected["task_id"] == state.work_task_id == earlier.id
+        assert selected["task_id"] == context.task.task_id == earlier.id
         assert selected["branch"] == "fix/payment"
         current = json.loads(await tools["getActiveWorkTask"].ainvoke({}, config=config))
         assert current["task_id"] == earlier.id

@@ -19,22 +19,14 @@ from langgraph.prebuilt.tool_node import ToolCallRequest
 from ai_coding_harness.agent.middleware import (
     DelegationGateMiddleware,
     LoopGuardMiddleware,
-    TurnState,
 )
+from tests.turn_context import tool_config, turn_context
 
 
 @pytest.fixture
 def use_state():
-    """只给「闸门在循环计数外侧」那条用例用：循环守卫读的是 configurable。"""
-
-    def _use(state: TurnState | None) -> None:
-        configurable: dict[str, Any] = {}
-        if state is not None:
-            configurable["turn_state"] = state
-        var_child_runnable_config.set({"configurable": configurable})
-
     token = var_child_runnable_config.set({"configurable": {}})
-    yield _use
+    yield
     var_child_runnable_config.reset(token)
 
 
@@ -104,16 +96,14 @@ async def _run(
 
 @pytest.mark.parametrize("waiting", [True, False], ids=["unconfirmed-plan", "parallel-planner"])
 async def test_coder_waits_for_planning_and_confirmation(use_state, waiting):
-    from ai_coding_harness.session.task_context import TaskContext
-
-    state = TurnState(task_context=TaskContext(1, 1, "/repo", task_id=1), work_task_payload={"task_id": 1})
     coder = {"name": "task", "args": {"subagent_type": "coder"}, "id": "coder"}
     calls = [coder]
+    context = turn_context()
     if waiting:
-        state.awaiting_plan_confirmation_id = 42
+        context.plan.awaiting_confirmation_id = 42
     else:
         calls.append({"name": "task", "args": {"subagent_type": "planner"}, "id": "planner"})
-    use_state(state)
+    var_child_runnable_config.set(tool_config(context))
     request = ToolCallRequest(
         tool_call=coder, tool=None, runtime=None,
         state={"messages": [_human(), _todo(), AIMessage(content="", tool_calls=calls)]},
@@ -248,10 +238,11 @@ class TestStraightThrough:
 
 class TestOrdering:
     async def test_a_refused_task_does_not_consume_the_repeat_budget(self, use_state):
-        state = TurnState(repeats=2)
-        use_state(state)
+        from tests.turn_context import tool_config, turn_context
+
+        var_child_runnable_config.set(tool_config(turn_context()))
         gate = DelegationGateMiddleware()
-        guard = LoopGuardMiddleware()
+        guard = LoopGuardMiddleware(repeats=2)
 
         async def inner(request: ToolCallRequest) -> ToolMessage:
             return ToolMessage(

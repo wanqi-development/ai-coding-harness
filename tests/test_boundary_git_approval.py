@@ -10,10 +10,10 @@ from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
 from langgraph.graph import START, StateGraph
 from langgraph.types import Command
 
+from ai_coding_harness.agent.guard_state import TurnStop
 from ai_coding_harness.agent.middleware import boundary as boundary_module
 from ai_coding_harness.agent.middleware.boundary import BoundaryMiddleware
 from ai_coding_harness.agent.middleware.guard import ToolBudgetMiddleware
-from ai_coding_harness.agent.turn_state import TurnState, TurnStop
 from ai_coding_harness.safety.git_approval import GitApprovalContext
 from ai_coding_harness.safety.policy import policy_for
 from tests.postgres_database import postgres_dsn
@@ -73,7 +73,7 @@ async def test_git_tool_interrupt_and_resume(monkeypatch, tmp_path, nested, choi
         async def check_boundary(call):
             return await middleware.awrap_tool_call(call, handler)
 
-        result = await ToolBudgetMiddleware(agent="coder").awrap_tool_call(request, check_boundary)
+        result = await ToolBudgetMiddleware(agent="coder", limit=1).awrap_tool_call(request, check_boundary)
         return {"result": result.content}
 
     builder = StateGraph(dict)
@@ -90,12 +90,14 @@ async def test_git_tool_interrupt_and_resume(monkeypatch, tmp_path, nested, choi
         builder.add_edge(START, "delegate")
 
     checkpoint = postgres_dsn()
-    state = TurnState(tool_call_limit=1)
-    config = {"configurable": {"thread_id": "git-test", "turn_state": state}}
+    from tests.turn_context import turn_context
+
+    context = turn_context()
+    config = {"configurable": {"thread_id": "git-test"}}
     async with AsyncPostgresSaver.from_conn_string(checkpoint) as saver:
         await saver.setup()
         stream = await builder.compile(checkpointer=saver).astream_events(
-            {}, config, version="v3"
+            {}, config, context=context, version="v3"
         )
         async for _ in stream:
             pass
@@ -108,18 +110,16 @@ async def test_git_tool_interrupt_and_resume(monkeypatch, tmp_path, nested, choi
         graph = builder.compile(checkpointer=saver)
         snapshot = await graph.aget_state(config)
         assert snapshot.interrupts == (pending,)
-        assert state.tool_attempts == 1
-        resumed = TurnState(tool_call_limit=1)
-        resumed.tool_attempts = state.tool_attempts
-        resumed.replaying_tool_attempts = state.tool_attempt_ids.copy()
-        config["configurable"]["turn_state"] = resumed
+        assert context.guard.tool_attempts == 1
+        resumed = turn_context()
+        resumed.guard = context.guard.restore(context.guard.checkpoint())
         row.choice = choice
         resume = Command(resume={pending.id: {"approval_id": row.id, "choice": choice}})
         if choice == "terminate":
             with pytest.raises(TurnStop):
-                await graph.ainvoke(resume, config)
+                await graph.ainvoke(resume, config, context=resumed)
         else:
-            result = await graph.ainvoke(resume, config)
+            result = await graph.ainvoke(resume, config, context=resumed)
             assert expected in result["result"]
-    assert resumed.tool_attempts == 1
+    assert resumed.guard.tool_attempts == 1
     assert executed == ([request] if expected == "executed" else [])

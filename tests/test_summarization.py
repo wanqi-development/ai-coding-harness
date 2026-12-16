@@ -26,6 +26,7 @@ from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, ToolMe
 from langgraph.checkpoint.memory import InMemorySaver
 
 from ai_coding_harness.agent import graph as graph_mod
+from ai_coding_harness.agent.guard_state import TurnStop
 from ai_coding_harness.agent.middleware import assembly
 from ai_coding_harness.agent.middleware.assembly import MiddlewareContext
 from ai_coding_harness.agent.middleware.compaction_controller import (
@@ -43,7 +44,6 @@ from ai_coding_harness.agent.middleware.summarization import (
     build_summarization,
 )
 from ai_coding_harness.agent.subagents import build_subagents
-from ai_coding_harness.agent.turn_state import TurnStop
 from ai_coding_harness.config import Settings
 from ai_coding_harness.observability.logging import MAIN_AGENT
 from tests.agent_middleware import graph_middleware

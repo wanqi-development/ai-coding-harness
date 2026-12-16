@@ -27,7 +27,13 @@ from langgraph.store.base import BaseStore
 from ai_coding_harness.agent.graph import build_agent
 from ai_coding_harness.agent.middleware.assembly import MiddlewareContext, get_middleware
 from ai_coding_harness.agent.middleware.role_skills import TurnSkills
-from ai_coding_harness.agent.profiles import ORCHESTRATE_FORM, PLAN_FORM, QA_FORM, SKILL_CREATOR_FORM, AgentProfile
+from ai_coding_harness.agent.profiles import (
+    ORCHESTRATE_FORM,
+    PLAN_FORM,
+    QA_FORM,
+    SKILL_CREATOR_FORM,
+    AgentProfile,
+)
 from ai_coding_harness.agent.prompts import build_main_prompt
 from ai_coding_harness.agent.subagents import build_subagents
 from ai_coding_harness.backends.composite import build_composite_backend
@@ -37,31 +43,38 @@ from ai_coding_harness.config import Settings
 from ai_coding_harness.constants.paths import draft_root, import_root
 from ai_coding_harness.core.codeplatform import Platform, RepoSpec
 from ai_coding_harness.db import Database, dao
+from ai_coding_harness.db.dao.session_repositories import add_binding, list_bindings
 from ai_coding_harness.infra.circuit import CircuitStore
+from ai_coding_harness.infra.temporary_credentials import TemporaryCredentials
 from ai_coding_harness.observability.logging import MAIN_AGENT
 from ai_coding_harness.safety.git_approval import GitApprovalContext
 from ai_coding_harness.safety.permissions import CommandSafety
 from ai_coding_harness.sandbox.client import SandboxClient
 from ai_coding_harness.sandbox.factory import build_sandbox_provider
 from ai_coding_harness.sandbox.skill_scripts import build_script_runner
-from ai_coding_harness.session import sandbox_runtime
 from ai_coding_harness.session.context import Session, git_credentials_for
 from ai_coding_harness.session.sandbox_runtime import SandboxRuntime
-from ai_coding_harness.session.workspace import Workspace, WorkspaceManager, workspace_directory, workspace_task
 from ai_coding_harness.session.skill_drafts import sync_skill_workspace
 from ai_coding_harness.session.user_runtime import (
     load_user_runtime_settings,
     settings_for_user,
 )
+from ai_coding_harness.session.workspace import (
+    Workspace,
+    WorkspaceManager,
+    workspace_directory,
+    workspace_task,
+)
 from ai_coding_harness.tools.artifacts import build_artifact_tool
+from ai_coding_harness.tools.command_execute import (
+    build_execute_tool,
+    build_invalidate_task_env_tool,
+)
 from ai_coding_harness.tools.fetch_url import build_fetch_url_tool
 from ai_coding_harness.tools.handoff import HandoffContext
 from ai_coding_harness.tools.plan import build_plan_tools
-from ai_coding_harness.infra.temporary_credentials import TemporaryCredentials
-from ai_coding_harness.tools.command_execute import build_execute_tool, build_invalidate_task_env_tool
 from ai_coding_harness.tools.register import build_main_tools, build_subagent_tools
 from ai_coding_harness.tools.repo_access import repository_spec, verify_repo_access
-from ai_coding_harness.db.dao.session_repositories import add_binding, list_bindings
 from ai_coding_harness.tools.skills import SkillToolContext, build_assigned_script_tool
 from ai_coding_harness.tools.user_preferences import build_user_preference_tools
 
@@ -389,8 +402,6 @@ class SessionManager:
             # 规划阶段由工具注册表排除交接出口。
             handoff=HandoffContext(
                 manager=self,
-                runtime=runtime,
-                session=session,
                 settings=settings,
                 form=profile.form,
             ) if not is_skill_creator else None,
