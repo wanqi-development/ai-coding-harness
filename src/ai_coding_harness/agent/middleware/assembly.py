@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Awaitable, Callable
+from collections.abc import Callable
 from dataclasses import dataclass, replace
 from typing import Any
 
@@ -32,7 +32,7 @@ from ai_coding_harness.agent.middleware.redaction import (
     ModelRedactionMiddleware,
     RedactionMiddleware,
 )
-from ai_coding_harness.agent.middleware.role_skills import RoleSkillsMiddleware, TurnSkills
+from ai_coding_harness.agent.middleware.role_skills import RoleSkillsMiddleware
 from ai_coding_harness.agent.middleware.skill_authoring import SkillCreatorMiddleware
 from ai_coding_harness.agent.middleware.skill_validation import SkillToolValidationMiddleware
 from ai_coding_harness.agent.middleware.stream_usage import StreamUsageMiddleware
@@ -64,10 +64,8 @@ class MiddlewareContext:
     circuit_store: CircuitStore | None = None
     skill_draft_root: str | None = None
     skill_import_root: str | None = None
-    turn_skills: TurnSkills | None = None
     main_skill_role: str | None = None
     skill_authoring_sandbox: Any | None = None
-    prepare_skill_workspace: Callable[[], Awaitable[None]] | None = None
     user_id: int | None = None
     project_root_override: str | None = None
     needs_repository: bool = False
@@ -177,18 +175,11 @@ def get_middleware(
             ),
         ]
     )
-    if context.turn_skills is not None and context.backend is not None:
-        middleware.append(
-            RoleSkillsMiddleware(
-                context.backend, context.turn_skills,
-                context.main_skill_role if is_main else role,
-                prepare=is_main,
-            )
-        )
+    skill_role = context.main_skill_role if is_main else role
+    if skill_role is not None and context.backend is not None:
+        middleware.append(RoleSkillsMiddleware(context.backend, settings.sandbox_skills_dir, skill_role))
     if is_main and profile.form == SKILL_CREATOR_FORM and context.skill_authoring_sandbox:
-        middleware.append(SkillCreatorMiddleware(
-            context.skill_authoring_sandbox, context.prepare_skill_workspace,
-        ))
+        middleware.append(SkillCreatorMiddleware(context.skill_authoring_sandbox))
     # Fallback and model logging receive one final outcome after this retry chain.
     middleware.append(ModelRetryMiddleware(
         max_retries=3, retry_on=is_retryable_model_error, on_failure="error",

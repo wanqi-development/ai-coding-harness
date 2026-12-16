@@ -119,7 +119,7 @@ async def published_manifests(
     if version_ids is not None and not version_ids:
         return []
     paths = select(func.array_agg(File.path)).where(File.version_id == Version.id).scalar_subquery()
-    query = select(Version, paths).where(Version.status == PUBLISHED).order_by(Version.id)
+    query = select(Version, paths).where(Version.status == PUBLISHED).order_by(Version.name, Version.id)
     if version_ids is None:
         roles = select(func.array_agg(Role.role)).where(Role.skill_id == Version.skill_id).scalar_subquery()
         query = query.join(Skill, Skill.current_version_id == Version.id).add_columns(roles)

@@ -69,3 +69,37 @@ async def test_failed_package_write_does_not_restore_ready_marker(monkeypatch):
 
     assert write_file.await_count == 3
     assert write_file.await_args_list[1].args == (manifest.ready_path, "")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("include_drafts", "actor_id"), [(True, 3), (True, 4), (False, 3)])
+async def test_workspace_combines_only_session_owner_drafts(monkeypatch, include_drafts, actor_id):
+    from ai_coding_harness.db.dao import skills
+    from ai_coding_harness.session.skill_drafts import sync_skill_workspace
+
+    session = SimpleNamespace(db_id=12, public_id="session", user_id=3)
+    published = SimpleNamespace(
+        id=11, name="first", digest="abc", description="Read first", session_id=None, user_id=None,
+    )
+    draft = SimpleNamespace(id=22, name="second", digest="def", revision=1)
+    drafts = AsyncMock(return_value=[(draft, ["SKILL.md"])])
+    monkeypatch.setattr(skills, "published_manifests", AsyncMock(return_value=[
+        skills.PublishedManifest(published, ("qa",), ("SKILL.md",)),
+    ]))
+    monkeypatch.setattr(skills, "sync_manifests", drafts)
+    sandbox = SimpleNamespace(
+        write_file=AsyncMock(), run=AsyncMock(return_value=SimpleNamespace(ok=True, stdout="[{},[]]")),
+    )
+    snapshot = await sync_skill_workspace(
+        None, sandbox, session, actor_id, published_root="/skills", include_drafts=include_drafts,
+    )
+    sandbox.run.assert_awaited_once()
+    entries, _ = json.loads(sandbox.write_file.call_args.args[1])
+    assert entries[0][1] == "/skills/_platform/abc/first"
+    if include_drafts and actor_id == session.user_id:
+        drafts.assert_awaited_once_with(None, draft_owner=(12, 3))
+        assert entries[1][1].endswith("/drafts/session/second")
+    else:
+        drafts.assert_not_awaited()
+        assert len(entries) == 1
+    assert snapshot.versions == {("qa", "first"): 11}

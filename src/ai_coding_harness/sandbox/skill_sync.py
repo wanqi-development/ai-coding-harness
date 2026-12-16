@@ -9,7 +9,11 @@ from uuid import uuid4
 from ai_coding_harness.constants.paths import draft_root
 from ai_coding_harness.core.skill_spec import SkillDraft
 from ai_coding_harness.db.dao.skills import load_packages
-from ai_coding_harness.sandbox.skill_packages import stale_packages, write_package
+from ai_coding_harness.sandbox.skill_packages import (
+    clear_published_draft,
+    stale_packages,
+    write_package,
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -55,6 +59,7 @@ class SkillSynchronizer:
     async def sync(
         self, manifests: Sequence[SkillManifest], *,
         packages: Mapping[int, SkillDraft] | None = None,
+        published_drafts: Sequence[SkillManifest] = (),
     ) -> SkillSyncResult:
         targets = {}
         for item in manifests:
@@ -62,13 +67,13 @@ class SkillSynchronizer:
             targets.setdefault(key, item)
         entries = list(targets.values())
         manifest_path = f"{self._root}/_platform/.sync-{uuid4().hex}.json"
-        stale, _ = await stale_packages(
+        stale, cleanup = await stale_packages(
             self._sandbox, manifest_path,
             [
                 (index, item.directory, item.ready_path, item.ready_value, list(item.paths))
                 for index, item in enumerate(entries)
             ],
-            [],
+            [(index, item.ready_path, item.ready_value) for index, item in enumerate(published_drafts)],
         )
         installed = [entries[index] for index in stale]
         needed = {item.version_id for item in installed}
@@ -84,4 +89,7 @@ class SkillSynchronizer:
                 await self._sandbox.write_file(item.ready_path, "")
             await write_package(self._sandbox, item.directory, loaded[item.version_id])
             await self._sandbox.write_file(item.ready_path, item.ready_value)
+        for index in cleanup:
+            item = published_drafts[index]
+            await clear_published_draft(self._sandbox, item.directory, item.ready_path, item.ready_value)
         return SkillSyncResult(set(entries) - set(installed), set(installed), loaded)

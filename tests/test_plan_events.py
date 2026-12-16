@@ -720,3 +720,33 @@ class TestUserVisibleStream:
             "kind": "todos",
             "items": [{"content": "用 [已脱敏] 登录", "status": "pending"}],
         }
+
+
+@pytest.mark.parametrize("intent", ["qa", "skill-manager"])
+async def test_executor_prepares_skills_before_graph(monkeypatch, intent):
+    from unittest.mock import AsyncMock
+
+    from ai_coding_harness.agent.skill_snapshot import SkillSnapshot
+
+    snapshot = SkillSnapshot()
+    sync = AsyncMock(return_value=snapshot)
+    monkeypatch.setattr("ai_coding_harness.server.turn.runner.sync_skill_workspace", sync)
+
+    class Manager(_FakeManager):
+        def get_agent(self, runtime, session, profile):
+            sync.assert_awaited_once()
+            return super().get_agent(runtime, session, profile)
+
+    database = _FakeDb()
+    svc = HarnessService(settings=FAKE_SETTINGS, manager=Manager([]), database=database)
+    session = SimpleNamespace(public_id=uuid.uuid4(), db_id=42, request_actor_id=7)
+    runtime = SimpleNamespace(sandbox=object(), backend=None, agents={})
+    context = TurnContext(session, runtime, TurnRequest(message="开始"))
+    async for _ in svc._executor.execute(context, intent, ()):
+        pass
+
+    sync.assert_awaited_once_with(
+        database, runtime.sandbox, session, 7,
+        published_root=FAKE_SETTINGS.sandbox_skills_dir, include_drafts=intent == "skill-manager",
+    )
+    assert context.skills is snapshot

@@ -26,7 +26,7 @@ from langgraph.store.base import BaseStore
 
 from ai_coding_harness.agent.graph import build_agent
 from ai_coding_harness.agent.middleware.assembly import MiddlewareContext, get_middleware
-from ai_coding_harness.agent.middleware.role_skills import TurnSkills
+from ai_coding_harness.agent.middleware.role_skills import package_for_role
 from ai_coding_harness.agent.profiles import (
     ORCHESTRATE_FORM,
     PLAN_FORM,
@@ -54,7 +54,7 @@ from ai_coding_harness.sandbox.factory import build_sandbox_provider
 from ai_coding_harness.sandbox.skill_scripts import build_script_runner
 from ai_coding_harness.session.context import Session, git_credentials_for
 from ai_coding_harness.session.sandbox_runtime import SandboxRuntime
-from ai_coding_harness.session.skill_drafts import sync_skill_workspace
+from ai_coding_harness.session.skill_drafts import restore_session_drafts
 from ai_coding_harness.session.user_runtime import (
     load_user_runtime_settings,
     settings_for_user,
@@ -298,6 +298,9 @@ class SessionManager:
         graph.add_edge("delete_plan", END)
         return graph.compile(checkpointer=self._checkpointer)
 
+    async def prepare_skill_drafts(self, session: Session, runtime: SandboxRuntime | Workspace) -> None:
+        await restore_session_drafts(self._db, runtime.sandbox, session, session.request_actor_id)
+
     def get_agent(
         self, runtime: SandboxRuntime | Workspace, session: Session, profile: AgentProfile
     ) -> CompiledStateGraph:
@@ -334,17 +337,6 @@ class SessionManager:
         main_skill_role = (
             None if is_skill_creator else "planner" if profile.form == PLAN_FORM else profile.form
         )
-        skill_roles = set(profile.subagents)
-        if main_skill_role is not None:
-            skill_roles.add(main_skill_role)
-        turn_skills = TurnSkills(self._db, runtime.sandbox, settings.sandbox_skills_dir, skill_roles)
-
-        async def prepare_skill_workspace() -> None:
-            await sync_skill_workspace(
-                self._db, runtime.sandbox, session, session.request_actor_id,
-                published_root=settings.sandbox_skills_dir,
-            )
-
         needs_repository = not is_skill_creator and binding_id is None
         middleware_context = MiddlewareContext(
             needs_repository=needs_repository,
@@ -359,10 +351,8 @@ class SessionManager:
             user_id=user_id,
             skill_draft_root=draft_root(session.public_id) if is_skill_creator else None,
             skill_import_root=import_root(session.public_id) if is_skill_creator else None,
-            turn_skills=turn_skills,
             main_skill_role=main_skill_role,
             skill_authoring_sandbox=runtime.sandbox if is_skill_creator else None,
-            prepare_skill_workspace=prepare_skill_workspace if is_skill_creator else None,
         )
 
         def middleware_for(role: str, model: BaseChatModel) -> list[AgentMiddleware]:
@@ -370,7 +360,7 @@ class SessionManager:
 
         def assigned_script_tool(role: str) -> BaseTool:
             async def lookup(name: str):
-                return await turn_skills.package_for_role(role, name)
+                return await package_for_role(self._db, role, name)
 
             return build_assigned_script_tool(lookup, script_runner)
 

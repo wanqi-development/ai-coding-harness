@@ -33,6 +33,7 @@ from ai_coding_harness.observability.logging import MAIN_AGENT
 from ai_coding_harness.safety.redact import redact
 from ai_coding_harness.server.output_run_context import current_output_run
 from ai_coding_harness.session.manager import SessionManager
+from ai_coding_harness.session.skill_drafts import sync_skill_workspace
 from ai_coding_harness.tools.review import SAVE_REVIEW_TOOL, cleanup_pr_review_snapshots
 from ai_coding_harness.tools.work_task import WORK_TARGET_INTERRUPT
 
@@ -107,6 +108,16 @@ class TurnExecutor:
         status = "completed"
         detail: dict[str, Any] = {}
         try:
+            if (
+                continuation is None and resume is None and self._database is not None
+                and getattr(context.runtime, "sandbox", None) is not None
+            ):
+                settings_for = getattr(self._manager, "settings_for", None)
+                settings = settings_for(session) if settings_for is not None else self._settings
+                context.skills = await sync_skill_workspace(
+                    self._database, context.runtime.sandbox, session, getattr(session, "request_actor_id", None),
+                    published_root=settings.sandbox_skills_dir, include_drafts=intent == "skill-manager",
+                )
             async with aclosing(self._execute(
                 context, intent, terms,
                 clarification=clarification, started_at=started_at,

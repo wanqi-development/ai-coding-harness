@@ -400,6 +400,11 @@ class TestGraphWiring:
 
 # -- service 的四条出口 ----------------------------------------------------
 
+@pytest.fixture(autouse=True)
+def empty_skill_catalog(monkeypatch):
+    monkeypatch.setattr("ai_coding_harness.db.dao.skills.published_manifests", AsyncMock(return_value=[]))
+
+
 class _FakeDb:
     @asynccontextmanager
     async def session(self):
