@@ -7,15 +7,16 @@ from dataclasses import dataclass
 from typing import Any
 
 from ai_coding_harness.agent.guard_state import GuardState
+from ai_coding_harness.agent.handoff_state import HandoffState
 from ai_coding_harness.agent.plan_state import PlanState
 from ai_coding_harness.agent.pr_state import PrState
 from ai_coding_harness.agent.skill_snapshot import SkillSnapshot
+from ai_coding_harness.agent.turn_context import TurnContext
 from ai_coding_harness.agent.turn_state import (
     TurnAccounting,
     TurnRequest,
     TurnState,
 )
-from ai_coding_harness.session.task_context import TaskContext
 
 from .collector import TurnStreamCollector
 from .common import _redacted_parts
@@ -50,17 +51,14 @@ class TurnContinuation:
     @classmethod
     def capture(
         cls,
-        state: TurnState,
+        context: TurnContext,
         collector: TurnStreamCollector,
         terms: tuple[str, ...],
-        *, guard: GuardState, task: TaskContext | None = None, binding_failed: bool = False,
-        skills: SkillSnapshot | None = None, plan: PlanState | None = None,
-        pr: PrState | None = None,
     ) -> TurnContinuation:
-        plan = plan or PlanState()
-        pr = pr or PrState()
+        state, task = context.state, context.task
+        plan, pr = context.plan, context.pr
         result = collector.snapshot()
-        guard_fields = guard.checkpoint()
+        guard_fields = context.guard.checkpoint()
         validation_version = guard_fields.pop("validation_version")
         return cls(
             state={
@@ -75,16 +73,15 @@ class TurnContinuation:
                 "calls_by_role": dict(state.accounting.calls_by_role),
                 "counted_tool_calls": sorted(state.accounting.counted_tool_calls),
                 **guard_fields,
-                "handoffs": state._handoffs,
-                "handoff_approval": state.handoff_approval,
+                **context.handoff.checkpoint(),
                 "runtime_state": {
                     "review_id": pr.review_id,
                     "review_payload": pr.review_payload,
                     **{name: getattr(state, name) for name in _RUNTIME_FIELDS},
                     "awaiting_plan_confirmation_id": plan.awaiting_confirmation_id,
-                    "work_target_binding_failed": binding_failed,
+                    "work_target_binding_failed": context.binding_failed,
                     "validation_version": validation_version,
-                    "skill_snapshot": skills.checkpoint() if skills else None,
+                    "skill_snapshot": context.skills.checkpoint(),
                 },
             },
             pr_refs=pr.refs,
@@ -139,6 +136,9 @@ class TurnContinuation:
     def restore_skills(self) -> SkillSnapshot:
         return SkillSnapshot.restore(self.state.get("runtime_state", {}).get("skill_snapshot"))
 
+    def restore_handoff(self) -> HandoffState:
+        return HandoffState.restore(self.state)
+
     def restore_pr(self) -> PrState:
         return PrState.restore(self.state, self.pr_refs)
 
@@ -167,8 +167,6 @@ class TurnContinuation:
             accounting=accounting,
             intent_context=TurnRequest(**(saved.get("intent_context") or {})),
         )
-        state._handoffs = saved.get("handoffs", 0)
-        state.handoff_approval = saved.get("handoff_approval")
         for name in _RUNTIME_FIELDS:
             if name in runtime_state:
                 setattr(state, name, runtime_state[name])

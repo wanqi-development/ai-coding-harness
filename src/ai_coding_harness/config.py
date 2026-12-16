@@ -542,6 +542,7 @@ class Settings(BaseSettings):
     #: 每个方案步骤首次失败后的自动重试上限。
     plan_step_max_retries: int = Field(default=3, ge=0)
 
+    max_handoffs: int = int(os.getenv("MAX_HANDOFFS", "1"))
     # handoffTask 把内层结果交回外层时的正文上限（字符）。内层是完整的一轮智能体运行，
     # 正文可能上万字，而它在外层只是一个工具返回值 —— 全带回来既撑上下文又没意义，
     # 外层要的是结论（见 ``tools/handoff.py``）。

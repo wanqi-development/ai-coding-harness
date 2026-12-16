@@ -12,6 +12,7 @@ from ai_coding_harness.agent.turn_state import TurnRequest, TurnState
 from ai_coding_harness.core.stream import RUN_EVENT_KIND
 from ai_coding_harness.server.turn.collector import StreamSignal, ToolFinished, TurnStreamCollector
 from ai_coding_harness.server.turn.continuation import TurnContinuation
+from tests.turn_context import turn_context
 from tests.v3_events import message_finish, reasoning, text, tool_finish, tool_start
 
 
@@ -37,7 +38,10 @@ def test_checkpoint_keeps_only_binding_identity_and_does_not_grant_execution():
         snapshot=lambda: SimpleNamespace(text="", parts=[], run_events=[]),
         run_log=SimpleNamespace(usage_snapshot=dict),
     )
-    snapshot = TurnContinuation.capture(state, collector, (), guard=GuardState(), task=task, binding_failed=True, plan=plan).to_details()
+    context = turn_context(state, task)
+    context.plan = plan
+    context.binding_failed = True
+    snapshot = TurnContinuation.capture(context, collector, ()).to_details()
     encoded = json.dumps(snapshot)
     assert "/old/checkout" not in encoded and "old summary" not in encoded
     assert "work_task_id" not in encoded and "execution_plan_id" not in encoded
@@ -108,7 +112,9 @@ def test_approval_snapshot_round_trip_restores_usage_and_replay_state():
     pr.review_targets[2] = PrReviewTarget(2, "main", "base", "feature/test", "head", "snapshot")
     plan = PlanState(plan_id=7, confirmed_plan_id=6, awaiting_confirmation_id=8)
     plan.record_attempt(6, "S1", 2)
-    paused = TurnContinuation.capture(state, collector, (), guard=guard, plan=plan, pr=pr)
+    context = turn_context(state)
+    context.guard, context.plan, context.pr = guard, plan, pr
+    paused = TurnContinuation.capture(context, collector, ())
     payload = json.loads(json.dumps(paused.to_details()))
     assert set(payload["state"]["intent_context"]) == {"previous_intent", "dialogue"}
     payload["state"]["pr_state_known"] = True  # legacy field
@@ -156,7 +162,9 @@ def test_publish_interrupt_persists_and_restores_repeat_counts(legacy):
     list(collector.feed(tool_start("run_skill_trial", call_id="trial", input=args)))
     list(collector.feed(tool_finish(call_id="trial", output="passed")))
 
-    payload = TurnContinuation.capture(state, collector, (), guard=guard).to_details()
+    context = turn_context(state)
+    context.guard = guard
+    payload = TurnContinuation.capture(context, collector, ()).to_details()
     if legacy:
         payload["state"]["counts"] = {
             "\x00".join(("main", "run_skill_trial", "rev-1", json.dumps(args))): 2,
@@ -178,8 +186,31 @@ def test_plan_retry_budget_survives_multiple_interrupts_and_legacy_snapshot():
     plan.plan_id = 81
     for count in (1, 2):
         plan.record_attempt(79, "S1", count)
-        snapshot = TurnContinuation.capture(TurnState(), _collector(), (), guard=GuardState(), plan=plan)
+        context = turn_context()
+        context.plan = plan
+        snapshot = TurnContinuation.capture(context, _collector(), ())
         plan = TurnContinuation.from_details(json.loads(json.dumps(snapshot.to_details()))).restore_plan()
         assert plan.attempt_count(79, "S1") == count
         assert plan.attempt_count(81, "S1") == 0
         assert plan.confirmed_plan_id == 79 and plan.plan_id == 81
+
+
+def test_handoff_checkpoint_preserves_nested_interrupt_identity_without_live_callback():
+    context = turn_context()
+    ordinal = context.handoff.reserve(1)
+    context.handoff.usage_sink = lambda usage: None
+    context.handoff.approval = {
+        "tool_call_id": "call-1", "ordinal": ordinal, "intent": "coding",
+        "payload": {"approval_id": "second"}, "interrupt_id": "interrupt-2",
+        "previous": [{"approval_id": "first"}],
+    }
+    checkpoint = TurnContinuation.capture(context, _collector(), ())
+    saved = TurnContinuation.from_details(json.loads(json.dumps(checkpoint.to_details())))
+    handoff = saved.restore_handoff()
+    assert handoff.usage_sink is None
+    assert handoff.pending_for("other") is None
+    assert handoff.pending_for("call-1") == context.handoff.approval
+    assert handoff.count == 1
+    handoff.approval = None
+    assert handoff.reserve(1) is None
+    assert handoff.reserve(2) == 2

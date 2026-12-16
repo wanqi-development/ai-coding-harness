@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING
 from langgraph.runtime import get_runtime
 
 from ai_coding_harness.agent.guard_state import GuardState
+from ai_coding_harness.agent.handoff_state import HandoffState
 from ai_coding_harness.agent.plan_state import PlanState
 from ai_coding_harness.agent.pr_state import PrState
 from ai_coding_harness.agent.skill_snapshot import SkillSnapshot
@@ -37,10 +38,14 @@ class TurnEvents:
 class TurnContext:
     """Opaque runtime resources, never recursively validated as tool arguments."""
 
-    __slots__ = ("binding_failed", "events", "guard", "plan", "pr", "preferences", "runtime", "session", "skills", "state")
+    __slots__ = (
+        "binding_failed", "events", "guard", "handoff", "plan", "pr",
+        "preferences", "runtime", "session", "skills", "state",
+    )
 
     def __init__(self, session: Session, runtime: SandboxRuntime | Workspace, state: TurnState) -> None:
         self.guard = GuardState()
+        self.handoff = HandoffState()
         self.events = TurnEvents()
         self.plan = PlanState()
         self.pr = PrState()

@@ -1022,9 +1022,7 @@ async def test_turn_skill_snapshot_extends_on_handoff_and_restores_versions(monk
         snapshot=lambda: SimpleNamespace(text="", parts=[], run_events=[]),
         run_log=SimpleNamespace(usage_snapshot=dict),
     )
-    checkpoint = TurnContinuation.capture(
-        context.state, collector, (), guard=context.guard, skills=context.skills,
-    )
+    checkpoint = TurnContinuation.capture(context, collector, ())
     restored = TurnContinuation.from_details(json.loads(json.dumps(checkpoint.to_details())))
     context = turn_context()
     context.skills = restored.restore_skills()

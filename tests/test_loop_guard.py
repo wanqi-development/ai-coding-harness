@@ -26,6 +26,7 @@ from langgraph.types import Command
 
 from ai_coding_harness.agent.graph import build_agent
 from ai_coding_harness.agent.guard_state import GuardState
+from ai_coding_harness.agent.handoff_state import HandoffState
 from ai_coding_harness.agent.middleware import (
     ABORT_REASON,
     LOOP_ABORT_MARKER,
@@ -271,18 +272,18 @@ class TestNoteCall:
         assert state.note_call("execute", {"blob": object()}) == 1
 
 
-class TestTurnStateFlags:
+class TestHandoffState:
     def test_handoff_quota_is_consumed_one_at_a_time(self):
         """交接额度：默认一次，用完返回 ``None``（内层那轮还要拿序号拼线程 id）。"""
-        state = TurnState()
-        assert state.note_handoff() == 1
-        assert state.note_handoff() is None
+        state = HandoffState()
+        assert state.reserve(1) == 1
+        assert state.reserve(1) is None
 
     def test_handoff_quota_follows_the_setting(self):
-        state = TurnState(max_handoffs=2)
-        assert state.note_handoff() == 1
-        assert state.note_handoff() == 2
-        assert state.note_handoff() is None
+        state = HandoffState()
+        assert state.reserve(2) == 1
+        assert state.reserve(2) == 2
+        assert state.reserve(2) is None
 
 
 class TestStraightThrough:

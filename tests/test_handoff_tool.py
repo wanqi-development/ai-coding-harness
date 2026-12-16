@@ -13,9 +13,9 @@ from langchain.tools import ToolRuntime
 from langchain_core.messages import AIMessage
 from langchain_core.runnables.config import var_child_runnable_config
 
+from ai_coding_harness.agent.profiles import QA_FORM
 from ai_coding_harness.agent.turn_context import TurnContext
 from ai_coding_harness.agent.turn_state import TurnRequest, TurnState
-from ai_coding_harness.agent.profiles import QA_FORM
 from ai_coding_harness.config import Settings
 from ai_coding_harness.tools.handoff import (
     ALREADY,
@@ -26,6 +26,7 @@ from ai_coding_harness.tools.handoff import (
     build_handoff_tools,
     final_text,
 )
+from tests.turn_context import tool_config, turn_context
 from tests.v3_events import (
     message_finish,
     message_start,
@@ -115,19 +116,16 @@ class _StreamingInner:
 def ambient():
     """注入外层 configurable —— 真实路径里由 server 层经 ``RunnableConfig`` 带下来。"""
 
-    def _set(turn_state: Any = None, **extra: Any) -> None:
-        configurable = dict(extra)
-        if turn_state is not None:
-            configurable["turn_state"] = turn_state
-        var_child_runnable_config.set({"configurable": configurable})
+    def _set(turn_state: Any = None, **extra: Any) -> TurnContext | None:
+        context = turn_context(turn_state) if turn_state is not None else None
+        config = tool_config(context) if context else {"configurable": {}}
+        config["configurable"].update(extra)
+        var_child_runnable_config.set(config)
+        return context
 
     token = var_child_runnable_config.set({"configurable": {}})
     yield _set
     var_child_runnable_config.reset(token)
-
-
-def _llm(intent: str) -> IntentDecision:
-    return IntentDecision(intent=intent, source=SOURCE_LLM)
 
 
 def _context(
@@ -196,13 +194,13 @@ class TestRefusals:
         state = TurnState(message="继续", intent_context=TurnRequest(
             dialogue=[{"role": "assistant", "content": "要实施方案 #79 吗？"}],
         ))
-        ambient(state, clarification={"reason": "分类器未能分流"})
+        context = ambient(state, clarification={"reason": "分类器未能分流"})
         inner = _Inner([AIMessage("已核对范围")])
         ctx = _context(inner, form=QA_FORM)
         result = await _call(build_handoff_tools(ctx)[0], target_intent="coding")
         assert "已交给「coding」" in result
         assert "实施方案 #79" in str(inner.payloads[0])
-        assert state._handoffs == 1
+        assert context.handoff.count == 1
 
     async def test_second_attempt_in_the_same_round_refuses(self, ambient):
         """额度扣在尝试上：同一轮第二次交接直接拒 —— 被拒之后还再试的多半是原地甩锅。"""
@@ -263,8 +261,8 @@ class TestDispatch:
         )
         state = TurnState(message="直接改")
         merged: list[dict[str, Any]] = []
-        state.usage_sink = merged.append
-        ambient(state)
+        context = ambient(state)
+        context.handoff.usage_sink = merged.append
 
         with caplog.at_level(logging.INFO):
             out = await _call(build_handoff_tools(_context(inner))[0])
@@ -455,3 +453,41 @@ class TestFinalText:
             content = "别的角色的消息"
 
         assert final_text({"messages": [_NotAi()]}) == ""
+
+
+async def test_resume_nested_approval_replays_previous_answers_on_original_thread(ambient, monkeypatch):
+    context = ambient(TurnState(message="继续"))
+    context.handoff.count = 1
+    context.handoff.approval = {
+        "tool_call_id": "handoff-call", "ordinal": 1, "intent": "coding",
+        "payload": {"approval_id": "second"}, "interrupt_id": "interrupt-2",
+        "previous": [{"approval_id": "first"}],
+    }
+    replayed = []
+
+    def answer(payload):
+        replayed.append(payload["approval_id"])
+        return "answer-" + payload["approval_id"]
+
+    monkeypatch.setattr("ai_coding_harness.tools.handoff.interrupt", answer)
+    inner = _StreamingInner([AIMessage("已完成")], [])
+    tool = build_handoff_tools(_context(inner, settings=Settings(max_handoffs=1)))[0]
+    await _call(tool, runtime=_runtime([]))
+    assert replayed == ["first", "second"]
+    assert inner.configs[0]["configurable"]["thread_id"] == "thread-1::handoff-1"
+    assert inner.payloads[0].resume == {"interrupt-2": "answer-second"}
+    assert context.handoff.approval is None
+    assert context.handoff.count == 1
+    assert await _call(tool) == ALREADY
+
+
+async def test_configured_handoff_limit_allocates_separate_threads(ambient):
+    ambient(TurnState(message="继续"))
+    inner = _Inner([AIMessage("已完成")])
+    tool = build_handoff_tools(_context(inner, settings=Settings(max_handoffs=2)))[0]
+    await _call(tool)
+    await _call(tool)
+    assert await _call(tool) == ALREADY
+    assert [config["configurable"]["thread_id"] for config in inner.configs] == [
+        "thread-1::handoff-1", "thread-1::handoff-2",
+    ]

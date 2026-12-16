@@ -2,9 +2,8 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING
 
 from ai_coding_harness.agent.guard_state import ABORT_REASON, LOOP_ABORT_MARKER, TurnStop
 
@@ -48,7 +47,7 @@ class TurnRequest:
 
 
 class TurnState:
-    """单轮请求、交接、用量及执行审计。"""
+    """单轮请求、用量及执行审计。"""
 
     @property
     def message(self) -> str:
@@ -63,24 +62,11 @@ class TurnState:
         *,
         message: str | None = None,
         intent_context: TurnRequest | None = None,
-        max_handoffs: int = 1,
         accounting: TurnAccounting | None = None,
     ) -> None:
         self.accounting = accounting if accounting is not None else TurnAccounting()
         self.intent_context = intent_context if intent_context is not None else TurnRequest()
         if message is not None:
             self.message = message
-        self.max_handoffs = max_handoffs
         self.expired_credential_names: dict[str, list[str]] = {}
-        self._handoffs = 0
-        self.handoff_approval: dict[str, Any] | None = None
-        #: 能力交接内层那一轮把用量交回来。
-        self.usage_sink: Callable[[Mapping[str, Any]], None] | None = None
         self.execution_audit: ExecutionRecorder | None = None
-
-    def note_handoff(self) -> int | None:
-        """记一次交接；本轮已经交过手了则返回 ``None``。"""
-        if self._handoffs >= self.max_handoffs:
-            return None
-        self._handoffs += 1
-        return self._handoffs

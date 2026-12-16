@@ -100,6 +100,7 @@ class TurnExecutor:
         if continuation is not None:
             context.binding_failed = continuation.binding_failed
             context.guard = continuation.restore_guard()
+            context.handoff = continuation.restore_handoff()
             context.plan = continuation.restore_plan()
             context.pr = continuation.restore_pr()
             context.skills = continuation.restore_skills()
@@ -206,7 +207,7 @@ class TurnExecutor:
         )
         run_log = collector.run_log
         # Handoff's isolated stream contributes usage to the same turn.
-        state.usage_sink = run_log.merge_usage
+        context.handoff.usage_sink = run_log.merge_usage
         last_plan: dict[str, Any] | None = None
         # 恢复时沿用审批快照里的参照；本轮新绑定或创建的目标由工具登记。
 
@@ -384,10 +385,7 @@ class TurnExecutor:
                         payload["approval_id"],
                         item.id,
                         **approval_turn,
-                        **TurnContinuation.capture(
-                            state, collector, terms, guard=context.guard, task=context.task,
-                            binding_failed=context.binding_failed, skills=context.skills, plan=context.plan, pr=context.pr,
-                        ).to_details(),
+                        **TurnContinuation.capture(context, collector, terms).to_details(),
                     )
                     yield {"type": "approval", "approval": redact_run_payload(approval, terms)}
                 if checkpoint is not None:
