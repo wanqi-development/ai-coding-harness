@@ -26,8 +26,7 @@ class MemoryAdapter(MiddlewareProvider):
     @classmethod
     def should_load(cls, context: MiddlewareContext) -> bool:
         return (
-            not context.is_skill_creator
-            and not context.needs_repository
+            not context.needs_repository
             and context.runtime.backend is not None
             and context.session.target_binding is not None
         )

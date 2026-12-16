@@ -100,7 +100,9 @@
 
 ## 中间件
 
-中间件在 `agent/middleware/assembly.py` 按形态和角色装配，并由主 Agent 与子 Agent 的建图入口接入。
+`agent/middleware/assembly.py` 中的 `MIDDLEWARE_CONFIG` 按 `profile.form` 配置有序的中间件列表。QA、Plan、Orchestrate、Skill Creator 各有一份配置。Coding 和 Review 共用 Orchestrate，权限由 `review_only` 区分。
+
+主控和子智能体各自创建 `MiddlewareContext` 和中间件实例，共用 `SessionManager` 的 `MiddlewareServices`。新增中间件时，在对应形态的列表里注册类。需要按角色或运行环境筛选时实现 `should_load()`，有构造参数时实现 `build()`。第三方中间件和已有工厂通过 `adapters.py` 接入。
 
 | 模块 | 作用 |
 |---|---|
@@ -110,12 +112,13 @@
 | `DelegationGateMiddleware` | 主控调用 `task` 前必须有本步骤对应的 `write_todos` 更新 |
 | `LoopGuardMiddleware` | 同一工具同一参数重复调用时先劝、再中止 |
 | `ToolCallIdMiddleware` | 补空 tool-call id；invalid tool call 带错误原因最多重试 3 次，仍失败则降级成正文 |
-| `ToolErrorGuardMiddleware` | 工具异常转换成错误 ToolMessage，不掀翻整个 superstep |
+| `LoggingMiddleware` | 记录模型和工具调用，将工具异常转换为错误 ToolMessage |
 | `HistoryRepairMiddleware` | 修复历史消息中的空 id、孤儿工具调用与畸形内容块 |
 | `PromptContextMiddleware` | 注入当前代码任务、PR 快照与澄清块 |
-| `RedactionMiddleware` | 工具返回与模型输出脱敏 |
+| `CredentialPIIAdapter` / `RedactionMiddleware` / `ModelRedactionMiddleware` | 对输入、工具返回与模型输出脱敏 |
 | `HarnessSummarizationMiddleware` | 上下文压缩、按角色配置策略和历史 offload |
-| `FallbackMiddleware` | 主模型失败时切兜底模型，并配合熔断 |
+| `FallbackMiddleware` / `ModelRetryAdapter` | 主模型可重试错误最多重试 3 次，耗尽后切换备用模型，整条重试链只计一次熔断失败 |
+| `RoleSkillsMiddleware` | 根据当前角色注入本轮分配的技能目录 |
 | `StreamUsageMiddleware` | 兼容不同网关的流式 token usage |
 | `ExecutionAuditMiddleware` / `ExecutionModelAuditMiddleware` | 保存工具调用和模型调用的诊断证据 |
 

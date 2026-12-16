@@ -1,27 +1,9 @@
-"""主智能体与子智能体的中间件。
+"""主智能体与子智能体共用的中间件接口。
 
-按出口分几个模块，各自的取舍都写在模块 docstring 里：
-
-- ``context_inject``：每次模型调用前注入本轮意图与澄清块；
-- ``redaction``：凭据脱敏的两条出口 —— 工具返回值、模型输出；
-- ``tool_integrity``：工具调用配对自洽 —— 空 id 归一、工具异常兜底、历史整表修复；
-- ``boundary``：按智能体的活动范围 —— 隐藏越界的工具、拦下越界的调用；
-- ``guard``：本轮空转刹车 —— 同一工具同一参数反复调用时先劝、再停；
-- ``delegation_gate``：主控的委派前置条件 —— 本轮没成功写过 ``write_todos`` 就不许
-  调用 ``task``；
-- ``read_guard``：读文件红线 —— policies ≤80 行、project ≤200 行；``cat`` 等整文件
-  命令直接拦；
-- ``memory``：仓库记忆 —— 每轮开始把它注入系统提示；PR 状态闸门在 server 层意图判定后
-  一次完成，不再由中间件承担；
-- ``fallback``：主导模型彻底失败时切兜底，并留一条 ``MODEL_FALLBACK`` 的痕。
-- ``stream_usage``：流式响应也要 token 用量；网关不认 ``stream_options`` 时按地址自动降级。
-
-这里只做重新导出，主控和子智能体的堆栈由 ``assembly.get_middleware`` 统一装配。
-单轮守卫和中止信号定义在 ``agent.guard_state``，这里只保留兼容导出。
-中间件是 ``AgentMiddleware`` 子类，实例无状态，每次构建新实例即可 —— 例外是
-``BoundaryMiddleware``、``FallbackMiddleware`` 与 ``MemoryMiddleware``：前者持有该智能体的
-策略、中者持有该角色的角色名与兜底模型、后者按轮暂存要注入的记忆块，所以这三类
-**每个角色要各 new 一个**。``HarnessSummarizationMiddleware`` 同理（它持有日志要用的角色标注）。
+SessionManager 为每个角色创建 MiddlewareContext，复用服务依赖。
+assembly.get_middleware 按 profile.form 读取有序配置，依次调用 should_load 和 build。
+配置中只保存类，各角色独立构建中间件实例。第三方中间件及已有工厂通过 adapters 接入。
+单轮执行状态由 TurnContext 管理。
 """
 
 from __future__ import annotations

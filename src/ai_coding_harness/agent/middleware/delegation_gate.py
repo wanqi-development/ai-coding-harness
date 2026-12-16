@@ -21,8 +21,7 @@
 **AI 消息里的 tool_call**；被边界中间件拒掉的那种会留一条 ``status="error"`` 的
 ``ToolMessage``，按 ``tool_call_id`` 排除。
 
-只挂在主控上（``agent/graph.py``）：三个子智能体没有 ``task`` 可调，挂上去只是多一层
-空包装。也正因为如此，这里不再需要「按角色分账」那套判断。
+装配表指定启用委派检查的形态，``should_load`` 将检查限定在主控。
 
 被拦下时返回 ``ToolMessage(status="error")`` 而不是抛异常：模型看得到理由、下一步能自己
 补清单，图也不会因为一次被拒的调用塌掉 —— 与 ``boundary.py`` / ``guard.py`` 同一个取舍。

@@ -41,7 +41,6 @@ def build_subagents(
     model_for: Callable[[str], BaseChatModel],
     middleware_for: Callable[[str, BaseChatModel], list[AgentMiddleware]],
     review_only: bool = False,
-    planner_skills_dir: str | None = None,
 ) -> list[SubAgent]:
     """Build the enabled roles and give each one its own middleware instances."""
     specs: list[SubAgent] = []
@@ -62,7 +61,5 @@ def build_subagents(
             "model": model,
             "middleware": middleware_for(role, model),
         }
-        if role == "planner" and planner_skills_dir is not None:
-            subagent["skills"] = [planner_skills_dir]
         specs.append(subagent)
     return specs

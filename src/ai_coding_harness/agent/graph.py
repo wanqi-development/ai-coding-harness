@@ -54,7 +54,6 @@ def build_agent(
     system_prompt: str,
     middleware: list[AgentMiddleware],
     subagents: list[SubAgent] | None = None,
-    skills: list[str] | None = None,
 ) -> CompiledStateGraph:
     """Compile the main agent with the ordered project middleware stack."""
     return create_deep_agent(
@@ -67,7 +66,6 @@ def build_agent(
         backend=backend,
         store=store,
         checkpointer=checkpointer,
-        skills=skills,
         # The graph name becomes lc_agent_name in runtime logs and token accounting.
         name=MAIN_AGENT_NAME,
     )

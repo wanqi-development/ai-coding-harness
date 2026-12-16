@@ -14,6 +14,7 @@ from ai_coding_harness.agent.middleware import adapters
 from ai_coding_harness.agent.middleware.assembly import MIDDLEWARE_CONFIG, get_middleware
 from ai_coding_harness.agent.middleware.base import MiddlewareProvider
 from ai_coding_harness.agent.middleware.logging import LoggingMiddleware
+from ai_coding_harness.agent.middleware.role_skills import RoleSkillsMiddleware
 from ai_coding_harness.agent.model_errors import is_retryable_model_error
 from ai_coding_harness.agent.profiles import PLAN_FORM
 from ai_coding_harness.agent.prompts import (
@@ -24,10 +25,10 @@ from ai_coding_harness.agent.prompts import (
     REVIEWER_PROMPT,
     build_main_prompt,
 )
-from ai_coding_harness.agent.subagents import build_subagents
 from ai_coding_harness.config import Settings
 from ai_coding_harness.constants.paths import draft_root, import_root
 from ai_coding_harness.server.intent import TASK_TYPES
+from ai_coding_harness.session import manager as manager_module
 from ai_coding_harness.session.sandbox_runtime import SandboxRuntime
 from ai_coding_harness.tools.git import GiteeRepo
 from ai_coding_harness.tools.handoff import HandoffContext
@@ -223,15 +224,16 @@ class TestMiddlewareAssembly:
         assert Probe.should_load(context)
         assert Probe.build(context) is not Probe.build(context)
 
-    def test_disabled_providers_skip_factories(self, monkeypatch):
+    @pytest.mark.parametrize("intent", ["coding", "skill-manager"])
+    def test_disabled_providers_skip_factories(self, monkeypatch, intent):
         memory, summary = Mock(), Mock()
         monkeypatch.setattr(adapters, "build_memory_middleware", memory)
         monkeypatch.setattr(adapters, "build_summarization", summary)
         context = middleware_context(
-            "main", SimpleNamespace(), intent="skill-manager", backend=SimpleNamespace(),
+            "main", SimpleNamespace(), intent=intent,
             settings=Settings(_env_file=None, context_summary_enabled=False),
         )
-        get_middleware(context)
+        get_middleware(replace(context, runtime=SandboxRuntime(None, SimpleNamespace())))
         memory.assert_not_called()
         summary.assert_not_called()
 
@@ -252,19 +254,34 @@ class TestMiddlewareAssembly:
         assert log.agent == "coder"
         assert (log.arg_limit, log.result_limit, log.delegation_result_limit) == (123, 456, 789)
 
+    async def test_manager_uses_one_independent_skill_catalog_per_role(self, monkeypatch):
+        from tests.turn_context import turn_context
 
-def test_planner_can_discover_bootstrap_skill_in_the_configured_directory():
-    skills_dir = "/sandbox/custom-skills"
-    specs = build_subagents(
-        tools_by_role={"planner": [], "coder": [], "reviewer": []},
-        model_for=lambda _role: SimpleNamespace(),
-        middleware_for=lambda _role, _model: [],
-        planner_skills_dir=skills_dir,
-    )
-
-    assert {spec["name"]: spec["skills"] for spec in specs if "skills" in spec} == {
-        "planner": [skills_dir],
-    }
+        monkeypatch.setattr(manager_module, "build_agent", lambda **kwargs: kwargs)
+        settings = Settings(
+            _env_file=None, context_summary_enabled=False, sandbox_skills_dir="/sandbox/custom-skills",
+        )
+        manager = manager_module.SessionManager(
+            settings=settings,
+            model_for=lambda role, user_id: SimpleNamespace(),
+            fallback_for=lambda role, user_id: None,
+            web_search_tool=_fake("web_search_tool"),
+            store=None, checkpointer=None, database=None,
+        )
+        session = single_repo_session("s", 1, REPO)
+        runtime = SandboxRuntime(None, SimpleNamespace())
+        main = manager.get_agent(runtime, session, profiles_module.profile_for("coding"))
+        agents = {ORCHESTRATE_FORM: main, **{spec["name"]: spec for spec in main["subagents"]}}
+        assert set(agents) == {ORCHESTRATE_FORM, "planner", "coder", "reviewer"}
+        turn = turn_context()
+        turn.skills.catalog = {name: [{"name": f"{name}-only"}] for name in agents}
+        for role, agent in agents.items():
+            assert "skills" not in agent
+            [catalog] = [item for item in agent["middleware"] if isinstance(item, RoleSkillsMiddleware)]
+            assert catalog._role == role
+            assert catalog.sources == [settings.sandbox_skills_dir]
+            update = await catalog.abefore_agent({}, SimpleNamespace(context=turn), {})
+            assert update["skills_metadata"] == [{"name": f"{role}-only"}]
 
 
 class TestMainTools:

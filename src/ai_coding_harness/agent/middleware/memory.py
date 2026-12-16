@@ -161,14 +161,7 @@ def build_memory_middleware(
     role: str | None = None,
     persist_migration: bool = True,
 ) -> MemoryMiddleware:
-    """按形态造仓库记忆中间件：**所有智能体都挂**。
-
-    这里只构建加载 / 注入用的中间件；PR 查询、刷新与业务拦截都在 server 层。
-
-    ``GiteeClient`` 是只存配置的轻量对象（每次调用各起一个 ``httpx.AsyncClient``），这里
-    再建一个不会与记忆工具那个冲突。路径统一走 ``backends.composite.memory_path`` ——
-    记忆路径只有那一个口径，自己拼一份就会写到没人读的 key 上。
-    """
+    """为已绑定工作区的智能体创建仓库记忆中间件，按形态和角色选择记忆章节。"""
     path = memory_path(
         repo.platform.value, repo.owner, repo.repo, settings.memories_prefix
     )
