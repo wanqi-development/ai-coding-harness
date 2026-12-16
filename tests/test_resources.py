@@ -21,6 +21,7 @@ from ai_coding_harness.db.models import AgentSession, Plan, User
 from ai_coding_harness.server.resources import PREVIEW_BYTES, ResourceError, relative_path
 from ai_coding_harness.tools.artifacts import build_artifact_tool
 from tests.postgres_database import PostgresTestDatabase, postgres_url
+from tests.session_factory import single_repo_session
 
 
 class Sandbox:
@@ -110,7 +111,7 @@ async def resources(tmp_path, monkeypatch):
     sandbox.session_db_id = sessions[0].id
     repo = RepoSpec(platform=Platform.GITHUB, owner="acme", repo="demo", token="")
     lookups = {
-        str(row.public_id): SimpleNamespace(public_id=str(row.public_id), db_id=row.id, repo=repo)
+        str(row.public_id): single_repo_session(str(row.public_id), row.id, repo, user_id=1)
         for row in sessions
     }
 
@@ -149,15 +150,17 @@ async def test_historical_plan_is_selected_by_id_with_session_scope(resources):
 async def test_workspace_preview_is_bounded_and_tracks_changes(resources):
     client, sessions, sandbox, _ = resources
     url = f"/sessions/{sessions[0]}/resources/workspace/src/a.py"
-    first = (await client.get(url)).json()
+    first = (await client.get(url, params={"session_repo_id": 1})).json()
     assert len(first["content"]) == PREVIEW_BYTES
     second = (await client.get(url, params={
-        "offset": first["next_offset"], "version": first["version"],
+        "session_repo_id": 1, "offset": first["next_offset"], "version": first["version"],
     })).json()
     assert second["content"] == "你好\n" and second["next_offset"] is None
     assert sandbox.calls[0][1:] == ("src/a.py", PREVIEW_BYTES)
     sandbox.revision += 1
-    stale = await client.get(url, params={"offset": first["next_offset"], "version": first["version"]})
+    stale = await client.get(url, params={
+        "session_repo_id": 1, "offset": first["next_offset"], "version": first["version"],
+    })
     assert stale.status_code == 409
 
 

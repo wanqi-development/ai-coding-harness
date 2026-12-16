@@ -21,7 +21,7 @@ from ai_coding_harness.db.dao.session_repositories import (
     list_bindings,
     repository_index,
 )
-from ai_coding_harness.db.models import Plan, PlanCheckout, PlanRepository, PlanStep, WorkTask
+from ai_coding_harness.db.models import Plan, PlanCheckout, PlanRepository, PlanStep, User, WorkTask
 from ai_coding_harness.server.intent import SOURCE_LLM, IntentDecision
 from ai_coding_harness.server.turn.approvals import ApprovalFlow
 from ai_coding_harness.server.turn.chat import ChatTurn
@@ -51,6 +51,8 @@ async def test_target_is_bound_inside_executor_ignoring_old_task_9(tmp_path, mon
     sha = "a" * 40
     try:
         async with database.session() as db:
+            db.add(User(id=1, username="owner"))
+            await db.flush()
             old = await dao.create_session(db, public_id=uuid4(), user_id=1)
             child = await dao.create_session(db, public_id=uuid4(), user_id=1)
             for row in (old, child):
@@ -260,6 +262,8 @@ async def test_direct_repository_target_scopes_runtime_without_mutating_session(
     await database.prepare()
     try:
         async with database.session() as db:
+            db.add(User(id=1, username="owner"))
+            await db.flush()
             row = await dao.create_session(db, public_id=uuid4(), user_id=1)
             await add_binding(
                 db, session_id=row.id, platform="gitee", owner="team", name="backend",
@@ -318,7 +322,7 @@ async def test_direct_repository_target_scopes_runtime_without_mutating_session(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("multi", [False, True], ids=["implicit-single", "explicit-second"])
+@pytest.mark.parametrize("multi", [False, True], ids=["explicit-single", "explicit-second"])
 async def test_plain_task_is_bound_once_and_reopened_by_exact_id(tmp_path, multi):
     import json
     from dataclasses import replace
@@ -330,6 +334,8 @@ async def test_plain_task_is_bound_once_and_reopened_by_exact_id(tmp_path, multi
     await database.prepare()
     try:
         async with database.session() as db:
+            db.add(User(id=1, username="owner"))
+            await db.flush()
             row = await dao.create_session(db, public_id=uuid4(), user_id=1)
             await add_binding(
                 db, session_id=row.id, platform="gitee", owner="team", name="backend", url="https://gitee.com/team/backend",
@@ -361,8 +367,13 @@ async def test_plain_task_is_bound_once_and_reopened_by_exact_id(tmp_path, multi
                     .add_edge(START, "tools").compile(checkpointer=saver))
 
         args = {"requirement_summary": "implement", "relation": "new", "title": "example", "base_ref": "main"}
-        if multi:
-            args["session_repo_id"] = binding.id
+        if not multi:
+            [open_task] = [item for item in build_work_task_tools(
+                WorkTaskContext(database, session, bind_worktree=True),
+            ) if item.name == "openWorkTask"]
+            assert "请明确指定" in await open_task.ainvoke(args)
+            sandbox.run.assert_not_awaited()
+        args["session_repo_id"] = binding.id
         call = AIMessage(content="", tool_calls=[{"name": "openWorkTask", "args": args, "id": "open"}])
         agent = graph(session)
         await agent.ainvoke({"messages": [call]}, config)

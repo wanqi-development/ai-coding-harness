@@ -939,7 +939,10 @@ def test_unified_skill_schema_migrates_legacy_data_and_checks_duplicates(duplica
         upgrade_unified_skill_schema(connection)
         upgrade_unified_skill_schema(connection)
         version_table = PlatformSkillVersion.__table__
-        official, draft = connection.execute(select(version_table).order_by(version_table.c.id)).all()
+        rows = connection.execute(select(version_table)).all()
+        assert len(rows) == 2
+        by_status = {row.status: row for row in rows}
+        official, draft = by_status["published"], by_status["draft"]
         assert (official.id, official.version, official.status, official.user_id) == (12, 4, "published", 1)
         assert (draft.status, draft.session_id, draft.user_id, draft.revision, draft.base_version) == (
             "draft", 1, 1, 3, 4,

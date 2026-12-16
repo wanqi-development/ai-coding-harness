@@ -23,6 +23,7 @@ from ai_coding_harness.db.dao.session_repositories import (
 )
 from ai_coding_harness.db.models import (
     AgentSession,
+    Plan,
     PullRequest,
     SessionRecord,
     SessionRecordDetail,
@@ -65,6 +66,7 @@ async def _database(tmp_path: Path):
     db = _Db()
     async with db.session() as session:
         session.add(User(id=1, username="owner"))
+        await session.flush()
         row = AgentSession(public_id=uuid.uuid4(), user_id=1)
         session.add(row)
         await session.flush()
@@ -150,6 +152,8 @@ async def test_save_review_updates_turn_context_and_reminds_before_pr(
             return _version()
 
         monkeypatch.setattr(review_mod, "current_code_version", fake_version)
+        async with db.session() as sql:
+            sql.add(Plan(id=17, session_id=session_id, content="review target"))
         context = turn_context()
         context.plan.plan_id = 17
         token = var_child_runnable_config.set(tool_config(context))
@@ -413,6 +417,8 @@ async def test_create_pr_uses_only_task_and_submission_from_current_session(
             )
             other = Session.from_row(resumed)
             other.repositories = repository_index(await list_bindings(session, resumed.id))
+            [other_binding] = other.repositories
+            other = other.for_repository(other_binding)
             assert await dao.get_task_by_id(session, session=other, task_id=task_id) is None
 
         monkeypatch.setattr(git_mod, "build_git_client", lambda *_a, **_kw: _Client())

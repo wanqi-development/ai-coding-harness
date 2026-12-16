@@ -400,7 +400,7 @@ async def test_persistent_redis_write_failure_does_not_stop_or_replay_tool(tmp_p
     from sqlalchemy import select
 
     from ai_coding_harness.db import dao
-    from ai_coding_harness.db.models import SessionRecord, SessionRecordDetail
+    from ai_coding_harness.db.models import SessionRecord, SessionRecordDetail, User
     from ai_coding_harness.server.run_store import RunOutputUnavailable
     from ai_coding_harness.server.service import HarnessService
     from tests.memory_run_store import MemoryRunBuffer
@@ -477,6 +477,8 @@ async def test_persistent_redis_write_failure_does_not_stop_or_replay_tool(tmp_p
             yield {"type": "done"}
 
     async with database.session() as db:
+        db.add(User(id=1, username="owner"))
+        await db.flush()
         row = await dao.create_session(db, public_id=uuid4(), user_id=1)
         session = SimpleNamespace(public_id=str(row.public_id), db_id=row.id)
     hub = build_test_run_hub(Service(), buffer=FaultyBuffer())
