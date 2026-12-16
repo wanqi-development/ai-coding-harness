@@ -12,7 +12,7 @@ from langchain_core.tools import tool
 from pydantic import BaseModel, Field
 
 from ai_coding_harness.agent.middleware.skill_validation import SkillToolValidationMiddleware
-from ai_coding_harness.core.skill_spec import SkillCase, SkillDraft, SkillRole, SkillSpecError
+from ai_coding_harness.core.skill_spec import SkillCase, SkillPackage, SkillRole, SkillSpecError
 from ai_coding_harness.sandbox.skill_scripts import (
     ScriptRunner,
     can_run_script,
@@ -54,7 +54,7 @@ async def _attempt(
     model: BaseChatModel,
     role: SkillRole,
     case: SkillCase,
-    draft: SkillDraft | None,
+    draft: SkillPackage | None,
     runner: ScriptRunner | None = None,
 ) -> tuple[str, bool, dict]:
     loaded = False
@@ -131,7 +131,7 @@ async def _attempt(
 async def run_trials(
     model_for: ModelFor,
     actor_id: int,
-    draft: SkillDraft,
+    draft: SkillPackage,
     roles: list[SkillRole],
     cases: list[SkillCase],
     runner: ScriptRunner | None = None,

@@ -1102,7 +1102,7 @@ async def test_published_manifests_keep_old_versions_addressable(skill_env):
 
 
 async def test_batch_sync_repairs_missing_file_on_disk(tmp_path, monkeypatch):
-    from ai_coding_harness.core.skill_spec import SkillDraft, SkillFile
+    from ai_coding_harness.core.skill_spec import SkillFile, SkillPackage
     from ai_coding_harness.sandbox import skill_sync
 
     sandbox = SandboxFiles(tmp_path / "sandbox")
@@ -1112,7 +1112,7 @@ async def test_batch_sync_repairs_missing_file_on_disk(tmp_path, monkeypatch):
     )
     await sandbox.write_file(manifest.ready_path, manifest.ready_value)
     await sandbox.write_file(f"{manifest.directory}/SKILL.md", DOCUMENT)
-    package = SkillDraft(document=DOCUMENT, files={"assets/file.bin": SkillFile(content=b"file")})
+    package = SkillPackage(document=DOCUMENT, files={"assets/file.bin": SkillFile(content=b"file")})
     load = AsyncMock(return_value={12: package})
     monkeypatch.setattr(skill_sync, "load_packages", load)
     synchronizer = skill_sync.SkillSynchronizer(None, sandbox, "/skills")

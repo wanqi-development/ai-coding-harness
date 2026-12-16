@@ -4,7 +4,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 
-from ai_coding_harness.core.skill_spec import SkillDraft
+from ai_coding_harness.core.skill_spec import SkillPackage
 from ai_coding_harness.sandbox import skill_sync
 from ai_coding_harness.sandbox.skill_sync import SkillManifest, SkillSynchronizer
 
@@ -22,8 +22,8 @@ async def test_batch_sync_only_loads_stale_packages(monkeypatch, stale, caplog):
     second = SkillManifest.draft(
         "session", version_id=22, name="second", revision=3, digest="saved", paths=("SKILL.md",),
     )
-    first_package = SkillDraft(document="---\nname: first\ndescription: Example\n---\nSkill instructions.\n")
-    second_package = SkillDraft(document="---\nname: second\ndescription: Example\n---\nSkill instructions.\n")
+    first_package = SkillPackage(document="---\nname: first\ndescription: Example\n---\nSkill instructions.\n")
+    second_package = SkillPackage(document="---\nname: second\ndescription: Example\n---\nSkill instructions.\n")
     database = object()
     load = AsyncMock(return_value={22: second_package})
     monkeypatch.setattr(skill_sync, "load_packages", load)
@@ -61,7 +61,7 @@ async def test_batch_sync_only_loads_stale_packages(monkeypatch, stale, caplog):
 @pytest.mark.asyncio
 async def test_failed_package_write_does_not_restore_ready_marker(monkeypatch):
     manifest = _manifest(11, "first")
-    package = SkillDraft(document="---\nname: first\ndescription: Example\n---\nSkill instructions.\n")
+    package = SkillPackage(document="---\nname: first\ndescription: Example\n---\nSkill instructions.\n")
     write_file = AsyncMock(side_effect=[None, None, RuntimeError("write interrupted")])
     sandbox = SimpleNamespace(
         write_file=write_file,
@@ -126,7 +126,7 @@ async def test_recreated_sandbox_installs_exact_published_versions(monkeypatch):
     query = AsyncMock(return_value=versions)
     monkeypatch.setattr(skills, "published_manifests", query)
     packages = {
-        version_id: SkillDraft(document=f"---\nname: {name}\ndescription: Example\n---\nSkill instructions.\n")
+        version_id: SkillPackage(document=f"---\nname: {name}\ndescription: Example\n---\nSkill instructions.\n")
         for version_id, name in [(11, "first"), (22, "second")]
     }
     load = AsyncMock(return_value=packages)

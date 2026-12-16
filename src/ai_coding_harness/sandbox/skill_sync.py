@@ -9,7 +9,7 @@ from time import perf_counter
 from uuid import uuid4
 
 from ai_coding_harness.constants.paths import draft_root
-from ai_coding_harness.core.skill_spec import SkillDraft
+from ai_coding_harness.core.skill_spec import SkillPackage
 from ai_coding_harness.db.dao.skills import load_packages
 from ai_coding_harness.sandbox.skill_packages import (
     clear_published_draft,
@@ -51,7 +51,7 @@ class SkillManifest:
 class SkillSyncResult:
     cached: set[SkillManifest]
     installed: set[SkillManifest]
-    packages: dict[int, SkillDraft]
+    packages: dict[int, SkillPackage]
 
 
 class SkillSynchronizer:
@@ -62,7 +62,7 @@ class SkillSynchronizer:
 
     async def sync(
         self, manifests: Sequence[SkillManifest], *,
-        packages: Mapping[int, SkillDraft] | None = None,
+        packages: Mapping[int, SkillPackage] | None = None,
         published_drafts: Sequence[SkillManifest] = (),
     ) -> SkillSyncResult:
         started_at = perf_counter()

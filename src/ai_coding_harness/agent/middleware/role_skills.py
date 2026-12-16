@@ -11,7 +11,7 @@ from deepagents.middleware.skills import (
 
 from ai_coding_harness.agent.middleware.base import MiddlewareContext, MiddlewareProvider
 from ai_coding_harness.agent.turn_context import TurnContext, current_turn
-from ai_coding_harness.core.skill_spec import SkillDraft
+from ai_coding_harness.core.skill_spec import SkillPackage
 from ai_coding_harness.db import Database
 from ai_coding_harness.db.dao.skills import load_package
 
@@ -21,7 +21,7 @@ _SKILL_PROMPT = """{skills_locations}## 本轮分配给当前角色的技能
 根据适用场景读取 SKILL.md，并按相对路径读取所需资源。执行技能脚本时调用 run_assigned_skill_script。"""
 
 
-async def package_for_role(database: Database, role: str, name: str) -> SkillDraft | None:
+async def package_for_role(database: Database, role: str, name: str) -> SkillPackage | None:
     context = current_turn()
     if context is None:
         return None

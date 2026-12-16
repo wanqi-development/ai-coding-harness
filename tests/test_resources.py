@@ -15,7 +15,7 @@ from fastapi import FastAPI
 from ai_coding_harness.api.routes import resources as route
 from ai_coding_harness.config import Settings
 from ai_coding_harness.core.codeplatform import Platform, RepoSpec
-from ai_coding_harness.core.skill_spec import SkillDraft, SkillFile
+from ai_coding_harness.core.skill_spec import SkillFile, SkillPackage
 from ai_coding_harness.db.dao import skill_drafts as drafts
 from ai_coding_harness.db.models import AgentSession, Plan, User
 from ai_coding_harness.server.resources import PREVIEW_BYTES, ResourceError, relative_path
@@ -180,7 +180,7 @@ async def test_skill_creator_preview_is_scoped_to_the_session(resources, area):
 
 async def test_saved_skill_draft_preview_does_not_need_a_sandbox(resources):
     client, sessions, sandbox, _ = resources
-    package = SkillDraft(
+    package = SkillPackage(
         document="---\nname: example\ndescription: A sample\n---\n# Saved",
         files={"assets/note.txt": SkillFile(content=b"from database")},
     )
