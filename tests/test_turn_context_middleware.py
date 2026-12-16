@@ -3,12 +3,10 @@
 from __future__ import annotations
 
 import asyncio
-from types import SimpleNamespace
 from typing import Any
 
 from langchain.agents.middleware import AgentMiddleware
 from langchain.tools import ToolRuntime, tool
-
 from langchain_core.language_models.chat_models import BaseChatModel
 from langchain_core.messages import AIMessage, BaseMessage
 from langchain_core.outputs import ChatGeneration, ChatResult
@@ -19,7 +17,7 @@ from ai_coding_harness.agent.middleware.context_inject import (
     clarification_block,
     work_task_block,
 )
-from ai_coding_harness.agent.turn_context import TurnContext
+from ai_coding_harness.agent.turn_context import TurnContext, current_task
 from ai_coding_harness.agent.turn_state import TurnState
 from tests.agent_middleware import graph_middleware
 
@@ -58,6 +56,7 @@ def _first_system_text(model: _Recorder) -> str:
 async def _run(
     *,
     state: TurnState | None = None,
+    context: TurnContext | None = None,
     clarification: dict[str, Any] | None = None,
 ) -> _Recorder:
     model = _Recorder()
@@ -81,7 +80,7 @@ async def _run(
         configurable["clarification"] = clarification
     await agent.ainvoke(
         {"messages": [{"role": "user", "content": "帮我做点什么"}]},
-        config={"configurable": configurable},
+        config={"configurable": configurable}, context=context,
     )
     return model
 
@@ -109,8 +108,13 @@ class TestPromptContextMiddleware:
         assert "用户长期偏好" not in _first_system_text(await _run())
 
     async def test_active_work_task_facts_are_injected(self) -> None:
-        state = TurnState(
-            work_task_payload={
+        from ai_coding_harness.session.task_context import TaskContext
+        from tests.turn_context import turn_context
+
+        state = TurnState()
+        context = turn_context(
+            state, TaskContext(1, 1, "/repo", task_id=7, branch="feat/model-adapter", base_ref="main"),
+            details={
                 "task_id": 7,
                 "status": "active",
                 "current_summary": "实现模型协议适配",
@@ -124,7 +128,7 @@ class TestPromptContextMiddleware:
             }
         )
 
-        text = _first_system_text(await _run(state=state))
+        text = _first_system_text(await _run(state=state, context=context))
 
         assert "## 当前代码任务" in text
         assert "task_id：7" in text
@@ -140,25 +144,23 @@ class TestPromptContextMiddleware:
 
 def test_work_task_block_contains_cumulative_summary_and_submissions() -> None:
     text = work_task_block(
-        TurnState(
-            work_task_payload={
-                "task_id": 9,
-                "status": "pr_open",
-                "current_summary": "累计改动：接口、测试与文档",
-                "requirement_summary": "实现接口",
-                "branch": "feat/api",
-                "base_ref": "main",
-                "latest_commit_sha": "b" * 40,
-                "latest_head_sha": "b" * 40,
-                "pull_request_id": 12,
-                "submissions": [
-                    {
-                        "commit_sha": "b" * 40,
-                        "summary": "补齐测试",
-                    }
-                ],
-            }
-        )
+        {
+            "task_id": 9,
+            "status": "pr_open",
+            "current_summary": "累计改动：接口、测试与文档",
+            "requirement_summary": "实现接口",
+            "branch": "feat/api",
+            "base_ref": "main",
+            "latest_commit_sha": "b" * 40,
+            "latest_head_sha": "b" * 40,
+            "pull_request_id": 12,
+            "submissions": [
+                {
+                    "commit_sha": "b" * 40,
+                    "summary": "补齐测试",
+                }
+            ],
+        }
     )
 
     assert "累计摘要：累计改动：接口、测试与文档" in text
@@ -182,6 +184,7 @@ def test_no_clarification_means_no_block() -> None:
 
 async def test_native_context_shared_with_subagent_and_isolated_between_turns():
     seen = {}
+    tasks = {}
 
     class Probe(AgentMiddleware):
         async def abefore_agent(self, state, runtime):
@@ -191,6 +194,7 @@ async def test_native_context_shared_with_subagent_and_isolated_between_turns():
     def inspect_turn(runtime: ToolRuntime[TurnContext]) -> str:
         """Report the current turn."""
         seen[runtime.context.request.message].append(runtime.context)
+        tasks[runtime.context.request.message] = current_task()
         return "ok"
 
     class Script(_Recorder):
@@ -215,12 +219,19 @@ async def test_native_context_shared_with_subagent_and_isolated_between_turns():
     agent = build_agent(
         model=model, backend=None, tools=[], store=None, checkpointer=None, system_prompt="main",
         middleware=[Probe(), *graph_middleware("main", model)],
-        subagents=[dict(name="probe", description="probe", system_prompt="probe", model=child,
-                        tools=[inspect_turn], middleware=[Probe(), *graph_middleware("coder", child)])],
+        subagents=[{
+            "name": "probe", "description": "probe", "system_prompt": "probe", "model": child,
+            "tools": [inspect_turn], "middleware": [Probe(), *graph_middleware("coder", child)],
+        }],
     )
 
     async def run(message):
-        context = TurnContext(SimpleNamespace(), SimpleNamespace(), TurnState(message=message))
+        from ai_coding_harness.session.task_context import TaskContext
+        from tests.turn_context import turn_context
+
+        repo = 1 if message == "one" else 2
+        task = TaskContext(1, repo, f"/repo/{repo}", task_id=repo)
+        context = turn_context(TurnState(message=message), task)
         stream = await agent.astream_events(
             {"messages": [{"role": "user", "content": message}]},
             config={"configurable": {"turn_state": context.state}}, context=context, version="v3",
@@ -228,5 +239,6 @@ async def test_native_context_shared_with_subagent_and_isolated_between_turns():
         async for _ in stream:
             pass
         assert seen[message] == [context, context, context]
+        assert tasks[message] is task
 
     await asyncio.gather(run("one"), run("two"))

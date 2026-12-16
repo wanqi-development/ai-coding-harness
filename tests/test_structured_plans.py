@@ -15,7 +15,6 @@ from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.types import Command
 from pydantic import Field
 
-from tests.session_factory import single_repo_session
 from ai_coding_harness.agent.graph import build_agent
 from ai_coding_harness.agent.middleware.plan_step_context import PlanStepContextMiddleware
 from ai_coding_harness.agent.profiles import profile_for
@@ -25,8 +24,8 @@ from ai_coding_harness.api.routes import sessions as session_routes
 from ai_coding_harness.config import Settings
 from ai_coding_harness.core.codeplatform import RepoSpec
 from ai_coding_harness.db import dao
-from ai_coding_harness.db.dao.session_repositories import add_binding
 from ai_coding_harness.db.dao.git_approvals import REQUEST_PLAN_CLOSE
+from ai_coding_harness.db.dao.session_repositories import add_binding
 from ai_coding_harness.db.dao.structured_plans import validate_dependencies
 from ai_coding_harness.db.models import AgentSession, PlanStep
 from ai_coding_harness.server.service import HarnessService
@@ -38,6 +37,7 @@ from ai_coding_harness.session.workspace import WorkspaceManager
 from ai_coding_harness.tools.plan import build_plan_tools
 from tests.agent_middleware import graph_middleware
 from tests.postgres_database import PostgresTestDatabase, postgres_url
+from tests.session_factory import single_repo_session
 from tests.test_plan_events import FAKE_SETTINGS
 
 
@@ -303,9 +303,7 @@ async def test_planner_returns_summary_and_preserves_prior_tool_history(plans, c
             middleware_for=lambda role, model: graph_middleware(role, model, profile=profile),
         ),
     )
-    from ai_coding_harness.session.task_context import TaskContext
-
-    state = TurnState(task_context=TaskContext(1, 1, "/repo", task_id=1), work_task_payload={"task_id": 1})
+    state = TurnState()
     config = {"configurable": {
         "thread_id": "plan-session",
         "turn_state": state,
@@ -511,13 +509,14 @@ async def test_revision_resumes_same_plan_through_main_planner_and_coder(plans, 
         ),
     )
     from ai_coding_harness.session.task_context import TaskContext
+    from tests.turn_context import turn_context
 
-    state = TurnState(confirmed_plan_id=1, task_context=TaskContext(1, 1, "/repo", task_id=1),
-                      work_task_payload={"task_id": 1})
+    state = TurnState(confirmed_plan_id=1)
+    context = turn_context(state, TaskContext(1, 1, "/repo", task_id=1))
     state.plan_step_attempts[(1, "S2")] = 4
     result = await graph.ainvoke({"messages": [HumanMessage("修订受阻的步骤并继续")]}, config={
         "configurable": {"thread_id": "resume-original", "turn_state": state},
-    })
+    }, context=context)
     manifest = next(m for m in result["messages"] if isinstance(m, ToolMessage)
                     and m.tool_call_id == "manifest")
     payload = json.loads(manifest.content)
@@ -1054,11 +1053,12 @@ async def test_multi_repository_delivery_runs_backend_first_and_finishes_after_t
             work_task_ctx=WorkTaskContext(database, session),
         ) if tool.name == "create_pr")
         state = TurnState(plan_id=1, confirmed_plan_id=1)
-        state.task_context = TaskContext(
+        from tests.turn_context import tool_config, turn_context
+        bound = TaskContext(
             session_id, binding.id, "/worktree", task_id=task.id, plan_id=1, branch=branch, base_ref="main",
         )
         args = {"task_id": task.id, "title": "change", "body": "tests passed"}
-        config = {"configurable": {"turn_state": state}}
+        config = tool_config(turn_context(state, bound, session=session))
         assert "仍有步骤未验收" in await pr.ainvoke(args, config=config)
         client.create_pr.assert_not_awaited()
         async with database.session() as db:

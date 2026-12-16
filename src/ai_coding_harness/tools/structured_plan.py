@@ -11,12 +11,16 @@ from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from ai_coding_harness.agent.turn_context import current_task
 from ai_coding_harness.agent.turn_state import TurnState
 from ai_coding_harness.config import Settings
 from ai_coding_harness.db import Database, dao
 from ai_coding_harness.db.dao import structured_plans as structured
 from ai_coding_harness.db.dao.plan_conflicts import count_overlapping_plans, count_plan_overlaps
-from ai_coding_harness.db.dao.plan_repositories import list_plan_repository_ids, sync_plan_repositories
+from ai_coding_harness.db.dao.plan_repositories import (
+    list_plan_repository_ids,
+    sync_plan_repositories,
+)
 from ai_coding_harness.db.dao.session_repositories import list_bindings
 from ai_coding_harness.db.models import AgentSession, Plan, PlanStep
 from ai_coding_harness.server.plan_delivery import list_repository_stages, next_repository_stage
@@ -182,11 +186,8 @@ def _apply_step_revisions(
 async def format_manifest(db, plan: Plan, *, max_step_retries: int = 3) -> str:
     index = await structured.step_index(db, plan.id)
     done = {step["step_id"] for step in index if step["status"] == "done"}
-    state = get_configurable("turn_state")
-    active_binding = (
-        state.execution_session_repo_id
-        if isinstance(state, TurnState) and state.execution_plan_id == plan.id else None
-    )
+    bound = current_task()
+    active_binding = bound.session_repo_id if bound and bound.plan_id == plan.id else None
     return _json({
         "plan_id": plan.id,
         "status": plan.status,
@@ -486,8 +487,8 @@ def build_structured_plan_tools(
         failure_reason: str | None = None,
     ) -> str:
         """回写当前步骤。并行方案允许多个独立步骤同时 running。done 需要逐项证据；failed 返回重试额度。"""
-        current_state = get_configurable("turn_state")
-        if isinstance(current_state, TurnState) and current_state.delivery_only:
+        bound = current_task()
+        if bound and bound.delivery_only:
             return "本轮仅交付现有改动，不修改方案步骤状态。"
         overlap = 0
         async with database.session() as db:
@@ -550,16 +551,15 @@ def build_structured_plan_tools(
                         return f"请先结束正在执行的步骤 {running}。"
                 attempt_number = attempts_this_turn + 1
                 target_id = step.session_repo_id
-                if target_id is None and isinstance(state, TurnState) and state.execution_plan_id is not None:
+                if target_id is None and bound is not None and bound.plan_id is not None:
                     targets = await list_plan_repository_ids(db, session_id=session.db_id, plan_id=plan_id)
                     if len(targets) != 1:
                         return f"步骤 {step_id} 缺少明确的方案仓库绑定。"
                     target_id = targets[0]
-                if target_id is not None:
-                    if not isinstance(state, TurnState) or (
-                        state.execution_plan_id, state.execution_session_repo_id
-                    ) != (plan_id, target_id):
-                        return "步骤目标与本轮方案工作区不匹配，请按方案编号重新进入执行。"
+                if target_id is not None and (
+                    bound is None or (bound.plan_id, bound.session_repo_id) != (plan_id, target_id)
+                ):
+                    return "步骤目标与本轮方案工作区不匹配，请按方案编号重新进入执行。"
                 overlap = await count_overlapping_plans(
                     db, plan_id=plan_id, session_id=session.db_id, paths=step.write_scope,
                     session_repo_id=target_id,

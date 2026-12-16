@@ -104,9 +104,7 @@ async def _run(
 
 @pytest.mark.parametrize("waiting", [True, False], ids=["unconfirmed-plan", "parallel-planner"])
 async def test_coder_waits_for_planning_and_confirmation(use_state, waiting):
-    from ai_coding_harness.session.task_context import TaskContext
-
-    state = TurnState(task_context=TaskContext(1, 1, "/repo", task_id=1), work_task_payload={"task_id": 1})
+    state = TurnState()
     coder = {"name": "task", "args": {"subagent_type": "coder"}, "id": "coder"}
     calls = [coder]
     if waiting:

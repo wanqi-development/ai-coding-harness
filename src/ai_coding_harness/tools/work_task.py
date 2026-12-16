@@ -4,12 +4,13 @@ from __future__ import annotations
 
 import json
 from dataclasses import dataclass
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 from langchain_core.tools import BaseTool, tool
 from langgraph.types import interrupt
 from pydantic import BaseModel, Field
 
+from ai_coding_harness.agent.turn_context import current_task, current_turn
 from ai_coding_harness.agent.turn_state import TurnState
 from ai_coding_harness.db import Database, dao
 from ai_coding_harness.db.models import (
@@ -28,6 +29,9 @@ from ai_coding_harness.tools.command_credentials import discard_task_credentials
 from ai_coding_harness.tools.context import get_configurable
 from ai_coding_harness.tools.pr_client import PrLookupError
 
+if TYPE_CHECKING:
+    from ai_coding_harness.session.workspace import Workspace
+
 WORK_TARGET_INTERRUPT = "bind_work_target"
 
 TASK_RELATION = Literal["same", "new", "unclear"]
@@ -45,7 +49,7 @@ class WorkTaskContext:
     temporary_credentials: TemporaryCredentials | None = None
     bind_worktree: bool = False
     repository_only: bool = False
-    workspace_task: TaskContext | None = None
+    workspace: Workspace | None = None
 
     @property
     def needs_repository(self) -> bool:
@@ -53,10 +57,15 @@ class WorkTaskContext:
 
     @property
     def task(self) -> TaskContext | None:
-        if self.workspace_task is not None:
-            return self.workspace_task
-        state = _state()
-        return state.task_context if state is not None else None
+        bound = current_task()
+        if self.workspace is None:
+            return bound
+        scoped = self.workspace.task
+        if bound and (bound.session_id, bound.session_repo_id, bound.repo_dir) == (
+            scoped.session_id, scoped.session_repo_id, scoped.repo_dir,
+        ):
+            return bound
+        return scoped
 
     @property
     def session_repo_id(self) -> int:
@@ -80,10 +89,11 @@ class WorkTaskContext:
         return self.task.base_ref if self.task else None
 
     def matches(self, task_id: int) -> bool:
-        state = _state()
-        return (state is None or state.work_task_id in (None, task_id)) and (
-            self.task is None or self.task.task_id in (None, task_id)
-        )
+        task = self.task
+        bound = current_task()
+        if bound is not None and bound is not task:
+            return False
+        return task is None or task.task_id in (None, task_id)
 
 
 def _state() -> TurnState | None:
@@ -178,23 +188,27 @@ def _pull_branches(raw: dict) -> tuple[str, str]:
     return head, destination
 
 
-def _set_task(ctx: WorkTaskContext, state: TurnState, payload: dict) -> None:
-    state.work_task_payload = payload
-    previous = state.task_context or ctx.workspace_task
+def _set_task(ctx: WorkTaskContext, payload: dict) -> None:
+    context = current_turn()
+    if context is None:
+        return
+    from ai_coding_harness.session.workspace import Workspace
+
+    previous = ctx.task
+    if context.task is not None and previous is not context.task:
+        return  # A tool assembled for a different workspace cannot replace the active binding.
     directory = previous.repo_dir if previous else ctx.repo_dir
-    if directory:
-        state.task_context = TaskContext(
-            session_id=ctx.session.db_id,
-            session_repo_id=payload["session_repo_id"],
-            repo_dir=directory,
-            task_id=payload["task_id"],
-            plan_id=payload["plan_id"],
-            pull_request_id=payload["pull_request_id"],
-            branch=payload["branch"] or None,
-            base_ref=payload["base_ref"] or None,
-            operation=previous.operation if previous else None,
-            pr_number=previous.pr_number if previous else payload.get("pr_number"),
-        )
+    if not directory:
+        return
+    task = TaskContext(
+        session_id=ctx.session.db_id, session_repo_id=payload["session_repo_id"],
+        repo_dir=directory, task_id=payload["task_id"], plan_id=payload["plan_id"],
+        pull_request_id=payload["pull_request_id"], branch=payload["branch"] or None,
+        base_ref=payload["base_ref"] or None, operation=previous.operation if previous else None,
+        pr_number=previous.pr_number if previous else payload.get("pr_number"),
+    )
+    workspace = context.workspace or Workspace(context.runtime.sandbox, context.runtime.backend, task)
+    context.bind_workspace(ctx.session, workspace.with_task(task, payload))
 
 
 async def _bind(
@@ -211,8 +225,8 @@ async def _bind(
             state.pr_refs = pull_refs(target[0])
     elif target is not None and ctx.pulls is not None:
         if state is not None:
-            state.work_task_payload = None
-            state.task_context = None
+            if context := current_turn():
+                context.binding_failed = True
             state.pr_refs = None
         result = await ctx.pulls.sync_workspace(target[0], target[1].id)
         if not result.ok:
@@ -225,7 +239,7 @@ async def _bind(
         if state is not None:
             state.pr_refs = pull_refs(target[0])
     if state is not None:
-        _set_task(ctx, state, payload)
+        _set_task(ctx, payload)
         if target is None:
             state.pr_refs = None
     return payload
@@ -466,7 +480,7 @@ async def open_repository_task(
     selected_id = (
         task_id
         if task_id is not None
-        else (state.work_task_id if state is not None and relation == "same" else None)
+        else (ctx.task.task_id if ctx.task and relation == "same" else None)
     )
     if selected_id is not None:
         tasks = [task for task in tasks if task.id == selected_id]
@@ -498,7 +512,7 @@ async def open_repository_task(
                 and current[0].pull_request_id is not None
             ):
                 return "该任务已关联 PR，请使用 pr_number 绑定对应的 PR 工作区。"
-            if ctx.branch is not None and state is not None and state.work_task_id == current[0].id:
+            if ctx.branch is not None and ctx.task and ctx.task.task_id == current[0].id:
                 # The router has already bound the exact target before agent construction.
                 return await _resume_current_task(
                     ctx,
@@ -683,7 +697,6 @@ def build_work_task_tools(ctx: WorkTaskContext) -> list[BaseTool]:
             return (
                 "提交记录未保存：commit_sha 与已推送 head_sha 不一致。请先确认 push 成功后再记录。"
             )
-        state = _state()
         try:
             async with ctx.database.session() as db:
                 result = await dao.append_task_submission(
@@ -707,8 +720,7 @@ def build_work_task_tools(ctx: WorkTaskContext) -> list[BaseTool]:
                 payload = dao.work_task_payload(task, await dao.submissions_for(db, task.id))
         except ValueError as exc:
             return f"提交记录未保存：{exc}"
-        if state is not None:
-            _set_task(ctx, state, payload)
+        _set_task(ctx, payload)
         return _json(payload)
 
     @tool(args_schema=UpdateWorkTaskArgs)
@@ -740,9 +752,7 @@ def build_work_task_tools(ctx: WorkTaskContext) -> list[BaseTool]:
             payload = dao.work_task_payload(task, await dao.submissions_for(db, task.id))
         if status in {"merged", "closed", "cancelled"} and ctx.temporary_credentials is not None:
             await discard_task_credentials(ctx.temporary_credentials, ctx.database, task)
-        state = _state()
-        if state is not None:
-            _set_task(ctx, state, payload)
+        _set_task(ctx, payload)
         return _json(payload)
 
     return [getActiveWorkTask, openWorkTask, recordTaskSubmission, updateWorkTask]

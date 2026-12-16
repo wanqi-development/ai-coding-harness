@@ -15,10 +15,8 @@ from typing import TYPE_CHECKING, Any
 from ai_coding_harness.config import DEFAULT_TURN_TOOL_CALL_LIMIT, DEFAULT_TURN_TOOL_CALL_WARNING
 
 if TYPE_CHECKING:
-    from deepagents.backends.protocol import BackendProtocol
 
     from ai_coding_harness.observability.execution_audit import ExecutionRecorder
-    from ai_coding_harness.session.task_context import TaskContext
 
 
 #: 中止这一轮时写进记录正文的标记（与「〔已由用户终止〕」同一位置、同一口径）。
@@ -107,31 +105,10 @@ class TurnState:
     def message(self, value: str) -> None:
         self.intent_context.message = value
 
-    @property
-    def work_task_id(self) -> int | None:
-        return self.task_context.task_id if self.task_context else None
-
-    @property
-    def execution_session_repo_id(self) -> int | None:
-        return self.task_context.session_repo_id if self.task_context else None
-
-    @property
-    def execution_plan_id(self) -> int | None:
-        return self.task_context.plan_id if self.task_context else None
-
-    @property
-    def execution_pr_number(self) -> int | None:
-        return self.task_context.pr_number if self.task_context else None
-
-    @property
-    def delivery_only(self) -> bool:
-        return self.task_context is not None and self.task_context.delivery_only
-
     def __init__(
         self,
         *,
         message: str | None = None,
-        task_context: TaskContext | None = None,
         intent_context: TurnRequest | None = None,
         repeats: int = 5,
         tool_call_limit: int = DEFAULT_TURN_TOOL_CALL_LIMIT,
@@ -140,7 +117,6 @@ class TurnState:
         plan_id: int | None = None,
         confirmed_plan_id: int | None = None,
         pr: int | None = None,
-        work_task_payload: Mapping[str, Any] | None = None,
         accounting: TurnAccounting | None = None,
     ) -> None:
         self.accounting = accounting if accounting is not None else TurnAccounting()
@@ -161,9 +137,6 @@ class TurnState:
         self.replaying_tool_attempts: set[str] = set()
         self.replaying_repeat_calls: set[str] = set()
         self.tool_budget_notified: set[str] = set()
-        self.work_target_binding_failed = False
-        self.validation_repo_dir = ""
-        self.validation_backend: BackendProtocol | None = None
         self.validation_version = ""
         self.skill_snapshot = None
         self.last_validation: str | None = None
@@ -184,14 +157,7 @@ class TurnState:
         self.review_targets: dict[int, PrReviewTarget] = {}
         self.review_snapshot_dirs: set[str] = set()
         self.pr_review_lock = asyncio.Lock()
-        #: 本轮绑定 / 新建的代码任务；coder 派发与创建 PR 都以它为准。
-        self.task_context = task_context
         self.expired_credential_names: dict[str, list[str]] = {}
-        # Display facts are not authorization to run a task.
-        self.work_task_payload: dict[str, Any] | None = (
-            dict(work_task_payload) if work_task_payload is not None else None
-        )
-        #: 重判意图的回调（``handoffTask`` 使用）。
         self._counts: dict[str, int] = {}
         self._handoffs = 0
         self.handoff_approval: dict[str, Any] | None = None

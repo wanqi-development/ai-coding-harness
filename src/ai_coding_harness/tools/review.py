@@ -17,6 +17,7 @@ from deepagents.backends.protocol import BackendProtocol
 from langchain_core.tools import BaseTool, tool
 from sqlalchemy.exc import IntegrityError
 
+from ai_coding_harness.agent.turn_context import current_task
 from ai_coding_harness.agent.turn_state import PrReviewTarget, TurnState
 from ai_coding_harness.core.codeplatform import Platform
 from ai_coding_harness.db import Database, dao
@@ -364,8 +365,8 @@ def build_review_tools(ctx: ReviewContext) -> list[BaseTool]:
             return "审查未保存：report_markdown 不能为空。"
         plan_id = ctx.plan_id
         if isinstance(state, TurnState):
-            if state.task_context is not None:
-                plan_id = state.task_context.plan_id
+            if bound := current_task():
+                plan_id = bound.plan_id
             elif plan_id is None:
                 plan_id = state.plan_id
         try:

@@ -28,6 +28,7 @@ from langchain.agents.middleware import AgentMiddleware, ModelRequest, ModelResp
 from langchain_core.messages import SystemMessage
 
 from ai_coding_harness.agent.clarification import CLARIFY_CLOSE, CLARIFY_INTENTS, CLARIFY_OPEN
+from ai_coding_harness.agent.turn_context import current_turn
 from ai_coding_harness.tools.context import (
     get_clarification,
     get_configurable,
@@ -71,9 +72,8 @@ def clarification_block(info: Mapping[str, Any] | None) -> str:
     return "\n".join(lines)
 
 
-def work_task_block(state: Any) -> str:
+def work_task_block(task: Any) -> str:
     """Current durable code task; no abstract intent label is injected."""
-    task = getattr(state, "work_task_payload", None) if state is not None else None
     if not isinstance(task, Mapping):
         return ""
     submissions = task.get("submissions")
@@ -131,7 +131,9 @@ class PromptContextMiddleware(AgentMiddleware):
         if preferences is not None:
             blocks.extend((_USER_PREFERENCE_RULES, preferences))
         if self._is_main:
-            blocks.append(work_task_block(state))
+            context = current_turn()
+            if context and context.workspace:
+                blocks.append(work_task_block(context.workspace.task_payload()))
             confirmed_plan_id = getattr(state, "confirmed_plan_id", None)
             if confirmed_plan_id is not None:
                 blocks.append(

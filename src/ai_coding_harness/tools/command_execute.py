@@ -10,6 +10,7 @@ from langchain_core.tools import BaseTool, tool
 from langgraph.prebuilt import ToolRuntime
 from pydantic import BaseModel, Field, StringConstraints
 
+from ai_coding_harness.agent.turn_context import current_task
 from ai_coding_harness.backends.opensandbox_backend import OpenSandboxBackend
 from ai_coding_harness.config import Settings
 from ai_coding_harness.db import Database
@@ -25,7 +26,7 @@ from ai_coding_harness.tools.command_credentials import (
     active_credential_task,
     request_command_variables,
 )
-from ai_coding_harness.tools.context import get_configurable, get_redact_terms
+from ai_coding_harness.tools.context import get_redact_terms
 
 logger = logging.getLogger(__name__)
 
@@ -63,7 +64,8 @@ def build_invalidate_task_env_tool(
     @tool("invalidateTaskEnv", args_schema=InvalidateTaskEnvInput)
     async def invalidate_task_env(name: str) -> str:
         """按用户要求清除当前任务和当前仓库的单个临时变量。先完成清除，再执行依赖该变量的命令。"""
-        task_id = getattr(get_configurable("turn_state"), "work_task_id", None)
+        task = current_task()
+        task_id = task.task_id if task else None
         if type(task_id) is not int:
             return "当前轮次没有已绑定的任务，无法清除任务级临时变量。"
         async with database.session() as db:

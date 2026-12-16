@@ -41,7 +41,11 @@ from ai_coding_harness.tools.skills import (
     build_skill_creator_tools,
     build_skill_queries,
 )
-from ai_coding_harness.tools.structured_plan import DRAFT_TOOLS, PLANNER_TOOLS, build_list_plan_repositories_tool
+from ai_coding_harness.tools.structured_plan import (
+    DRAFT_TOOLS,
+    PLANNER_TOOLS,
+    build_list_plan_repositories_tool,
+)
 from ai_coding_harness.tools.work_task import WorkTaskContext, build_work_task_tools
 
 # 形态 → 主控除联网工具外还能拿到什么。形态名与 ``agent/profiles.py`` 一一对应：
@@ -183,7 +187,7 @@ def build_main_tools(
             database,
             session,
             pulls=pulls,
-            workspace_task=task,
+            workspace=runtime if isinstance(runtime, Workspace) else None,
             temporary_credentials=temporary_credentials,
             bind_worktree=needs_repository or handoff is not None,
             repository_only=form != ORCHESTRATE_FORM or review_only,

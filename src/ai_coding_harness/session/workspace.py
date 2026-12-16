@@ -4,9 +4,10 @@ from __future__ import annotations
 
 import logging
 import shlex
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 from datetime import timedelta
 from pathlib import PurePosixPath
+from typing import Any
 
 from deepagents.backends import BackendProtocol
 from langgraph.store.base import BaseStore
@@ -20,12 +21,15 @@ from ai_coding_harness.db.models import PlanCheckout
 from ai_coding_harness.safety.permissions import CommandSafety
 from ai_coding_harness.sandbox.proxy import OpenSandboxProxy
 from ai_coding_harness.server.plan_delivery import list_repository_stages, next_repository_stage
-from ai_coding_harness.server.plan_worktree import PlanWorktree, repository_checkout_command, repository_command
+from ai_coding_harness.server.plan_worktree import (
+    PlanWorktree,
+    repository_checkout_command,
+    repository_command,
+)
 from ai_coding_harness.session.context import Session
 from ai_coding_harness.session.sandbox_runtime import SandboxRuntime
 from ai_coding_harness.session.task_context import TaskContext
 from ai_coding_harness.session.user_runtime import settings_for_user
-
 
 logger = logging.getLogger(__name__)
 
@@ -44,6 +48,21 @@ class Workspace:
     sandbox: OpenSandboxProxy
     backend: BackendProtocol
     task: TaskContext
+    details: dict[str, Any] | None = field(default=None, compare=False, repr=False)
+
+    def task_payload(self) -> dict[str, Any] | None:
+        """Merge presentation facts with the authoritative task identity."""
+        if self.task.task_id is None:
+            return None
+        identity = self.task.checkpoint()
+        identity.pop("operation")
+        if identity["pr_number"] is None:
+            identity.pop("pr_number")
+        return {**(self.details or {}), **identity}
+
+    def with_task(self, task: TaskContext, payload: dict | None) -> Workspace:
+        details = {k: v for k, v in (payload or {}).items() if k not in task.checkpoint()}
+        return replace(self, task=task, details=details)
 
 
 def workspace_task(runtime: SandboxRuntime | Workspace) -> TaskContext | None:

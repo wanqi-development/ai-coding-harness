@@ -169,7 +169,12 @@ def build_handoff_tools(ctx: HandoffContext) -> list[BaseTool]:
             if ordinal is None:
                 return ALREADY
 
-        inner = ctx.manager.get_agent(ctx.runtime, ctx.session, target)
+        turn_context = getattr(runtime, "context", None)
+        inner = ctx.manager.get_agent(
+            turn_context.runtime if turn_context else ctx.runtime,
+            turn_context.session if turn_context else ctx.session,
+            target,
+        )
         thread = f"{ctx.manager.thread_id(ctx.session)}::handoff-{ordinal}"
         if resuming:
             for previous in pending.get("previous", []):
@@ -179,7 +184,6 @@ def build_handoff_tools(ctx: HandoffContext) -> list[BaseTool]:
         else:
             resume_input = None
         handoff_run = f"handoff:{getattr(runtime, 'tool_call_id', None) or ordinal}"
-        turn_context = getattr(runtime, "context", None)
         runtime_config = getattr(runtime, "config", None) or {}
         outer_run = str(runtime_config.get("run_id") or "turn")
         writer = getattr(runtime, "stream_writer", None)

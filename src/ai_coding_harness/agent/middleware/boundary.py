@@ -32,6 +32,7 @@ from langchain.agents.middleware import (
 from langchain_core.messages import AIMessage, ToolMessage
 from langgraph.types import Command, interrupt
 
+from ai_coding_harness.agent.turn_context import current_turn
 from ai_coding_harness.agent.turn_state import TurnStop
 from ai_coding_harness.db import dao
 from ai_coding_harness.safety.git_approval import (
@@ -103,8 +104,8 @@ class BoundaryMiddleware(AgentMiddleware):
         bindings = [item for item in batch if item["name"] == "openWorkTask"]
         if bindings and (len(bindings) != 1 or bindings[0].get("id") != call.get("id")):
             return self._tool_error(request, "请先单独调用 openWorkTask 绑定工作区，再执行其他工具。")
-        turn = get_configurable("turn_state")
-        if getattr(turn, "work_target_binding_failed", False) and name in {
+        turn = current_turn()
+        if turn and turn.binding_failed and name in {
             "task", "execute", "write_file", "edit_file", "create_pr", "comment_pr",
             "close_pr", "recordTaskSubmission", "updateWorkTask", "invalidateTaskEnv",
         }:

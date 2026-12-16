@@ -18,8 +18,8 @@ import httpx
 from langchain_core.tools import BaseTool, tool
 from pydantic import BaseModel, Field
 
+from ai_coding_harness.agent.turn_context import current_turn
 from ai_coding_harness.agent.turn_state import TurnState
-from ai_coding_harness.server.plan_delivery import list_repository_stages
 from ai_coding_harness.config import Settings
 from ai_coding_harness.core.codeplatform import (
     Platform,
@@ -28,6 +28,7 @@ from ai_coding_harness.core.codeplatform import (
     parse_repo_url,
 )
 from ai_coding_harness.db import Database, dao
+from ai_coding_harness.server.plan_delivery import list_repository_stages
 from ai_coding_harness.server.pull_tracking import PullTracker
 from ai_coding_harness.tools.context import get_configurable
 from ai_coding_harness.tools.gitee_client import GiteeClient
@@ -165,6 +166,8 @@ def build_pr_tools(
             body: PR 描述（改动内容、原因、验证结果）。
         """
         state = get_configurable("turn_state")
+        context = current_turn()
+        bound = context.task if context else None
         work_task_id: int | None = None
         if work_task_ctx is not None:
             if task_id is None:
@@ -183,16 +186,16 @@ def build_pr_tools(
                 submissions = await dao.submissions_for(db, task.id)
                 if work_task_ctx.plan_id is not None:
                     if not isinstance(state, TurnState) or (
-                        state.execution_plan_id != work_task_ctx.plan_id
+                        bound is None or bound.plan_id != work_task_ctx.plan_id
                         or state.plan_id != work_task_ctx.plan_id
                         or session_id is None
                     ):
                         return "创建 PR 被拒绝：本轮没有匹配的方案执行上下文。"
                     stages = await list_repository_stages(
-                        db, session_id=session_id, plan_id=state.execution_plan_id,
+                        db, session_id=session_id, plan_id=bound.plan_id,
                     )
                     if len(stages) > 1 and not any(
-                        stage.binding.id == state.execution_session_repo_id and stage.verified
+                        stage.binding.id == bound.session_repo_id and stage.verified
                         for stage in stages
                     ):
                         return "创建 PR 被拒绝：当前仓库仍有步骤未验收。"
@@ -264,11 +267,13 @@ def build_pr_tools(
                         plan = await dao.get_plan(db, session_id=session_id, plan_id=plan_id)
                         if plan is not None and plan.status == "executing":
                             await dao.set_plan_status(db, plan_id, "done", session_id=session_id)
-            if linked is not None and isinstance(state, TurnState) and state.work_task_id == work_task_id:
-                if state.task_context is not None:
-                    state.task_context = replace(state.task_context, pull_request_id=pull_id)
-                if state.work_task_payload is not None:
-                    state.work_task_payload.update(pull_request_id=pull_id, status="pr_open")
+            if linked is not None and context and context.workspace:
+                workspace = context.workspace
+                if workspace.task.task_id == work_task_id:
+                    context.bind_workspace(context.session, workspace.with_task(
+                        replace(workspace.task, pull_request_id=pull_id),
+                        {**(workspace.details or {}), "status": "pr_open"},
+                    ))
         if existing is not None:
             return (
                 f"PR 已存在，直接复用：{data.get('html_url')}"

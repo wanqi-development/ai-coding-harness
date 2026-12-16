@@ -26,7 +26,9 @@ from ai_coding_harness.agent.middleware.validation_input import (
     is_validation_command,
     validation_input_version,
 )
+from ai_coding_harness.agent.turn_context import current_turn
 from ai_coding_harness.agent.turn_state import TurnState
+from ai_coding_harness.config import Settings
 from ai_coding_harness.observability.execution_audit import current_recorder
 from ai_coding_harness.observability.logging import MAIN_AGENT
 from ai_coding_harness.observability.tool_audit_policy import tool_failure_evidence
@@ -144,7 +146,8 @@ class ToolBudgetMiddleware(AgentMiddleware):
 class LoopGuardMiddleware(AgentMiddleware):
     """按本轮出现次数拦重复调用。阈值读自 ``TurnState``（本身就来自配置项）。"""
 
-    def __init__(self, *, agent: str = MAIN_AGENT) -> None:
+    def __init__(self, *, agent: str = MAIN_AGENT, settings: Settings | None = None) -> None:
+        self._settings = settings
         #: 这一份守卫替谁数（主控还是某个子智能体角色）：既是计数的分账键，也是日志署名。
         #: 子智能体那三份在 ``subagents.py`` 里按角色各建一个实例。
         self._agent = agent
@@ -162,15 +165,22 @@ class LoopGuardMiddleware(AgentMiddleware):
         name = str(call.get("name") or "")
         args = call.get("args")
         command = args.get("command") if name == "execute" and isinstance(args, Mapping) else None
-        validation = isinstance(command, str) and is_validation_command(
-            command, state.validation_repo_dir,
-        )
+        context = current_turn() if isinstance(command, str) else None
+        directory = ""
+        backend = None
+        if context is not None:
+            from ai_coding_harness.session.workspace import default_repo_dir
+
+            backend = context.runtime.backend
+            if context.task:
+                directory = context.task.repo_dir
+            elif self._settings:
+                directory = default_repo_dir(self._settings, context.session)
+        validation = isinstance(command, str) and is_validation_command(command, directory)
         version = ""
-        if state.enabled and validation and state.validation_backend and state.validation_repo_dir:
+        if state.enabled and validation and backend and directory:
             try:
-                current = await validation_input_version(
-                    state.validation_backend, state.validation_repo_dir,
-                )
+                current = await validation_input_version(backend, directory)
             except Exception as exc:  # noqa: BLE001 - failed probes keep the last verified input
                 logger.debug("验证输入探测失败：%s", type(exc).__name__)
                 current = ""

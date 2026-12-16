@@ -40,7 +40,7 @@ from ai_coding_harness.server.output_run_context import current_output_run
 from ai_coding_harness.session.manager import Session, SessionManager
 from ai_coding_harness.session.sandbox_runtime import SandboxRuntime
 from ai_coding_harness.session.workspace import Workspace
-from ai_coding_harness.tools.review import SAVE_REVIEW_TOOL
+from ai_coding_harness.tools.review import SAVE_REVIEW_TOOL, cleanup_pr_review_snapshots
 from ai_coding_harness.tools.work_task import WORK_TARGET_INTERRUPT
 
 logger = logging.getLogger(__name__)
@@ -102,27 +102,32 @@ class TurnExecutor:
         continuation: TurnContinuation | None = None,
         agent: Any = None,
     ) -> AsyncIterator[dict[str, Any]]:
+        context = TurnContext(session, runtime, state)
+        if continuation is not None:
+            context.binding_failed = continuation.binding_failed
         audit = None
         if self._database is not None:
             audit = ExecutionRecorder(
                 self._database, session_id=session.db_id,
                 thread_id=self._manager.thread_id(session),
                 project=getattr(getattr(session, "repo", None), "full_name", ""),
-                intent=intent, terms=terms, task_id=state.work_task_id,
+                intent=intent, terms=terms, task_id=context.task.task_id if context.task else None,
                 run_id=continuation.audit_run_id if continuation is not None else None,
             )
             await audit.start()
         state.execution_audit = audit
+        paused = False
         status = "completed"
         detail: dict[str, Any] = {}
         try:
             async with aclosing(self._execute(
-                session, runtime, message, intent, terms, state=state,
+                context, message, intent, terms,
                 clarification=clarification, initial_pr_refs=initial_pr_refs, started_at=started_at,
                 resume=resume, continuation=continuation, agent=agent,
             )) as stream:
                 async for frame in stream:
-                    if frame["type"] == "done" and frame.get("paused"):
+                    if frame["type"] == "approval" or (frame["type"] == "done" and frame.get("paused")):
+                        paused = True
                         status = "paused"
                     yield frame
         except (asyncio.CancelledError, GeneratorExit):
@@ -133,22 +138,26 @@ class TurnExecutor:
             detail = {"error_type": type(exc).__name__, "message": redact(str(exc), terms)[:800]}
             raise
         finally:
+            if not paused and state.review_snapshot_dirs:
+                try:
+                    await cleanup_pr_review_snapshots(context.runtime.backend, state)
+                except Exception:
+                    logger.exception("回收 PR 审查快照失败")
             state.execution_audit = None
             if audit is not None:
                 if state.aborted is not None:
                     status = "interrupted"
                     detail = {"message": state.aborted.marker, **state.aborted.extra}
-                await audit.finish(status, detail, task_id=state.work_task_id)
+                task = context.task
+                await audit.finish(status, detail, task_id=task.task_id if task else None)
 
     async def _execute(
         self,
-        session: Session,
-        runtime: SandboxRuntime | Workspace,
+        context: TurnContext,
         message: str,
         intent: str,
         terms: tuple[str, ...],
         *,
-        state: TurnState,
         clarification: dict[str, Any] | None = None,
         initial_pr_refs: dict[str, str] | None = None,
         started_at: float | None = None,
@@ -156,6 +165,7 @@ class TurnExecutor:
         continuation: TurnContinuation | None = None,
         agent: Any = None,
     ) -> AsyncIterator[dict[str, Any]]:
+        session, runtime, state = context.session, context.runtime, context.state
         # 装配形态按本轮意图定：qa / plan 单智能体，coding 挂三个子智能体
         # （表见 agent/profiles.py）。同一会话换形态不影响历史 —— thread 是共享的。
         user_id = getattr(session, "user_id", None)
@@ -309,7 +319,6 @@ class TurnExecutor:
                 if inherited and (await agent.aget_state(config)).values.get("messages"):
                     inherited = []
             graph_input = resume if resume is not None else {"messages": [*inherited, {"role": "user", "content": message}]}
-            context = TurnContext(session, runtime, state)
             while True:
                 stream = await agent.astream_events(
                     graph_input,
@@ -357,7 +366,7 @@ class TurnExecutor:
                 try:
                     target = WorkTarget.model_validate(item.value)
                     session, runtime = await bind_work_target(
-                        self._manager, self._database, self._records, session, runtime, state, target,
+                        self._manager, self._database, self._records, session, context.runtime, state, target,
                     )
                 except ValueError as exc:
                     result = "绑定工作区失败：" + redact(str(exc), terms)
@@ -368,9 +377,9 @@ class TurnExecutor:
                     context.bind_workspace(session, runtime)
                     config["configurable"]["project_id"] = session.repo.full_name
                     agent = self._manager.get_agent(runtime, session, profile)
-                    result = {**(state.work_task_payload or {}), "worktree": runtime.task.repo_dir,
+                    result = {**(runtime.task_payload() or {}), "worktree": runtime.task.repo_dir,
                               "session_repo_id": runtime.task.session_repo_id}
-                state.work_target_binding_failed = isinstance(result, str)
+                context.binding_failed = isinstance(result, str)
                 graph_input = Command(resume={item.id: result})
             get_output = getattr(stream, "output", None)
             if callable(get_output):
@@ -392,7 +401,9 @@ class TurnExecutor:
                         payload["approval_id"],
                         item.id,
                         **approval_turn,
-                        **TurnContinuation.capture(state, collector, terms).to_details(),
+                        **TurnContinuation.capture(
+                            state, collector, terms, task=context.task, binding_failed=context.binding_failed,
+                        ).to_details(),
                     )
                     yield {"type": "approval", "approval": redact_run_payload(approval, terms)}
                 if checkpoint is not None:

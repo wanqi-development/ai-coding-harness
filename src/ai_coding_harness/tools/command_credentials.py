@@ -8,6 +8,7 @@ from langgraph.prebuilt import ToolRuntime
 from langgraph.types import interrupt
 from sqlalchemy import or_, select
 
+from ai_coding_harness.agent.turn_context import current_task
 from ai_coding_harness.config import Settings
 from ai_coding_harness.db import Database
 from ai_coding_harness.db.dao import git_approvals
@@ -50,7 +51,8 @@ async def request_command_variables(
 ) -> tuple[dict[str, str], str | None]:
     """Return requested temporary values and a submission key for post-command cleanup."""
     turn = get_configurable("turn_state")
-    task_id = getattr(turn, "work_task_id", None)
+    task = current_task()
+    task_id = task.task_id if task else None
     expired_by_repo = getattr(turn, "expired_credential_names", None)
     expired_names = expired_by_repo.setdefault(str(repository_id), []) if expired_by_repo is not None else []
     task_key = None

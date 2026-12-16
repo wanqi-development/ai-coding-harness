@@ -18,6 +18,7 @@ from langchain_core.tools import BaseTool, tool
 from langgraph.types import interrupt
 from pydantic import BaseModel, Field
 
+from ai_coding_harness.agent.turn_context import current_task
 from ai_coding_harness.agent.turn_state import TurnState
 from ai_coding_harness.config import Settings
 from ai_coding_harness.db import Database, dao
@@ -70,7 +71,8 @@ def build_plan_tools(
             return "只有 key=steps 时才能指定 step_id。"
 
         state = get_configurable("turn_state")
-        execution_plan_id = getattr(state, "execution_plan_id", None)
+        bound = current_task()
+        execution_plan_id = bound.plan_id if bound else None
         if reader == "coder" and execution_plan_id is not None:
             if plan_id not in (None, execution_plan_id):
                 return "只能查询本轮绑定方案的步骤。"
@@ -97,7 +99,7 @@ def build_plan_tools(
             step = await db.get(PlanStep, (plan.id, step_id))
             if step is None:
                 return "未找到指定步骤。"
-            binding = getattr(state, "execution_session_repo_id", None)
+            binding = bound.session_repo_id if bound else None
             if reader == "coder" and binding is not None and step.session_repo_id not in (None, binding):
                 return "该步骤不属于本轮绑定的仓库。"
             upstream = await structured.upstream_results(db, plan.id, step.depends_on)

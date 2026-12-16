@@ -15,13 +15,16 @@ from ai_coding_harness.config import Settings
 from ai_coding_harness.db import Database, dao
 from ai_coding_harness.db.dao import git_approvals
 from ai_coding_harness.db.models import GitApproval
-from ai_coding_harness.safety.credential_pii import credential_detector, credential_terms, redact_credentials
+from ai_coding_harness.safety.credential_pii import (
+    credential_detector,
+    credential_terms,
+    redact_credentials,
+)
 from ai_coding_harness.safety.redact import redact, secret_terms
 from ai_coding_harness.server.output_run_context import current_output_run
 from ai_coding_harness.session.manager import Session, SessionManager, WorkspaceError
 from ai_coding_harness.session.sandbox_runtime import SandboxRuntime
-from ai_coding_harness.session.workspace import Workspace, default_repo_dir
-from ai_coding_harness.tools.review import cleanup_pr_review_snapshots
+from ai_coding_harness.session.workspace import Workspace
 
 from .collector import redact_run_payload
 from .common import WORKSPACE_ERROR_MESSAGE
@@ -274,34 +277,27 @@ class ApprovalFlow:
             {**item, "content": redact_credentials(item["content"], detector)}
             for item in state.intent_context.dialogue
         ]
-        if not isinstance(runtime, Workspace):
-            state.validation_backend = runtime.backend
-            state.validation_repo_dir = default_repo_dir(self._settings, session)
         paused = False
-        try:
-            async for event in self._executor.execute(
-                session,
-                runtime,
-                message,
-                intent,
-                terms,
-                state=state,
-                clarification=turn.get("clarification"),
-                initial_pr_refs=continuation.pr_refs,
-                continuation=continuation,
-                agent=agent,
-                resume=Command(
-                    resume={interrupt_id: resume_payload}
-                ),
-            ):
-                paused |= event["type"] == "approval"
-                yield event
-            await self._approvals.finish_resume(session, approval_id)
-            if paused:
-                return
-        finally:
-            if not paused and state.review_snapshot_dirs:
-                await cleanup_pr_review_snapshots(state.validation_backend, state)
+        async for event in self._executor.execute(
+            session,
+            runtime,
+            message,
+            intent,
+            terms,
+            state=state,
+            clarification=turn.get("clarification"),
+            initial_pr_refs=continuation.pr_refs,
+            continuation=continuation,
+            agent=agent,
+            resume=Command(
+                resume={interrupt_id: resume_payload}
+            ),
+        ):
+            paused |= event["type"] == "approval"
+            yield event
+        await self._approvals.finish_resume(session, approval_id)
+        if paused:
+            return
         yield {"type": "done"}
 
     async def _run_paused_plan_close(

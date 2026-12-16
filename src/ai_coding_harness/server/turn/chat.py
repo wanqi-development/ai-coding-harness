@@ -7,7 +7,11 @@ from typing import Any
 
 from ai_coding_harness.agent.turn_state import TurnAccounting, TurnState
 from ai_coding_harness.config import Settings
-from ai_coding_harness.safety.credential_pii import credential_detector, credential_terms, redact_credentials
+from ai_coding_harness.safety.credential_pii import (
+    credential_detector,
+    credential_terms,
+    redact_credentials,
+)
 from ai_coding_harness.safety.redact import redact
 from ai_coding_harness.server.intent import (
     SOURCE_CLARIFY_CHOICE,
@@ -18,8 +22,6 @@ from ai_coding_harness.session.manager import (
     SessionManager,
     WorkspaceError,
 )
-from ai_coding_harness.session.workspace import default_repo_dir
-from ai_coding_harness.tools.review import cleanup_pr_review_snapshots
 
 logger = logging.getLogger(__name__)
 
@@ -160,9 +162,6 @@ class ChatTurn:
             yield {"type": "error", "error": WORKSPACE_ERROR_MESSAGE}
             yield {"type": "done"}
             return
-        state.validation_backend = getattr(runtime, "backend", None)
-        state.validation_repo_dir = default_repo_dir(self._settings, session)
-
         paused = False
         try:
             async for event in self._executor.execute(
@@ -184,10 +183,4 @@ class ChatTurn:
             logger.exception("处理失败")
             # 异常文本可能夹带原始输出（工具报错里常把返回值整段带上）
             yield {"type": "error", "error": redact(str(exc), terms)}
-        finally:
-            if not paused and state.review_snapshot_dirs:
-                try:
-                    await cleanup_pr_review_snapshots(state.validation_backend, state)
-                except Exception:
-                    logger.exception("回收 PR 审查快照失败")
         yield {"type": "done"}

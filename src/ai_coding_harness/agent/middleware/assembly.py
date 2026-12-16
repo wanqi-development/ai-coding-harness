@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, replace
+from typing import Any
 
 from deepagents.backends.protocol import BackendProtocol
 from langchain.agents.middleware import (
@@ -50,7 +51,6 @@ from ai_coding_harness.safety.credential_pii import build_credential_middleware,
 from ai_coding_harness.safety.git_approval import GitApprovalContext
 from ai_coding_harness.safety.permissions import CommandSafety
 from ai_coding_harness.safety.policy import policy_for
-from typing import Any
 
 
 @dataclass(frozen=True, slots=True)
@@ -129,7 +129,7 @@ def get_middleware(
         middleware.append(DelegationGateMiddleware())
     middleware.extend(
         [
-            LoopGuardMiddleware(agent=role),
+            LoopGuardMiddleware(agent=role, settings=settings),
             ToolCallIdMiddleware(),
             PromptContextMiddleware(is_main=is_main),
             build_credential_middleware(credential_terms(settings, context.repo)),

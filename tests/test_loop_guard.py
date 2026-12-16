@@ -13,7 +13,6 @@
 
 from __future__ import annotations
 
-from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock
 
@@ -89,9 +88,12 @@ async def test_maven_edits_get_another_attempt_and_preserve_the_last_real_result
     use_state, monkeypatch,
 ):
     state = TurnState(repeats=3)
-    state.validation_backend = SimpleNamespace()
-    state.validation_repo_dir = "/ai_coding/project/repo"
+    from ai_coding_harness.session.task_context import TaskContext
+    from tests.turn_context import tool_config, turn_context
+
     use_state(state)
+    workspace = turn_context(state, TaskContext(1, 1, "/ai_coding/project/repo"))
+    var_child_runnable_config.set(tool_config(workspace))
     probe = AsyncMock(side_effect=["before", "before", "after", "after", "", ""])
     monkeypatch.setattr(guard, "validation_input_version", probe)
     handler = AsyncMock(return_value=ToolMessage(

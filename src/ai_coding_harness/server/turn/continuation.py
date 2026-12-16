@@ -14,12 +14,12 @@ from ai_coding_harness.agent.turn_state import (
     TurnState,
 )
 from ai_coding_harness.config import Settings
+from ai_coding_harness.session.task_context import TaskContext
 
 from .collector import TurnStreamCollector
 from .common import _redacted_parts
 
 _RUNTIME_FIELDS = (
-    "work_target_binding_failed",
     "expired_credential_names",
     "review_id",
     "review_payload",
@@ -57,6 +57,7 @@ class TurnContinuation:
         state: TurnState,
         collector: TurnStreamCollector,
         terms: tuple[str, ...],
+        *, task: TaskContext | None = None, binding_failed: bool = False,
     ) -> TurnContinuation:
         result = collector.snapshot()
         return cls(
@@ -68,7 +69,7 @@ class TurnContinuation:
                 "plan_id": state.plan_id,
                 "confirmed_plan_id": state.confirmed_plan_id,
                 "pr": state.pr,
-                "task_context": state.task_context.checkpoint() if state.task_context else None,
+                "task_context": task.checkpoint() if task else None,
                 "intent_usage": dict(state.accounting.intent_usage),
                 "calls_by_role": dict(state.accounting.calls_by_role),
                 "counted_tool_calls": sorted(state.accounting.counted_tool_calls),
@@ -81,7 +82,10 @@ class TurnContinuation:
                 "handoff_approval": state.handoff_approval,
                 "review_snapshot_dirs": sorted(state.review_snapshot_dirs),
                 "last_validation": state.last_validation,
-                "runtime_state": {name: getattr(state, name) for name in _RUNTIME_FIELDS},
+                "runtime_state": {
+                    **{name: getattr(state, name) for name in _RUNTIME_FIELDS},
+                    "work_target_binding_failed": binding_failed,
+                },
                 "review_targets": {
                     str(key): asdict(target) for key, target in state.review_targets.items()
                 },
@@ -103,6 +107,10 @@ class TurnContinuation:
             **self.stream,
             **({"audit_run_id": self.audit_run_id} if self.audit_run_id is not None else {}),
         }
+
+    @property
+    def binding_failed(self) -> bool:
+        return bool((self.state.get("runtime_state") or {}).get("work_target_binding_failed"))
 
     def workspace_checkpoint(self) -> dict[str, Any]:
         """Return untrusted identifiers, never an executable TaskContext."""
