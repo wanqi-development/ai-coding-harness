@@ -19,8 +19,7 @@ from ai_coding_harness.agent.graph import build_agent
 from ai_coding_harness.agent.middleware.plan_step_context import PlanStepContextMiddleware
 from ai_coding_harness.agent.profiles import profile_for
 from ai_coding_harness.agent.subagents import build_subagents
-from ai_coding_harness.agent.turn_context import TurnContext, TurnEvents
-from ai_coding_harness.agent.turn_state import TurnRequest
+from ai_coding_harness.agent.turn_context import TurnContext, TurnEvents, TurnRequest
 from ai_coding_harness.api.routes import sessions as session_routes
 from ai_coding_harness.config import Settings
 from ai_coding_harness.core.codeplatform import RepoSpec

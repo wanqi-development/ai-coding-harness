@@ -36,6 +36,7 @@ from langchain_core.messages import AIMessage, SystemMessage, ToolMessage
 from langchain_core.tools import BaseTool
 from langgraph.types import Command
 
+from ai_coding_harness.agent.guard_state import TurnStop
 from ai_coding_harness.agent.middleware.compaction_controller import (
     CompactionPolicy,
     CompactionRequest,
@@ -44,7 +45,6 @@ from ai_coding_harness.agent.middleware.compaction_controller import (
 from ai_coding_harness.agent.middleware.context_calibration import CalibratedTokenCounter
 from ai_coding_harness.agent.reasoning_history import strip_reasoning_history
 from ai_coding_harness.agent.turn_context import current_task
-from ai_coding_harness.agent.turn_state import TurnStop
 from ai_coding_harness.config import Settings
 from ai_coding_harness.observability.execution_audit import current_recorder
 from ai_coding_harness.observability.logging import MAIN_AGENT

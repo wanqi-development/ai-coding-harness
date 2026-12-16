@@ -26,8 +26,7 @@ from ai_coding_harness.agent.middleware import (
     LOOP_ABORT_MARKER,
     TurnStop,
 )
-from ai_coding_harness.agent.turn_context import TurnContext
-from ai_coding_harness.agent.turn_state import TurnRequest
+from ai_coding_harness.agent.turn_context import TurnContext, TurnRequest
 from ai_coding_harness.config import Settings
 from ai_coding_harness.safety.redact import REDACTED
 from ai_coding_harness.server import service as service_mod

@@ -19,8 +19,7 @@ import httpx
 import pytest
 from fastapi import FastAPI
 
-from ai_coding_harness.agent.turn_context import TurnContext
-from ai_coding_harness.agent.turn_state import TurnRequest
+from ai_coding_harness.agent.turn_context import TurnContext, TurnRequest
 from ai_coding_harness.api.routes import sessions as sessions_route
 from ai_coding_harness.server.runs import RUN_ERROR_MESSAGE, RunHub, RunInProgress
 from tests.run_fakes import (

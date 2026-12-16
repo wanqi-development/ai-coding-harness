@@ -13,7 +13,7 @@ from langgraph.prebuilt import ToolNode
 from langgraph.types import Command
 
 from ai_coding_harness.agent.profiles import QA_FORM
-from ai_coding_harness.agent.turn_context import current_turn
+from ai_coding_harness.agent.turn_context import TurnRequest, current_turn
 from ai_coding_harness.config import Settings
 from ai_coding_harness.db import dao
 from ai_coding_harness.db.dao.session_repositories import (
@@ -25,7 +25,6 @@ from ai_coding_harness.db.models import Plan, PlanCheckout, PlanRepository, Plan
 from ai_coding_harness.server.intent import SOURCE_LLM, IntentDecision
 from ai_coding_harness.server.turn.approvals import ApprovalFlow
 from ai_coding_harness.server.turn.chat import ChatTurn
-from ai_coding_harness.server.turn.intent import TurnRequest
 from ai_coding_harness.server.turn.records import TurnRecords
 from ai_coding_harness.server.turn.runner import TurnExecutor
 from ai_coding_harness.server.turn.usage import TurnUsage
@@ -130,7 +129,7 @@ async def test_target_is_bound_inside_executor_ignoring_old_task_9(tmp_path, mon
         def get_agent(runtime, scoped_session, profile):
             assemblies.append((runtime, scoped_session))
             if qa_handoff and profile.form == QA_FORM:
-                handoff_tools = build_handoff_tools(HandoffContext(manager, runtime, scoped_session, settings, QA_FORM))
+                handoff_tools = build_handoff_tools(HandoffContext(manager, settings, QA_FORM))
 
                 def choose_handoff(state, config: RunnableConfig):
                     assert current_turn().task is None

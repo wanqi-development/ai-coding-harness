@@ -13,19 +13,19 @@ from types import SimpleNamespace
 
 import pytest
 
-from tests.session_factory import single_repo_session
 from ai_coding_harness.agent.profiles import (
     ORCHESTRATE_FORM,
     PLAN_FORM,
     QA_FORM,
 )
 from ai_coding_harness.config import Settings
-from ai_coding_harness.tools.git import GiteeRepo
-from ai_coding_harness.tools.handoff import HandoffContext
 from ai_coding_harness.session.sandbox_runtime import SandboxRuntime
 from ai_coding_harness.session.task_context import TaskContext
 from ai_coding_harness.session.workspace import Workspace
+from ai_coding_harness.tools.git import GiteeRepo
+from ai_coding_harness.tools.handoff import HandoffContext
 from ai_coding_harness.tools.register import build_main_tools, build_subagent_tools
+from tests.session_factory import single_repo_session
 
 REPO = GiteeRepo(owner="owner", repo="repo", token="test-token")
 
@@ -75,8 +75,6 @@ def _handoff(form: str) -> HandoffContext:
     """``HandoffContext`` 只是被闭包捕获，构建期不碰里面任何东西 —— 假件够用。"""
     return HandoffContext(
         manager=SimpleNamespace(),  # type: ignore[arg-type]
-        runtime=SimpleNamespace(sandbox=None, backend=None, agents={}),  # type: ignore[arg-type]
-        session=SimpleNamespace(public_id="pub-1"),  # type: ignore[arg-type]
         settings=Settings(),
         form=form,
     )

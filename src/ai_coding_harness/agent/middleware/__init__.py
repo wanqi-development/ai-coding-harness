@@ -26,6 +26,11 @@
 
 from __future__ import annotations
 
+from ai_coding_harness.agent.guard_state import (
+    ABORT_REASON,
+    LOOP_ABORT_MARKER,
+    TurnStop,
+)
 from ai_coding_harness.agent.middleware.boundary import BoundaryMiddleware
 from ai_coding_harness.agent.middleware.context_inject import (
     now_stamp,
@@ -59,11 +64,6 @@ from ai_coding_harness.agent.middleware.stream_usage import (
 from ai_coding_harness.agent.middleware.tool_integrity import (
     HistoryRepairMiddleware,
     ToolCallIdMiddleware,
-)
-from ai_coding_harness.agent.turn_state import (
-    ABORT_REASON,
-    LOOP_ABORT_MARKER,
-    TurnStop,
 )
 
 from .logging import LoggingMiddleware

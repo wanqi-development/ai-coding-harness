@@ -37,8 +37,7 @@ from ai_coding_harness.agent.middleware import (
     RedactionMiddleware,
 )
 from ai_coding_harness.agent.subagents import build_subagents
-from ai_coding_harness.agent.turn_context import TurnContext
-from ai_coding_harness.agent.turn_state import TurnRequest
+from ai_coding_harness.agent.turn_context import TurnContext, TurnRequest
 from ai_coding_harness.config import Settings
 from ai_coding_harness.safety.credential_pii import (
     CREDENTIAL_REDACTION,

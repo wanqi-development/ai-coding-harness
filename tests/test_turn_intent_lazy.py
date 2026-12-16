@@ -1,9 +1,9 @@
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
-from ai_coding_harness.agent.turn_state import TurnAccounting
+from ai_coding_harness.agent.turn_context import TurnAccounting, TurnRequest
 from ai_coding_harness.server.turn import intent as intent_module
-from ai_coding_harness.server.turn.intent import TurnRequest, TurnIntent
+from ai_coding_harness.server.turn.intent import TurnIntent
 
 
 async def test_classifier_constructed_once_and_reuses_dialogue(monkeypatch):

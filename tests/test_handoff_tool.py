@@ -14,8 +14,7 @@ from langchain_core.messages import AIMessage
 from langchain_core.runnables.config import var_child_runnable_config
 
 from ai_coding_harness.agent.profiles import QA_FORM
-from ai_coding_harness.agent.turn_context import TurnContext
-from ai_coding_harness.agent.turn_state import TurnRequest
+from ai_coding_harness.agent.turn_context import TurnContext, TurnRequest
 from ai_coding_harness.config import Settings
 from ai_coding_harness.tools.handoff import (
     ALREADY,
@@ -77,11 +76,12 @@ class _Manager:
         self.profiles: list[Any] = []
 
     def get_agent(self, runtime: Any, session: Any, profile: Any) -> _Inner:
+        self.runtime, self.session = runtime, session
         self.profiles.append(profile)
         return self._inner
 
     def thread_id(self, session: Any) -> str:
-        return "thread-1"
+        return "thread-" + session.public_id.removeprefix("pub-")
 
 
 @dataclass
@@ -117,7 +117,7 @@ def ambient():
     """注入外层 configurable —— 真实路径里由 server 层经 ``RunnableConfig`` 带下来。"""
 
     def _set(request: TurnRequest | None = None, **extra: Any) -> TurnContext | None:
-        context = turn_context(request) if request is not None else None
+        context = turn_context(request, session=SimpleNamespace(public_id="pub-1")) if request is not None else None
         config = tool_config(context) if context else {"configurable": {}}
         config["configurable"].update(extra)
         var_child_runnable_config.set(config)
@@ -133,8 +133,6 @@ def _context(
 ) -> HandoffContext:
     return HandoffContext(
         manager=_Manager(inner),
-        runtime=SimpleNamespace(sandbox=None, backend=None, agents={}),
-        session=SimpleNamespace(public_id="pub-1"),
         settings=settings or Settings(),
         form=form,
     )
@@ -173,9 +171,12 @@ async def test_handoff_passes_native_context(ambient, streaming):
     inner = _StreamingInner(messages, []) if streaming else _Inner(messages)
     ctx = _context(inner)
     runtime = _runtime([])
-    runtime.context = TurnContext(ctx.session, ctx.runtime, state)
+    runtime.context = turn_context(state, session=SimpleNamespace(public_id="pub-2"))
     await _call(build_handoff_tools(ctx)[0], runtime=runtime)
     assert inner.context is runtime.context
+    assert ctx.manager.runtime is runtime.context.runtime
+    assert ctx.manager.session is runtime.context.session
+    assert inner.configs[0]["configurable"]["thread_id"] == "thread-2::handoff-1"
     assert inner.context.request is state
     assert "turn_state" not in inner.configs[0]["configurable"]
 

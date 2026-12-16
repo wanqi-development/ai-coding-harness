@@ -12,8 +12,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from ai_coding_harness.agent.turn_context import TurnContext
-from ai_coding_harness.agent.turn_state import TurnRequest
+from ai_coding_harness.agent.turn_context import TurnContext, TurnRequest
 from ai_coding_harness.config import ModelConfig, Settings
 from ai_coding_harness.core.stream import RUN_EVENT_KIND
 

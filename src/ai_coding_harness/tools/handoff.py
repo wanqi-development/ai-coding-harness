@@ -43,12 +43,7 @@ from ai_coding_harness.tools.context import (
 
 if TYPE_CHECKING:
     from ai_coding_harness.config import Settings
-    from ai_coding_harness.session.manager import (
-        Session,
-        SessionManager,
-    )
-    from ai_coding_harness.session.sandbox_runtime import SandboxRuntime
-    from ai_coding_harness.session.workspace import Workspace
+    from ai_coding_harness.session.manager import SessionManager
 
 logger = logging.getLogger(__name__)
 
@@ -65,15 +60,13 @@ EMPTY_RESULT = (
 
 @dataclass(frozen=True)
 class HandoffContext:
-    """交接工具构建时捕获的会话和服务依赖。
+    """交接工具的固定依赖。会话和工作区由本轮 TurnContext 提供。
 
     ``form`` 是**当前**形态：目标若还是这个形态就不交接（否则内层是同一个装配、
     同一件事，白跑一趟还可能自己套自己）。
     """
 
     manager: SessionManager
-    runtime: SandboxRuntime | Workspace
-    session: Session
     settings: Settings
     form: str
 
@@ -171,7 +164,7 @@ def build_handoff_tools(ctx: HandoffContext) -> list[BaseTool]:
                 return ALREADY
 
         inner = ctx.manager.get_agent(turn_context.runtime, turn_context.session, target)
-        thread = f"{ctx.manager.thread_id(ctx.session)}::handoff-{ordinal}"
+        thread = f"{ctx.manager.thread_id(turn_context.session)}::handoff-{ordinal}"
         if resuming:
             for previous in pending.get("previous", []):
                 interrupt(previous)
@@ -268,7 +261,7 @@ def build_handoff_tools(ctx: HandoffContext) -> list[BaseTool]:
             "[run=%s parent=%s] 能力交接开始：public_id=%s %s→%s 线程=%s",
             handoff_run,
             outer_run,
-            ctx.session.public_id,
+            turn_context.session.public_id,
             ctx.form,
             target_intent,
             thread,
@@ -416,7 +409,7 @@ def build_handoff_tools(ctx: HandoffContext) -> list[BaseTool]:
             "[run=%s parent=%s] 能力交接：public_id=%s %s→%s 线程=%s 用时=%.1fs 回正文 %d 字",
             handoff_run,
             outer_run,
-            ctx.session.public_id, ctx.form, target_intent, thread,
+            turn_context.session.public_id, ctx.form, target_intent, thread,
             time.monotonic() - started, len(body),
         )
         if not body:

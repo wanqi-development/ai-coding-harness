@@ -23,7 +23,7 @@ import httpx
 import pytest
 from fastapi import FastAPI
 
-from ai_coding_harness.agent.turn_state import TurnAccounting
+from ai_coding_harness.agent.turn_context import TurnAccounting
 from ai_coding_harness.api.routes import sessions as sessions_route
 from ai_coding_harness.api.schemas import UsageContext
 from ai_coding_harness.config import ModelConfig, Settings

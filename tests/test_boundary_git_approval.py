@@ -10,10 +10,10 @@ from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
 from langgraph.graph import START, StateGraph
 from langgraph.types import Command
 
+from ai_coding_harness.agent.guard_state import TurnStop
 from ai_coding_harness.agent.middleware import boundary as boundary_module
 from ai_coding_harness.agent.middleware.boundary import BoundaryMiddleware
 from ai_coding_harness.agent.middleware.guard import ToolBudgetMiddleware
-from ai_coding_harness.agent.turn_state import TurnStop
 from ai_coding_harness.safety.git_approval import GitApprovalContext
 from ai_coding_harness.safety.policy import policy_for
 from tests.postgres_database import postgres_dsn

@@ -8,7 +8,7 @@ from langchain_core.messages import AIMessage
 from ai_coding_harness.agent.guard_state import GuardState
 from ai_coding_harness.agent.plan_state import PlanState
 from ai_coding_harness.agent.pr_state import PrReviewTarget, PrState
-from ai_coding_harness.agent.turn_state import TurnRequest
+from ai_coding_harness.agent.turn_context import TurnRequest
 from ai_coding_harness.core.stream import RUN_EVENT_KIND
 from ai_coding_harness.server.turn.collector import StreamSignal, ToolFinished, TurnStreamCollector
 from ai_coding_harness.server.turn.continuation import TurnContinuation
@@ -47,7 +47,7 @@ def test_checkpoint_keeps_only_binding_identity_and_does_not_grant_execution():
     assert saved.workspace_checkpoint() == task.checkpoint()
     assert saved.binding_failed
     resumed = saved.restore_context(context.session, context.runtime, message="continue")
-    assert saved.restore_plan().plan_id == 88 and not hasattr(resumed, "task_context")
+    assert resumed.plan.plan_id == 88 and not hasattr(resumed, "task_context")
 
 
 def test_parallel_tools_keep_their_names_and_emit_signals_after_their_frames():
@@ -124,8 +124,8 @@ def test_approval_snapshot_round_trip_restores_usage_and_replay_state():
     )
     assert restored.expired_credential_names == {"42": ["TOKEN"]}
     assert restored.execution_audit is None
-    assert restored.request == context.request and resumed.restore_plan() == plan
-    restored_plan = resumed.restore_plan()
+    assert restored.request == context.request and restored.plan == plan
+    restored_plan = restored.plan
     restored_plan.record_attempt(6, "S2", 1)
     restored_plan.repaired(6, ["S2"])
     assert restored_plan.attempt_count(6, "S2") == 0
@@ -136,14 +136,14 @@ def test_approval_snapshot_round_trip_restores_usage_and_replay_state():
     restored.accounting.count_tool("planner", "resume-call")
     assert restored.accounting.calls_by_role == {"main": (1, 0), "coder": (0, 2), "planner": (0, 1)}
     assert restored.accounting.last_usage_frame is None
-    replay = resumed.restore_guard()
+    replay = restored.guard
     assert replay.validation_version == "version" and replay.last_validation == "passed"
     assert not replay.should_notify("coder", 1)
     assert not replay.note_attempt("coder", "resume-call")
     assert replay.note_call("execute", {}, "coder", call_id="resume-call") == 0
     assert replay.note_attempt("coder", "new-call")
     assert replay.note_call("execute", {}, "coder", call_id="new-call") == 2
-    restored_pr = resumed.restore_pr()
+    restored_pr = restored.pr
     assert restored_pr == pr
     assert restored_pr.review_lock is not pr.review_lock
     assert resumed.pr_refs == pr.refs
@@ -171,7 +171,8 @@ def test_publish_interrupt_persists_and_restores_repeat_counts(legacy):
     else:
         # A raw NUL becomes a prohibited Unicode escape in PostgreSQL JSONB.
         assert r"\u0000" not in json.dumps(payload)
-    restored = TurnContinuation.from_details(json.loads(json.dumps(payload))).restore_guard()
+    saved = TurnContinuation.from_details(json.loads(json.dumps(payload)))
+    restored = saved.restore_context(context.session, context.runtime, message="继续").guard
     assert restored.note_call("run_skill_trial", args, "main", input_version="rev-1") == 3
     assert restored.note_call("run_skill_trial", args, "main", input_version="rev-2") == 1
 
@@ -188,7 +189,8 @@ def test_plan_retry_budget_survives_multiple_interrupts_and_legacy_snapshot():
         context = turn_context()
         context.plan = plan
         snapshot = TurnContinuation.capture(context, _collector(), ())
-        plan = TurnContinuation.from_details(json.loads(json.dumps(snapshot.to_details()))).restore_plan()
+        saved = TurnContinuation.from_details(json.loads(json.dumps(snapshot.to_details())))
+        plan = saved.restore_context(context.session, context.runtime, message="继续").plan
         assert plan.attempt_count(79, "S1") == count
         assert plan.attempt_count(81, "S1") == 0
         assert plan.confirmed_plan_id == 79 and plan.plan_id == 81
@@ -205,7 +207,7 @@ def test_handoff_checkpoint_preserves_nested_interrupt_identity_without_live_cal
     }
     checkpoint = TurnContinuation.capture(context, _collector(), ())
     saved = TurnContinuation.from_details(json.loads(json.dumps(checkpoint.to_details())))
-    handoff = saved.restore_handoff()
+    handoff = saved.restore_context(context.session, context.runtime, message="继续").handoff
     assert handoff.usage_sink is None
     assert handoff.pending_for("other") is None
     assert handoff.pending_for("call-1") == context.handoff.approval

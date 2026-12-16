@@ -4,8 +4,7 @@ from types import SimpleNamespace
 
 from langgraph.runtime import Runtime
 
-from ai_coding_harness.agent.turn_context import TurnContext
-from ai_coding_harness.agent.turn_state import TurnRequest
+from ai_coding_harness.agent.turn_context import TurnContext, TurnRequest
 from ai_coding_harness.session.workspace import Workspace
 
 

@@ -6,7 +6,7 @@ import logging
 from langchain_core.language_models.chat_models import BaseChatModel
 
 from ai_coding_harness.agent.llm import build_classifier_model
-from ai_coding_harness.agent.turn_state import TurnAccounting, TurnRequest
+from ai_coding_harness.agent.turn_context import TurnAccounting, TurnRequest
 from ai_coding_harness.config import Settings
 from ai_coding_harness.db import Database, dao
 from ai_coding_harness.server.intent import (

@@ -286,7 +286,7 @@ class TestHandoffState:
 class TestStraightThrough:
     """该直通的一律直通 —— 这层是刹车，不是路障。"""
 
-    async def test_without_turn_state_nothing_is_counted(self, use_state):
+    async def test_without_turn_context_nothing_is_counted(self, use_state):
         """单测、脚本直接跑图时没有 configurable —— 那时必须完全不受影响。"""
         for _ in range(5):
             out, handler = await _guarded(None, use_state, "execute", {"command": "git status"})

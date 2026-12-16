@@ -5,8 +5,7 @@ import time
 from collections.abc import AsyncIterator
 from typing import Any
 
-from ai_coding_harness.agent.turn_context import TurnContext
-from ai_coding_harness.agent.turn_state import TurnAccounting
+from ai_coding_harness.agent.turn_context import TurnAccounting, TurnContext
 from ai_coding_harness.config import Settings
 from ai_coding_harness.safety.credential_pii import (
     credential_detector,

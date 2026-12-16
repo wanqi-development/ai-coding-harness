@@ -4,21 +4,26 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from ai_coding_harness.agent.guard_state import GuardState
 from ai_coding_harness.agent.handoff_state import HandoffState
 from ai_coding_harness.agent.plan_state import PlanState
 from ai_coding_harness.agent.pr_state import PrState
 from ai_coding_harness.agent.skill_snapshot import SkillSnapshot
-from ai_coding_harness.agent.turn_context import TurnContext
-from ai_coding_harness.agent.turn_state import (
+from ai_coding_harness.agent.turn_context import (
     TurnAccounting,
+    TurnContext,
     TurnRequest,
 )
 
 from .collector import TurnStreamCollector
 from .common import _redacted_parts
+
+if TYPE_CHECKING:
+    from ai_coding_harness.session.context import Session
+    from ai_coding_harness.session.sandbox_runtime import SandboxRuntime
+    from ai_coding_harness.session.workspace import Workspace
 
 
 @dataclass(frozen=True, slots=True)
@@ -128,25 +133,10 @@ class TurnContinuation:
             result["operation"] = "deliver" if runtime.get("delivery_only") else "resume"
         return result
 
-    def restore_skills(self) -> SkillSnapshot:
-        return SkillSnapshot.restore(self.state.get("runtime_state", {}).get("skill_snapshot"))
-
-    def restore_handoff(self) -> HandoffState:
-        return HandoffState.restore(self.state)
-
-    def restore_pr(self) -> PrState:
-        return PrState.restore(self.state, self.pr_refs)
-
-    def restore_plan(self) -> PlanState:
-        return PlanState.restore(self.state)
-
-    def restore_guard(self) -> GuardState:
-        return GuardState.restore({
-            **self.state,
-            "validation_version": self.state.get("runtime_state", {}).get("validation_version", ""),
-        })
-
-    def restore_context(self, session, runtime, *, message: str) -> TurnContext:
+    def restore_context(
+        self, session: Session, runtime: SandboxRuntime | Workspace, *, message: str,
+    ) -> TurnContext:
+        """Rebuild a turn using the validated workspace and fresh runtime resources."""
         saved = self.state
         accounting = TurnAccounting(
             intent_usage=dict(saved.get("intent_usage") or {}),
@@ -164,9 +154,11 @@ class TurnContinuation:
             key: list(names) for key, names in runtime_state.get("expired_credential_names", {}).items()
         }
         context.binding_failed = self.binding_failed
-        context.guard = self.restore_guard()
-        context.handoff = self.restore_handoff()
-        context.plan = self.restore_plan()
-        context.pr = self.restore_pr()
-        context.skills = self.restore_skills()
+        context.guard = GuardState.restore({
+            **saved, "validation_version": runtime_state.get("validation_version", ""),
+        })
+        context.handoff = HandoffState.restore(saved)
+        context.plan = PlanState.restore(saved)
+        context.pr = PrState.restore(saved, self.pr_refs)
+        context.skills = SkillSnapshot.restore(runtime_state.get("skill_snapshot"))
         return context

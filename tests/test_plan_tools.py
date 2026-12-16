@@ -160,7 +160,7 @@ class TestPlanCrud:
 
 
 class TestRoundStateCapture:
-    async def test_coding_get_plan_writes_plan_id_to_turn_state(
+    async def test_coding_get_plan_writes_plan_id_to_turn_context(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         async def fake_get(db, *, session_id, include_drafts=False):

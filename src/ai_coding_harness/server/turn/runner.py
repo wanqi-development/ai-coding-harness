@@ -15,6 +15,7 @@ from ai_coding_harness.agent.clarification import (
     clarification_fallback_text,
     parse_clarification,
 )
+from ai_coding_harness.agent.guard_state import TurnStop
 from ai_coding_harness.agent.middleware.logging import log_turn_calls
 from ai_coding_harness.agent.profiles import (
     PLAN_FORM,
@@ -22,7 +23,6 @@ from ai_coding_harness.agent.profiles import (
     profile_for,
 )
 from ai_coding_harness.agent.turn_context import TurnContext
-from ai_coding_harness.agent.turn_state import TurnStop
 from ai_coding_harness.config import Settings
 from ai_coding_harness.db import Database
 from ai_coding_harness.observability.execution_audit import (

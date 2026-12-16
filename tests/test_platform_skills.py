@@ -31,8 +31,7 @@ from ai_coding_harness.agent.middleware.assembly import MiddlewareContext, get_m
 from ai_coding_harness.agent.middleware.role_skills import TurnSkills
 from ai_coding_harness.agent.middleware.skill_validation import SkillToolValidationMiddleware
 from ai_coding_harness.agent.profiles import SKILL_CREATOR_FORM, profile_for
-from ai_coding_harness.agent.turn_context import TurnContext
-from ai_coding_harness.agent.turn_state import TurnRequest
+from ai_coding_harness.agent.turn_context import TurnContext, TurnRequest
 from ai_coding_harness.backends.opensandbox_backend import OpenSandboxBackend
 from ai_coding_harness.config import Settings
 from ai_coding_harness.constants.paths import SANDBOX_SKILLS_DIR, draft_root, import_root
@@ -1027,8 +1026,7 @@ async def test_turn_skill_snapshot_extends_on_handoff_and_restores_versions(monk
     )
     checkpoint = TurnContinuation.capture(context, collector, ())
     restored = TurnContinuation.from_details(json.loads(json.dumps(checkpoint.to_details())))
-    context = turn_context()
-    context.skills = restored.restore_skills()
+    context = restored.restore_context(context.session, context.runtime, message="继续")
     rebuilt = TurnSkills(None, None, "/skills", {"coder", "planner"})
     await rebuilt.prepare()
     assert query.await_count == 2

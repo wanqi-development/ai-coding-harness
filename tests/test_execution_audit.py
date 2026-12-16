@@ -19,6 +19,7 @@ from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.types import Command
 from sqlalchemy import select
 
+from ai_coding_harness.agent.guard_state import TurnStop
 from ai_coding_harness.agent.middleware.execution_audit import (
     ExecutionAuditMiddleware,
     ExecutionModelAuditMiddleware,
@@ -26,7 +27,6 @@ from ai_coding_harness.agent.middleware.execution_audit import (
 from ai_coding_harness.agent.middleware.fallback import FallbackMiddleware
 from ai_coding_harness.agent.middleware.guard import LoopGuardMiddleware
 from ai_coding_harness.agent.prompts import QA_AGENT_PROMPT
-from ai_coding_harness.agent.turn_state import TurnStop
 from ai_coding_harness.config import Settings
 from ai_coding_harness.db import AgentSession
 from ai_coding_harness.db.models import ExecutionEvent, ExecutionRun

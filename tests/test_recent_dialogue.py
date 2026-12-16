@@ -10,6 +10,7 @@ from types import SimpleNamespace
 import pytest
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
+from ai_coding_harness.agent.turn_context import TurnRequest
 from ai_coding_harness.config import Settings
 from ai_coding_harness.db import Base, dao
 from ai_coding_harness.db.models import (
@@ -18,7 +19,7 @@ from ai_coding_harness.db.models import (
     SessionRecordDetail,
 )
 from ai_coding_harness.server.intent import _user_prompt
-from ai_coding_harness.server.turn.intent import TurnRequest, TurnIntent
+from ai_coding_harness.server.turn.intent import TurnIntent
 from tests.postgres_database import postgres_url
 
 

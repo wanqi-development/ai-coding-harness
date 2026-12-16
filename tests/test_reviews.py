@@ -142,7 +142,7 @@ async def test_store_review_persists_a_replayable_session_record(tmp_path: Path)
             )
 
 
-async def test_save_review_updates_turn_state_and_reminds_before_pr(
+async def test_save_review_updates_turn_context_and_reminds_before_pr(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     async with _database(tmp_path) as (db, session_id):

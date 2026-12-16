@@ -32,8 +32,8 @@ from langchain.agents.middleware import (
 from langchain_core.messages import AIMessage, ToolMessage
 from langgraph.types import Command, interrupt
 
+from ai_coding_harness.agent.guard_state import TurnStop
 from ai_coding_harness.agent.turn_context import current_turn
-from ai_coding_harness.agent.turn_state import TurnStop
 from ai_coding_harness.db import dao
 from ai_coding_harness.safety.git_approval import (
     GitApprovalContext,
