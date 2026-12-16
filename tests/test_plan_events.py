@@ -12,7 +12,8 @@ from types import SimpleNamespace
 
 import pytest
 
-from ai_coding_harness.agent.middleware import TurnState
+from ai_coding_harness.agent.turn_context import TurnContext
+from ai_coding_harness.agent.turn_state import TurnRequest
 from ai_coding_harness.config import ModelConfig, Settings
 from ai_coding_harness.core.stream import RUN_EVENT_KIND
 
@@ -206,7 +207,6 @@ async def _run(
     intent: str = "coding",
     pr_refs: dict[str, str] | None = None,
     review: dict | None = None,
-    state: TurnState | None = None,
 ) -> list[dict]:
     class Agent(FakeAgent):
         async def astream_events(self, *args, context, **kwargs):
@@ -223,13 +223,10 @@ async def _run(
     )
     session = SimpleNamespace(public_id=uuid.uuid4(), db_id=42)
     runtime = SimpleNamespace(sandbox=None, backend=None, agents={})
-    # 逐轮状态平时由 ``chat()`` 新建（循环守卫数重复、``handoffTask`` 重判都用它），
-    # 这里直接调私有方法就绕过那一层，得自己补一个同形状的
     return [
         e
         async for e in svc._executor.execute(
-            session, runtime, "做点事", intent, terms,
-            state=state or TurnState(message="做点事"),
+            TurnContext(session, runtime, TurnRequest(message="做点事")), intent, terms,
         )
     ]
 

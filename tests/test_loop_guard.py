@@ -31,7 +31,6 @@ from ai_coding_harness.agent.middleware import (
     ABORT_REASON,
     LOOP_ABORT_MARKER,
     LoopGuardMiddleware,
-    TurnState,
     TurnStop,
     guard,
 )
@@ -128,8 +127,7 @@ async def test_budget_counts_rejected_main_requests_and_stops_inside_subagent():
         executed.append(True)
         return "completed"
 
-    state = TurnState()
-    context = turn_context(state)
+    context = turn_context()
     limits = MiddlewareContext(settings=Settings(_env_file=None, turn_tool_call_limit=3, turn_tool_call_warning=2))
     context.guard.last_validation = "mvn test（退出码 0）"
     delegation = {
@@ -152,7 +150,7 @@ async def test_budget_counts_rejected_main_requests_and_stops_inside_subagent():
     with pytest.raises(TurnStop) as error:
         await agent.ainvoke(
             {"messages": [{"role": "user", "content": "审查代码"}]},
-            config={"configurable": {"turn_state": state}}, context=context,
+            context=context,
         )
 
     assert "合计已请求 2 次" in model.seen[2][0].text
@@ -186,8 +184,7 @@ async def test_agent_limit_applies_per_delegation_and_main_keeps_its_own_budget(
             {"name": "task", "args": {"subagent_type": "reviewer", "description": description}},
         ])
     main_calls.append({"name": "probe", "args": {"label": "blocked-main"}})
-    state = TurnState()
-    context = turn_context(state)
+    context = turn_context()
     main_model = _ToolScript(script=main_calls)
     main_context = MiddlewareContext(settings=Settings(_env_file=None, turn_tool_call_limit=10, agent_tool_call_limit=4))
     reviewer_context = MiddlewareContext(
@@ -206,7 +203,7 @@ async def test_agent_limit_applies_per_delegation_and_main_keeps_its_own_budget(
     )
     result = await agent.ainvoke(
         {"messages": [{"role": "user", "content": "Review twice"}]},
-        config={"configurable": {"turn_state": state}, "recursion_limit": 100}, context=context,
+        config={"recursion_limit": 100}, context=context,
     )
     assert executed == ["first", "second"]
     assert "run limit exceeded" in result["messages"][-1].text

@@ -11,10 +11,11 @@ from ai_coding_harness.agent.handoff_state import HandoffState
 from ai_coding_harness.agent.plan_state import PlanState
 from ai_coding_harness.agent.pr_state import PrState
 from ai_coding_harness.agent.skill_snapshot import SkillSnapshot
-from ai_coding_harness.agent.turn_state import TurnRequest, TurnState
+from ai_coding_harness.agent.turn_state import TurnAccounting, TurnRequest
 from ai_coding_harness.backends.user_preferences import TurnPreferences
 
 if TYPE_CHECKING:
+    from ai_coding_harness.observability.execution_audit import ExecutionRecorder
     from ai_coding_harness.session.context import Session
     from ai_coding_harness.session.sandbox_runtime import SandboxRuntime
     from ai_coding_harness.session.task_context import TaskContext
@@ -40,10 +41,18 @@ class TurnContext:
 
     __slots__ = (
         "binding_failed", "events", "guard", "handoff", "plan", "pr",
-        "preferences", "runtime", "session", "skills", "state",
+        "preferences", "runtime", "session", "skills", "request",
+        "accounting", "execution_audit", "expired_credential_names",
     )
 
-    def __init__(self, session: Session, runtime: SandboxRuntime | Workspace, state: TurnState) -> None:
+    def __init__(
+        self, session: Session, runtime: SandboxRuntime | Workspace,
+        request: TurnRequest, accounting: TurnAccounting | None = None,
+    ) -> None:
+        self.request = request
+        self.accounting = accounting if accounting is not None else TurnAccounting()
+        self.execution_audit: ExecutionRecorder | None = None
+        self.expired_credential_names: dict[str, list[str]] = {}
         self.guard = GuardState()
         self.handoff = HandoffState()
         self.events = TurnEvents()
@@ -54,11 +63,6 @@ class TurnContext:
         self.binding_failed = False
         self.session = session
         self.runtime = runtime
-        self.state = state  # Shared with configurable until legacy consumers are migrated.
-
-    @property
-    def request(self) -> TurnRequest:
-        return self.state.intent_context
 
     def bind_workspace(self, session: Session, workspace: Workspace) -> None:
         """Update both scoped references between graph runs after a successful bind."""

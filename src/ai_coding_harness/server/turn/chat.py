@@ -5,7 +5,8 @@ import time
 from collections.abc import AsyncIterator
 from typing import Any
 
-from ai_coding_harness.agent.turn_state import TurnAccounting, TurnState
+from ai_coding_harness.agent.turn_context import TurnContext
+from ai_coding_harness.agent.turn_state import TurnAccounting
 from ai_coding_harness.config import Settings
 from ai_coding_harness.safety.credential_pii import (
     credential_detector,
@@ -99,9 +100,9 @@ class ChatTurn:
         else:
             await self._clarifications.clear(session)
         user_id = getattr(session, "user_id", None)
-        context = await self._intents.load_context(session)
-        context.dialogue = [
-            {**item, "content": redact_credentials(item["content"], detector)} for item in context.dialogue
+        request = await self._intents.load_context(session)
+        request.dialogue = [
+            {**item, "content": redact_credentials(item["content"], detector)} for item in request.dialogue
         ]
         accounting = TurnAccounting()
         if chosen is not None:
@@ -121,7 +122,7 @@ class ChatTurn:
         else:
             decision = await self._intents.detect(
                 message,
-                context,
+                request,
                 user_id=user_id,
                 accounting=accounting,
             )
@@ -145,13 +146,7 @@ class ChatTurn:
         )
         await self._records.name_session(session, message)
 
-        # 循环守卫和形态交接共享本轮状态与对话。
-        # 智能体是长期存活对象，逐轮变化的东西只能经 config 注入。
-        state = TurnState(
-            message=message,
-            intent_context=context,
-            accounting=accounting,
-        )
+        request.message = message
         # 工作区到这一跳才准备：拒收的消息上面就 return 了，不会白建一个容器
         try:
             runtime = await self._manager.ensure_runtime(session)
@@ -159,17 +154,11 @@ class ChatTurn:
             yield {"type": "error", "error": WORKSPACE_ERROR_MESSAGE}
             yield {"type": "done"}
             return
+        context = TurnContext(session, runtime, request, accounting)
         paused = False
         try:
             async for event in self._executor.execute(
-                    session,
-                    runtime,
-                    message,
-                    intent,
-                    terms,
-                    state=state,
-                    clarification=clarification,
-                    started_at=started_at,
+                context, intent, terms, clarification=clarification, started_at=started_at,
             ):
                 paused |= event["type"] == "approval"
                 yield event

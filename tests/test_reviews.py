@@ -14,7 +14,6 @@ from langchain_core.runnables.config import var_child_runnable_config
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
-from ai_coding_harness.agent.turn_state import TurnState
 from ai_coding_harness.config import Settings
 from ai_coding_harness.db import Base, dao
 from ai_coding_harness.db.dao.session_repositories import (
@@ -151,8 +150,7 @@ async def test_save_review_updates_turn_state_and_reminds_before_pr(
             return _version()
 
         monkeypatch.setattr(review_mod, "current_code_version", fake_version)
-        state = TurnState()
-        context = turn_context(state)
+        context = turn_context()
         context.plan.plan_id = 17
         token = var_child_runnable_config.set(tool_config(context))
         try:
@@ -273,8 +271,7 @@ async def test_review_intent_saves_pinned_pr_without_using_workspace_head(
     monkeypatch.setattr(git_mod, "build_git_client", lambda *_args: client)
     execute = AsyncMock(return_value=SimpleNamespace(exit_code=0, output=base_sha))
     backend = SimpleNamespace(aexecute=execute)
-    state = TurnState()
-    context = turn_context(state)
+    context = turn_context()
     state_token = var_child_runnable_config.set(tool_config(context))
     try:
         async with _database(tmp_path) as (db, session_id):
@@ -437,8 +434,7 @@ async def test_create_pr_uses_only_task_and_submission_from_current_session(
         )
         create = next(item for item in tools if item.name == "create_pr")
 
-        state = TurnState()
-        context = turn_context(state)
+        context = turn_context()
         token = var_child_runnable_config.set(tool_config(context))
         try:
             allowed = await create.ainvoke(
@@ -523,8 +519,7 @@ async def test_create_pr_rejects_task_and_submission_ref_mismatch_before_remote(
             )
             if item.name == "create_pr"
         )
-        state = TurnState()
-        context = turn_context(state)
+        context = turn_context()
         token = var_child_runnable_config.set(tool_config(context))
         try:
             message = await create.ainvoke(

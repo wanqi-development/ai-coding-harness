@@ -8,6 +8,7 @@ import shlex
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from typing import Any
 from uuid import NAMESPACE_URL, uuid5
 
 from langchain_core.tools import BaseTool, tool
@@ -32,7 +33,7 @@ from ai_coding_harness.db import Database, dao
 from ai_coding_harness.db.dao import git_approvals
 from ai_coding_harness.db.dao import skill_drafts as drafts
 from ai_coding_harness.db.dao import skills as library
-from typing import Any
+from ai_coding_harness.observability.execution_audit import current_recorder
 from ai_coding_harness.sandbox.skill_dependencies import build_skill_dependency_preparer
 from ai_coding_harness.sandbox.skill_packages import (
     clear_published_draft,
@@ -46,7 +47,6 @@ from ai_coding_harness.session.skill_drafts import (
     draft_ready_value,
     published_location,
 )
-from ai_coding_harness.tools.context import get_configurable
 from ai_coding_harness.tools.github_import import build_github_download_tool
 from ai_coding_harness.tools.skill_args import (
     AssignSkillRolesArgs,
@@ -271,7 +271,7 @@ def build_skill_management(
                     document=snapshot.document if path == "SKILL.md" else existing.document,
                     files=files,
                 )
-            audit = getattr(get_configurable("turn_state"), "execution_audit", None)
+            audit = current_recorder()
             row = await drafts.persist(
                 database,
                 session_db_id,

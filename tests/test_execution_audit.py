@@ -5,7 +5,6 @@ from __future__ import annotations
 import json
 from hashlib import sha256
 from pathlib import Path
-from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 from uuid import uuid4
 
@@ -27,7 +26,7 @@ from ai_coding_harness.agent.middleware.execution_audit import (
 from ai_coding_harness.agent.middleware.fallback import FallbackMiddleware
 from ai_coding_harness.agent.middleware.guard import LoopGuardMiddleware
 from ai_coding_harness.agent.prompts import QA_AGENT_PROMPT
-from ai_coding_harness.agent.turn_state import TurnState, TurnStop
+from ai_coding_harness.agent.turn_state import TurnStop
 from ai_coding_harness.config import Settings
 from ai_coding_harness.db import AgentSession
 from ai_coding_harness.db.models import ExecutionEvent, ExecutionRun
@@ -38,6 +37,7 @@ from ai_coding_harness.observability.execution_audit import (
 from ai_coding_harness.observability.tool_audit_policy import tool_evidence
 from ai_coding_harness.tools.execution_audit import build_execution_audit_tools
 from tests.postgres_database import PostgresTestDatabase, postgres_url
+from tests.turn_context import turn_context
 
 
 class _FakeModel(GenericFakeChatModel):
@@ -52,10 +52,9 @@ class _DisconnectedModel(_FakeModel):
 
 async def test_repeat_guard_records_blocked_arguments_before_tool_body():
     audit = Mock(terms=(), start_tool=AsyncMock(side_effect=[1, 2, 3]), finish_tool=AsyncMock())
-    from tests.turn_context import turn_context
 
-    state = TurnState()
-    state.execution_audit = audit
+    context = turn_context()
+    context.execution_audit = audit
     executed = []
 
     @tool
@@ -82,7 +81,7 @@ async def test_repeat_guard_records_blocked_arguments_before_tool_body():
     with pytest.raises(TurnStop):
         await agent.ainvoke(
             {"messages": [("user", "Check the plan")]},
-            {"configurable": {"turn_state": state}}, context=turn_context(state),
+            context=context,
         )
     decisions = [
         call.kwargs for call in audit.record.call_args_list if call.kwargs["kind"] == "decision"
@@ -233,15 +232,16 @@ async def test_native_task_collects_delegated_events_and_scopes_qa_reads(tmp_pat
             ],
         )
         try:
+            context = turn_context()
+            context.execution_audit = record
             await supervisor.ainvoke(
                 {"messages": [("user", "Validate the plan")]},
                 {
                     "configurable": {
                         "thread_id": thread,
-                        "turn_state": SimpleNamespace(execution_audit=record),
                     },
                     "metadata": {AUDIT_RUN_METADATA_KEY: record.run_id},
-                },
+                }, context=context,
             )
         finally:
             await record.finish("completed", {}, task_id=8)

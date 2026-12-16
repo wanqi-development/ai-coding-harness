@@ -22,7 +22,7 @@ from ai_coding_harness.agent.profiles import (
     profile_for,
 )
 from ai_coding_harness.agent.turn_context import TurnContext
-from ai_coding_harness.agent.turn_state import TurnState, TurnStop
+from ai_coding_harness.agent.turn_state import TurnStop
 from ai_coding_harness.config import Settings
 from ai_coding_harness.db import Database
 from ai_coding_harness.observability.execution_audit import (
@@ -32,9 +32,7 @@ from ai_coding_harness.observability.execution_audit import (
 from ai_coding_harness.observability.logging import MAIN_AGENT
 from ai_coding_harness.safety.redact import redact
 from ai_coding_harness.server.output_run_context import current_output_run
-from ai_coding_harness.session.manager import Session, SessionManager
-from ai_coding_harness.session.sandbox_runtime import SandboxRuntime
-from ai_coding_harness.session.workspace import Workspace
+from ai_coding_harness.session.manager import SessionManager
 from ai_coding_harness.tools.review import SAVE_REVIEW_TOOL, cleanup_pr_review_snapshots
 from ai_coding_harness.tools.work_task import WORK_TARGET_INTERRUPT
 
@@ -83,27 +81,17 @@ class TurnExecutor:
 
     async def execute(
         self,
-        session: Session,
-        runtime: SandboxRuntime | Workspace,
-        message: str,
+        context: TurnContext,
         intent: str,
         terms: tuple[str, ...],
         *,
-        state: TurnState,
         clarification: dict[str, Any] | None = None,
         started_at: float | None = None,
         resume: Command | None = None,
         continuation: TurnContinuation | None = None,
         agent: Any = None,
     ) -> AsyncIterator[dict[str, Any]]:
-        context = TurnContext(session, runtime, state)
-        if continuation is not None:
-            context.binding_failed = continuation.binding_failed
-            context.guard = continuation.restore_guard()
-            context.handoff = continuation.restore_handoff()
-            context.plan = continuation.restore_plan()
-            context.pr = continuation.restore_pr()
-            context.skills = continuation.restore_skills()
+        session = context.session
         audit = None
         if self._database is not None:
             audit = ExecutionRecorder(
@@ -114,13 +102,13 @@ class TurnExecutor:
                 run_id=continuation.audit_run_id if continuation is not None else None,
             )
             await audit.start()
-        state.execution_audit = audit
+        context.execution_audit = audit
         paused = False
         status = "completed"
         detail: dict[str, Any] = {}
         try:
             async with aclosing(self._execute(
-                context, message, intent, terms,
+                context, intent, terms,
                 clarification=clarification, started_at=started_at,
                 resume=resume, continuation=continuation, agent=agent,
             )) as stream:
@@ -142,7 +130,7 @@ class TurnExecutor:
                     await cleanup_pr_review_snapshots(context.runtime.backend, context.pr)
                 except Exception:
                     logger.exception("回收 PR 审查快照失败")
-            state.execution_audit = None
+            context.execution_audit = None
             if audit is not None:
                 if context.guard.aborted is not None:
                     status = "interrupted"
@@ -153,7 +141,6 @@ class TurnExecutor:
     async def _execute(
         self,
         context: TurnContext,
-        message: str,
         intent: str,
         terms: tuple[str, ...],
         *,
@@ -163,7 +150,7 @@ class TurnExecutor:
         continuation: TurnContinuation | None = None,
         agent: Any = None,
     ) -> AsyncIterator[dict[str, Any]]:
-        session, runtime, state = context.session, context.runtime, context.state
+        session, runtime, message = context.session, context.runtime, context.request.message
         # 装配形态按本轮意图定：qa / plan 单智能体，coding 挂三个子智能体
         # （表见 agent/profiles.py）。同一会话换形态不影响历史 —— thread 是共享的。
         profile = profile_for(intent)
@@ -172,7 +159,7 @@ class TurnExecutor:
         if started_at is None:
             started_at = time.perf_counter()
         approval_turn = {"message": message, "intent": intent, "clarification": clarification}
-        audit = state.execution_audit
+        audit = context.execution_audit
         config = RunnableConfig(
             metadata={AUDIT_RUN_METADATA_KEY: audit.run_id} if audit is not None else {},
             configurable={
@@ -183,8 +170,7 @@ class TurnExecutor:
                 "clarification": clarification,
                 # 智能体是长期存活对象，词表只能逐轮经 config 注入（脱敏中间件读它）
                 "redact_terms": terms,
-                # 同上是逐轮的东西：循环守卫数重复、handoffTask 重判与交接都用它
-                "turn_state": state,
+                # 仅由外层汇总整轮调用次数。
                 "log_outer_turn_calls": True,
                 # RunHub grants one turn at a time. A planning turn has no active coder.
                 "allow_stopped_plan_close": profile.form == PLAN_FORM,
@@ -217,7 +203,7 @@ class TurnExecutor:
             stop: TurnStop | None = None,
             include_changes: bool = False,
         ) -> dict[str, Any] | None:
-            log_turn_calls(state.accounting, interrupted=True)
+            log_turn_calls(context.accounting, interrupted=True)
             result = collector.snapshot()
             progress = result.progress
             if stop is not None and result.text:
@@ -226,7 +212,7 @@ class TurnExecutor:
                 session,
                 intent,
                 run_log,
-                accounting=state.accounting,
+                accounting=context.accounting,
                 interrupted=True,
                 model_role=profile.form,
             )
@@ -265,7 +251,7 @@ class TurnExecutor:
                 return
             result = collector.snapshot(include_draft=True)
             usage = self._usage.snapshot(
-                session, intent, run_log, accounting=state.accounting,
+                session, intent, run_log, accounting=context.accounting,
                 commit_context=False, model_role=profile.form,
             )
             extra = {
@@ -314,7 +300,7 @@ class TurnExecutor:
                                 session,
                                 intent,
                                 run_log,
-                                accounting=state.accounting,
+                                accounting=context.accounting,
                                 model_role=profile.form,
                             )
                             if live is not None:
@@ -447,7 +433,7 @@ class TurnExecutor:
             extra={"agent": MAIN_AGENT},
         )
         usage = self._usage.snapshot(
-            session, intent, run_log, accounting=state.accounting, model_role=profile.form
+            session, intent, run_log, accounting=context.accounting, model_role=profile.form
         )
         self._usage.log_cost(
             session,

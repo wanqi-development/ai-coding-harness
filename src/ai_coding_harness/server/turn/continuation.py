@@ -15,15 +15,10 @@ from ai_coding_harness.agent.turn_context import TurnContext
 from ai_coding_harness.agent.turn_state import (
     TurnAccounting,
     TurnRequest,
-    TurnState,
 )
 
 from .collector import TurnStreamCollector
 from .common import _redacted_parts
-
-_RUNTIME_FIELDS = (
-    "expired_credential_names",
-)
 
 
 @dataclass(frozen=True, slots=True)
@@ -55,7 +50,7 @@ class TurnContinuation:
         collector: TurnStreamCollector,
         terms: tuple[str, ...],
     ) -> TurnContinuation:
-        state, task = context.state, context.task
+        task = context.task
         plan, pr = context.plan, context.pr
         result = collector.snapshot()
         guard_fields = context.guard.checkpoint()
@@ -63,21 +58,21 @@ class TurnContinuation:
         return cls(
             state={
                 "intent_context": {
-                    "previous_intent": state.intent_context.previous_intent,
-                    "dialogue": [dict(item) for item in state.intent_context.dialogue],
+                    "previous_intent": context.request.previous_intent,
+                    "dialogue": [dict(item) for item in context.request.dialogue],
                 },
                 **plan.checkpoint(),
                 **pr.checkpoint(),
                 "task_context": task.checkpoint() if task else None,
-                "intent_usage": dict(state.accounting.intent_usage),
-                "calls_by_role": dict(state.accounting.calls_by_role),
-                "counted_tool_calls": sorted(state.accounting.counted_tool_calls),
+                "intent_usage": dict(context.accounting.intent_usage),
+                "calls_by_role": dict(context.accounting.calls_by_role),
+                "counted_tool_calls": sorted(context.accounting.counted_tool_calls),
                 **guard_fields,
                 **context.handoff.checkpoint(),
                 "runtime_state": {
                     "review_id": pr.review_id,
                     "review_payload": pr.review_payload,
-                    **{name: getattr(state, name) for name in _RUNTIME_FIELDS},
+                    "expired_credential_names": context.expired_credential_names,
                     "awaiting_plan_confirmation_id": plan.awaiting_confirmation_id,
                     "work_target_binding_failed": context.binding_failed,
                     "validation_version": validation_version,
@@ -85,7 +80,7 @@ class TurnContinuation:
                 },
             },
             pr_refs=pr.refs,
-            audit_run_id=state.execution_audit.run_id if state.execution_audit is not None else None,
+            audit_run_id=context.execution_audit.run_id if context.execution_audit is not None else None,
             stream={
                 "text": result.text,
                 "parts": _redacted_parts(result.parts, terms),
@@ -151,7 +146,7 @@ class TurnContinuation:
             "validation_version": self.state.get("runtime_state", {}).get("validation_version", ""),
         })
 
-    def restore_state(self, *, message: str) -> TurnState:
+    def restore_context(self, session, runtime, *, message: str) -> TurnContext:
         saved = self.state
         accounting = TurnAccounting(
             intent_usage=dict(saved.get("intent_usage") or {}),
@@ -162,12 +157,16 @@ class TurnContinuation:
             counted_tool_calls=set(saved.get("counted_tool_calls", ())),
         )
         runtime_state = saved.get("runtime_state", {})
-        state = TurnState(
-            message=message,
-            accounting=accounting,
-            intent_context=TurnRequest(**(saved.get("intent_context") or {})),
-        )
-        for name in _RUNTIME_FIELDS:
-            if name in runtime_state:
-                setattr(state, name, runtime_state[name])
-        return state
+        request = TurnRequest(**(saved.get("intent_context") or {}))
+        request.message = message
+        context = TurnContext(session, runtime, request, accounting)
+        context.expired_credential_names = {
+            key: list(names) for key, names in runtime_state.get("expired_credential_names", {}).items()
+        }
+        context.binding_failed = self.binding_failed
+        context.guard = self.restore_guard()
+        context.handoff = self.restore_handoff()
+        context.plan = self.restore_plan()
+        context.pr = self.restore_pr()
+        context.skills = self.restore_skills()
+        return context

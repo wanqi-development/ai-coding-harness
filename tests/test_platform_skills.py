@@ -31,7 +31,8 @@ from ai_coding_harness.agent.middleware.assembly import MiddlewareContext, get_m
 from ai_coding_harness.agent.middleware.role_skills import TurnSkills
 from ai_coding_harness.agent.middleware.skill_validation import SkillToolValidationMiddleware
 from ai_coding_harness.agent.profiles import SKILL_CREATOR_FORM, profile_for
-from ai_coding_harness.agent.turn_state import TurnState
+from ai_coding_harness.agent.turn_context import TurnContext
+from ai_coding_harness.agent.turn_state import TurnRequest
 from ai_coding_harness.backends.opensandbox_backend import OpenSandboxBackend
 from ai_coding_harness.config import Settings
 from ai_coding_harness.constants.paths import SANDBOX_SKILLS_DIR, draft_root, import_root
@@ -707,7 +708,7 @@ async def test_skill_publish_resumes_through_chat_approval(skill_env, legacy):
     message = "发布 release-notes"
     before = [
         event async for event in service._executor.execute(
-            session, runtime, message, "skill-manager", (), state=TurnState()
+            TurnContext(session, runtime, TurnRequest(message=message)), "skill-manager", ()
         )
     ]
     [approval] = [event["approval"] for event in before if event["type"] == "approval"]
@@ -794,10 +795,12 @@ async def test_global_draft_name_and_in_place_publish_repair_with_one_batch(skil
     await sandbox.write_file(f"{work}/SKILL.md", DOCUMENT)
     await sandbox.write_file(f"{work}/assets/file.bin", b"bytes")
     await sandbox.write_file(f"{other}/SKILL.md", DOCUMENT)
-    state = TurnState()
-    state.execution_audit = SimpleNamespace(run_id=str(uuid4()))
+    from tests.turn_context import tool_config, turn_context
+
+    context = turn_context()
+    context.execution_audit = SimpleNamespace(run_id=str(uuid4()))
     saved = await tools()["save_skill_draft"].ainvoke(
-        {"name": name}, config={"configurable": {"turn_state": state}},
+        {"name": name}, config=tool_config(context),
     )
     assert saved["revision"] == 1
     conflict = await tools("other")["save_skill_draft"].ainvoke({"name": name})
@@ -807,7 +810,7 @@ async def test_global_draft_name_and_in_place_publish_repair_with_one_batch(skil
     async with database.session() as db:
         draft = await db.scalar(select(PlatformSkillVersion).where(PlatformSkillVersion.name == name))
         assert (draft.status, draft.session_id, draft.user_id, draft.run_id) == (
-            "draft", 1, 1, state.execution_audit.run_id,
+            "draft", 1, 1, context.execution_audit.run_id,
         )
         files = select(PlatformSkillVersionFile.id).where(PlatformSkillVersionFile.version_id == draft.id)
         before = list(await db.scalars(files.order_by(PlatformSkillVersionFile.id)))

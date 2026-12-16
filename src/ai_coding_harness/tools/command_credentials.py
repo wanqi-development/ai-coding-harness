@@ -8,14 +8,13 @@ from langgraph.prebuilt import ToolRuntime
 from langgraph.types import interrupt
 from sqlalchemy import or_, select
 
-from ai_coding_harness.agent.turn_context import current_task
+from ai_coding_harness.agent.turn_context import current_turn
 from ai_coding_harness.config import Settings
 from ai_coding_harness.db import Database
 from ai_coding_harness.db.dao import git_approvals
 from ai_coding_harness.db.dao.work_tasks import ACTIVE_TASK_STATUSES
 from ai_coding_harness.db.models import PullRequest, SessionRepository, WorkTask
 from ai_coding_harness.infra.temporary_credentials import TemporaryCredentials
-from ai_coding_harness.tools.context import get_configurable
 
 logger = logging.getLogger(__name__)
 
@@ -50,11 +49,10 @@ async def request_command_variables(
     env_hints: dict[str, dict[str, str | bool]],
 ) -> tuple[dict[str, str], str | None]:
     """Return requested temporary values and a submission key for post-command cleanup."""
-    turn = get_configurable("turn_state")
-    task = current_task()
+    turn = current_turn()
+    task = turn.task if turn else None
     task_id = task.task_id if task else None
-    expired_by_repo = getattr(turn, "expired_credential_names", None)
-    expired_names = expired_by_repo.setdefault(str(repository_id), []) if expired_by_repo is not None else []
+    expired_names = turn.expired_credential_names.setdefault(str(repository_id), []) if turn else []
     task_key = None
     if type(task_id) is int:
         async with database.session() as db:

@@ -63,7 +63,6 @@ from ai_coding_harness.agent.middleware.tool_integrity import (
 from ai_coding_harness.agent.turn_state import (
     ABORT_REASON,
     LOOP_ABORT_MARKER,
-    TurnState,
     TurnStop,
 )
 
@@ -88,7 +87,6 @@ __all__ = [
     "RedactionMiddleware",
     "StreamUsageMiddleware",
     "ToolCallIdMiddleware",
-    "TurnState",
     "TurnStop",
     "build_memory_middleware",
     "now_stamp",

@@ -19,23 +19,14 @@ from langgraph.prebuilt.tool_node import ToolCallRequest
 from ai_coding_harness.agent.middleware import (
     DelegationGateMiddleware,
     LoopGuardMiddleware,
-    TurnState,
 )
 from tests.turn_context import tool_config, turn_context
 
 
 @pytest.fixture
 def use_state():
-    """只给「闸门在循环计数外侧」那条用例用：循环守卫读的是 configurable。"""
-
-    def _use(state: TurnState | None) -> None:
-        configurable: dict[str, Any] = {}
-        if state is not None:
-            configurable["turn_state"] = state
-        var_child_runnable_config.set({"configurable": configurable})
-
     token = var_child_runnable_config.set({"configurable": {}})
-    yield _use
+    yield
     var_child_runnable_config.reset(token)
 
 
@@ -105,10 +96,9 @@ async def _run(
 
 @pytest.mark.parametrize("waiting", [True, False], ids=["unconfirmed-plan", "parallel-planner"])
 async def test_coder_waits_for_planning_and_confirmation(use_state, waiting):
-    state = TurnState()
     coder = {"name": "task", "args": {"subagent_type": "coder"}, "id": "coder"}
     calls = [coder]
-    context = turn_context(state)
+    context = turn_context()
     if waiting:
         context.plan.awaiting_confirmation_id = 42
     else:

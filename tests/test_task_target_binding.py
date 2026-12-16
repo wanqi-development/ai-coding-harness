@@ -156,7 +156,7 @@ async def test_target_is_bound_inside_executor_ignoring_old_task_9(tmp_path, mon
                 assert current_turn().task is None
                 assert current_turn().workspace is None
                 assert message in state["messages"][-1].content
-                assert previous == config["configurable"]["turn_state"].intent_context.dialogue[-1]["content"]
+                assert previous == current_turn().request.dialogue[-1]["content"]
                 args = {"requirement_summary": "continue", "relation": "same", "session_repo_id": binding.id}
                 args.update({"plan_id": 79, "operation": "verify"} if delivery else {"pr_number": 39})
                 if by_task:
@@ -323,7 +323,6 @@ async def test_plain_task_is_bound_once_and_reopened_by_exact_id(tmp_path, multi
     import json
     from dataclasses import replace
 
-    from ai_coding_harness.agent.turn_state import TurnState
     from ai_coding_harness.server.turn.task_target import WorkTarget, bind_work_target
 
     settings = Settings(_env_file=None, database_url=postgres_url())
@@ -352,8 +351,7 @@ async def test_plain_task_is_bound_once_and_reopened_by_exact_id(tmp_path, multi
         sandbox = SimpleNamespace(run=AsyncMock(return_value=SimpleNamespace(exit_code=0)))
         runtime = SandboxRuntime(sandbox=sandbox, backend=object())
         saver = InMemorySaver()
-        state = TurnState()
-        config = {"configurable": {"thread_id": session.public_id, "turn_state": state}}
+        config = {"configurable": {"thread_id": session.public_id}}
 
         def graph(scoped):
             tools = build_work_task_tools(WorkTaskContext(
@@ -369,7 +367,6 @@ async def test_plain_task_is_bound_once_and_reopened_by_exact_id(tmp_path, multi
         agent = graph(session)
         await agent.ainvoke({"messages": [call]}, config)
         pending, = (await agent.aget_state(config)).interrupts
-        assert not hasattr(state, "task_context")
         scoped, workspace = await bind_work_target(
             manager, database, None, session, runtime, WorkTarget.model_validate(pending.value),
         )

@@ -9,7 +9,6 @@ from types import SimpleNamespace
 import pytest
 from langchain_core.runnables.config import var_child_runnable_config
 
-from ai_coding_harness.agent.turn_state import TurnState
 from ai_coding_harness.config import Settings
 from ai_coding_harness.session.context import Session
 from ai_coding_harness.session.sandbox_runtime import SandboxRuntime
@@ -168,8 +167,7 @@ class TestRoundStateCapture:
             return _plan(id=11, content="方案正文", steps=[])
 
         monkeypatch.setattr(plan_mod.dao, "get_latest_plan", fake_get)
-        state = TurnState()
-        context = turn_context(state)
+        context = turn_context()
         token = var_child_runnable_config.set(tool_config(context))
         try:
             tool = next(
@@ -191,8 +189,7 @@ class TestRoundStateCapture:
                 return {"number": 88, "html_url": "https://example/pr/88"}
 
         monkeypatch.setattr(git_mod, "build_git_client", lambda *_a, **_kw: _Client())
-        state = TurnState()
-        context = turn_context(state)
+        context = turn_context()
         token = var_child_runnable_config.set(tool_config(context))
         try:
             tool = next(
@@ -222,8 +219,7 @@ class TestRoundStateCapture:
                 return {"number": 99, "html_url": "https://example/pr/99"}
 
         monkeypatch.setattr(git_mod, "build_git_client", lambda *_a, **_kw: _Client())
-        state = TurnState()
-        context = turn_context(state)
+        context = turn_context()
         token = var_child_runnable_config.set(tool_config(context))
         try:
             tool = next(
@@ -268,8 +264,7 @@ class TestRoundStateCapture:
 
         monkeypatch.setattr(git_mod, "build_git_client", lambda *_a, **_kw: _Client())
         monkeypatch.setattr(git_mod.dao, "upsert_pull_request", fake_upsert)
-        state = TurnState()
-        context = turn_context(state)
+        context = turn_context()
         context.plan.plan_id = 57
         token = var_child_runnable_config.set(tool_config(context))
         try:

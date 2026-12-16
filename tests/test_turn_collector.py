@@ -8,7 +8,7 @@ from langchain_core.messages import AIMessage
 from ai_coding_harness.agent.guard_state import GuardState
 from ai_coding_harness.agent.plan_state import PlanState
 from ai_coding_harness.agent.pr_state import PrReviewTarget, PrState
-from ai_coding_harness.agent.turn_state import TurnRequest, TurnState
+from ai_coding_harness.agent.turn_state import TurnRequest
 from ai_coding_harness.core.stream import RUN_EVENT_KIND
 from ai_coding_harness.server.turn.collector import StreamSignal, ToolFinished, TurnStreamCollector
 from ai_coding_harness.server.turn.continuation import TurnContinuation
@@ -24,13 +24,11 @@ def test_checkpoint_keeps_only_binding_identity_and_does_not_grant_execution():
     import json
     from types import SimpleNamespace
 
-    from ai_coding_harness.agent.turn_state import TurnState
     from ai_coding_harness.server.turn.continuation import TurnContinuation
     from ai_coding_harness.session.task_context import TaskContext
 
     task = TaskContext(1, 4, "/old/checkout", task_id=9, plan_id=79, branch="feature/test",
                        base_ref="main", operation="verify")
-    state = TurnState()
     plan = PlanState(plan_id=88)
     assert task.task_id == 9 and task.plan_id == 79 and task.delivery_only
     assert task.session_repo_id == 4 and plan.confirmed_plan_id is None
@@ -38,7 +36,7 @@ def test_checkpoint_keeps_only_binding_identity_and_does_not_grant_execution():
         snapshot=lambda: SimpleNamespace(text="", parts=[], run_events=[]),
         run_log=SimpleNamespace(usage_snapshot=dict),
     )
-    context = turn_context(state, task)
+    context = turn_context(task=task)
     context.plan = plan
     context.binding_failed = True
     snapshot = TurnContinuation.capture(context, collector, ()).to_details()
@@ -48,7 +46,7 @@ def test_checkpoint_keeps_only_binding_identity_and_does_not_grant_execution():
     saved = TurnContinuation.from_details(json.loads(encoded))
     assert saved.workspace_checkpoint() == task.checkpoint()
     assert saved.binding_failed
-    resumed = saved.restore_state(message="continue")
+    resumed = saved.restore_context(context.session, context.runtime, message="continue")
     assert saved.restore_plan().plan_id == 88 and not hasattr(resumed, "task_context")
 
 
@@ -97,11 +95,11 @@ def test_approval_snapshot_round_trip_restores_usage_and_replay_state():
     collector = _collector()
     list(collector.feed(message_finish(usage={"input_tokens": 10, "output_tokens": 2})))
     list(collector.feed(tool_start("execute", call_id="resume-call")))
-    state = TurnState(message="继续", intent_context=TurnRequest(previous_intent="coding", dialogue=[{"role": "user", "content": "旧消息"}]))
-    state.accounting.intent_usage.update(input=20, output=2, calls=1)
-    state.accounting.count_model("main")
-    state.accounting.count_tool("coder", "resume-call", task_id="first-task")
-    state.accounting.last_usage_frame = 123.0
+    context = turn_context(TurnRequest(message="继续", previous_intent="coding", dialogue=[{"role": "user", "content": "旧消息"}]))
+    context.accounting.intent_usage.update(input=20, output=2, calls=1)
+    context.accounting.count_model("main")
+    context.accounting.count_tool("coder", "resume-call", task_id="first-task")
+    context.accounting.last_usage_frame = 123.0
     pr = PrState(number=2, review_id=5, review_payload={"review_id": 5})
     pr.refs = {"base": "main", "head": "feature/test"}
     guard = GuardState(validation_version="version", last_validation="passed")
@@ -112,8 +110,8 @@ def test_approval_snapshot_round_trip_restores_usage_and_replay_state():
     pr.review_targets[2] = PrReviewTarget(2, "main", "base", "feature/test", "head", "snapshot")
     plan = PlanState(plan_id=7, confirmed_plan_id=6, awaiting_confirmation_id=8)
     plan.record_attempt(6, "S1", 2)
-    context = turn_context(state)
     context.guard, context.plan, context.pr = guard, plan, pr
+    context.expired_credential_names = {"42": ["TOKEN"]}
     paused = TurnContinuation.capture(context, collector, ())
     payload = json.loads(json.dumps(paused.to_details()))
     assert set(payload["state"]["intent_context"]) == {"previous_intent", "dialogue"}
@@ -121,10 +119,12 @@ def test_approval_snapshot_round_trip_restores_usage_and_replay_state():
     payload["state"]["delivery"] = {"request": {"create_pr": True}}  # legacy payload
     resumed = TurnContinuation.from_details(payload)
 
-    restored = resumed.restore_state(
-        message="继续",
+    restored = resumed.restore_context(
+        context.session, context.runtime, message="继续",
     )
-    assert restored.intent_context == state.intent_context and resumed.restore_plan() == plan
+    assert restored.expired_credential_names == {"42": ["TOKEN"]}
+    assert restored.execution_audit is None
+    assert restored.request == context.request and resumed.restore_plan() == plan
     restored_plan = resumed.restore_plan()
     restored_plan.record_attempt(6, "S2", 1)
     restored_plan.repaired(6, ["S2"])
@@ -153,7 +153,7 @@ def test_approval_snapshot_round_trip_restores_usage_and_replay_state():
 
 @pytest.mark.parametrize("legacy", [False, True])
 def test_publish_interrupt_persists_and_restores_repeat_counts(legacy):
-    state = TurnState(message="发布 Skill")
+    context = turn_context(TurnRequest(message="发布 Skill"))
     guard = GuardState()
     args = {"name": "frontend-design"}
     assert guard.note_call("run_skill_trial", args, "main", input_version="rev-1") == 1
@@ -162,7 +162,6 @@ def test_publish_interrupt_persists_and_restores_repeat_counts(legacy):
     list(collector.feed(tool_start("run_skill_trial", call_id="trial", input=args)))
     list(collector.feed(tool_finish(call_id="trial", output="passed")))
 
-    context = turn_context(state)
     context.guard = guard
     payload = TurnContinuation.capture(context, collector, ()).to_details()
     if legacy:
@@ -214,3 +213,31 @@ def test_handoff_checkpoint_preserves_nested_interrupt_identity_without_live_cal
     handoff.approval = None
     assert handoff.reserve(1) is None
     assert handoff.reserve(2) == 2
+
+
+def test_context_restore_keeps_audit_identity_but_rebuilds_runtime_resources():
+    from types import SimpleNamespace
+
+    from langchain_core.runnables.config import var_child_runnable_config
+
+    from ai_coding_harness.observability.execution_audit import current_recorder
+    from tests.turn_context import tool_config
+
+    source = turn_context()
+    source.execution_audit = SimpleNamespace(run_id="audit-1")
+    source.expired_credential_names = {"7": ["API_KEY"]}
+    token = var_child_runnable_config.set(tool_config(source))
+    try:
+        assert current_recorder() is source.execution_audit
+        saved = TurnContinuation.capture(source, _collector(), ())
+    finally:
+        var_child_runnable_config.reset(token)
+    saved = TurnContinuation.from_details(json.loads(json.dumps(saved.to_details())))
+    replacement = turn_context()
+    restored = saved.restore_context(replacement.session, replacement.runtime, message="继续")
+    assert saved.audit_run_id == "audit-1"
+    assert restored.execution_audit is None
+    assert restored.runtime is replacement.runtime
+    assert restored.expired_credential_names == {"7": ["API_KEY"]}
+    assert replacement.expired_credential_names == {}
+    assert current_recorder() is None

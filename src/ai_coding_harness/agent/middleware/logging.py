@@ -23,8 +23,8 @@ from langgraph.errors import GraphBubbleUp
 from langgraph.runtime import Runtime
 from langgraph.types import Command
 
-from ai_coding_harness.agent.turn_context import TurnContext
-from ai_coding_harness.agent.turn_state import TurnAccounting, TurnState, TurnStop
+from ai_coding_harness.agent.turn_context import current_turn
+from ai_coding_harness.agent.turn_state import TurnAccounting, TurnStop
 from ai_coding_harness.observability.logging import MAIN_AGENT
 from ai_coding_harness.observability.run_log import usage_numbers
 from ai_coding_harness.safety.redact import redact
@@ -125,10 +125,9 @@ class LoggingMiddleware(AgentMiddleware):
     async def aafter_agent(self, state: dict, runtime: Runtime[Any]) -> None:
         if self.agent != MAIN_AGENT or not get_configurable("log_outer_turn_calls"):
             return
-        turn = get_configurable("turn_state")
-        if isinstance(turn, TurnState):
-            context = getattr(runtime, "context", None)
-            interrupted = isinstance(context, TurnContext) and context.guard.aborted is not None
+        turn = current_turn()
+        if turn is not None:
+            interrupted = turn.guard.aborted is not None
             log_turn_calls(turn.accounting, interrupted=interrupted)
 
     @staticmethod
@@ -155,8 +154,8 @@ class LoggingMiddleware(AgentMiddleware):
         args = self._safe(call.get("args", {}), self.arg_limit, terms)
         limit = self.delegation_result_limit if name == "task" else self.result_limit
         started = time.perf_counter()
-        turn = get_configurable("turn_state")
-        if isinstance(turn, TurnState):
+        turn = current_turn()
+        if turn is not None:
             task_id = getattr(request.runtime.execution_info, "task_id", "")
             turn.accounting.count_tool(self.agent, call_id, task_id=task_id)
 
@@ -207,8 +206,8 @@ class LoggingMiddleware(AgentMiddleware):
         handler: Callable[[ModelRequest], Awaitable[ModelResponse]],
     ) -> ModelResponse | ExtendedModelResponse:
         route, count_call = _model_route.get()
-        turn = get_configurable("turn_state")
-        if count_call and isinstance(turn, TurnState):
+        turn = current_turn()
+        if count_call and turn is not None:
             turn.accounting.count_model(self.agent)
         started = time.perf_counter()
 

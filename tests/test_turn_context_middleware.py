@@ -18,7 +18,6 @@ from ai_coding_harness.agent.middleware.context_inject import (
     work_task_block,
 )
 from ai_coding_harness.agent.turn_context import TurnContext, current_task
-from ai_coding_harness.agent.turn_state import TurnState
 from tests.agent_middleware import graph_middleware
 
 _SYSTEM_PROMPT = "SYS-PROMPT-哨兵"
@@ -55,7 +54,6 @@ def _first_system_text(model: _Recorder) -> str:
 
 async def _run(
     *,
-    state: TurnState | None = None,
     context: TurnContext | None = None,
     store=None,
     clarification: dict[str, Any] | None = None,
@@ -75,7 +73,6 @@ async def _run(
     configurable: dict[str, Any] = {
         # Kept in configurable for run bookkeeping, but it must not reach the prompt.
         "intent": "coding",
-        "turn_state": state or TurnState(),
     }
     if clarification is not None:
         configurable["clarification"] = clarification
@@ -110,7 +107,7 @@ class TestPromptContextMiddleware:
         store = InMemoryStore()
         await UserPreferenceStore(store, 1).save("git.branch", "功能分支用 feature/ 前缀。")
         context = turn_context(session=SimpleNamespace(user_id=1))
-        text = _first_system_text(await _run(state=context.state, context=context, store=store))
+        text = _first_system_text(await _run(context=context, store=store))
 
         assert "当轮用户明确要求优先" in text
         assert "- 功能分支用 feature/ 前缀。" in text
@@ -120,9 +117,8 @@ class TestPromptContextMiddleware:
         from ai_coding_harness.session.task_context import TaskContext
         from tests.turn_context import turn_context
 
-        state = TurnState()
         context = turn_context(
-            state, TaskContext(1, 1, "/repo", task_id=7, branch="feat/model-adapter", base_ref="main"),
+            task=TaskContext(1, 1, "/repo", task_id=7, branch="feat/model-adapter", base_ref="main"),
             details={
                 "task_id": 7,
                 "status": "active",
@@ -137,7 +133,7 @@ class TestPromptContextMiddleware:
             }
         )
 
-        text = _first_system_text(await _run(state=state, context=context))
+        text = _first_system_text(await _run(context=context))
 
         assert "## 当前代码任务" in text
         assert "task_id：7" in text
@@ -260,11 +256,12 @@ async def test_native_context_shared_with_subagent_and_isolated_between_turns(mo
 
         repo = 1 if message == "one" else 2
         task = TaskContext(1, repo, f"/repo/{repo}", task_id=repo)
-        context = turn_context(TurnState(message=message), task)
+        context = turn_context(task=task)
+        context.request.message = message
         context.session.user_id = repo
         stream = await agent.astream_events(
             {"messages": [{"role": "user", "content": message}]},
-            config={"configurable": {"turn_state": context.state}}, context=context, version="v3",
+            context=context, version="v3",
         )
         async for _ in stream:
             pass

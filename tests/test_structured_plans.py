@@ -19,8 +19,8 @@ from ai_coding_harness.agent.graph import build_agent
 from ai_coding_harness.agent.middleware.plan_step_context import PlanStepContextMiddleware
 from ai_coding_harness.agent.profiles import profile_for
 from ai_coding_harness.agent.subagents import build_subagents
-from ai_coding_harness.agent.turn_context import TurnEvents
-from ai_coding_harness.agent.turn_state import TurnState
+from ai_coding_harness.agent.turn_context import TurnContext, TurnEvents
+from ai_coding_harness.agent.turn_state import TurnRequest
 from ai_coding_harness.api.routes import sessions as session_routes
 from ai_coding_harness.config import Settings
 from ai_coding_harness.core.codeplatform import RepoSpec
@@ -249,7 +249,7 @@ async def test_plan_delete_resumes_through_turn_approval(plans):
         repo=SimpleNamespace(owner="team", repo="project", token=""),
     )
     before = [event async for event in service._executor.execute(
-        session, runtime, "关闭方案 #1", "plan", (), state=TurnState(),
+        TurnContext(session, runtime, TurnRequest(message="关闭方案 #1")), "plan", (),
     )]
     [approval] = [event["approval"] for event in before if event["type"] == "approval"]
     assert approval["kind"] == "plan_delete"
@@ -305,10 +305,9 @@ async def test_planner_returns_summary_and_preserves_prior_tool_history(plans, c
             middleware_for=lambda role, model: graph_middleware(role, model, profile=profile),
         ),
     )
-    state = TurnState()
+    context = turn_context()
     config = {"configurable": {
         "thread_id": "plan-session",
-        "turn_state": state,
         "log_outer_turn_calls": True,
     }}
     old = _call("updatePlanStatus", "prior", plan_id=9, status="executing")
@@ -317,12 +316,11 @@ async def test_planner_returns_summary_and_preserves_prior_tool_history(plans, c
             HumanMessage("旧方案"), old,
             ToolMessage(receipt, name="updatePlanStatus", tool_call_id="prior"),
             HumanMessage("只出新方案"),
-        ]}, config=config)
-    assert state.accounting.calls_by_role == {"main": (3, 2), "planner": (4, 3)}
+        ]}, config=config, context=context)
+    assert context.accounting.calls_by_role == {"main": (3, 2), "planner": (4, 3)}
     [summary] = [record.message for record in caplog.records if "本轮调用汇总" in record.message]
     assert "模型 7 次 · 工具 5 次" in summary
-    config["configurable"]["turn_state"] = TurnState()
-    await graph.ainvoke({"messages": [HumanMessage("继续讨论")]}, config=config)
+    await graph.ainvoke({"messages": [HumanMessage("继续讨论")]}, config=config, context=turn_context())
 
     transitions = [message for message in result["messages"] if isinstance(message, ToolMessage)]
     brief = next(message for message in transitions if message.tool_call_id == "plan")
@@ -513,12 +511,11 @@ async def test_revision_resumes_same_plan_through_main_planner_and_coder(plans, 
     )
     from ai_coding_harness.session.task_context import TaskContext
 
-    state = TurnState()
-    context = turn_context(state, TaskContext(1, 1, "/repo", task_id=1))
+    context = turn_context(task=TaskContext(1, 1, "/repo", task_id=1))
     context.plan.bind(1)
     context.plan.record_attempt(1, "S2", 4)
     result = await graph.ainvoke({"messages": [HumanMessage("修订受阻的步骤并继续")]}, config={
-        "configurable": {"thread_id": "resume-original", "turn_state": state},
+        "configurable": {"thread_id": "resume-original"},
     }, context=context)
     manifest = next(m for m in result["messages"] if isinstance(m, ToolMessage)
                     and m.tool_call_id == "manifest")
@@ -1055,12 +1052,11 @@ async def test_multi_repository_delivery_runs_backend_first_and_finishes_after_t
             Settings(_env_file=None), repo, database=database, session_id=session_id,
             work_task_ctx=WorkTaskContext(database, session),
         ) if tool.name == "create_pr")
-        state = TurnState()
         bound = TaskContext(
             session_id, binding.id, "/worktree", task_id=task.id, plan_id=1, branch=branch, base_ref="main",
         )
         args = {"task_id": task.id, "title": "change", "body": "tests passed"}
-        context = turn_context(state, bound, session=session)
+        context = turn_context(task=bound, session=session)
         context.plan.bind(1)
         config = tool_config(context)
         assert "仍有步骤未验收" in await pr.ainvoke(args, config=config)

@@ -1,19 +1,14 @@
-"""Shared turn request, accounting and business state."""
+"""Request and usage data for a single turn."""
 
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING
 
 from ai_coding_harness.agent.guard_state import ABORT_REASON, LOOP_ABORT_MARKER, TurnStop
 
 __all__ = [
-    "ABORT_REASON", "LOOP_ABORT_MARKER", "TurnAccounting", "TurnRequest", "TurnState", "TurnStop",
+    "ABORT_REASON", "LOOP_ABORT_MARKER", "TurnAccounting", "TurnRequest", "TurnStop",
 ]
-
-if TYPE_CHECKING:
-    from ai_coding_harness.observability.execution_audit import ExecutionRecorder
-
 
 @dataclass(slots=True)
 class TurnAccounting:
@@ -44,29 +39,3 @@ class TurnRequest:
     previous_intent: str | None = None
     dialogue: list[dict[str, str]] = field(default_factory=list)
     message: str = ""
-
-
-class TurnState:
-    """单轮请求、用量及执行审计。"""
-
-    @property
-    def message(self) -> str:
-        return self.intent_context.message
-
-    @message.setter
-    def message(self, value: str) -> None:
-        self.intent_context.message = value
-
-    def __init__(
-        self,
-        *,
-        message: str | None = None,
-        intent_context: TurnRequest | None = None,
-        accounting: TurnAccounting | None = None,
-    ) -> None:
-        self.accounting = accounting if accounting is not None else TurnAccounting()
-        self.intent_context = intent_context if intent_context is not None else TurnRequest()
-        if message is not None:
-            self.message = message
-        self.expired_credential_names: dict[str, list[str]] = {}
-        self.execution_audit: ExecutionRecorder | None = None

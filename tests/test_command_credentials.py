@@ -189,13 +189,12 @@ async def test_credentials_are_submitted_once_and_restored_by_replacement_worker
             task_id = task.id
 
         restore_config = {"configurable": {"thread_id": session.public_id}}
-        from ai_coding_harness.agent.turn_context import TurnContext
         from tests.turn_context import tool_config, turn_context
 
         initial_context = turn_context(
             task=TaskContext(session.db_id, binding.id, opening_cwd, task_id=task_id), session=session,
         )
-        input_config = {"configurable": {**restore_config["configurable"], "turn_state": initial_context.state}}
+        input_config = restore_config
 
         def graph(target=binding):
             cwd = opening_cwd if target.id == binding.id else "/worktree/api"
@@ -313,7 +312,8 @@ async def test_credentials_are_submitted_once_and_restored_by_replacement_worker
 
         restored_tasks = []
 
-        async def execute(loaded, runtime, *_args, state, resume, **_kwargs):
+        async def execute(context, *_args, resume, **_kwargs):
+            loaded, runtime = context.session, context.runtime
             assert loaded.db_id == session.db_id and runtime.task.session_repo_id == binding.id
             assert runtime.task.task_id == task_id
             assert runtime.task.plan_id == 17
@@ -325,9 +325,8 @@ async def test_credentials_are_submitted_once_and_restored_by_replacement_worker
                 {"approval_id": approval_id, "choice": "expired"} if timed_out else
                 {"approval_id": approval_id, "choice": "provide", "credential_ref": approval_id}
             )
-            config = {"configurable": {"thread_id": session.public_id, "turn_state": state}}
+            config = {"configurable": {"thread_id": session.public_id}}
             agent = _kwargs["agent"]
-            context = TurnContext(loaded, runtime, state)
             result = await agent.ainvoke(resume, config, context=context)
             interrupts = (await agent.aget_state(config)).interrupts
             if interrupts:

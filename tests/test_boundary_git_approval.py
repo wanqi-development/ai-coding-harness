@@ -13,7 +13,7 @@ from langgraph.types import Command
 from ai_coding_harness.agent.middleware import boundary as boundary_module
 from ai_coding_harness.agent.middleware.boundary import BoundaryMiddleware
 from ai_coding_harness.agent.middleware.guard import ToolBudgetMiddleware
-from ai_coding_harness.agent.turn_state import TurnState, TurnStop
+from ai_coding_harness.agent.turn_state import TurnStop
 from ai_coding_harness.safety.git_approval import GitApprovalContext
 from ai_coding_harness.safety.policy import policy_for
 from tests.postgres_database import postgres_dsn
@@ -92,9 +92,8 @@ async def test_git_tool_interrupt_and_resume(monkeypatch, tmp_path, nested, choi
     checkpoint = postgres_dsn()
     from tests.turn_context import turn_context
 
-    state = TurnState()
-    context = turn_context(state)
-    config = {"configurable": {"thread_id": "git-test", "turn_state": state}}
+    context = turn_context()
+    config = {"configurable": {"thread_id": "git-test"}}
     async with AsyncPostgresSaver.from_conn_string(checkpoint) as saver:
         await saver.setup()
         stream = await builder.compile(checkpointer=saver).astream_events(
@@ -114,7 +113,6 @@ async def test_git_tool_interrupt_and_resume(monkeypatch, tmp_path, nested, choi
         assert context.guard.tool_attempts == 1
         resumed = turn_context()
         resumed.guard = context.guard.restore(context.guard.checkpoint())
-        config["configurable"]["turn_state"] = resumed.state
         row.choice = choice
         resume = Command(resume={pending.id: {"approval_id": row.id, "choice": choice}})
         if choice == "terminate":

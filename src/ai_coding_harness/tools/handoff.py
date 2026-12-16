@@ -235,8 +235,6 @@ def build_handoff_tools(ctx: HandoffContext) -> list[BaseTool]:
                 "session_id": get_configurable("session_id"),
                 "project_id": get_configurable("project_id"),
                 "redact_terms": get_redact_terms(),
-                # 尚未迁移的工具仍从 configurable 读取同一份状态。
-                "turn_state": turn_context.state,
                 "log_outer_turn_calls": False,
                 "git_approval_turn": get_configurable("git_approval_turn"),
             },

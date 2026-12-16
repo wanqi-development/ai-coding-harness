@@ -194,11 +194,12 @@ class TestFallbackMiddleware:
     async def test_primary_failure_switches_to_the_fallback_and_logs(
         self, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch,
     ):
-        from ai_coding_harness.agent.turn_state import TurnState
 
-        turn = TurnState()
+        from tests.turn_context import turn_context
+
+        turn = turn_context()
         monkeypatch.setattr(
-            "ai_coding_harness.agent.middleware.logging.get_configurable", lambda _: turn,
+            "ai_coding_harness.agent.middleware.logging.current_turn", lambda: turn,
         )
         primary, fallback = _model("glm-5.3-flash"), _model("deepseek-v4-pro")
         middleware = FallbackMiddleware(

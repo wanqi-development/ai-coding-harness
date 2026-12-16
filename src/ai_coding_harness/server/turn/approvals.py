@@ -220,7 +220,6 @@ class ApprovalFlow:
         continuation = TurnContinuation.from_details(turn)
         try:
             execution = continuation.workspace_checkpoint()
-            state = continuation.restore_state(message=message or "")
             session, runtime = await self._restore_workspace(session, runtime, execution)
         except ValueError as exc:
             yield {"type": "error", "error": str(exc)}
@@ -272,19 +271,14 @@ class ApprovalFlow:
         terms = credential_terms(settings, session.repo)
         detector = credential_detector(terms)
         message = redact_credentials(message, detector)
-        state.message = message
-        state.intent_context.dialogue = [
+        context = continuation.restore_context(session, runtime, message=message)
+        context.request.dialogue = [
             {**item, "content": redact_credentials(item["content"], detector)}
-            for item in state.intent_context.dialogue
+            for item in context.request.dialogue
         ]
         paused = False
         async for event in self._executor.execute(
-            session,
-            runtime,
-            message,
-            intent,
-            terms,
-            state=state,
+            context, intent, terms,
             clarification=turn.get("clarification"),
             continuation=continuation,
             agent=agent,

@@ -15,7 +15,7 @@ from langchain_core.runnables.config import var_child_runnable_config
 
 from ai_coding_harness.agent.profiles import QA_FORM
 from ai_coding_harness.agent.turn_context import TurnContext
-from ai_coding_harness.agent.turn_state import TurnRequest, TurnState
+from ai_coding_harness.agent.turn_state import TurnRequest
 from ai_coding_harness.config import Settings
 from ai_coding_harness.tools.handoff import (
     ALREADY,
@@ -116,8 +116,8 @@ class _StreamingInner:
 def ambient():
     """注入外层 configurable —— 真实路径里由 server 层经 ``RunnableConfig`` 带下来。"""
 
-    def _set(turn_state: Any = None, **extra: Any) -> TurnContext | None:
-        context = turn_context(turn_state) if turn_state is not None else None
+    def _set(request: TurnRequest | None = None, **extra: Any) -> TurnContext | None:
+        context = turn_context(request) if request is not None else None
         config = tool_config(context) if context else {"configurable": {}}
         config["configurable"].update(extra)
         var_child_runnable_config.set(config)
@@ -167,7 +167,7 @@ def _runtime(events: list[dict[str, Any]]) -> ToolRuntime:
 
 @pytest.mark.parametrize("streaming", [False, True])
 async def test_handoff_passes_native_context(ambient, streaming):
-    state = TurnState(message="继续")
+    state = TurnRequest(message="继续")
     ambient(state)
     messages = [AIMessage("完成")]
     inner = _StreamingInner(messages, []) if streaming else _Inner(messages)
@@ -176,14 +176,15 @@ async def test_handoff_passes_native_context(ambient, streaming):
     runtime.context = TurnContext(ctx.session, ctx.runtime, state)
     await _call(build_handoff_tools(ctx)[0], runtime=runtime)
     assert inner.context is runtime.context
-    assert inner.context.state is inner.configs[0]["configurable"]["turn_state"]
+    assert inner.context.request is state
+    assert "turn_state" not in inner.configs[0]["configurable"]
 
 
 class TestRefusals:
     """不交接的那些情形：每条理由都是给模型的指令，不是错误。"""
 
     async def test_no_round_context_refuses(self, ambient):
-        """没有 ``turn_state``（脚本直调工具）时不能瞎跑：交给用户的话由外层说。"""
+        """没有 ``TurnContext``（脚本直调工具）时不能瞎跑：交给用户的话由外层说。"""
         ambient()
         inner = _Inner([AIMessage("不该跑到这里")])
         out = await _call(build_handoff_tools(_context(inner))[0])
@@ -191,9 +192,9 @@ class TestRefusals:
         assert inner.payloads == []
 
     async def test_qa_can_handoff_when_it_resolves_clarification_from_dialogue(self, ambient):
-        state = TurnState(message="继续", intent_context=TurnRequest(
+        state = TurnRequest(message="继续",
             dialogue=[{"role": "assistant", "content": "要实施方案 #79 吗？"}],
-        ))
+        )
         context = ambient(state, clarification={"reason": "分类器未能分流"})
         inner = _Inner([AIMessage("已核对范围")])
         ctx = _context(inner, form=QA_FORM)
@@ -204,7 +205,7 @@ class TestRefusals:
 
     async def test_second_attempt_in_the_same_round_refuses(self, ambient):
         """额度扣在尝试上：同一轮第二次交接直接拒 —— 被拒之后还再试的多半是原地甩锅。"""
-        state = TurnState(message="做点事")
+        state = TurnRequest(message="做点事")
         ambient(state)
         inner = _Inner([AIMessage("来过了")])
         tool = build_handoff_tools(_context(inner))[0]
@@ -217,7 +218,7 @@ class TestRefusals:
 
     async def test_selecting_the_same_form_refuses(self, ambient):
         """重判还落在本形态上：这件事本来就该你做，接着做。"""
-        state = TurnState(message="做点事")
+        state = TurnRequest(message="做点事")
         ambient(state)
         inner = _Inner([AIMessage("不该跑到这里")])
         out = await _call(build_handoff_tools(_context(inner, form=QA_FORM))[0], target_intent="qa")
@@ -239,7 +240,7 @@ class TestDispatch:
     async def test_it_assembles_the_target_form(self, ambient):
         manager_inner = _Inner([AIMessage("方案已经改完了")])
         ctx = _context(manager_inner)
-        state = TurnState(message="别给方案了，直接改")
+        state = TurnRequest(message="别给方案了，直接改")
         ambient(state)
 
         out = await _call(build_handoff_tools(ctx)[0])
@@ -259,7 +260,7 @@ class TestDispatch:
                 tool_finish(call_id="c1", output="class A: pass"),
             ],
         )
-        state = TurnState(message="直接改")
+        state = TurnRequest(message="直接改")
         merged: list[dict[str, Any]] = []
         context = ambient(state)
         context.handoff.usage_sink = merged.append
@@ -288,7 +289,7 @@ class TestDispatch:
             ],
         )
         traces: list[dict[str, Any]] = []
-        state = TurnState(message="直接改")
+        state = TurnRequest(message="直接改")
         ambient(state)
 
         await _call(build_handoff_tools(_context(inner))[0], runtime=_runtime(traces))
@@ -320,7 +321,7 @@ class TestDispatch:
     async def test_inner_run_gets_a_derived_thread(self, ambient):
         """内层不能蹭外层线程：``checkpoint_ns`` 会被重置成 ``""``，两边落到同一个根槽。"""
         inner = _Inner([AIMessage("做完了")])
-        state = TurnState(message="直接改")
+        state = TurnRequest(message="直接改")
         ambient(state)
 
         await _call(build_handoff_tools(_context(inner))[0])
@@ -328,9 +329,9 @@ class TestDispatch:
         assert inner.configs[0]["configurable"]["thread_id"] == "thread-1::handoff-1"
 
     async def test_inner_run_carries_terms_and_the_same_state(self, ambient):
-        """词表要带下去（脱敏）、``TurnState`` 与外层同一个；不注入意图文案。"""
+        """词表要带下去（脱敏）、``TurnRequest`` 与外层同一个；不注入意图文案。"""
         inner = _Inner([AIMessage("做完了")])
-        state = TurnState(message="直接改")
+        state = TurnRequest(message="直接改")
         ambient(state, redact_terms=("synth-token",))
 
         await _call(build_handoff_tools(_context(inner))[0])
@@ -338,12 +339,12 @@ class TestDispatch:
         configurable = inner.configs[0]["configurable"]
         assert "intent" not in configurable
         assert configurable["redact_terms"] == ("synth-token",)
-        assert configurable["turn_state"] is state, "换个 state，内层的重复计数就与外层脱账了"
+        assert inner.context.request is state
 
     async def test_inner_run_gets_its_own_recursion_limit(self, ambient):
         settings = Settings(agent_recursion_limit=77)
         inner = _Inner([AIMessage("做完了")])
-        state = TurnState(message="直接改")
+        state = TurnRequest(message="直接改")
         ambient(state)
 
         await _call(build_handoff_tools(_context(inner, settings=settings))[0])
@@ -357,24 +358,24 @@ class TestDispatch:
         当成外层自己的回答下发并落库 —— 正是要避免的那类「一轮里冒出别人的话」。
         """
         inner = _Inner([AIMessage("做完了")])
-        state = TurnState(message="直接改")
+        state = TurnRequest(message="直接改")
         ambient(state)
 
         await _call(build_handoff_tools(_context(inner))[0])
 
         assert inner.ambient == {}, "内层不该看到外层的事件流上下文"
         # 摘掉之后必须还原：后面还有别的工具要在这个 config 下跑
-        assert var_child_runnable_config.get()["configurable"]["turn_state"] is state
+        assert var_child_runnable_config.get()["configurable"]["__pregel_runtime"].context.request is state
 
     async def test_the_original_wording_is_forwarded(self, ambient):
         """交给对方的是**原话**，不是模型转述 —— 工具上没有「转述」参数就是为了这个。"""
         inner = _Inner([AIMessage("做完了")])
-        state = TurnState(
+        state = TurnRequest(
             message="把 src/a.py 里的 create_user 改成不用 ORM",
-            intent_context=TurnRequest(dialogue=[
+            dialogue=[
                 {"role": "user", "content": "先看看这个仓库"},
                 {"role": "assistant", "content": "再给我出个方案"},
-            ]),
+            ],
         )
         ambient(state)
 
@@ -392,7 +393,7 @@ class TestDispatch:
 
     async def test_notes_are_optional(self, ambient):
         inner = _Inner([AIMessage("做完了")])
-        ambient(TurnState(message="直接改"))
+        ambient(TurnRequest(message="直接改"))
         await _call(build_handoff_tools(_context(inner))[0])
         assert "交接补充" not in inner.inner_message
 
@@ -401,14 +402,14 @@ class TestResultShape:
     async def test_empty_result_is_not_padded_by_the_outer_model(self, ambient):
         """内层没正文：明确说「没拿到结果」，别让外层模型替它编。"""
         inner = _Inner([AIMessage("")])
-        ambient(TurnState(message="直接改"))
+        ambient(TurnRequest(message="直接改"))
         out = await _call(build_handoff_tools(_context(inner))[0])
         assert out == EMPTY_RESULT
 
     async def test_long_result_is_truncated(self, ambient):
         settings = Settings(handoff_result_max=20)
         inner = _Inner([AIMessage("甲" * 200)])
-        ambient(TurnState(message="直接改"))
+        ambient(TurnRequest(message="直接改"))
 
         out = await _call(build_handoff_tools(_context(inner, settings=settings))[0])
 
@@ -419,7 +420,7 @@ class TestResultShape:
     async def test_result_within_the_limit_is_untouched(self, ambient):
         body = "乙" * 20
         inner = _Inner([AIMessage(body)])
-        ambient(TurnState(message="直接改"))
+        ambient(TurnRequest(message="直接改"))
         out = await _call(build_handoff_tools(_context(inner))[0])
         assert "已截断" not in out and body in out
 
@@ -456,7 +457,7 @@ class TestFinalText:
 
 
 async def test_resume_nested_approval_replays_previous_answers_on_original_thread(ambient, monkeypatch):
-    context = ambient(TurnState(message="继续"))
+    context = ambient(TurnRequest(message="继续"))
     context.handoff.count = 1
     context.handoff.approval = {
         "tool_call_id": "handoff-call", "ordinal": 1, "intent": "coding",
@@ -482,7 +483,7 @@ async def test_resume_nested_approval_replays_previous_answers_on_original_threa
 
 
 async def test_configured_handoff_limit_allocates_separate_threads(ambient):
-    ambient(TurnState(message="继续"))
+    ambient(TurnRequest(message="继续"))
     inner = _Inner([AIMessage("已完成")])
     tool = build_handoff_tools(_context(inner, settings=Settings(max_handoffs=2)))[0]
     await _call(tool)
