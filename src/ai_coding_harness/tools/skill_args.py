@@ -32,7 +32,7 @@ from ai_coding_harness.server.resources import relative_path
 
 DraftKind = Literal["package", "skill", "reference", "script", "asset", "resource"]
 RoleAction = Literal["add", "remove", "replace"]
-GuideSection = Literal["description", "references", "test-cases"]
+GuideSection = Literal["description", "references", "test-cases", "specification"]
 DependencyAction = Literal["check", "install"]
 DependencyManager = Literal["uv", "npm"]
 VersionFlag = Literal["--version", "-V", "version"]
@@ -173,7 +173,7 @@ class CopyDraftFileArgs(DraftFileArgs, ImportSkillDraftArgs):
 
 
 class AuthoringGuideArgs(SkillToolArgs):
-    section: GuideSection = Field(description="按需加载描述、参考资料或试跑用例规范。")
+    section: GuideSection = Field(description="按需加载技能描述、参考资料、试跑用例指南或完整的 Skill 格式规范。")
 
 
 class RunSkillScriptArgs(SkillResourceArgs):

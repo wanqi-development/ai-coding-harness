@@ -31,10 +31,20 @@ def test_skill_creator_reuses_the_sandbox_rules_from_coder() -> None:
     assert "平台指南和参考资料只读" in prompt
     assert "INDEX.md" not in prompt
     assert "load_skill_creator_guide" in prompt
-    for section in ("description", "references", "test-cases"):
+    for section in ("description", "references", "test-cases", "specification"):
         assert f"| `{section}` |" in prompt
     assert paths.SKILL_CREATOR_DRAFTS_DIR in prompt
     assert paths.SKILL_CREATOR_IMPORTS_DIR in prompt
+
+
+def test_only_skill_creator_includes_core_authoring_rules() -> None:
+    prompt = build_main_prompt("https://gitee.com/o/r.git", form=SKILL_CREATOR_FORM)
+    heading = "## Skill 的目录结构和正文规范"
+    assert prompt.count(heading) == 1
+    assert "YAML frontmatter" in prompt
+    assert 'load_skill_creator_guide(section="specification")' in prompt
+    for other in (CODING_PROMPT, PLAN_AGENT_PROMPT, QA_AGENT_PROMPT, CODER_PROMPT, PLANNER_PROMPT, REVIEWER_PROMPT):
+        assert heading not in other
 
 
 class TestQa:

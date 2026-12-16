@@ -500,7 +500,7 @@ def build_skill_management(
 def build_authoring_guide_tool(sandbox: Any) -> BaseTool:
     @tool(args_schema=AuthoringGuideArgs)
     async def load_skill_creator_guide(section: GuideSection) -> str:
-        """Load authoring guidance for description, references, or test-cases."""
+        """Load a local Skill guide for description, references, test-cases, or specification."""
         return await sandbox.read_file(f"{SKILL_CREATOR_GUIDES_DIR}/{section}.md")
 
     return load_skill_creator_guide

@@ -32,7 +32,6 @@ from ai_coding_harness.agent.middleware.redaction import (
     RedactionMiddleware,
 )
 from ai_coding_harness.agent.middleware.role_skills import RoleSkillsMiddleware
-from ai_coding_harness.agent.middleware.skill_authoring import SkillCreatorMiddleware
 from ai_coding_harness.agent.middleware.skill_validation import SkillToolValidationMiddleware
 from ai_coding_harness.agent.middleware.stream_usage import StreamUsageMiddleware
 from ai_coding_harness.agent.middleware.summarization import build_summarization
@@ -41,7 +40,7 @@ from ai_coding_harness.agent.middleware.tool_integrity import (
     ToolCallIdMiddleware,
 )
 from ai_coding_harness.agent.model_errors import is_retryable_model_error
-from ai_coding_harness.agent.profiles import PLAN_FORM, QA_FORM, SKILL_CREATOR_FORM, AgentProfile
+from ai_coding_harness.agent.profiles import PLAN_FORM, QA_FORM, AgentProfile
 from ai_coding_harness.config import Settings
 from ai_coding_harness.core.codeplatform import RepoSpec
 from ai_coding_harness.infra.circuit import CircuitStore
@@ -176,8 +175,6 @@ def get_middleware(
     skill_role = context.main_skill_role if is_main else role
     if skill_role is not None and context.backend is not None:
         middleware.append(RoleSkillsMiddleware(context.backend, settings.sandbox_skills_dir, skill_role))
-    if is_main and profile.form == SKILL_CREATOR_FORM:
-        middleware.append(SkillCreatorMiddleware())
     # Fallback and model logging receive one final outcome after this retry chain.
     middleware.append(ModelRetryMiddleware(
         max_retries=3, retry_on=is_retryable_model_error, on_failure="error",
