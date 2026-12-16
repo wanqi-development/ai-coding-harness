@@ -21,6 +21,7 @@ from ai_coding_harness.agent.profiles import (
     QA_FORM,
     profile_for,
 )
+from ai_coding_harness.agent.turn_context import TurnContext
 from ai_coding_harness.agent.turn_state import TurnState, TurnStop
 from ai_coding_harness.backends.user_preferences import (
     PREFERENCE_CONTEXT_MAX_CHARS,
@@ -308,10 +309,12 @@ class TurnExecutor:
                 if inherited and (await agent.aget_state(config)).values.get("messages"):
                     inherited = []
             graph_input = resume if resume is not None else {"messages": [*inherited, {"role": "user", "content": message}]}
+            context = TurnContext(session, runtime, state)
             while True:
                 stream = await agent.astream_events(
                     graph_input,
                     config=config,
+                    context=context,
                     version="v3",
                 )
                 async for event in stream:
@@ -362,6 +365,7 @@ class TurnExecutor:
                     logger.exception("绑定任务工作区失败")
                     result = "无法安全准备目标工作区。"
                 else:
+                    context.bind_workspace(session, runtime)
                     config["configurable"]["project_id"] = session.repo.full_name
                     agent = self._manager.get_agent(runtime, session, profile)
                     result = {**(state.work_task_payload or {}), "worktree": runtime.task.repo_dir,

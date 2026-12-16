@@ -10,7 +10,7 @@ from typing import Any
 from ai_coding_harness.agent.turn_state import (
     PrReviewTarget,
     TurnAccounting,
-    TurnContext,
+    TurnRequest,
     TurnState,
 )
 from ai_coding_harness.config import Settings
@@ -61,7 +61,10 @@ class TurnContinuation:
         result = collector.snapshot()
         return cls(
             state={
-                "intent_context": asdict(state.intent_context),
+                "intent_context": {
+                    "previous_intent": state.intent_context.previous_intent,
+                    "dialogue": [dict(item) for item in state.intent_context.dialogue],
+                },
                 "plan_id": state.plan_id,
                 "confirmed_plan_id": state.confirmed_plan_id,
                 "pr": state.pr,
@@ -160,7 +163,7 @@ class TurnContinuation:
         review_targets = saved.pop("review_targets", {})
         saved.pop("delivery", None)
         saved.pop("history", None)
-        context = TurnContext(**(saved.pop("intent_context", None) or {}))
+        context = TurnRequest(**(saved.pop("intent_context", None) or {}))
         state = TurnState(
             message=message,
             repeats=settings.loop_guard_repeats,

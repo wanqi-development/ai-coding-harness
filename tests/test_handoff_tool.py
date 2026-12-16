@@ -13,7 +13,8 @@ from langchain.tools import ToolRuntime
 from langchain_core.messages import AIMessage
 from langchain_core.runnables.config import var_child_runnable_config
 
-from ai_coding_harness.agent.turn_state import TurnContext, TurnState
+from ai_coding_harness.agent.turn_context import TurnContext
+from ai_coding_harness.agent.turn_state import TurnRequest, TurnState
 from ai_coding_harness.agent.profiles import QA_FORM
 from ai_coding_harness.config import Settings
 from ai_coding_harness.tools.handoff import (
@@ -50,7 +51,10 @@ class _Inner:
         #: 跑内层那一刻的环境 config —— 断言「摘干净了」就靠它
         self.ambient: Any = "未记录"
 
-    async def ainvoke(self, payload: dict[str, Any], config: dict[str, Any] | None = None) -> Any:
+    async def ainvoke(
+        self, payload: dict[str, Any], config: dict[str, Any] | None = None, *, context=None,
+    ) -> Any:
+        self.context = context
         self.payloads.append(payload)
         self.configs.append(config or {})
         self.ambient = var_child_runnable_config.get()
@@ -91,8 +95,9 @@ class _StreamingInner:
         self.configs: list[dict[str, Any]] = []
 
     async def astream_events(
-        self, payload: dict[str, Any], config: dict[str, Any] | None = None, version: str = "v3"
+        self, payload: dict[str, Any], config: dict[str, Any] | None = None, version: str = "v3", *, context=None
     ):
+        self.context = context
         self.payloads.append(payload)
         self.configs.append(config or {})
 
@@ -102,7 +107,7 @@ class _StreamingInner:
 
         return gen()
 
-    async def aget_state(self, config: dict[str, Any] | None = None) -> Any:
+    async def aget_state(self, config: dict[str, Any] | None = None, *, context=None) -> Any:
         return SimpleNamespace(values={"messages": self.messages})
 
 
@@ -162,6 +167,20 @@ def _runtime(events: list[dict[str, Any]]) -> ToolRuntime:
     )
 
 
+@pytest.mark.parametrize("streaming", [False, True])
+async def test_handoff_passes_native_context(ambient, streaming):
+    state = TurnState(message="继续")
+    ambient(state)
+    messages = [AIMessage("完成")]
+    inner = _StreamingInner(messages, []) if streaming else _Inner(messages)
+    ctx = _context(inner)
+    runtime = _runtime([])
+    runtime.context = TurnContext(ctx.session, ctx.runtime, state)
+    await _call(build_handoff_tools(ctx)[0], runtime=runtime)
+    assert inner.context is runtime.context
+    assert inner.context.state is inner.configs[0]["configurable"]["turn_state"]
+
+
 class TestRefusals:
     """不交接的那些情形：每条理由都是给模型的指令，不是错误。"""
 
@@ -174,7 +193,7 @@ class TestRefusals:
         assert inner.payloads == []
 
     async def test_qa_can_handoff_when_it_resolves_clarification_from_dialogue(self, ambient):
-        state = TurnState(message="继续", intent_context=TurnContext(
+        state = TurnState(message="继续", intent_context=TurnRequest(
             dialogue=[{"role": "assistant", "content": "要实施方案 #79 吗？"}],
         ))
         ambient(state, clarification={"reason": "分类器未能分流"})
@@ -354,7 +373,7 @@ class TestDispatch:
         inner = _Inner([AIMessage("做完了")])
         state = TurnState(
             message="把 src/a.py 里的 create_user 改成不用 ORM",
-            intent_context=TurnContext(dialogue=[
+            intent_context=TurnRequest(dialogue=[
                 {"role": "user", "content": "先看看这个仓库"},
                 {"role": "assistant", "content": "再给我出个方案"},
             ]),

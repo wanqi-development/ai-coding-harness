@@ -2,7 +2,12 @@
 
 from __future__ import annotations
 
+import asyncio
+from types import SimpleNamespace
 from typing import Any
+
+from langchain.agents.middleware import AgentMiddleware
+from langchain.tools import ToolRuntime, tool
 
 from langchain_core.language_models.chat_models import BaseChatModel
 from langchain_core.messages import AIMessage, BaseMessage
@@ -14,6 +19,7 @@ from ai_coding_harness.agent.middleware.context_inject import (
     clarification_block,
     work_task_block,
 )
+from ai_coding_harness.agent.turn_context import TurnContext
 from ai_coding_harness.agent.turn_state import TurnState
 from tests.agent_middleware import graph_middleware
 
@@ -172,3 +178,55 @@ def test_clarification_block_supports_direct_handoff_or_a_question() -> None:
 
 def test_no_clarification_means_no_block() -> None:
     assert clarification_block(None) == ""
+
+
+async def test_native_context_shared_with_subagent_and_isolated_between_turns():
+    seen = {}
+
+    class Probe(AgentMiddleware):
+        async def abefore_agent(self, state, runtime):
+            seen.setdefault(runtime.context.request.message, []).append(runtime.context)
+
+    @tool
+    def inspect_turn(runtime: ToolRuntime[TurnContext]) -> str:
+        """Report the current turn."""
+        seen[runtime.context.request.message].append(runtime.context)
+        return "ok"
+
+    class Script(_Recorder):
+        child: bool = False
+
+        def _generate(self, messages, stop=None, run_manager=None, **kwargs):
+            if not self.child and messages[-1].type == "human":
+                todo = AIMessage(content="", tool_calls=[{
+                    "name": "write_todos", "id": "todo",
+                    "args": {"todos": [{"content": "inspect", "status": "in_progress"}]},
+                }])
+                return ChatResult(generations=[ChatGeneration(message=todo)])
+            if messages[-1].type == "tool" and messages[-1].tool_call_id != "todo":
+                return super()._generate(messages)
+            call = {"name": "inspect_turn", "args": {}} if self.child else {
+                "name": "task", "args": {"description": "inspect", "subagent_type": "probe"},
+            }
+            message = AIMessage(content="", tool_calls=[dict(call, id="probe-call")])
+            return ChatResult(generations=[ChatGeneration(message=message)])
+
+    model, child = Script(), Script(child=True)
+    agent = build_agent(
+        model=model, backend=None, tools=[], store=None, checkpointer=None, system_prompt="main",
+        middleware=[Probe(), *graph_middleware("main", model)],
+        subagents=[dict(name="probe", description="probe", system_prompt="probe", model=child,
+                        tools=[inspect_turn], middleware=[Probe(), *graph_middleware("coder", child)])],
+    )
+
+    async def run(message):
+        context = TurnContext(SimpleNamespace(), SimpleNamespace(), TurnState(message=message))
+        stream = await agent.astream_events(
+            {"messages": [{"role": "user", "content": message}]},
+            config={"configurable": {"turn_state": context.state}}, context=context, version="v3",
+        )
+        async for _ in stream:
+            pass
+        assert seen[message] == [context, context, context]
+
+    await asyncio.gather(run("one"), run("two"))

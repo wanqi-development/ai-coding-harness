@@ -82,9 +82,10 @@ class TurnAccounting:
 
 
 @dataclass(slots=True)
-class TurnContext:
+class TurnRequest:
     previous_intent: str | None = None
     dialogue: list[dict[str, str]] = field(default_factory=list)
+    message: str = ""
 
 
 class TurnState:
@@ -97,6 +98,14 @@ class TurnState:
 
     这些字段只活一轮，用于后续中间件判断“本轮是否已经建 PR / 正在执行哪份方案”。
     """
+
+    @property
+    def message(self) -> str:
+        return self.intent_context.message
+
+    @message.setter
+    def message(self, value: str) -> None:
+        self.intent_context.message = value
 
     @property
     def work_task_id(self) -> int | None:
@@ -121,9 +130,9 @@ class TurnState:
     def __init__(
         self,
         *,
-        message: str = "",
+        message: str | None = None,
         task_context: TaskContext | None = None,
-        intent_context: TurnContext | None = None,
+        intent_context: TurnRequest | None = None,
         repeats: int = 5,
         tool_call_limit: int = DEFAULT_TURN_TOOL_CALL_LIMIT,
         tool_call_warning: int = DEFAULT_TURN_TOOL_CALL_WARNING,
@@ -134,9 +143,10 @@ class TurnState:
         work_task_payload: Mapping[str, Any] | None = None,
         accounting: TurnAccounting | None = None,
     ) -> None:
-        self.message = message
         self.accounting = accounting if accounting is not None else TurnAccounting()
-        self.intent_context = intent_context if intent_context is not None else TurnContext()
+        self.intent_context = intent_context if intent_context is not None else TurnRequest()
+        if message is not None:
+            self.message = message
         self.user_preferences: str | None = None
         self.repeats = repeats
         self.tool_call_limit = tool_call_limit

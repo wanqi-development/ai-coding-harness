@@ -5,7 +5,7 @@ import json
 import pytest
 from langchain_core.messages import AIMessage
 
-from ai_coding_harness.agent.turn_state import PrReviewTarget, TurnContext, TurnState
+from ai_coding_harness.agent.turn_state import PrReviewTarget, TurnRequest, TurnState
 from ai_coding_harness.config import Settings
 from ai_coding_harness.core.stream import RUN_EVENT_KIND
 from ai_coding_harness.server.turn.collector import StreamSignal, ToolFinished, TurnStreamCollector
@@ -91,7 +91,7 @@ def test_approval_snapshot_round_trip_restores_usage_and_replay_state():
     collector = _collector()
     list(collector.feed(message_finish(usage={"input_tokens": 10, "output_tokens": 2})))
     list(collector.feed(tool_start("execute", call_id="resume-call")))
-    state = TurnState(message="继续", intent_context=TurnContext(previous_intent="coding", dialogue=[{"role": "user", "content": "旧消息"}]), plan_id=7)
+    state = TurnState(message="继续", intent_context=TurnRequest(previous_intent="coding", dialogue=[{"role": "user", "content": "旧消息"}]), plan_id=7)
     state.accounting.intent_usage.update(input=20, output=2, calls=1)
     state.accounting.count_model("main")
     state.accounting.count_tool("coder", "resume-call", task_id="first-task")
@@ -104,6 +104,7 @@ def test_approval_snapshot_round_trip_restores_usage_and_replay_state():
     state.review_targets[2] = PrReviewTarget(2, "main", "base", "feature/test", "head", "snapshot")
     paused = TurnContinuation.capture(state, collector, ())
     payload = json.loads(json.dumps(paused.to_details()))
+    assert set(payload["state"]["intent_context"]) == {"previous_intent", "dialogue"}
     payload["state"]["pr_state_known"] = True  # legacy field
     payload["state"]["delivery"] = {"request": {"create_pr": True}}  # legacy payload
     resumed = TurnContinuation.from_details(payload)

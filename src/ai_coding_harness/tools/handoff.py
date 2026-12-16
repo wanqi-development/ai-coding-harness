@@ -179,6 +179,7 @@ def build_handoff_tools(ctx: HandoffContext) -> list[BaseTool]:
         else:
             resume_input = None
         handoff_run = f"handoff:{getattr(runtime, 'tool_call_id', None) or ordinal}"
+        turn_context = getattr(runtime, "context", None)
         runtime_config = getattr(runtime, "config", None) or {}
         outer_run = str(runtime_config.get("run_id") or "turn")
         writer = getattr(runtime, "stream_writer", None)
@@ -282,9 +283,9 @@ def build_handoff_tools(ctx: HandoffContext) -> list[BaseTool]:
             streamer = getattr(inner, "astream_events", None)
             if streamer is None:
                 # 单测 / 脚本里的假 agent 可能只有 ainvoke：退回旧路径，日志与账就不记。
-                result = await inner.ainvoke(payload, config=config)
+                result = await inner.ainvoke(payload, config=config, context=turn_context)
             else:
-                stream = await streamer(payload, config=config, version="v3")
+                stream = await streamer(payload, config=config, context=turn_context, version="v3")
                 names = ToolNames()
                 async for event in stream:
                     method = method_of(event)

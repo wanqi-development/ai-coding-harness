@@ -391,3 +391,36 @@ async def test_tool_output_without_terminal_reply_remains_progress(records):
     assert records[0]["extra"]["parts"] == [
         {"kind": "progress_text", "content": "准备检查。"},
     ]
+
+
+async def test_resume_injects_rebuilt_context_with_restored_request(records):
+    from langgraph.types import Command
+
+    from ai_coding_harness.agent.turn_context import TurnContext
+    from ai_coding_harness.server.turn.continuation import TurnContinuation
+
+    class Agent(FakeAgent):
+        async def astream_events(self, *args, **kwargs):
+            self.context = kwargs["context"]
+            self.legacy = kwargs["config"]["configurable"]["turn_state"]
+            return await super().astream_events(*args, **kwargs)
+
+    agent = Agent([])
+    settings = Settings(_env_file=None)
+    svc = HarnessService(settings=settings, manager=_FakeManager(agent), database=_FakeDb())
+    session = SimpleNamespace(public_id=uuid.uuid4(), db_id=42)
+    runtime = SimpleNamespace(sandbox=None, backend=None, agents={})
+    continuation = TurnContinuation.from_details({
+        "state": {"intent_context": {"previous_intent": "qa", "dialogue": []}},
+    })
+    state = continuation.restore_state(message="继续", settings=settings)
+    async for _ in svc._executor.execute(
+        session, runtime, state.message, "coding", (), state=state,
+        resume=Command(resume="approved"), continuation=continuation,
+    ):
+        pass
+    assert isinstance(agent.context, TurnContext)
+    assert agent.context.state is agent.legacy is state
+    assert agent.context.session is session and agent.context.runtime is runtime
+    assert agent.context.request.message == "继续"
+    assert agent.context.request.previous_intent == "qa"

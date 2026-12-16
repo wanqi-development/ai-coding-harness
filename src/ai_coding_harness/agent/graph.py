@@ -19,6 +19,7 @@ from langgraph.checkpoint.base import BaseCheckpointSaver
 from langgraph.graph.state import CompiledStateGraph
 from langgraph.store.base import BaseStore
 
+from ai_coding_harness.agent.turn_context import TurnContext
 from ai_coding_harness.observability.logging import MAIN_AGENT_NAME
 
 # 关闭 deepagents 默认自动添加的 `general-purpose` 子智能体 —— 本项目固定「一主三从」。
@@ -58,6 +59,7 @@ def build_agent(
     """Compile the main agent with the ordered project middleware stack."""
     return create_deep_agent(
         model=model,
+        context_schema=TurnContext,
         tools=tools,
         system_prompt=system_prompt,
         middleware=middleware,

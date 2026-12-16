@@ -24,7 +24,7 @@ from ai_coding_harness.db.models import Plan, PlanCheckout, PlanRepository, Plan
 from ai_coding_harness.server.intent import SOURCE_LLM, IntentDecision
 from ai_coding_harness.server.turn.approvals import ApprovalFlow
 from ai_coding_harness.server.turn.chat import ChatTurn
-from ai_coding_harness.server.turn.intent import TurnContext
+from ai_coding_harness.server.turn.intent import TurnRequest
 from ai_coding_harness.server.turn.records import TurnRecords
 from ai_coding_harness.server.turn.runner import TurnExecutor
 from ai_coding_harness.server.turn.usage import TurnUsage
@@ -114,7 +114,7 @@ async def test_target_is_bound_inside_executor_ignoring_old_task_9(tmp_path, mon
         previous = "方案 #79 已完成，A：继续验收，B：先暂停。" if delivery else "PR #39 待续接"
         message = "选 A" if delivery else "继续处理 39 号 PR 上的合并冲突"
         intents = SimpleNamespace(
-            load_context=AsyncMock(return_value=TurnContext(
+            load_context=AsyncMock(return_value=TurnRequest(
                 dialogue=[{"role": "assistant", "content": previous}],
             )),
             detect=AsyncMock(return_value=(
