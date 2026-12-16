@@ -26,7 +26,6 @@ from langgraph.types import Command
 from pydantic import ValidationError
 from sqlalchemy import create_engine, inspect, select
 
-from tests.session_factory import single_repo_session
 from ai_coding_harness.agent.middleware import role_skills
 from ai_coding_harness.agent.middleware.assembly import MiddlewareContext, get_middleware
 from ai_coding_harness.agent.middleware.role_skills import TurnSkills
@@ -71,6 +70,7 @@ from ai_coding_harness.tools.skills import (
     build_skill_queries,
 )
 from tests.postgres_database import PostgresTestDatabase, postgres_url
+from tests.session_factory import single_repo_session
 
 CASES = [
     {"prompt": "Standardize release notes", "should_trigger": True, "expected": "Changelog"},
@@ -995,3 +995,46 @@ async def test_role_loading_refreshes_from_database_after_assignment_and_delete(
     result = await tools()["delete_skill"].ainvoke({"name": "release-notes", "expected_version": 1})
     assert result["deleted"]
     assert "release-notes" not in {item["name"] for item in await new_turn().for_role("coder")}
+
+
+async def test_turn_skill_snapshot_extends_on_handoff_and_restores_versions(monkeypatch):
+    from ai_coding_harness.server.turn.continuation import TurnContinuation
+    from tests.turn_context import turn_context
+
+    context = turn_context()
+    monkeypatch.setattr(role_skills, "current_turn", lambda: context)
+    version = SimpleNamespace(id=7, description="build", digest="digest")
+    skill = SimpleNamespace(name="compile", roles=["coder"], version=version)
+    query = AsyncMock(side_effect=[[], [skill], []])
+    materialize = AsyncMock(return_value=object())
+    monkeypatch.setattr(role_skills, "catalog", query)
+    monkeypatch.setattr(role_skills, "materialize_package", materialize)
+    qa = TurnSkills(None, None, "/skills", {"qa"})
+    coding = TurnSkills(None, None, "/skills", {"qa", "coder", "planner"})
+    await qa.prepare()
+    await asyncio.gather(coding.prepare(), coding.prepare())
+    assert [c.kwargs["roles"] for c in query.await_args_list] == [{"qa"}, {"planner", "coder"}]
+    assert coding.cached_for_role("coder")[0]["name"] == "compile"
+    assert coding.cached_for_role("planner") == []
+    assert await qa.package_for_role("coder", "compile") is None
+    assert await coding.package_for_role("coder", "compile") is materialize.return_value
+    collector = SimpleNamespace(
+        snapshot=lambda: SimpleNamespace(text="", parts=[], run_events=[]),
+        run_log=SimpleNamespace(usage_snapshot=dict),
+    )
+    checkpoint = TurnContinuation.capture(
+        context.state, collector, (), guard=context.guard, skills=context.skills,
+    )
+    restored = TurnContinuation.from_details(json.loads(json.dumps(checkpoint.to_details())))
+    context = turn_context()
+    context.skills = restored.restore_skills()
+    rebuilt = TurnSkills(None, None, "/skills", {"coder", "planner"})
+    await rebuilt.prepare()
+    assert query.await_count == 2
+    package = AsyncMock(return_value=object())
+    monkeypatch.setattr(role_skills, "load_package", package)
+    assert await rebuilt.package_for_role("coder", "compile") is package.return_value
+    package.assert_awaited_once_with(None, 7)
+    context = turn_context()
+    assert await coding.for_role("coder") == []
+    assert query.await_count == 3

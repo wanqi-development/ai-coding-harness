@@ -92,8 +92,6 @@ class TurnState:
         self.intent_context = intent_context if intent_context is not None else TurnRequest()
         if message is not None:
             self.message = message
-        self.user_preferences: str | None = None
-        self.skill_snapshot = None
         self.max_handoffs = max_handoffs
         #: 本轮真实创建 / 复用的 PR 编号；没有就是 ``None``。
         self.pr: int | None = pr

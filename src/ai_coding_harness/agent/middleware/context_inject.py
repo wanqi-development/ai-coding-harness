@@ -28,7 +28,7 @@ from langchain.agents.middleware import AgentMiddleware, ModelRequest, ModelResp
 from langchain_core.messages import SystemMessage
 
 from ai_coding_harness.agent.clarification import CLARIFY_CLOSE, CLARIFY_INTENTS, CLARIFY_OPEN
-from ai_coding_harness.agent.turn_context import current_turn
+from ai_coding_harness.agent.turn_context import TurnContext
 from ai_coding_harness.tools.context import (
     get_clarification,
     get_configurable,
@@ -126,13 +126,17 @@ class PromptContextMiddleware(AgentMiddleware):
         handler: Callable[[ModelRequest], Awaitable[ModelResponse]],
     ) -> ModelResponse:
         state = get_configurable("turn_state")
-        preferences = getattr(state, "user_preferences", None)
+        context = request.runtime.context
+        preferences = None
+        if isinstance(context, TurnContext):
+            preferences = await context.preferences.load(
+                request.runtime.store, getattr(context.session, "user_id", None),
+            )
         blocks = []
         if preferences is not None:
             blocks.extend((_USER_PREFERENCE_RULES, preferences))
         if self._is_main:
-            context = current_turn()
-            if context and context.workspace:
+            if isinstance(context, TurnContext) and context.workspace:
                 blocks.append(work_task_block(context.workspace.task_payload()))
             confirmed_plan_id = getattr(state, "confirmed_plan_id", None)
             if confirmed_plan_id is not None:

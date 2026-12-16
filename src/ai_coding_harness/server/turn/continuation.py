@@ -7,6 +7,7 @@ from dataclasses import asdict, dataclass
 from typing import Any
 
 from ai_coding_harness.agent.guard_state import GuardState
+from ai_coding_harness.agent.skill_snapshot import SkillSnapshot
 from ai_coding_harness.agent.turn_state import (
     PrReviewTarget,
     TurnAccounting,
@@ -23,7 +24,6 @@ _RUNTIME_FIELDS = (
     "review_id",
     "review_payload",
     "awaiting_plan_confirmation_id",
-    "skill_snapshot",
 )
 
 
@@ -56,6 +56,7 @@ class TurnContinuation:
         collector: TurnStreamCollector,
         terms: tuple[str, ...],
         *, guard: GuardState, task: TaskContext | None = None, binding_failed: bool = False,
+        skills: SkillSnapshot | None = None,
     ) -> TurnContinuation:
         result = collector.snapshot()
         guard_fields = guard.checkpoint()
@@ -81,6 +82,7 @@ class TurnContinuation:
                     **{name: getattr(state, name) for name in _RUNTIME_FIELDS},
                     "work_target_binding_failed": binding_failed,
                     "validation_version": validation_version,
+                    "skill_snapshot": skills.checkpoint() if skills else None,
                 },
                 "review_targets": {
                     str(key): asdict(target) for key, target in state.review_targets.items()
@@ -134,6 +136,9 @@ class TurnContinuation:
         if result:
             result["operation"] = "deliver" if runtime.get("delivery_only") else "resume"
         return result
+
+    def restore_skills(self) -> SkillSnapshot:
+        return SkillSnapshot.restore(self.state.get("runtime_state", {}).get("skill_snapshot"))
 
     def restore_guard(self) -> GuardState:
         return GuardState.restore({

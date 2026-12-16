@@ -57,6 +57,7 @@ async def _run(
     *,
     state: TurnState | None = None,
     context: TurnContext | None = None,
+    store=None,
     clarification: dict[str, Any] | None = None,
 ) -> _Recorder:
     model = _Recorder()
@@ -64,7 +65,7 @@ async def _run(
         model=model,
         backend=None,  # type: ignore[arg-type]
         tools=[],
-        store=None,
+        store=store,
         checkpointer=None,
         system_prompt=_SYSTEM_PROMPT,
         middleware=graph_middleware("main", model),
@@ -99,9 +100,17 @@ class TestPromptContextMiddleware:
         assert "## 当前时间" not in text
 
     async def test_user_preferences_are_present_only_for_the_current_turn(self) -> None:
-        state = TurnState()
-        state.user_preferences = "# 用户偏好\n\n- 功能分支用 feature/ 前缀。"
-        text = _first_system_text(await _run(state=state))
+        from types import SimpleNamespace
+
+        from langgraph.store.memory import InMemoryStore
+
+        from ai_coding_harness.backends.user_preferences import UserPreferenceStore
+        from tests.turn_context import turn_context
+
+        store = InMemoryStore()
+        await UserPreferenceStore(store, 1).save("git.branch", "功能分支用 feature/ 前缀。")
+        context = turn_context(session=SimpleNamespace(user_id=1))
+        text = _first_system_text(await _run(state=context.state, context=context, store=store))
 
         assert "当轮用户明确要求优先" in text
         assert "- 功能分支用 feature/ 前缀。" in text
@@ -182,13 +191,33 @@ def test_no_clarification_means_no_block() -> None:
     assert clarification_block(None) == ""
 
 
-async def test_native_context_shared_with_subagent_and_isolated_between_turns():
+async def test_native_context_shared_with_subagent_and_isolated_between_turns(monkeypatch):
+    from unittest.mock import AsyncMock
+
+    from langgraph.store.memory import InMemoryStore
+
+    from ai_coding_harness.agent.middleware import role_skills
+    from ai_coding_harness.backends.user_preferences import UserPreferenceStore
+
+    store = InMemoryStore()
+    for user_id in (1, 2):
+        await UserPreferenceStore(store, user_id).save("git.branch", f"branch-rule-{user_id}")
+    queries = AsyncMock(return_value=[])
+    monkeypatch.setattr(role_skills, "catalog", queries)
+    skills = role_skills.TurnSkills(None, None, "/skills", {"coder"})
+    prompts = []
     seen = {}
     tasks = {}
 
     class Probe(AgentMiddleware):
         async def abefore_agent(self, state, runtime):
             seen.setdefault(runtime.context.request.message, []).append(runtime.context)
+            await skills.prepare()
+            assert runtime.context.skills.catalog == {"coder": []}
+
+        async def awrap_model_call(self, request, handler):
+            prompts.append((request.runtime.context.session.user_id, request.system_message.text))
+            return await handler(request)
 
     @tool
     def inspect_turn(runtime: ToolRuntime[TurnContext]) -> str:
@@ -217,11 +246,11 @@ async def test_native_context_shared_with_subagent_and_isolated_between_turns():
 
     model, child = Script(), Script(child=True)
     agent = build_agent(
-        model=model, backend=None, tools=[], store=None, checkpointer=None, system_prompt="main",
-        middleware=[Probe(), *graph_middleware("main", model)],
+        model=model, backend=None, tools=[], store=store, checkpointer=None, system_prompt="main",
+        middleware=[*graph_middleware("main", model), Probe()],
         subagents=[{
             "name": "probe", "description": "probe", "system_prompt": "probe", "model": child,
-            "tools": [inspect_turn], "middleware": [Probe(), *graph_middleware("coder", child)],
+            "tools": [inspect_turn], "middleware": [*graph_middleware("coder", child), Probe()],
         }],
     )
 
@@ -232,6 +261,7 @@ async def test_native_context_shared_with_subagent_and_isolated_between_turns():
         repo = 1 if message == "one" else 2
         task = TaskContext(1, repo, f"/repo/{repo}", task_id=repo)
         context = turn_context(TurnState(message=message), task)
+        context.session.user_id = repo
         stream = await agent.astream_events(
             {"messages": [{"role": "user", "content": message}]},
             config={"configurable": {"turn_state": context.state}}, context=context, version="v3",
@@ -242,3 +272,8 @@ async def test_native_context_shared_with_subagent_and_isolated_between_turns():
         assert tasks[message] is task
 
     await asyncio.gather(run("one"), run("two"))
+    assert queries.await_count == 2
+    assert len(prompts) == 10
+    for user_id, text in prompts:
+        assert f"branch-rule-{user_id}" in text
+        assert f"branch-rule-{3 - user_id}" not in text

@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 from functools import partial
 from typing import Any
 
@@ -13,11 +12,12 @@ from deepagents.middleware.skills import (
     SkillsStateUpdate,
 )
 
+from ai_coding_harness.agent.skill_snapshot import SkillSnapshot
+from ai_coding_harness.agent.turn_context import current_turn
 from ai_coding_harness.core.skill_spec import SkillDraft
 from ai_coding_harness.db import Database
 from ai_coding_harness.db.dao.skills import catalog, load_package
 from ai_coding_harness.sandbox.skill_packages import materialize_package
-from ai_coding_harness.tools.context import get_configurable
 
 _SKILL_PROMPT = """{skills_locations}## 本轮分配给当前角色的技能
 {skills_list}{skills_load_warnings}
@@ -39,56 +39,46 @@ class TurnSkills:
         self._sandbox = sandbox
         self.root = root.rstrip("/")
         self._roles = roles
-        self._lock = asyncio.Lock()
-        self._catalog: dict[str, list[SkillMetadata]] | None = None
-        self._versions: dict[tuple[str, str], int] = {}
-        self._packages: dict[int, SkillDraft] = {}
+        self._standalone = SkillSnapshot()
+
+    def _snapshot(self) -> SkillSnapshot:
+        context = current_turn()
+        return context.skills if context else self._standalone
 
     async def prepare(self) -> None:
-        async with self._lock:
-            self._restore_snapshot()
-            if self._catalog is not None:
-                return
-            self._catalog = await self._materialize()
-            state = get_configurable("turn_state")
-            if state is not None:
-                state.skill_snapshot = {
-                    "catalog": self._catalog,
-                    "versions": [
-                        [role, name, version]
-                        for (role, name), version in self._versions.items()
-                    ],
-                }
-
-    def _restore_snapshot(self) -> None:
-        state = get_configurable("turn_state")
-        snapshot = getattr(state, "skill_snapshot", None)
-        if self._catalog is None and snapshot is not None:
-            self._catalog = snapshot["catalog"]
-            self._versions = {(role, name): vid for role, name, vid in snapshot["versions"]}
+        snapshot = self._snapshot()
+        async with snapshot.lock:
+            missing = self._roles.difference(snapshot.catalog)
+            if missing:
+                await self._materialize(snapshot, missing)
 
     async def for_role(self, role: str) -> list[SkillMetadata]:
         await self.prepare()
         return self.cached_for_role(role)
 
     def cached_for_role(self, role: str) -> list[SkillMetadata]:
-        self._restore_snapshot()
-        return (self._catalog or {}).get(role, [])
+        if role not in self._roles:
+            return []
+        return self._snapshot().catalog.get(role, [])
 
     async def package_for_role(self, role: str, name: str) -> SkillDraft | None:
-        self._restore_snapshot()
-        version = self._versions.get((role, name))
-        if version is None:
+        if role not in self._roles:
             return None
-        async with self._lock:
-            if version not in self._packages:
-                self._packages[version] = await load_package(self._database, version)
-            return self._packages[version]
+        snapshot = self._snapshot()
+        async with snapshot.lock:
+            version = snapshot.versions.get((role, name))
+            if version is None:
+                return None
+            if version not in snapshot.packages:
+                snapshot.packages[version] = await load_package(self._database, version)
+            return snapshot.packages[version]
 
-    async def _materialize(self) -> dict[str, list[SkillMetadata]]:
-        result: dict[str, list[SkillMetadata]] = {}
-        for skill in await catalog(self._database, roles=self._roles):
-            roles = self._roles.intersection(skill.roles)
+    async def _materialize(self, snapshot: SkillSnapshot, missing: set[str]) -> None:
+        # Empty lists pin roles with no skills, including across handoff and resume.
+        result: dict[str, list[SkillMetadata]] = {role: [] for role in missing}
+        versions = {}
+        for skill in await catalog(self._database, roles=missing):
+            roles = missing.intersection(skill.roles)
             if not roles:
                 continue
             version = skill.version
@@ -101,7 +91,7 @@ class TurnSkills:
                 partial(load_package, self._database, version.id),
             )
             if draft is not None:
-                self._packages[version.id] = draft
+                snapshot.packages[version.id] = draft
             metadata = SkillMetadata(
                 name=skill.name,
                 description=version.description,
@@ -112,9 +102,10 @@ class TurnSkills:
                 allowed_tools=[],
             )
             for role in roles:
-                result.setdefault(role, []).append(metadata)
-                self._versions[role, skill.name] = version.id
-        return result
+                result[role].append(metadata)
+                versions[role, skill.name] = version.id
+        snapshot.catalog.update(result)
+        snapshot.versions.update(versions)
 
 
 class RoleSkillsMiddleware(SkillsMiddleware):
