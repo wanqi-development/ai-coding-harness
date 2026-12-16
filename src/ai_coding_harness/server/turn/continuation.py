@@ -2,18 +2,17 @@
 
 from __future__ import annotations
 
-import json
 from collections.abc import Mapping
 from dataclasses import asdict, dataclass
 from typing import Any
 
+from ai_coding_harness.agent.guard_state import GuardState
 from ai_coding_harness.agent.turn_state import (
     PrReviewTarget,
     TurnAccounting,
     TurnRequest,
     TurnState,
 )
-from ai_coding_harness.config import Settings
 from ai_coding_harness.session.task_context import TaskContext
 
 from .collector import TurnStreamCollector
@@ -24,7 +23,6 @@ _RUNTIME_FIELDS = (
     "review_id",
     "review_payload",
     "awaiting_plan_confirmation_id",
-    "validation_version",
     "skill_snapshot",
 )
 
@@ -57,9 +55,11 @@ class TurnContinuation:
         state: TurnState,
         collector: TurnStreamCollector,
         terms: tuple[str, ...],
-        *, task: TaskContext | None = None, binding_failed: bool = False,
+        *, guard: GuardState, task: TaskContext | None = None, binding_failed: bool = False,
     ) -> TurnContinuation:
         result = collector.snapshot()
+        guard_fields = guard.checkpoint()
+        validation_version = guard_fields.pop("validation_version")
         return cls(
             state={
                 "intent_context": {
@@ -73,18 +73,14 @@ class TurnContinuation:
                 "intent_usage": dict(state.accounting.intent_usage),
                 "calls_by_role": dict(state.accounting.calls_by_role),
                 "counted_tool_calls": sorted(state.accounting.counted_tool_calls),
-                "tool_attempts": state.tool_attempts,
-                "tool_attempt_ids": sorted(state.tool_attempt_ids),
-                "repeat_call_ids": sorted(state.repeat_call_ids),
-                "tool_budget_notified": sorted(state.tool_budget_notified),
-                "counts": dict(state._counts),
+                **guard_fields,
                 "handoffs": state._handoffs,
                 "handoff_approval": state.handoff_approval,
                 "review_snapshot_dirs": sorted(state.review_snapshot_dirs),
-                "last_validation": state.last_validation,
                 "runtime_state": {
                     **{name: getattr(state, name) for name in _RUNTIME_FIELDS},
                     "work_target_binding_failed": binding_failed,
+                    "validation_version": validation_version,
                 },
                 "review_targets": {
                     str(key): asdict(target) for key, target in state.review_targets.items()
@@ -139,67 +135,38 @@ class TurnContinuation:
             result["operation"] = "deliver" if runtime.get("delivery_only") else "resume"
         return result
 
-    def restore_state(
-        self,
-        *,
-        message: str,
-        settings: Settings,
-    ) -> TurnState:
-        saved = dict(self.state)
-        saved.pop("open_prs", None)
-        saved.pop("pr_state_known", None)
+    def restore_guard(self) -> GuardState:
+        return GuardState.restore({
+            **self.state,
+            "validation_version": self.state.get("runtime_state", {}).get("validation_version", ""),
+        })
+
+    def restore_state(self, *, message: str) -> TurnState:
+        saved = self.state
         accounting = TurnAccounting(
-            intent_usage=dict(saved.pop("intent_usage", {}) or {}),
+            intent_usage=dict(saved.get("intent_usage") or {}),
             calls_by_role={
                 role: (models, tools)
-                for role, (models, tools) in saved.pop("calls_by_role", {}).items()
+                for role, (models, tools) in saved.get("calls_by_role", {}).items()
             },
-            counted_tool_calls=set(saved.pop("counted_tool_calls", ())),
+            counted_tool_calls=set(saved.get("counted_tool_calls", ())),
         )
-        attempts = saved.pop("tool_attempts", 0)
-        attempt_ids = set(saved.pop("tool_attempt_ids", []))
-        repeat_ids = set(saved.pop("repeat_call_ids", []))
-        budget_notified = set(saved.pop("tool_budget_notified", []))
-        counts = saved.pop("counts", {})
-        handoffs = saved.pop("handoffs", 0)
-        handoff_approval = saved.pop("handoff_approval", None)
-        snapshot_dirs = saved.pop("review_snapshot_dirs", [])
-        last_validation = saved.pop("last_validation", None)
-        runtime_state = saved.pop("runtime_state", {})
-        saved.pop("task_context", None)
-        saved.pop("work_task_payload", None)
-        review_targets = saved.pop("review_targets", {})
-        saved.pop("delivery", None)
-        saved.pop("history", None)
-        context = TurnRequest(**(saved.pop("intent_context", None) or {}))
+        runtime_state = saved.get("runtime_state", {})
         state = TurnState(
             message=message,
-            repeats=settings.loop_guard_repeats,
-            tool_call_limit=settings.turn_tool_call_limit,
-            tool_call_warning=settings.turn_tool_call_warning,
             accounting=accounting,
-            intent_context=context,
-            **saved,
+            intent_context=TurnRequest(**(saved.get("intent_context") or {})),
+            plan_id=saved.get("plan_id"),
+            confirmed_plan_id=saved.get("confirmed_plan_id"),
+            pr=saved.get("pr"),
         )
-        state.tool_attempts = attempts
-        state.tool_attempt_ids = attempt_ids
-        state.repeat_call_ids = repeat_ids
-        state.replaying_tool_attempts = attempt_ids.copy()
-        state.replaying_repeat_calls = repeat_ids.copy()
-        state.tool_budget_notified = budget_notified
-        # Older continuations can still contain NUL-delimited keys.
-        state._counts = {
-            json.dumps(key.split("\x00", 3)) if "\x00" in key else key: count
-            for key, count in counts.items()
-        }
-        state._handoffs = handoffs
-        state.handoff_approval = handoff_approval
-        state.review_snapshot_dirs.update(snapshot_dirs)
-        state.last_validation = last_validation
+        state._handoffs = saved.get("handoffs", 0)
+        state.handoff_approval = saved.get("handoff_approval")
+        state.review_snapshot_dirs.update(saved.get("review_snapshot_dirs", ()))
         for name in _RUNTIME_FIELDS:
             if name in runtime_state:
                 setattr(state, name, runtime_state[name])
         state.review_targets = {
-            int(key): PrReviewTarget(**target) for key, target in review_targets.items()
+            int(key): PrReviewTarget(**target) for key, target in saved.get("review_targets", {}).items()
         }
         return state

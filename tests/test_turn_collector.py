@@ -5,8 +5,8 @@ import json
 import pytest
 from langchain_core.messages import AIMessage
 
+from ai_coding_harness.agent.guard_state import GuardState
 from ai_coding_harness.agent.turn_state import PrReviewTarget, TurnRequest, TurnState
-from ai_coding_harness.config import Settings
 from ai_coding_harness.core.stream import RUN_EVENT_KIND
 from ai_coding_harness.server.turn.collector import StreamSignal, ToolFinished, TurnStreamCollector
 from ai_coding_harness.server.turn.continuation import TurnContinuation
@@ -22,7 +22,6 @@ def test_checkpoint_keeps_only_binding_identity_and_does_not_grant_execution():
     from types import SimpleNamespace
 
     from ai_coding_harness.agent.turn_state import TurnState
-    from ai_coding_harness.config import Settings
     from ai_coding_harness.server.turn.continuation import TurnContinuation
     from ai_coding_harness.session.task_context import TaskContext
 
@@ -35,14 +34,14 @@ def test_checkpoint_keeps_only_binding_identity_and_does_not_grant_execution():
         snapshot=lambda: SimpleNamespace(text="", parts=[], run_events=[]),
         run_log=SimpleNamespace(usage_snapshot=dict),
     )
-    snapshot = TurnContinuation.capture(state, collector, (), task=task, binding_failed=True).to_details()
+    snapshot = TurnContinuation.capture(state, collector, (), guard=GuardState(), task=task, binding_failed=True).to_details()
     encoded = json.dumps(snapshot)
     assert "/old/checkout" not in encoded and "old summary" not in encoded
     assert "work_task_id" not in encoded and "execution_plan_id" not in encoded
     saved = TurnContinuation.from_details(json.loads(encoded))
     assert saved.workspace_checkpoint() == task.checkpoint()
     assert saved.binding_failed
-    resumed = saved.restore_state(message="continue", settings=Settings(_env_file=None))
+    resumed = saved.restore_state(message="continue")
     assert resumed.plan_id == 88 and not hasattr(resumed, "task_context")
 
 
@@ -97,12 +96,13 @@ def test_approval_snapshot_round_trip_restores_usage_and_replay_state():
     state.accounting.count_tool("coder", "resume-call", task_id="first-task")
     state.accounting.last_usage_frame = 123.0
     state.pr_refs = {"base": "main", "head": "feature/test"}
-    state.tool_attempts = 1
-    state.tool_attempt_ids.add("resume-call")
-    state.repeat_call_ids.add("resume-call")
+    guard = GuardState(validation_version="version", last_validation="passed")
+    assert guard.note_attempt("coder", "resume-call")
+    assert guard.note_call("execute", {}, "coder", call_id="resume-call") == 1
+    assert guard.should_notify("coder", 1)
     state.review_snapshot_dirs.add("snapshot")
     state.review_targets[2] = PrReviewTarget(2, "main", "base", "feature/test", "head", "snapshot")
-    paused = TurnContinuation.capture(state, collector, ())
+    paused = TurnContinuation.capture(state, collector, (), guard=guard)
     payload = json.loads(json.dumps(paused.to_details()))
     assert set(payload["state"]["intent_context"]) == {"previous_intent", "dialogue"}
     payload["state"]["pr_state_known"] = True  # legacy field
@@ -111,7 +111,6 @@ def test_approval_snapshot_round_trip_restores_usage_and_replay_state():
 
     restored = resumed.restore_state(
         message="继续",
-        settings=Settings(_env_file=None),
     )
     assert restored.intent_context == state.intent_context and restored.plan_id == 7
     assert restored.accounting.intent_usage == {"input": 20, "output": 2, "calls": 1}
@@ -120,7 +119,13 @@ def test_approval_snapshot_round_trip_restores_usage_and_replay_state():
     restored.accounting.count_tool("planner", "resume-call")
     assert restored.accounting.calls_by_role == {"main": (1, 0), "coder": (0, 2), "planner": (0, 1)}
     assert restored.accounting.last_usage_frame is None
-    assert restored.replaying_tool_attempts == restored.replaying_repeat_calls == {"resume-call"}
+    replay = resumed.restore_guard()
+    assert replay.validation_version == "version" and replay.last_validation == "passed"
+    assert not replay.should_notify("coder", 1)
+    assert not replay.note_attempt("coder", "resume-call")
+    assert replay.note_call("execute", {}, "coder", call_id="resume-call") == 0
+    assert replay.note_attempt("coder", "new-call")
+    assert replay.note_call("execute", {}, "coder", call_id="new-call") == 2
     assert restored.review_targets == state.review_targets
     assert restored.review_snapshot_dirs == state.review_snapshot_dirs
     assert resumed.pr_refs == state.pr_refs
@@ -131,14 +136,15 @@ def test_approval_snapshot_round_trip_restores_usage_and_replay_state():
 @pytest.mark.parametrize("legacy", [False, True])
 def test_publish_interrupt_persists_and_restores_repeat_counts(legacy):
     state = TurnState(message="发布 Skill")
+    guard = GuardState()
     args = {"name": "frontend-design"}
-    assert state.note_call("run_skill_trial", args, "main", input_version="rev-1") == 1
-    assert state.note_call("run_skill_trial", args, "main", input_version="rev-1") == 2
+    assert guard.note_call("run_skill_trial", args, "main", input_version="rev-1") == 1
+    assert guard.note_call("run_skill_trial", args, "main", input_version="rev-1") == 2
     collector = _collector()
     list(collector.feed(tool_start("run_skill_trial", call_id="trial", input=args)))
     list(collector.feed(tool_finish(call_id="trial", output="passed")))
 
-    payload = TurnContinuation.capture(state, collector, ()).to_details()
+    payload = TurnContinuation.capture(state, collector, (), guard=guard).to_details()
     if legacy:
         payload["state"]["counts"] = {
             "\x00".join(("main", "run_skill_trial", "rev-1", json.dumps(args))): 2,
@@ -146,9 +152,6 @@ def test_publish_interrupt_persists_and_restores_repeat_counts(legacy):
     else:
         # A raw NUL becomes a prohibited Unicode escape in PostgreSQL JSONB.
         assert r"\u0000" not in json.dumps(payload)
-    restored = TurnContinuation.from_details(json.loads(json.dumps(payload))).restore_state(
-        message="发布 Skill",
-        settings=Settings(_env_file=None),
-    )
+    restored = TurnContinuation.from_details(json.loads(json.dumps(payload))).restore_guard()
     assert restored.note_call("run_skill_trial", args, "main", input_version="rev-1") == 3
     assert restored.note_call("run_skill_trial", args, "main", input_version="rev-2") == 1

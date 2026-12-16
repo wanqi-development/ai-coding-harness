@@ -105,6 +105,7 @@ class TurnExecutor:
         context = TurnContext(session, runtime, state)
         if continuation is not None:
             context.binding_failed = continuation.binding_failed
+            context.guard = continuation.restore_guard()
         audit = None
         if self._database is not None:
             audit = ExecutionRecorder(
@@ -145,9 +146,9 @@ class TurnExecutor:
                     logger.exception("回收 PR 审查快照失败")
             state.execution_audit = None
             if audit is not None:
-                if state.aborted is not None:
+                if context.guard.aborted is not None:
                     status = "interrupted"
-                    detail = {"message": state.aborted.marker, **state.aborted.extra}
+                    detail = {"message": context.guard.aborted.marker, **context.guard.aborted.extra}
                 task = context.task
                 await audit.finish(status, detail, task_id=task.task_id if task else None)
 
@@ -402,7 +403,8 @@ class TurnExecutor:
                         item.id,
                         **approval_turn,
                         **TurnContinuation.capture(
-                            state, collector, terms, task=context.task, binding_failed=context.binding_failed,
+                            state, collector, terms, guard=context.guard, task=context.task,
+                            binding_failed=context.binding_failed,
                         ).to_details(),
                     )
                     yield {"type": "approval", "approval": redact_run_payload(approval, terms)}
@@ -419,7 +421,7 @@ class TurnExecutor:
         except TurnStop as stop:
             collector.close_draft()
             # An inner guard can also mark the state without propagating its exception.
-            state.aborted = stop
+            context.guard.aborted = stop
         except Exception as exc:
             collector.close_draft()
             await record_interrupted(exc=exc, include_changes=True)
@@ -430,8 +432,8 @@ class TurnExecutor:
                 await asyncio.gather(checkpoint, return_exceptions=True)
 
         result = collector.snapshot()
-        if state.aborted is not None:
-            stop = state.aborted
+        if context.guard.aborted is not None:
+            stop = context.guard.aborted
             changes = await record_interrupted(stop=stop, include_changes=True)
             if changes is not None:
                 yield {"type": "changes", "changes": changes}
@@ -460,7 +462,7 @@ class TurnExecutor:
             "智能体完成：public_id=%s intent=%s 工具请求 %d 次 / 输出 %d 字",
             session.public_id,
             intent,
-            state.tool_attempts,
+            context.guard.tool_attempts,
             len(text),
             extra={"agent": MAIN_AGENT},
         )

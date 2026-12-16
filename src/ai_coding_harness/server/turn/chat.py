@@ -150,9 +150,6 @@ class ChatTurn:
         state = TurnState(
             message=message,
             intent_context=context,
-            repeats=self._settings.loop_guard_repeats,
-            tool_call_limit=self._settings.turn_tool_call_limit,
-            tool_call_warning=self._settings.turn_tool_call_warning,
             accounting=accounting,
         )
         # 工作区到这一跳才准备：拒收的消息上面就 return 了，不会白建一个容器

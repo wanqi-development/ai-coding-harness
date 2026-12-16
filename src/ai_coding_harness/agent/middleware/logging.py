@@ -23,6 +23,7 @@ from langgraph.errors import GraphBubbleUp
 from langgraph.runtime import Runtime
 from langgraph.types import Command
 
+from ai_coding_harness.agent.turn_context import TurnContext
 from ai_coding_harness.agent.turn_state import TurnAccounting, TurnState, TurnStop
 from ai_coding_harness.observability.logging import MAIN_AGENT
 from ai_coding_harness.observability.run_log import usage_numbers
@@ -126,7 +127,9 @@ class LoggingMiddleware(AgentMiddleware):
             return
         turn = get_configurable("turn_state")
         if isinstance(turn, TurnState):
-            log_turn_calls(turn.accounting, interrupted=turn.aborted is not None)
+            context = getattr(runtime, "context", None)
+            interrupted = isinstance(context, TurnContext) and context.guard.aborted is not None
+            log_turn_calls(turn.accounting, interrupted=interrupted)
 
     @staticmethod
     def _trace(request: ToolCallRequest, call_id: str) -> str:

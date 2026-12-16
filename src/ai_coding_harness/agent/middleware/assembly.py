@@ -108,7 +108,9 @@ def get_middleware(
     middleware: list[AgentMiddleware] = [
         ExecutionAuditMiddleware(actor=role),
         ToolCallLimitMiddleware(run_limit=settings.agent_tool_call_limit, exit_behavior="end"),
-        ToolBudgetMiddleware(agent=role),
+        ToolBudgetMiddleware(
+            agent=role, limit=settings.turn_tool_call_limit, warning=settings.turn_tool_call_warning,
+        ),
         BoundaryMiddleware(policy, context.safety, context.git_approval),
     ]
     if not context.needs_repository and context.repo is not None and context.backend is not None:
@@ -129,7 +131,7 @@ def get_middleware(
         middleware.append(DelegationGateMiddleware())
     middleware.extend(
         [
-            LoopGuardMiddleware(agent=role, settings=settings),
+            LoopGuardMiddleware(agent=role, settings=settings, repeats=settings.loop_guard_repeats),
             ToolCallIdMiddleware(),
             PromptContextMiddleware(is_main=is_main),
             build_credential_middleware(credential_terms(settings, context.repo)),

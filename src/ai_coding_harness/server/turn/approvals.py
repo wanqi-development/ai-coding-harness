@@ -220,7 +220,7 @@ class ApprovalFlow:
         continuation = TurnContinuation.from_details(turn)
         try:
             execution = continuation.workspace_checkpoint()
-            state = continuation.restore_state(message=message or "", settings=self._settings)
+            state = continuation.restore_state(message=message or "")
             session, runtime = await self._restore_workspace(session, runtime, execution, state=state)
         except ValueError as exc:
             yield {"type": "error", "error": str(exc)}

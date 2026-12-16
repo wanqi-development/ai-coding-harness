@@ -278,7 +278,7 @@ class TestLoopAbortRecord:
     """空转刹车：守卫判定原地打转，本轮提前收尾（``middleware/guard.py``）。
 
     两个入口都要钉住 —— 守卫抛出 ``TurnStop`` 是一条，另一条更隐蔽：异常被某层吃成了
-    ``ToolMessage``，``async for`` 正常跑完，于是收尾那步必须**再看一眼** ``state.aborted``。
+    ``ToolMessage``，``async for`` 正常跑完，于是收尾那步必须**再看一眼** ``context.guard.aborted``。
     不补这一眼的话这一轮会落进「智能体完成」那条正常记录里，被刹停得无声无息。
     """
 
@@ -321,12 +321,15 @@ class TestLoopAbortRecord:
     async def test_swallowed_stop_still_ends_the_turn(self, records):
         """异常没抛到这一层（被吃成了 ToolMessage）：收尾看标记，照样提前收尾。
 
-        假件把整段正文吐完、一帧不落地正常结束 —— 只有 ``state.aborted`` 上留着守卫的
+        假件把整段正文吐完、一帧不落地正常结束 —— 只有 ``context.guard.aborted`` 上留着守卫的
         痕迹。没有那一眼，这一轮就会以「智能体完成」记进库、用户看到一句没有下文的正文。
         """
-        state = TurnState(message="做点事")
-        state.aborted = _stop()
-        events = await _drive(FakeAgent(_with_text("整段正文")), state=state)
+        class SwallowingAgent(FakeAgent):
+            async def astream_events(self, *args, **kwargs):
+                kwargs["context"].guard.aborted = _stop()
+                return await super().astream_events(*args, **kwargs)
+
+        events = await _drive(SwallowingAgent(_with_text("整段正文")))
 
         assert len(records) == 1
         rec = records[0]
@@ -413,7 +416,7 @@ async def test_resume_injects_rebuilt_context_with_restored_request(records):
     continuation = TurnContinuation.from_details({
         "state": {"intent_context": {"previous_intent": "qa", "dialogue": []}},
     })
-    state = continuation.restore_state(message="继续", settings=settings)
+    state = continuation.restore_state(message="继续")
     async for _ in svc._executor.execute(
         session, runtime, state.message, "coding", (), state=state,
         resume=Command(resume="approved"), continuation=continuation,

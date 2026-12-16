@@ -17,7 +17,7 @@
 - ``stream_usage``：流式响应也要 token 用量；网关不认 ``stream_options`` 时按地址自动降级。
 
 这里只做重新导出，主控和子智能体的堆栈由 ``assembly.get_middleware`` 统一装配。
-公共的 ``TurnState`` / ``TurnStop`` 定义在 ``agent.turn_state``，这里只保留兼容导出。
+单轮守卫和中止信号定义在 ``agent.guard_state``，这里只保留兼容导出。
 中间件是 ``AgentMiddleware`` 子类，实例无状态，每次构建新实例即可 —— 例外是
 ``BoundaryMiddleware``、``FallbackMiddleware`` 与 ``MemoryMiddleware``：前者持有该智能体的
 策略、中者持有该角色的角色名与兜底模型、后者按轮暂存要注入的记忆块，所以这三类

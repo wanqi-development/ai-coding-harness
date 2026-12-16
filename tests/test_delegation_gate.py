@@ -246,10 +246,11 @@ class TestStraightThrough:
 
 class TestOrdering:
     async def test_a_refused_task_does_not_consume_the_repeat_budget(self, use_state):
-        state = TurnState(repeats=2)
-        use_state(state)
+        from tests.turn_context import tool_config, turn_context
+
+        var_child_runnable_config.set(tool_config(turn_context()))
         gate = DelegationGateMiddleware()
-        guard = LoopGuardMiddleware()
+        guard = LoopGuardMiddleware(repeats=2)
 
         async def inner(request: ToolCallRequest) -> ToolMessage:
             return ToolMessage(

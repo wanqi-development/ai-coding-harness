@@ -52,7 +52,9 @@ class _DisconnectedModel(_FakeModel):
 
 async def test_repeat_guard_records_blocked_arguments_before_tool_body():
     audit = Mock(terms=(), start_tool=AsyncMock(side_effect=[1, 2, 3]), finish_tool=AsyncMock())
-    state = TurnState(repeats=2)
+    from tests.turn_context import turn_context
+
+    state = TurnState()
     state.execution_audit = audit
     executed = []
 
@@ -74,13 +76,13 @@ async def test_repeat_guard_records_blocked_arguments_before_tool_body():
         tools=[readPlanStep],
         middleware=[
             ExecutionAuditMiddleware("coder"),
-            LoopGuardMiddleware(agent="coder"),
+            LoopGuardMiddleware(agent="coder", repeats=2),
         ],
     )
     with pytest.raises(TurnStop):
         await agent.ainvoke(
             {"messages": [("user", "Check the plan")]},
-            {"configurable": {"turn_state": state}},
+            {"configurable": {"turn_state": state}}, context=turn_context(state),
         )
     decisions = [
         call.kwargs for call in audit.record.call_args_list if call.kwargs["kind"] == "decision"
