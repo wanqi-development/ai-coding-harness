@@ -11,7 +11,7 @@ from langchain.agents.middleware import AgentMiddleware
 
 from ai_coding_harness.agent import profiles as profiles_module
 from ai_coding_harness.agent.middleware import adapters
-from ai_coding_harness.agent.middleware.assembly import get_middleware
+from ai_coding_harness.agent.middleware.assembly import MIDDLEWARE_CONFIG, get_middleware
 from ai_coding_harness.agent.middleware.base import MiddlewareProvider
 from ai_coding_harness.agent.middleware.logging import LoggingMiddleware
 from ai_coding_harness.agent.model_errors import is_retryable_model_error
@@ -90,6 +90,27 @@ class TestIntentToProfile:
 
 
 class TestMiddlewareAssembly:
+    def test_every_profile_has_an_ordered_stack_without_duplicates(self):
+        forms = {profiles_module.profile_for(intent).form for intent in TASK_TYPES}
+        assert set(MIDDLEWARE_CONFIG) == forms
+        for providers in MIDDLEWARE_CONFIG.values():
+            assert len(providers) == len(set(providers))
+            assert all(issubclass(provider, MiddlewareProvider) for provider in providers)
+
+    def test_form_configuration_controls_main_and_child_order(self, monkeypatch):
+        class First(AgentMiddleware, MiddlewareProvider):
+            pass
+
+        class Second(AgentMiddleware, MiddlewareProvider):
+            pass
+
+        monkeypatch.setitem(MIDDLEWARE_CONFIG, ORCHESTRATE_FORM, (Second, First))
+        for intent, role in (("coding", "main"), ("coding", "coder"), ("review", "reviewer")):
+            context = middleware_context(role, SimpleNamespace(), intent=intent)
+            assert [type(item) for item in get_middleware(context)] == [Second, First]
+        qa = middleware_context("main", SimpleNamespace(), intent="qa")
+        assert not any(isinstance(item, (First, Second)) for item in get_middleware(qa))
+
     @pytest.mark.parametrize(
         ("intent", "role", "policy_name", "memory_writable"),
         [
@@ -116,7 +137,7 @@ class TestMiddlewareAssembly:
             "ExecutionAuditMiddleware", "ToolCallLimitMiddleware", "ToolBudgetMiddleware", "BoundaryMiddleware",
             "MemoryMiddleware", "ReadGuardMiddleware",
         ]
-        if role == "main" and profile.form not in (profiles_module.QA_FORM, profiles_module.PLAN_FORM):
+        if role == "main" and intent in ("coding", "review"):
             expected.append("DelegationGateMiddleware")
         expected.extend([
             "LoopGuardMiddleware", "ToolCallIdMiddleware", "PromptContextMiddleware",
@@ -177,7 +198,15 @@ class TestMiddlewareAssembly:
         assert boundary._approval is None and boundary._safety is None
         assert boundary._policy.write_roots == (draft_root(context.session.public_id),)
         assert boundary._policy.read_roots == (import_root(context.session.public_id),)
-        assert {"MemoryMiddleware", "RoleSkillsMiddleware"}.isdisjoint(type(item).__name__ for item in stack)
+        assert [type(item).__name__ for item in stack] == [
+            "ExecutionAuditMiddleware", "ToolCallLimitMiddleware", "ToolBudgetMiddleware",
+            "BoundaryMiddleware", "ReadGuardMiddleware", "DelegationGateMiddleware",
+            "LoopGuardMiddleware", "ToolCallIdMiddleware", "PromptContextMiddleware",
+            "PIIMiddleware", "RedactionMiddleware", "SkillToolValidationMiddleware",
+            "ModelRedactionMiddleware", "HistoryRepairMiddleware", "ReasoningHistoryMiddleware",
+            "StreamUsageMiddleware", "ExecutionModelAuditMiddleware", "LoggingMiddleware",
+            "ModelRetryMiddleware",
+        ]
 
     def test_shared_services_resolve_fallback_per_role_and_user(self):
         lookup = Mock(return_value=None)

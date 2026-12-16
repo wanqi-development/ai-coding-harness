@@ -495,7 +495,8 @@ async def test_revision_resumes_same_plan_through_main_planner_and_coder(plans, 
     profile = profile_for("coding")
     models = {"planner": planner, "coder": coder}
     graph = build_agent(
-        model=main, backend=None, tools=list(_tools(database, session_id, reader="coding")[name] for name in ("get_plan", "updatePlanStatus")), store=None,
+        model=main, backend=None, store=None,
+        tools=[_tools(database, session_id, reader="coding")[name] for name in ("get_plan", "updatePlanStatus")],
         checkpointer=InMemorySaver(), system_prompt="修订后续跑",
         middleware=graph_middleware("main", main, profile=profile),
         subagents=build_subagents(

@@ -42,7 +42,6 @@ from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from langgraph.types import Command
 
 from ai_coding_harness.agent.middleware.base import MiddlewareContext, MiddlewareProvider
-from ai_coding_harness.agent.profiles import PLAN_FORM, QA_FORM
 from ai_coding_harness.agent.turn_context import current_plan, current_task
 from ai_coding_harness.core.stream import TASK_TOOL, TODO_TOOL, subagent_name
 from ai_coding_harness.observability.logging import MAIN_AGENT
@@ -55,7 +54,7 @@ class DelegationGateMiddleware(AgentMiddleware, MiddlewareProvider):
 
     @classmethod
     def should_load(cls, context: MiddlewareContext) -> bool:
-        return context.is_main and context.profile.form not in (QA_FORM, PLAN_FORM)
+        return context.is_main
 
     async def awrap_tool_call(
         self,

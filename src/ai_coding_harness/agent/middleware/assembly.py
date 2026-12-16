@@ -35,17 +35,24 @@ from ai_coding_harness.agent.middleware.tool_integrity import (
     HistoryRepairMiddleware,
     ToolCallIdMiddleware,
 )
+from ai_coding_harness.agent.profiles import (
+    ORCHESTRATE_FORM,
+    PLAN_FORM,
+    QA_FORM,
+    SKILL_CREATOR_FORM,
+)
 
-_PROVIDERS: tuple[type[MiddlewareProvider], ...] = (
-    # Budget includes attempts rejected by the boundary.
+MiddlewareStack = tuple[type[MiddlewareProvider], ...]
+
+# 先计入工具预算，再检查权限。读取和委派被拒绝时不计入重复调用。
+_BOUNDARY: MiddlewareStack = (
     ExecutionAuditMiddleware,
     ToolCallLimitAdapter,
     ToolBudgetMiddleware,
     BoundaryMiddleware,
-    MemoryAdapter,
-    # Rejected reads and delegations do not count as repeated work.
-    ReadGuardMiddleware,
-    DelegationGateMiddleware,
+)
+
+_CALLS: MiddlewareStack = (
     LoopGuardMiddleware,
     ToolCallIdMiddleware,
     PromptContextMiddleware,
@@ -54,17 +61,35 @@ _PROVIDERS: tuple[type[MiddlewareProvider], ...] = (
     SkillToolValidationMiddleware,
     ModelRedactionMiddleware,
     HistoryRepairMiddleware,
-    # Fallback reuses the redacted, compacted request.
+    # 备用模型复用已脱敏、已压缩的请求。
     SummarizationAdapter,
     FallbackMiddleware,
     ReasoningHistoryMiddleware,
     StreamUsageMiddleware,
     ExecutionModelAuditMiddleware,
-    # Tool logging stays inside the guards. Model logging covers the full retry chain.
+    # 工具日志只记录通过守卫的调用，模型日志覆盖整条重试链。
     LoggingMiddleware,
-    RoleSkillsMiddleware,
-    ModelRetryAdapter,
 )
+
+_REPOSITORY_GUARDS: MiddlewareStack = (*_BOUNDARY, MemoryAdapter, ReadGuardMiddleware)
+_REPOSITORY_CALLS: MiddlewareStack = (*_CALLS, RoleSkillsMiddleware, ModelRetryAdapter)
+
+QA_STACK: MiddlewareStack = (*_REPOSITORY_GUARDS, *_REPOSITORY_CALLS)
+PLAN_STACK: MiddlewareStack = (*_REPOSITORY_GUARDS, *_REPOSITORY_CALLS)
+ORCHESTRATE_STACK: MiddlewareStack = (
+    *_REPOSITORY_GUARDS, DelegationGateMiddleware, *_REPOSITORY_CALLS,
+)
+SKILL_CREATOR_STACK: MiddlewareStack = (
+    *_BOUNDARY, ReadGuardMiddleware, DelegationGateMiddleware, *_CALLS, ModelRetryAdapter,
+)
+
+# Coding 和 Review 共用编排形态，权限由 profile.review_only 区分。
+MIDDLEWARE_CONFIG: dict[str, MiddlewareStack] = {
+    QA_FORM: QA_STACK,
+    PLAN_FORM: PLAN_STACK,
+    ORCHESTRATE_FORM: ORCHESTRATE_STACK,
+    SKILL_CREATOR_FORM: SKILL_CREATOR_STACK,
+}
 
 
 def get_middleware(context: MiddlewareContext) -> list[AgentMiddleware]:
@@ -73,7 +98,7 @@ def get_middleware(context: MiddlewareContext) -> list[AgentMiddleware]:
         raise ValueError(f"Role {context.role!r} is not enabled for this agent profile")
 
     middleware: list[AgentMiddleware] = []
-    for provider in _PROVIDERS:
+    for provider in MIDDLEWARE_CONFIG[context.profile.form]:
         if not provider.should_load(context):
             continue
         instance = provider.build(context)
