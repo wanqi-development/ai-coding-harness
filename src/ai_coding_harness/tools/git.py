@@ -18,8 +18,7 @@ import httpx
 from langchain_core.tools import BaseTool, tool
 from pydantic import BaseModel, Field
 
-from ai_coding_harness.agent.turn_context import current_turn
-from ai_coding_harness.agent.turn_state import TurnState
+from ai_coding_harness.agent.turn_context import current_pr, current_turn
 from ai_coding_harness.config import Settings
 from ai_coding_harness.core.codeplatform import (
     Platform,
@@ -30,7 +29,6 @@ from ai_coding_harness.core.codeplatform import (
 from ai_coding_harness.db import Database, dao
 from ai_coding_harness.server.plan_delivery import list_repository_stages
 from ai_coding_harness.server.pull_tracking import PullTracker
-from ai_coding_harness.tools.context import get_configurable
 from ai_coding_harness.tools.gitee_client import GiteeClient
 from ai_coding_harness.tools.github_client import GitHubClient
 from ai_coding_harness.tools.pr_client import (
@@ -167,8 +165,8 @@ def build_pr_tools(
             base: 兼容字段；调用方不应依赖自行填写。
             body: PR 描述（改动内容、原因、验证结果）。
         """
-        state = get_configurable("turn_state")
         context = current_turn()
+        state = context.pr if context else None
         bound = context.task if context else None
         work_task_id: int | None = None
         if work_task_ctx is not None:
@@ -187,7 +185,7 @@ def build_pr_tools(
                     return f"创建 PR 被拒绝：当前仓库没有任务 #{task_id}。"
                 submissions = await dao.submissions_for(db, task.id)
                 if work_task_ctx.plan_id is not None:
-                    if not isinstance(state, TurnState) or (
+                    if state is None or (
                         bound is None or bound.plan_id != work_task_ctx.plan_id
                         or session_id is None
                     ):
@@ -248,9 +246,9 @@ def build_pr_tools(
         if "error" in data:
             return f"创建 PR 失败：{data['error']}"
         number = int(data.get("number") or 0)
-        if number > 0 and isinstance(state, TurnState):
-            state.pr = number
-            state.pr_refs = {"head": head, "base": base}
+        if number > 0 and state is not None:
+            state.number = number
+            state.refs = {"head": head, "base": base}
         warning, pull_id = await register_pull(data, mark_synced=True)
         if work_task_ctx is not None and work_task_id is not None and pull_id is not None:
             async with work_task_ctx.database.session() as db:
@@ -295,8 +293,8 @@ def build_pr_tools(
             body: 评论内容（审查结论与关键问题）。
         """
         if review_only:
-            state = get_configurable("turn_state")
-            if not isinstance(state, TurnState):
+            state = current_pr()
+            if state is None:
                 return "评论未发布：本轮没有已保存的 PR 审查。"
             target = state.review_targets.get(number)
             review = state.review_payload or {}

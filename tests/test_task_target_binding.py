@@ -251,7 +251,6 @@ async def test_direct_repository_target_scopes_runtime_without_mutating_session(
     import json
     from dataclasses import asdict
 
-    from ai_coding_harness.agent.turn_state import TurnState
     from ai_coding_harness.server.turn.task_target import WorkTarget, bind_work_target
     from ai_coding_harness.session.task_context import TaskContext
 
@@ -288,9 +287,8 @@ async def test_direct_repository_target_scopes_runtime_without_mutating_session(
         sandbox.run.assert_not_awaited()
 
         target = WorkTarget(requirement="检查", session_repo_id=frontend.id)
-        state = TurnState()
         selected_session, selected_runtime = await bind_work_target(
-            manager, database, None, session, runtime, state, target,
+            manager, database, None, session, runtime, target,
         )
         assert selected_runtime.task == TaskContext(session.db_id, frontend.id, selected_runtime.task.repo_dir)
         assert TaskContext(**json.loads(json.dumps(asdict(selected_runtime.task)))) == selected_runtime.task
@@ -373,7 +371,7 @@ async def test_plain_task_is_bound_once_and_reopened_by_exact_id(tmp_path, multi
         pending, = (await agent.aget_state(config)).interrupts
         assert not hasattr(state, "task_context")
         scoped, workspace = await bind_work_target(
-            manager, database, None, session, runtime, state, WorkTarget.model_validate(pending.value),
+            manager, database, None, session, runtime, WorkTarget.model_validate(pending.value),
         )
         assert workspace.task.task_id and workspace.task.session_repo_id == binding.id
         assert workspace.task_payload()["title"] == "example" and workspace.task.base_ref == "main"
@@ -387,11 +385,11 @@ async def test_plain_task_is_bound_once_and_reopened_by_exact_id(tmp_path, multi
         flow = ApprovalFlow(settings=settings, database=database, manager=manager,
                             approvals=None, records=None, executor=None)
         execution = workspace.task.checkpoint()
-        _, restored = await flow._restore_workspace(session, runtime, execution, state=state)
+        _, restored = await flow._restore_workspace(session, runtime, execution)
         assert restored.task == workspace.task
         assert restored.task_payload()["current_summary"] == "updated"
         _, resumed = await bind_work_target(
-            manager, database, None, session, runtime, TurnState(),
+            manager, database, None, session, runtime,
             WorkTarget(session_repo_id=binding.id, relation="same", requirement="continue"),
         )
         assert resumed.task.task_id == task.id

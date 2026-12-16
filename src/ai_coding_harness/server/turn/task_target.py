@@ -127,7 +127,7 @@ async def _task_payload(database, session, workspace, target, selected_pull_id, 
     return payload
 
 
-def _apply_workspace(state, workspace, target, payload):
+def _apply_workspace(workspace, target, payload):
     prepared = workspace.task
     plan_id, pr_number = target.plan_id, target.pr_number
     bound = replace(
@@ -139,12 +139,10 @@ def _apply_workspace(state, workspace, target, payload):
         base_ref=prepared.base_ref or (payload["base_ref"] if payload else None) or None,
         operation=target.operation if plan_id is not None or pr_number is not None else None,
     )
-    if prepared.pull_request_id is not None:
-        state.pr_refs = {"head": prepared.branch, "base": prepared.base_ref}
     return workspace.with_task(bound, payload)
 
 
-async def bind_work_target(manager, database, records, session, runtime, state, target: WorkTarget, *, saved=None):
+async def bind_work_target(manager, database, records, session, runtime, target: WorkTarget, *, saved=None):
     """Prepare, validate and publish the workspace together before assembling its tools."""
     if session.user_id is None:
         raise ValueError("工作目标缺少所属用户，不能绑定任务。")
@@ -180,4 +178,4 @@ async def bind_work_target(manager, database, records, session, runtime, state, 
             database, session, workspace, target, pull_id, restoring=restoring,
             saved=saved,
         )
-    return scoped, _apply_workspace(state, workspace, target, payload)
+    return scoped, _apply_workspace(workspace, target, payload)

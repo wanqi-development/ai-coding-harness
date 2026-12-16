@@ -3,14 +3,14 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
-from dataclasses import asdict, dataclass
+from dataclasses import dataclass
 from typing import Any
 
 from ai_coding_harness.agent.guard_state import GuardState
 from ai_coding_harness.agent.plan_state import PlanState
+from ai_coding_harness.agent.pr_state import PrState
 from ai_coding_harness.agent.skill_snapshot import SkillSnapshot
 from ai_coding_harness.agent.turn_state import (
-    PrReviewTarget,
     TurnAccounting,
     TurnRequest,
     TurnState,
@@ -22,8 +22,6 @@ from .common import _redacted_parts
 
 _RUNTIME_FIELDS = (
     "expired_credential_names",
-    "review_id",
-    "review_payload",
 )
 
 
@@ -57,8 +55,10 @@ class TurnContinuation:
         terms: tuple[str, ...],
         *, guard: GuardState, task: TaskContext | None = None, binding_failed: bool = False,
         skills: SkillSnapshot | None = None, plan: PlanState | None = None,
+        pr: PrState | None = None,
     ) -> TurnContinuation:
         plan = plan or PlanState()
+        pr = pr or PrState()
         result = collector.snapshot()
         guard_fields = guard.checkpoint()
         validation_version = guard_fields.pop("validation_version")
@@ -69,7 +69,7 @@ class TurnContinuation:
                     "dialogue": [dict(item) for item in state.intent_context.dialogue],
                 },
                 **plan.checkpoint(),
-                "pr": state.pr,
+                **pr.checkpoint(),
                 "task_context": task.checkpoint() if task else None,
                 "intent_usage": dict(state.accounting.intent_usage),
                 "calls_by_role": dict(state.accounting.calls_by_role),
@@ -77,19 +77,17 @@ class TurnContinuation:
                 **guard_fields,
                 "handoffs": state._handoffs,
                 "handoff_approval": state.handoff_approval,
-                "review_snapshot_dirs": sorted(state.review_snapshot_dirs),
                 "runtime_state": {
+                    "review_id": pr.review_id,
+                    "review_payload": pr.review_payload,
                     **{name: getattr(state, name) for name in _RUNTIME_FIELDS},
                     "awaiting_plan_confirmation_id": plan.awaiting_confirmation_id,
                     "work_target_binding_failed": binding_failed,
                     "validation_version": validation_version,
                     "skill_snapshot": skills.checkpoint() if skills else None,
                 },
-                "review_targets": {
-                    str(key): asdict(target) for key, target in state.review_targets.items()
-                },
             },
-            pr_refs=state.pr_refs,
+            pr_refs=pr.refs,
             audit_run_id=state.execution_audit.run_id if state.execution_audit is not None else None,
             stream={
                 "text": result.text,
@@ -141,6 +139,9 @@ class TurnContinuation:
     def restore_skills(self) -> SkillSnapshot:
         return SkillSnapshot.restore(self.state.get("runtime_state", {}).get("skill_snapshot"))
 
+    def restore_pr(self) -> PrState:
+        return PrState.restore(self.state, self.pr_refs)
+
     def restore_plan(self) -> PlanState:
         return PlanState.restore(self.state)
 
@@ -165,15 +166,10 @@ class TurnContinuation:
             message=message,
             accounting=accounting,
             intent_context=TurnRequest(**(saved.get("intent_context") or {})),
-            pr=saved.get("pr"),
         )
         state._handoffs = saved.get("handoffs", 0)
         state.handoff_approval = saved.get("handoff_approval")
-        state.review_snapshot_dirs.update(saved.get("review_snapshot_dirs", ()))
         for name in _RUNTIME_FIELDS:
             if name in runtime_state:
                 setattr(state, name, runtime_state[name])
-        state.review_targets = {
-            int(key): PrReviewTarget(**target) for key, target in saved.get("review_targets", {}).items()
-        }
         return state

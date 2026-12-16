@@ -168,14 +168,13 @@ async def test_the_round_streams_the_changes_frame(monkeypatch):
     monkeypatch.setattr(TurnChanges, "for_round", fake_changes)
 
     state = TurnState()
-    state.pr = 1
-    state.pr_refs = {"base": "master", "head": "feat/x"}
+    refs = {"base": "master", "head": "feat/x"}
     out = await _run(
         [
             tool_start("create_pr", call_id="t1", input={"head": "feat/x", "base": "master"}),
             tool_finish(call_id="t1", output="PR 已创建"),
         ],
-        state=state,
+        state=state, pr_refs=refs,
     )
 
     kinds = [e["type"] for e in out]
@@ -219,7 +218,7 @@ async def test_rework_uses_the_target_pull_refs_for_changes(monkeypatch):
     out = await _run(
         [],
         intent="rework",
-        initial_pr_refs={"base": "main", "head": "feature/rework"},
+        pr_refs={"base": "main", "head": "feature/rework"},
     )
 
     changes = [e for e in out if e["type"] == "changes"]

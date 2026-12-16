@@ -141,7 +141,7 @@ async def test_target_pr_rework_and_new_work_after_remote_completion(tmp_path, t
             assert context.workspace.task_payload() == payload
             task_id = context.task.task_id
             assert task_id is not None
-            assert state.pr_refs == {"base": "main", "head": "feature/topic"}
+            assert context.pr.refs == {"base": "main", "head": "feature/topic"}
             runtime.sandbox.run.reset_mock()
             client.get_pull.reset_mock()
             args_new = {"requirement_summary": "开始无关的新需求", "relation": "new"}

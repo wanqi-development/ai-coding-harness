@@ -204,11 +204,22 @@ async def _run(
     terms: tuple[str, ...] = (),
     *,
     intent: str = "coding",
-    initial_pr_refs: dict[str, str] | None = None,
+    pr_refs: dict[str, str] | None = None,
+    review: dict | None = None,
     state: TurnState | None = None,
 ) -> list[dict]:
+    class Agent(FakeAgent):
+        async def astream_events(self, *args, context, **kwargs):
+            context.pr.refs = pr_refs
+            context.pr.review_payload = review
+            return await super().astream_events(*args, context=context, **kwargs)
+
+    class Manager(_FakeManager):
+        def get_agent(self, runtime, session, profile):
+            return Agent(self._events)
+
     svc = HarnessService(
-        settings=FAKE_SETTINGS, manager=_FakeManager(events), database=_FakeDb()
+        settings=FAKE_SETTINGS, manager=Manager(events), database=_FakeDb()
     )
     session = SimpleNamespace(public_id=uuid.uuid4(), db_id=42)
     runtime = SimpleNamespace(sandbox=None, backend=None, agents={})
@@ -219,7 +230,6 @@ async def _run(
         async for e in svc._executor.execute(
             session, runtime, "做点事", intent, terms,
             state=state or TurnState(message="做点事"),
-            initial_pr_refs=initial_pr_refs,
         )
     ]
 
@@ -227,10 +237,7 @@ async def _run(
 class TestPlanEventWiring:
     async def test_save_review_emits_the_structured_review_card(self):
         review = {"review_id": 7, "status": "completed", "findings": []}
-        state = TurnState(message="做点事")
-        state.review_payload = review
-
-        out = await _run(_tool_call("save_review"), state=state)
+        out = await _run(_tool_call("save_review"), review=review)
 
         assert [event for event in out if event["type"] == "review"] == [
             {"type": "review", "review": review}

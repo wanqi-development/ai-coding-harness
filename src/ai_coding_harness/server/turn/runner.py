@@ -91,7 +91,6 @@ class TurnExecutor:
         *,
         state: TurnState,
         clarification: dict[str, Any] | None = None,
-        initial_pr_refs: dict[str, Any] | None = None,
         started_at: float | None = None,
         resume: Command | None = None,
         continuation: TurnContinuation | None = None,
@@ -102,6 +101,7 @@ class TurnExecutor:
             context.binding_failed = continuation.binding_failed
             context.guard = continuation.restore_guard()
             context.plan = continuation.restore_plan()
+            context.pr = continuation.restore_pr()
             context.skills = continuation.restore_skills()
         audit = None
         if self._database is not None:
@@ -120,7 +120,7 @@ class TurnExecutor:
         try:
             async with aclosing(self._execute(
                 context, message, intent, terms,
-                clarification=clarification, initial_pr_refs=initial_pr_refs, started_at=started_at,
+                clarification=clarification, started_at=started_at,
                 resume=resume, continuation=continuation, agent=agent,
             )) as stream:
                 async for frame in stream:
@@ -136,9 +136,9 @@ class TurnExecutor:
             detail = {"error_type": type(exc).__name__, "message": redact(str(exc), terms)[:800]}
             raise
         finally:
-            if not paused and state.review_snapshot_dirs:
+            if not paused and context.pr.review_snapshot_dirs:
                 try:
-                    await cleanup_pr_review_snapshots(context.runtime.backend, state)
+                    await cleanup_pr_review_snapshots(context.runtime.backend, context.pr)
                 except Exception:
                     logger.exception("回收 PR 审查快照失败")
             state.execution_audit = None
@@ -157,7 +157,6 @@ class TurnExecutor:
         terms: tuple[str, ...],
         *,
         clarification: dict[str, Any] | None = None,
-        initial_pr_refs: dict[str, str] | None = None,
         started_at: float | None = None,
         resume: Command | None = None,
         continuation: TurnContinuation | None = None,
@@ -210,8 +209,6 @@ class TurnExecutor:
         state.usage_sink = run_log.merge_usage
         last_plan: dict[str, Any] | None = None
         # 恢复时沿用审批快照里的参照；本轮新绑定或创建的目标由工具登记。
-        if initial_pr_refs is not None and state.pr_refs is None:
-            state.pr_refs = dict(initial_pr_refs)
 
         async def record_interrupted(
             *,
@@ -232,7 +229,7 @@ class TurnExecutor:
                 interrupted=True,
                 model_role=profile.form,
             )
-            refs = state.pr_refs
+            refs = context.pr.refs
             changes = (
                 await self._changes.for_round(session, refs) if include_changes and refs else None
             )
@@ -322,8 +319,8 @@ class TurnExecutor:
                             if live is not None:
                                 yield {"type": "usage", "usage": live}
                         elif isinstance(item, ToolFinished):
-                            if item.name == SAVE_REVIEW_TOOL and state.review_payload:
-                                yield {"type": "review", "review": state.review_payload}
+                            if item.name == SAVE_REVIEW_TOOL and context.pr.review_payload:
+                                yield {"type": "review", "review": context.pr.review_payload}
                             if item.name in _PLAN_TOOLS:
                                 latest = await self._records.plan_snapshot(session)
                                 if latest != last_plan:
@@ -348,7 +345,7 @@ class TurnExecutor:
                 try:
                     target = WorkTarget.model_validate(item.value)
                     session, runtime = await bind_work_target(
-                        self._manager, self._database, self._records, session, context.runtime, state, target,
+                        self._manager, self._database, self._records, session, context.runtime, target,
                     )
                 except ValueError as exc:
                     result = "绑定工作区失败：" + redact(str(exc), terms)
@@ -357,6 +354,8 @@ class TurnExecutor:
                     result = "无法安全准备目标工作区。"
                 else:
                     context.bind_workspace(session, runtime)
+                    if runtime.task.pull_request_id is not None:
+                        context.pr.refs = {"head": runtime.task.branch, "base": runtime.task.base_ref}
                     if runtime.task.plan_id is not None:
                         context.plan.bind(runtime.task.plan_id, delivery_only=runtime.task.delivery_only)
                     config["configurable"]["project_id"] = session.repo.full_name
@@ -387,7 +386,7 @@ class TurnExecutor:
                         **approval_turn,
                         **TurnContinuation.capture(
                             state, collector, terms, guard=context.guard, task=context.task,
-                            binding_failed=context.binding_failed, skills=context.skills, plan=context.plan,
+                            binding_failed=context.binding_failed, skills=context.skills, plan=context.plan, pr=context.pr,
                         ).to_details(),
                     )
                     yield {"type": "approval", "approval": redact_run_payload(approval, terms)}
@@ -469,7 +468,7 @@ class TurnExecutor:
             extra["parts"] = parts
         # 「这一轮改了什么」：只有本轮**建过 PR** 才算数（用户口径：这就是「写完 + 提了 PR」的场景）。
         # 算不出来（本地没缓存过这个仓库 / 缺分支）就整块不出现 —— 宁可不显示，也不显示半份。
-        refs = state.pr_refs
+        refs = context.pr.refs
         changes = await self._changes.for_round(session, refs) if refs else None
         if changes is not None:
             extra["changes"] = changes

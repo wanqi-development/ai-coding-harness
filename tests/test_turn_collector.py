@@ -7,7 +7,8 @@ from langchain_core.messages import AIMessage
 
 from ai_coding_harness.agent.guard_state import GuardState
 from ai_coding_harness.agent.plan_state import PlanState
-from ai_coding_harness.agent.turn_state import PrReviewTarget, TurnRequest, TurnState
+from ai_coding_harness.agent.pr_state import PrReviewTarget, PrState
+from ai_coding_harness.agent.turn_state import TurnRequest, TurnState
 from ai_coding_harness.core.stream import RUN_EVENT_KIND
 from ai_coding_harness.server.turn.collector import StreamSignal, ToolFinished, TurnStreamCollector
 from ai_coding_harness.server.turn.continuation import TurnContinuation
@@ -97,16 +98,17 @@ def test_approval_snapshot_round_trip_restores_usage_and_replay_state():
     state.accounting.count_model("main")
     state.accounting.count_tool("coder", "resume-call", task_id="first-task")
     state.accounting.last_usage_frame = 123.0
-    state.pr_refs = {"base": "main", "head": "feature/test"}
+    pr = PrState(number=2, review_id=5, review_payload={"review_id": 5})
+    pr.refs = {"base": "main", "head": "feature/test"}
     guard = GuardState(validation_version="version", last_validation="passed")
     assert guard.note_attempt("coder", "resume-call")
     assert guard.note_call("execute", {}, "coder", call_id="resume-call") == 1
     assert guard.should_notify("coder", 1)
-    state.review_snapshot_dirs.add("snapshot")
-    state.review_targets[2] = PrReviewTarget(2, "main", "base", "feature/test", "head", "snapshot")
+    pr.review_snapshot_dirs.add("snapshot")
+    pr.review_targets[2] = PrReviewTarget(2, "main", "base", "feature/test", "head", "snapshot")
     plan = PlanState(plan_id=7, confirmed_plan_id=6, awaiting_confirmation_id=8)
     plan.record_attempt(6, "S1", 2)
-    paused = TurnContinuation.capture(state, collector, (), guard=guard, plan=plan)
+    paused = TurnContinuation.capture(state, collector, (), guard=guard, plan=plan, pr=pr)
     payload = json.loads(json.dumps(paused.to_details()))
     assert set(payload["state"]["intent_context"]) == {"previous_intent", "dialogue"}
     payload["state"]["pr_state_known"] = True  # legacy field
@@ -135,9 +137,10 @@ def test_approval_snapshot_round_trip_restores_usage_and_replay_state():
     assert replay.note_call("execute", {}, "coder", call_id="resume-call") == 0
     assert replay.note_attempt("coder", "new-call")
     assert replay.note_call("execute", {}, "coder", call_id="new-call") == 2
-    assert restored.review_targets == state.review_targets
-    assert restored.review_snapshot_dirs == state.review_snapshot_dirs
-    assert resumed.pr_refs == state.pr_refs
+    restored_pr = resumed.restore_pr()
+    assert restored_pr == pr
+    assert restored_pr.review_lock is not pr.review_lock
+    assert resumed.pr_refs == pr.refs
     continued = _collector(saved=resumed.stream)
     assert continued.run_log.usage_snapshot()["totals"] == {"input": 10, "output": 2, "calls": 1}
 

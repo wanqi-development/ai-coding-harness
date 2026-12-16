@@ -182,13 +182,13 @@ async def test_save_review_updates_turn_state_and_reminds_before_pr(
             var_child_runnable_config.reset(token)
 
         assert "下一步由主控按当前任务目标决定继续修改或交付 PR" in message
-        assert state.review_id is not None
-        assert state.review_payload is not None
-        assert state.review_payload["plan_id"] == 17
+        assert context.pr.review_id is not None
+        assert context.pr.review_payload is not None
+        assert context.pr.review_payload["plan_id"] == 17
         async with db.session() as session:
             latest = await dao.latest_review(session, session_id=session_id)
             assert latest is not None
-            assert latest[0].id == state.review_id
+            assert latest[0].id == context.pr.review_id
 
 
 async def test_pr_stage_review_resolves_pull_request_number(
@@ -274,7 +274,8 @@ async def test_review_intent_saves_pinned_pr_without_using_workspace_head(
     execute = AsyncMock(return_value=SimpleNamespace(exit_code=0, output=base_sha))
     backend = SimpleNamespace(aexecute=execute)
     state = TurnState()
-    state_token = var_child_runnable_config.set({"configurable": {"turn_state": state}})
+    context = turn_context(state)
+    state_token = var_child_runnable_config.set(tool_config(context))
     try:
         async with _database(tmp_path) as (db, session_id):
             previous, _ = await _store(db, session_id)
@@ -318,7 +319,7 @@ async def test_review_intent_saves_pinned_pr_without_using_workspace_head(
                 assert latest is not None
                 reviewed, _ = latest
                 assert (reviewed.base_sha, reviewed.head_sha) == (base_sha, head_sha)
-                assert reviewed.pull_request_id == state.review_targets[42].pull_request_id
+                assert reviewed.pull_request_id == context.pr.review_targets[42].pull_request_id
                 local = await dao.latest_review(session, session_id=session_id, stage="local")
                 assert local is not None and local[0].id == previous.id
                 assert local[0].status == "completed"
@@ -326,8 +327,8 @@ async def test_review_intent_saves_pinned_pr_without_using_workspace_head(
             assert "未发布" in await comment.ainvoke({"number": 43, "body": "review"})
             assert "已发布" in await comment.ainvoke({"number": 42, "body": "review"})
             client.comment_pr.assert_awaited_once_with(number=42, body="review")
-            await cleanup_pr_review_snapshots(backend, state)
-            assert execute.call_args.args[0] == f"rm -rf -- {state.review_targets[42].snapshot_dir}"
+            await cleanup_pr_review_snapshots(backend, context.pr)
+            assert execute.call_args.args[0] == f"rm -rf -- {context.pr.review_targets[42].snapshot_dir}"
     finally:
         var_child_runnable_config.reset(state_token)
 
@@ -437,9 +438,8 @@ async def test_create_pr_uses_only_task_and_submission_from_current_session(
         create = next(item for item in tools if item.name == "create_pr")
 
         state = TurnState()
-        token = var_child_runnable_config.set(
-            {"configurable": {"turn_state": state}}
-        )
+        context = turn_context(state)
+        token = var_child_runnable_config.set(tool_config(context))
         try:
             allowed = await create.ainvoke(
                 {"title": "t", "task_id": task_id, "body": "b"}
@@ -463,7 +463,7 @@ async def test_create_pr_uses_only_task_and_submission_from_current_session(
             assert stored is not None and stored.status == "merged"
 
     assert ("PR 已存在，直接复用" if existing else "PR 已创建") in allowed
-    assert state.pr == 8
+    assert context.pr.number == 8
     assert calls == (["find"] if existing else ["find", "create"])
 
 
@@ -524,9 +524,8 @@ async def test_create_pr_rejects_task_and_submission_ref_mismatch_before_remote(
             if item.name == "create_pr"
         )
         state = TurnState()
-        token = var_child_runnable_config.set(
-            {"configurable": {"turn_state": state}}
-        )
+        context = turn_context(state)
+        token = var_child_runnable_config.set(tool_config(context))
         try:
             message = await create.ainvoke(
                 {"title": "t", "task_id": task_id, "body": "b"}

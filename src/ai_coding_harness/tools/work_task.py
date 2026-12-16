@@ -10,8 +10,8 @@ from langchain_core.tools import BaseTool, tool
 from langgraph.types import interrupt
 from pydantic import BaseModel, Field
 
-from ai_coding_harness.agent.turn_context import current_task, current_turn
-from ai_coding_harness.agent.turn_state import TurnState
+from ai_coding_harness.agent.pr_state import PrState
+from ai_coding_harness.agent.turn_context import current_pr, current_task, current_turn
 from ai_coding_harness.db import Database, dao
 from ai_coding_harness.db.models import (
     Plan,
@@ -26,7 +26,6 @@ from ai_coding_harness.server.pull_tracking import PullTracker
 from ai_coding_harness.session.context import Session
 from ai_coding_harness.session.task_context import TaskContext
 from ai_coding_harness.tools.command_credentials import discard_task_credentials
-from ai_coding_harness.tools.context import get_configurable
 from ai_coding_harness.tools.pr_client import PrLookupError
 
 if TYPE_CHECKING:
@@ -94,11 +93,6 @@ class WorkTaskContext:
         if bound is not None and bound is not task:
             return False
         return task is None or task.task_id in (None, task_id)
-
-
-def _state() -> TurnState | None:
-    state = get_configurable("turn_state")
-    return state if isinstance(state, TurnState) else None
 
 
 def _json(payload: Any) -> str:
@@ -213,7 +207,7 @@ def _set_task(ctx: WorkTaskContext, payload: dict) -> None:
 
 async def _bind(
     ctx: WorkTaskContext,
-    state: TurnState | None,
+    state: PrState | None,
     payload: dict,
     target: _PullTarget | None,
 ) -> dict | str:
@@ -222,12 +216,12 @@ async def _bind(
             return "PR 不属于当前方案工作区的固定分支，拒绝切换。"
         payload.update(pr_number=target[1].number, pr_head_sha=pull_head(target[0])[1])
         if state is not None:
-            state.pr_refs = pull_refs(target[0])
+            state.refs = pull_refs(target[0])
     elif target is not None and ctx.pulls is not None:
         if state is not None:
             if context := current_turn():
                 context.binding_failed = True
-            state.pr_refs = None
+            state.refs = None
         result = await ctx.pulls.sync_workspace(target[0], target[1].id)
         if not result.ok:
             return result.message
@@ -237,11 +231,11 @@ async def _bind(
             local_head_sha=result.local_head_sha,
         )
         if state is not None:
-            state.pr_refs = pull_refs(target[0])
+            state.refs = pull_refs(target[0])
     if state is not None:
         _set_task(ctx, payload)
         if target is None:
-            state.pr_refs = None
+            state.refs = None
     return payload
 
 
@@ -291,7 +285,7 @@ async def _repair_base_ref_from_submission(
 
 async def _resume_current_task(
     ctx: WorkTaskContext,
-    state: TurnState | None,
+    state: PrState | None,
     current: _CurrentTask,
     *,
     base_ref: str,
@@ -334,7 +328,7 @@ async def _refresh_current_task_for_new(
 
 async def _create_and_bind_task(
     ctx: WorkTaskContext,
-    state: TurnState | None,
+    state: PrState | None,
     *,
     requirement: str,
     title: str,
@@ -381,7 +375,7 @@ async def _create_and_bind_task(
 
 async def _resume_pull_without_task(
     ctx: WorkTaskContext,
-    state: TurnState | None,
+    state: PrState | None,
     *,
     pr_number: int | None,
     requirement: str,
@@ -466,7 +460,7 @@ class UpdateWorkTaskArgs(BaseModel):
 
 async def open_repository_task(
     ctx: WorkTaskContext,
-    state: TurnState | None,
+    state: PrState | None,
     *,
     relation: TASK_RELATION,
     requirement: str,
@@ -601,7 +595,7 @@ def build_work_task_tools(ctx: WorkTaskContext) -> list[BaseTool]:
         requirement = requirement_summary.strip()
         if not requirement:
             return "创建/绑定任务失败：requirement_summary 不能为空。"
-        state = _state()
+        state = current_pr()
         if task_id is not None and (
             relation != "same" or plan_id is not None or pr_number is not None
         ):

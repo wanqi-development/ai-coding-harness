@@ -17,12 +17,11 @@ from deepagents.backends.protocol import BackendProtocol
 from langchain_core.tools import BaseTool, tool
 from sqlalchemy.exc import IntegrityError
 
-from ai_coding_harness.agent.turn_context import current_plan, current_task
-from ai_coding_harness.agent.turn_state import PrReviewTarget, TurnState
+from ai_coding_harness.agent.pr_state import PrReviewTarget, PrState
+from ai_coding_harness.agent.turn_context import current_plan, current_pr, current_task
 from ai_coding_harness.core.codeplatform import Platform
 from ai_coding_harness.db import Database, dao
 from ai_coding_harness.server.pull_tracking import PullTracker
-from ai_coding_harness.tools.context import get_configurable
 from ai_coding_harness.tools.pr_client import PrClient, pull_state, pull_summary
 
 SAVE_REVIEW_TOOL = "save_review"
@@ -128,7 +127,7 @@ async def _register_review_pr(
 
 
 async def cleanup_pr_review_snapshots(
-    backend: BackendProtocol, state: TurnState
+    backend: BackendProtocol, state: PrState
 ) -> None:
     paths = [
         shlex.quote(path) for path in state.review_snapshot_dirs
@@ -142,7 +141,7 @@ async def cleanup_pr_review_snapshots(
 
 
 async def _prepare_review_target(
-    ctx: ReviewContext, state: TurnState, number: int, client: PrClient
+    ctx: ReviewContext, state: PrState, number: int, client: PrClient
 ) -> PrReviewTarget:
     try:
         pull = await client.get_pull(owner=ctx.owner, repo=ctx.repo, number=number)
@@ -285,10 +284,10 @@ def build_review_tools(ctx: ReviewContext) -> list[BaseTool]:
 
         PR 审查开始时调用。用返回的 git -C 路径读取指定提交，审查后以同一 PR 编号保存。
         """
-        state = get_configurable("turn_state")
-        if number <= 0 or ctx.pr_client is None or not isinstance(state, TurnState):
+        state = current_pr()
+        if number <= 0 or ctx.pr_client is None or state is None:
             return "无法准备 PR 审查：请在审查轮传入有效的 PR 编号。"
-        async with state.pr_review_lock:
+        async with state.review_lock:
             target = state.review_targets.get(number)
             if target is None:
                 try:
@@ -324,7 +323,7 @@ def build_review_tools(ctx: ReviewContext) -> list[BaseTool]:
         """
         if stage not in {"local", "pr"}:
             return "审查未保存：stage 必须是 local 或 pr。"
-        state = get_configurable("turn_state")
+        state = current_pr()
         target = None
         if stage == "local" and ctx.pr_client is not None and (
             pull_request_id is not None or pull_request_number is not None
@@ -333,7 +332,7 @@ def build_review_tools(ctx: ReviewContext) -> list[BaseTool]:
         if stage == "pr" and ctx.pr_client is not None:
             target = (
                 state.review_targets.get(pull_request_number)
-                if isinstance(state, TurnState) and pull_request_number is not None
+                if state is not None and pull_request_number is not None
                 else None
             )
             if target is None:
@@ -364,7 +363,7 @@ def build_review_tools(ctx: ReviewContext) -> list[BaseTool]:
         if not report_markdown.strip():
             return "审查未保存：report_markdown 不能为空。"
         plan_id = ctx.plan_id
-        if isinstance(state, TurnState):
+        if state is not None:
             if bound := current_task():
                 plan_id = bound.plan_id
             elif plan_id is None and (plan := current_plan()):
@@ -408,7 +407,7 @@ def build_review_tools(ctx: ReviewContext) -> list[BaseTool]:
                 payload = dao.review_payload(review, items)
         except (TypeError, ValueError) as exc:
             return f"审查未保存：{exc}"
-        if isinstance(state, TurnState):
+        if state is not None:
             state.review_id = review.id
             state.review_payload = payload
         text, _, reminder = _review_summary(

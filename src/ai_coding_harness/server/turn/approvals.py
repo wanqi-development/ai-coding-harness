@@ -11,7 +11,6 @@ from langgraph.types import Command
 
 from ai_coding_harness.agent.profiles import TASK_TYPES, profile_for
 from ai_coding_harness.agent.turn_context import TurnEvents
-from ai_coding_harness.agent.turn_state import TurnState
 from ai_coding_harness.config import Settings
 from ai_coding_harness.db import Database, dao
 from ai_coding_harness.db.dao import git_approvals
@@ -126,7 +125,7 @@ class ApprovalFlow:
         self._executor = executor
 
     async def _restore_workspace(
-        self, session: Session, runtime: SandboxRuntime, execution: dict[str, Any], *, state: TurnState | None = None,
+        self, session: Session, runtime: SandboxRuntime, execution: dict[str, Any],
     ) -> tuple[Session, SandboxRuntime | Workspace]:
         """Only reopen the saved target. Never choose another task or confirm a plan."""
         if not execution:
@@ -154,7 +153,7 @@ class ApprovalFlow:
             ).model_copy(update={"plan_id": plan_id, "pr_number": pr_number})
             return await bind_work_target(
                 self._manager, self._db, self._records, session, runtime,
-                state if state is not None else TurnState(), target, saved=execution,
+                target, saved=execution,
             )
         except ValueError as exc:
             raise ValueError(f"无法核对审批对应的{kind}工作区，未执行 Git 操作。") from exc
@@ -222,7 +221,7 @@ class ApprovalFlow:
         try:
             execution = continuation.workspace_checkpoint()
             state = continuation.restore_state(message=message or "")
-            session, runtime = await self._restore_workspace(session, runtime, execution, state=state)
+            session, runtime = await self._restore_workspace(session, runtime, execution)
         except ValueError as exc:
             yield {"type": "error", "error": str(exc)}
             yield {"type": "done"}
@@ -287,7 +286,6 @@ class ApprovalFlow:
             terms,
             state=state,
             clarification=turn.get("clarification"),
-            initial_pr_refs=continuation.pr_refs,
             continuation=continuation,
             agent=agent,
             resume=Command(

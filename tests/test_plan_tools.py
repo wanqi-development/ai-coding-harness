@@ -192,9 +192,8 @@ class TestRoundStateCapture:
 
         monkeypatch.setattr(git_mod, "build_git_client", lambda *_a, **_kw: _Client())
         state = TurnState()
-        token = var_child_runnable_config.set(
-            {"configurable": {"turn_state": state}}
-        )
+        context = turn_context(state)
+        token = var_child_runnable_config.set(tool_config(context))
         try:
             tool = next(
                 t
@@ -210,7 +209,7 @@ class TestRoundStateCapture:
         finally:
             var_child_runnable_config.reset(token)
 
-        assert state.pr == 88
+        assert context.pr.number == 88
 
     async def test_create_pr_records_a_new_number(
         self, monkeypatch: pytest.MonkeyPatch
@@ -224,9 +223,8 @@ class TestRoundStateCapture:
 
         monkeypatch.setattr(git_mod, "build_git_client", lambda *_a, **_kw: _Client())
         state = TurnState()
-        token = var_child_runnable_config.set(
-            {"configurable": {"turn_state": state}}
-        )
+        context = turn_context(state)
+        token = var_child_runnable_config.set(tool_config(context))
         try:
             tool = next(
                 t
@@ -242,7 +240,7 @@ class TestRoundStateCapture:
         finally:
             var_child_runnable_config.reset(token)
 
-        assert state.pr == 99
+        assert context.pr.number == 99
 
     async def test_create_pr_registers_agent_pull_with_plan(
         self, monkeypatch: pytest.MonkeyPatch

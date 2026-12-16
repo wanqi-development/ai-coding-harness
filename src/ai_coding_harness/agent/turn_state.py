@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
@@ -10,21 +9,11 @@ from typing import TYPE_CHECKING, Any
 from ai_coding_harness.agent.guard_state import ABORT_REASON, LOOP_ABORT_MARKER, TurnStop
 
 __all__ = [
-    "ABORT_REASON", "LOOP_ABORT_MARKER", "PrReviewTarget", "TurnAccounting", "TurnRequest", "TurnState", "TurnStop",
+    "ABORT_REASON", "LOOP_ABORT_MARKER", "TurnAccounting", "TurnRequest", "TurnState", "TurnStop",
 ]
 
 if TYPE_CHECKING:
     from ai_coding_harness.observability.execution_audit import ExecutionRecorder
-
-
-@dataclass(frozen=True)
-class PrReviewTarget:
-    pull_request_id: int
-    base_ref: str
-    base_sha: str
-    head_ref: str
-    head_sha: str
-    snapshot_dir: str
 
 
 @dataclass(slots=True)
@@ -59,14 +48,7 @@ class TurnRequest:
 
 
 class TurnState:
-    """一轮的运行时状态：请求、交接、PR 与方案。
-
-    每轮新建一个，经 ``configurable["turn_state"]`` 注入。工具可以写入本轮产生的事实：
-
-    - ``create_pr`` 成功 / 复用时写 ``pr``；
-
-    这些字段只活一轮，用于后续中间件判断“本轮是否已经建 PR / 正在执行哪份方案”。
-    """
+    """单轮请求、交接、用量及执行审计。"""
 
     @property
     def message(self) -> str:
@@ -82,7 +64,6 @@ class TurnState:
         message: str | None = None,
         intent_context: TurnRequest | None = None,
         max_handoffs: int = 1,
-        pr: int | None = None,
         accounting: TurnAccounting | None = None,
     ) -> None:
         self.accounting = accounting if accounting is not None else TurnAccounting()
@@ -90,15 +71,6 @@ class TurnState:
         if message is not None:
             self.message = message
         self.max_handoffs = max_handoffs
-        #: 本轮真实创建 / 复用的 PR 编号；没有就是 ``None``。
-        self.pr: int | None = pr
-        self.pr_refs: dict[str, str] | None = None
-        #: 最近一次持久化审查；由 ``save_review`` 写入。
-        self.review_id: int | None = None
-        self.review_payload: dict[str, Any] | None = None
-        self.review_targets: dict[int, PrReviewTarget] = {}
-        self.review_snapshot_dirs: set[str] = set()
-        self.pr_review_lock = asyncio.Lock()
         self.expired_credential_names: dict[str, list[str]] = {}
         self._handoffs = 0
         self.handoff_approval: dict[str, Any] | None = None
