@@ -1,0 +1,87 @@
+"""Batch synchronization of Skill packages in a session sandbox."""
+
+from __future__ import annotations
+
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+from uuid import uuid4
+
+from ai_coding_harness.constants.paths import draft_root
+from ai_coding_harness.core.skill_spec import SkillDraft
+from ai_coding_harness.db.dao.skills import load_packages
+from ai_coding_harness.sandbox.skill_packages import stale_packages, write_package
+
+
+@dataclass(frozen=True, slots=True)
+class SkillManifest:
+    version_id: int
+    directory: str
+    ready_path: str
+    ready_value: str
+    paths: tuple[str, ...]
+
+    @classmethod
+    def published(
+        cls, root: str, *, version_id: int, name: str, digest: str, paths: Sequence[str],
+    ) -> SkillManifest:
+        cache = f"{root.rstrip('/')}/_platform/{digest}"
+        return cls(version_id, f"{cache}/{name}", f"{cache}/.ready", digest, tuple(paths))
+
+    @classmethod
+    def draft(
+        cls, session_id: str, *, version_id: int, name: str, revision: int,
+        digest: str, paths: Sequence[str],
+    ) -> SkillManifest:
+        root = draft_root(session_id)
+        return cls(
+            version_id, f"{root}/{name}", f"{root}/.{name}.ready",
+            f"{version_id}:{revision}:{digest}", tuple(paths),
+        )
+
+
+@dataclass(slots=True)
+class SkillSyncResult:
+    cached: set[SkillManifest]
+    installed: set[SkillManifest]
+    packages: dict[int, SkillDraft]
+
+
+class SkillSynchronizer:
+    def __init__(self, database, sandbox, root: str) -> None:
+        self._database = database
+        self._sandbox = sandbox
+        self._root = root.rstrip("/")
+
+    async def sync(
+        self, manifests: Sequence[SkillManifest], *,
+        packages: Mapping[int, SkillDraft] | None = None,
+    ) -> SkillSyncResult:
+        targets = {}
+        for item in manifests:
+            key = (item.directory, item.ready_path, item.ready_value)
+            targets.setdefault(key, item)
+        entries = list(targets.values())
+        manifest_path = f"{self._root}/_platform/.sync-{uuid4().hex}.json"
+        stale, _ = await stale_packages(
+            self._sandbox, manifest_path,
+            [
+                (index, item.directory, item.ready_path, item.ready_value, list(item.paths))
+                for index, item in enumerate(entries)
+            ],
+            [],
+        )
+        installed = [entries[index] for index in stale]
+        needed = {item.version_id for item in installed}
+        available = packages or {}
+        loaded = {version_id: available[version_id] for version_id in needed if version_id in available}
+        missing = needed - loaded.keys()
+        if missing:
+            loaded.update(await load_packages(self._database, missing))
+        for index, reason in stale.items():
+            item = entries[index]
+            if reason == "missing_files":
+                # Invalidate a matching marker before rewriting any of its files.
+                await self._sandbox.write_file(item.ready_path, "")
+            await write_package(self._sandbox, item.directory, loaded[item.version_id])
+            await self._sandbox.write_file(item.ready_path, item.ready_value)
+        return SkillSyncResult(set(entries) - set(installed), set(installed), loaded)

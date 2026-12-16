@@ -1037,3 +1037,39 @@ async def test_turn_skill_snapshot_extends_on_handoff_and_restores_versions(monk
     context = turn_context()
     assert await coding.for_role("coder") == []
     assert query.await_count == 3
+
+
+async def test_published_manifests_keep_old_versions_addressable(skill_env):
+    from ai_coding_harness.db.models import PlatformSkill, PlatformSkillRole
+
+    database, *_ = skill_env
+    name = "manifest-test"
+    async with database.session() as db:
+        skill = PlatformSkill(name=name)
+        db.add(skill)
+        await db.flush()
+        old = PlatformSkillVersion(
+            skill_id=skill.id, name=name, version=1, description="Old", digest="a" * 64,
+        )
+        current = PlatformSkillVersion(
+            skill_id=skill.id, name=name, version=2, description="Current", digest="b" * 64,
+        )
+        db.add_all([old, current, PlatformSkillRole(skill_id=skill.id, role="coder")])
+        await db.flush()
+        skill.current_version_id = current.id
+        old_id, current_id = old.id, current.id
+        for item in (old, current):
+            db.add(PlatformSkillVersionFile(
+                version_id=item.id, path="SKILL.md", kind="skill",
+                content=DOCUMENT.encode("utf-8"), executable=False,
+            ))
+
+    matches = [item for item in await skills.published_manifests(database) if item.version.name == name]
+    current, = matches
+    assert current.version.id == current_id
+    assert current.roles == ("coder",)
+    assert current.paths == ("SKILL.md",)
+    old, = await skills.published_manifests(database, version_ids={old_id})
+    assert old.version.id == old_id
+    assert old.paths == current.paths
+    assert set(await skills.load_packages(database, {old_id, current_id})) == {old_id, current_id}
