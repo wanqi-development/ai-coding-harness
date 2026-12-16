@@ -191,7 +191,7 @@ def read_archive_page(
 
 async def seal_session(
     db: AsyncSession, *, session_id: int, key: str, sha256: str, size: int, count: int,
-) -> None:
+) -> SessionArchive:
     source = await db.get(AgentSession, session_id, with_for_update=True)
     if source is None or source.status != "active":
         raise ArchiveConflict("会话状态已改变，请刷新后重试")
@@ -201,9 +201,11 @@ async def seal_session(
     if actual_count != count:
         raise ArchiveConflict("聊天记录在归档期间发生变化，请重试")
     source.status = "archived"
-    source.session_version += 1
-    db.add(SessionArchive(
+    entry = SessionArchive(
         session_id=source.id, object_key=key, sha256=sha256,
         size_bytes=size, record_count=count,
-    ))
+    )
+    db.add(entry)
     await db.execute(delete(SessionRecord).where(SessionRecord.session_id == session_id))
+    await db.flush()
+    return entry

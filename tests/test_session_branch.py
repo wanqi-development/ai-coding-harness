@@ -9,7 +9,7 @@ from sqlalchemy import select
 from ai_coding_harness.config import Settings
 from ai_coding_harness.db import dao
 from ai_coding_harness.db.dao.session_repositories import add_binding, list_bindings
-from ai_coding_harness.db.models import AgentSession, SessionArchive
+from ai_coding_harness.db.models import AgentSession, SessionArchive, User
 from ai_coding_harness.server.session_archive import seal_session, unfinished_session_tasks
 from ai_coding_harness.server.session_branch import (
     create_context_branch,
@@ -28,6 +28,8 @@ async def test_branch_prefix_and_archive_without_a_successor(tmp_path):
     await database.prepare()
     try:
         async with database.session() as db:
+            db.add(User(id=1, username="owner"))
+            await db.flush()
             source = await dao.create_session(db, public_id=uuid4(), user_id=1)
             await add_binding(
                 db, session_id=source.id, platform="gitee", owner="team", name="backend", url="https://gitee.com/team/backend",
@@ -89,5 +91,57 @@ async def test_branch_prefix_and_archive_without_a_successor(tmp_path):
             "thread_id": str(source.public_id), "checkpoint_ns": "",
             "checkpoint_id": "reply-checkpoint",
         }})
+    finally:
+        await database.dispose()
+
+
+async def test_archive_handoff_persists_plan_and_workspace():
+    from ai_coding_harness.db.models import Plan, PlanCheckout, PlanRepository, PlanStep
+    from ai_coding_harness.server.workspace_handoff import transfer_workspace
+    from ai_coding_harness.session.context import Session
+
+    database = PostgresTestDatabase(Settings(_env_file=None, database_url=postgres_url()))
+    await database.prepare()
+    try:
+        async with database.session() as db:
+            db.add(User(id=1, username="owner"))
+            await db.flush()
+            source = await dao.create_session(db, public_id=uuid4(), user_id=1)
+            await add_binding(
+                db, session_id=source.id, platform="github", owner="team", name="api",
+                url="https://github.com/team/api",
+            )
+            original, = await list_bindings(db, source.id)
+            plan = Plan(session_id=source.id, content="delivery", status="executing")
+            db.add(plan)
+            await db.flush()
+            scope = dict(plan_id=plan.id, session_repo_id=original.id)
+            db.add_all([
+                PlanRepository(**scope, position=1),
+                PlanCheckout(**scope, base_ref="main", base_commit="a" * 40),
+                PlanStep(**scope, step_id="A", position=1, goal="implement", depends_on=[],
+                         write_scope=["api.py"], done_criteria=["tested"]),
+            ])
+            task = await dao.create_work_task(
+                db, session=Session.from_row(source), title="task", requirement_summary="work",
+                branch="feature/task", **scope,
+            )
+            await dao.add_record(db, session_id=source.id, type="assistant", content="progress",
+                                 extra={"completed_checkpoint_id": "cp"})
+            rows = await live_conversation(db, source.id, None)
+            entry = await seal_session(db, session_id=source.id, key="archive", sha256="x", size=1, count=1)
+            child = await transfer_workspace(db, source, entry, rows, [task])
+            assert child.workspace_id == source.workspace_id
+            assert child.fork_checkpoint_id == "cp" and child.parent_session_id == source.id
+            assert entry.successor_session_id == child.id
+            child_id, task_id, plan_id = child.id, task.id, plan.id
+        async with database.session() as db:
+            binding, = await list_bindings(db, child_id)
+            assert binding.id != original.id and binding.repository_id == original.repository_id
+            resumed, = await unfinished_session_tasks(db, session_id=child_id, user_id=1)
+            assert (resumed.id, resumed.session_repo_id, resumed.branch) == (task_id, binding.id, "feature/task")
+            assert (await db.get(Plan, plan_id)).session_id == child_id
+            for model in (PlanRepository, PlanCheckout, PlanStep):
+                assert await db.scalar(select(model.session_repo_id).where(model.plan_id == plan_id)) == binding.id
     finally:
         await database.dispose()

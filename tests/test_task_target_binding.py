@@ -82,7 +82,7 @@ async def test_target_is_bound_inside_executor_ignoring_old_task_9(tmp_path, mon
                 owner = Session(str(source.public_id), source.id, user_id=1, repositories={binding.id: binding})
                 task = await dao.create_work_task(
                     db, session=owner, session_repo_id=binding.id, plan_id=79, title="frontend", requirement_summary="existing",
-                    base_ref="master", branch=f"harness/plan-79-repo-{binding.id}",
+                    base_ref="master", branch=f"harness/plan-79-repo-{binding.repository_id}",
                 )
                 expected_task_id = task.id
             else:
@@ -177,11 +177,11 @@ async def test_target_is_bound_inside_executor_ignoring_old_task_9(tmp_path, mon
                 assert turn.work_task_payload["base_ref"] == runtime.task.base_ref
                 if delivery:
                     assert scoped_session.repo.repo == "frontend"
-                    assert runtime.task.repo_dir.endswith(f"/plans/plan-79/repo-{binding.id}")
+                    assert runtime.task.repo_dir.endswith(f"/plans/plan-79/repo-{binding.repository_id}")
                     assert turn.work_task_id == expected_task_id
                 else:
                     assert turn.work_task_id != 10
-                    assert runtime.task.repo_dir.endswith(f"/pulls/repo-{binding.id}/pr-39")
+                    assert runtime.task.repo_dir.endswith(f"/pulls/repo-{binding.repository_id}/pr-39")
                     assert turn.execution_pr_number == 39
                     assert turn.work_task_payload["session_id"] == child.id
                 assert '"task_id"' in state["messages"][-1].content
@@ -296,7 +296,7 @@ async def test_direct_repository_target_scopes_runtime_without_mutating_session(
         assert TaskContext(**json.loads(json.dumps(asdict(state.task_context)))) == state.task_context
         assert selected_session.repo.repo == "frontend"
         assert selected_runtime.task.session_repo_id == frontend.id
-        assert selected_runtime.task.repo_dir.endswith(f"/repos/repo-{frontend.id}")
+        assert selected_runtime.task.repo_dir.endswith(f"/repos/repo-{frontend.repository_id}")
         assert selected_runtime.sandbox is runtime.sandbox
         assert selected_runtime.backend is not runtime.backend
         assert frontend.url in sandbox.run.await_args.args[0]

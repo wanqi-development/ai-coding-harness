@@ -90,7 +90,7 @@ class FakeProvider:
         self.destroyed: list[str] = []
         self.created_with: list[tuple] = []
 
-    async def reconnect(self, sandbox_id: str) -> FakeSandbox | None:
+    async def reconnect(self, sandbox_id: str, *, env=None) -> FakeSandbox | None:
         self.reconnect_calls.append(sandbox_id)
         if self.delay:
             await asyncio.sleep(self.delay)

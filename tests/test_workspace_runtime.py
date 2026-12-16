@@ -85,7 +85,7 @@ class Recorder:
 
     def __init__(self) -> None:
         self.workspace_status: list[tuple[str, str | None]] = []
-        self.sandbox_writes: list[tuple[str | None, str | None]] = []
+        self.sandbox_writes: list[str | None] = []
         self.session_status: list[str] = []
         self.stored_sandbox_id: str | None = None
 
@@ -157,9 +157,9 @@ def recorder(monkeypatch: pytest.MonkeyPatch) -> Recorder:
         rec.workspace_status.append((status, error))
 
     async def set_session_sandbox(
-        db, session_id, *, sandbox_id, workspace_volume
+        db, session_id, *, sandbox_id
     ) -> None:
-        rec.sandbox_writes.append((sandbox_id, workspace_volume))
+        rec.sandbox_writes.append(sandbox_id)
 
     async def set_session_status(db, session_id, status) -> None:
         rec.session_status.append(status)
@@ -258,6 +258,9 @@ async def test_changed_credentials_refresh_the_existing_sandbox(recorder: Record
         (mgr._settings.sandbox_setup_command, {"GIT_TOKEN": "new", "GIT_USERNAME": "alice2"})
     ]
     assert runtime.credential_version == 2
+    await runtime.sandbox._rebuild()
+    assert provider.created_with[-1][1]["GIT_TOKEN"] == "new"
+    assert provider.created_with[-1][1]["GIT_USERNAME"] == "alice2"
 
 
 async def test_the_dependency_cache_volumes_ride_along(recorder: Recorder) -> None:
@@ -445,7 +448,7 @@ async def test_reconnect_failure_falls_back_to_create(recorder: Recorder) -> Non
 
     assert provider.created == ["sb-new-1"]
     assert runtime.sandbox.id == "sb-new-1"
-    assert recorder.sandbox_writes[-1][0] == "sb-new-1"
+    assert recorder.sandbox_writes[-1] == "sb-new-1"
 
 
 async def test_cancelled_waiter_does_not_cancel_shared_build(recorder: Recorder) -> None:

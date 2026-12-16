@@ -104,6 +104,14 @@ class OpenSandboxProxy:
         self._renewed_at = time.monotonic()
         self._closed = False
 
+    def update_git_credentials(self, token: str, username: str) -> None:
+        """Keep future reconnects and rebuilds in sync with a successful refresh."""
+        self._env = {
+            **(self._env or {}),
+            self._settings.sandbox_git_token_env: token,
+            self._settings.sandbox_git_username_env: username,
+        }
+
     @property
     def id(self) -> str:
         return self._client.id
@@ -300,7 +308,7 @@ class OpenSandboxProxy:
 
     async def _rebuild(self) -> None:
         old_id = self._client.id
-        client = await self._provider.reconnect(old_id)
+        client = await self._provider.reconnect(old_id, env=self._env)
         if client is not None:
             self._client = client
             self._generation += 1

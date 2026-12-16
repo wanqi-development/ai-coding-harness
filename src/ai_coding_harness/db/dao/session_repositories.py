@@ -24,7 +24,7 @@ class RepositoryBinding:
 
     @property
     def checkout_subdir(self) -> str:
-        return f"repos/repo-{self.id}"
+        return f"repos/repo-{self.repository_id}"
 
 
 def repository_index(bindings: tuple[RepositoryBinding, ...]) -> dict[int, RepositoryBinding]:

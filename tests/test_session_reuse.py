@@ -163,3 +163,16 @@ async def test_target_is_request_local_and_not_cached(service):
     )
     assert restored.repo is None and restored.repositories == session.repositories
     assert restored.for_repository(api.id).repo.web_url == BACKEND
+
+
+async def test_archived_worker_job_rejected_even_with_cached_session(service):
+    from uuid import UUID
+    from ai_coding_harness.session.session_cache import SessionSnapshot
+
+    session = (await service.create_session([BACKEND])).session
+    cache = MemorySessionCache()
+    await cache.put_if_absent(SessionSnapshot.from_session(session))
+    service._db.rows[UUID(session.public_id)].status = "archived"
+    assert await session_loader.load_worker_session(
+        settings=service._settings, database=service._db, cache=cache, public_id=session.public_id,
+    ) is None

@@ -931,7 +931,8 @@ async def test_prepare_plan_execution_reuses_sandbox_and_pins_repository_and_bas
     tools = _tools(database, session_id)
     for _ in range(2):
         await tools["create_plan"].ainvoke({
-            "title": "feature", "content": "scope", "steps": [{"step_id": "S1", "goal": "change"}],
+            "title": "feature", "content": "scope",
+            "steps": [{"step_id": "S1", "goal": "change", "session_repo_id": binding.id}],
         })
 
     session = Session(
@@ -957,8 +958,8 @@ async def test_prepare_plan_execution_reuses_sandbox_and_pins_repository_and_bas
     assert first.sandbox is second.sandbox is shared.sandbox
     assert not hasattr(shared, "repo_dir")
     assert first.backend is not second.backend and first.backend is not shared.backend
-    assert first.task.repo_dir.endswith(f"/plans/plan-1/repo-{binding.id}")
-    assert second.task.repo_dir.endswith(f"/plans/plan-2/repo-{binding.id}")
+    assert first.task.repo_dir.endswith(f"/plans/plan-1/repo-{binding.repository_id}")
+    assert second.task.repo_dir.endswith(f"/plans/plan-2/repo-{binding.repository_id}")
     assert first.task.branch != second.task.branch and first.task.base_ref == second.task.base_ref == "main"
     assert first.task.session_repo_id == second.task.session_repo_id == binding.id
     async with database.session() as db:
@@ -1028,7 +1029,7 @@ async def test_multi_repository_delivery_runs_backend_first_and_finishes_after_t
 
     async def deliver(binding, repo_name, step_id):
         from ai_coding_harness.session.task_context import TaskContext
-        branch = f"harness/plan-1-repo-{binding.id}"
+        branch = f"harness/plan-1-repo-{binding.repository_id}"
         async with database.session() as db:
             task = await dao.create_work_task(
                 db, session=session, session_repo_id=binding.id, plan_id=1, title=repo_name, requirement_summary="change",

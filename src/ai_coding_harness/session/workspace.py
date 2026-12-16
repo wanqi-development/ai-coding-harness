@@ -121,7 +121,7 @@ class WorkspaceManager:
             delivery_only=delivery_only, resume_approval=resume_approval,
         )
         scoped = session.for_repository(binding.id)
-        worktree = PlanWorktree(self._root, plan_id, binding.id)
+        worktree = PlanWorktree(self._root, plan_id, binding.repository_id)
         base = await runtime.sandbox.run(
             repository_command(worktree, scoped.repo.web_url, primary_branch=pinned.base_ref if pinned else ""),
             timeout=timedelta(seconds=180),
@@ -194,7 +194,7 @@ class WorkspaceManager:
             raise ValueError(f"PR #{number} 来自其他仓库，不能用当前仓库凭据直接续接。")
         if pull.state != "open" or not refs or refs["base"] == refs["head"] or not pull_head(raw)[1]:
             raise ValueError(f"PR #{number} 不可续接，或缺少可信的分支和提交信息。")
-        directory = (self._root / "pulls" / f"repo-{binding.id}" / f"pr-{number}").as_posix()
+        directory = (self._root / "pulls" / f"repo-{binding.repository_id}" / f"pr-{number}").as_posix()
         sync = await sync_pull_workspace(
             runtime, repo_url=repo.web_url, repo_dir=directory, pull=raw, verify_origin=True,
         )

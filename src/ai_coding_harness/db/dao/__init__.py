@@ -104,11 +104,10 @@ from .reviews import (
     store_review,
 )
 from .sessions import (
-    bump_user_session_credentials,
     create_session,
     get_session,
     get_session_by_public_id,
-    list_active_session_bindings_for_user,
+    list_active_repositories_for_user,
     list_sessions,
     list_sessions_for_user,
 )
@@ -138,7 +137,6 @@ __all__ = [
     "add_record",
     "append_task_submission",
     "approval_payload",
-    "bump_user_session_credentials",
     "claim_unowned_sessions",
     "consume_approval",
     "count_active_admins",
@@ -183,7 +181,7 @@ __all__ = [
     "latest_assistant_tail",
     "latest_review",
     "link_work_task_pull",
-    "list_active_session_bindings_for_user",
+    "list_active_repositories_for_user",
     "list_model_endpoints",
     "list_model_providers",
     "list_provider_models",

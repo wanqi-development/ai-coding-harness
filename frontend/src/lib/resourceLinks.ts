@@ -122,7 +122,7 @@ export function repositoryResource(link: ResourceLink): boolean {
 }
 
 export function sessionResourceLink(
-  href: string, sessionId: string, origin: string, repositories: readonly { id: number; url: string }[],
+  href: string, sessionId: string, origin: string, repositories: readonly { id: number; url: string; checkout_subdir: string }[],
 ): ResourceLink | null {
   const local = parseResourceLink(href, sessionId, null, origin)
   if (local) {
@@ -135,7 +135,7 @@ export function sessionResourceLink(
   const memoryPlatform = href.match(/^\/memories\/(github|gitee)\//)?.[1]
   for (const repo of repositories) {
     if (memoryPlatform && !repo.url.startsWith('https://' + memoryPlatform + '.com/')) continue
-    const prefix = '/ai_coding/project/repos/repo-' + repo.id + '/'
+    const prefix = '/ai_coding/project/' + repo.checkout_subdir + '/'
     const path = href.startsWith(prefix) ? './' + href.slice(prefix.length) : href
     const link = parseResourceLink(path, sessionId, repo.url, origin)
     if (link && (repositories.length === 1 || !href.startsWith('/ai_coding/project/') || path !== href)) {
