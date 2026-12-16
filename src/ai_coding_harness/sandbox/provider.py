@@ -137,10 +137,6 @@ class SandboxProvider:
         )
         if not prepared.ok:
             raise RuntimeError("无法创建 Skill 创作资料目录")
-        await client.write_file(
-            paths.SKILL_CREATOR_INDEX_PATH,
-            _read_asset(authoring_source / paths.SKILL_CREATOR_INDEX_FILE),
-        )
         await self._upload_tree(client, authoring_source / "guides", paths.SKILL_CREATOR_GUIDES_DIR)
 
         await self._upload_tree(

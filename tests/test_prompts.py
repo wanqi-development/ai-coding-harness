@@ -29,7 +29,10 @@ def test_skill_creator_reuses_the_sandbox_rules_from_coder() -> None:
     assert creator_rules == coder_rules
     assert "## 仓库记忆文件规则" not in prompt
     assert "平台指南和参考资料只读" in prompt
-    assert paths.SKILL_CREATOR_INDEX_PATH in prompt
+    assert "INDEX.md" not in prompt
+    assert "load_skill_creator_guide" in prompt
+    for section in ("description", "references", "test-cases"):
+        assert f"| `{section}` |" in prompt
     assert paths.SKILL_CREATOR_DRAFTS_DIR in prompt
     assert paths.SKILL_CREATOR_IMPORTS_DIR in prompt
 

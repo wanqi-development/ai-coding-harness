@@ -66,7 +66,6 @@ PROTECTED_WRITE = (
     "/usr/local/sbin",
     paths.SKILL_CREATOR_GUIDES_DIR,
     paths.SKILL_CREATOR_REFERENCES_DIR,
-    paths.SKILL_CREATOR_INDEX_PATH,
 )
 # 读方向的底线。只列这几个**确定的凭据落点**，不做通用读范围 —— 收窄读取会误伤
 # `cat /etc/os-release`、`git --version`、`pip list` 这类正当命令，收益却近乎为零。
@@ -218,7 +217,6 @@ class AgentPolicy:
                     not isinstance(value, str)
                     or not _under_any(_norm(value), (
                         self.project_root,
-                        paths.SKILL_CREATOR_INDEX_PATH,
                         paths.SKILL_CREATOR_GUIDES_DIR,
                         paths.SKILL_CREATOR_REFERENCES_DIR,
                         *self.write_roots,

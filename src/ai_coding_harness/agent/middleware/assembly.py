@@ -4,7 +4,6 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass, replace
-from typing import Any
 
 from deepagents.backends.protocol import BackendProtocol
 from langchain.agents.middleware import (
@@ -65,7 +64,6 @@ class MiddlewareContext:
     skill_draft_root: str | None = None
     skill_import_root: str | None = None
     main_skill_role: str | None = None
-    skill_authoring_sandbox: Any | None = None
     user_id: int | None = None
     project_root_override: str | None = None
     needs_repository: bool = False
@@ -178,8 +176,8 @@ def get_middleware(
     skill_role = context.main_skill_role if is_main else role
     if skill_role is not None and context.backend is not None:
         middleware.append(RoleSkillsMiddleware(context.backend, settings.sandbox_skills_dir, skill_role))
-    if is_main and profile.form == SKILL_CREATOR_FORM and context.skill_authoring_sandbox:
-        middleware.append(SkillCreatorMiddleware(context.skill_authoring_sandbox))
+    if is_main and profile.form == SKILL_CREATOR_FORM:
+        middleware.append(SkillCreatorMiddleware())
     # Fallback and model logging receive one final outcome after this retry chain.
     middleware.append(ModelRetryMiddleware(
         max_retries=3, retry_on=is_retryable_model_error, on_failure="error",

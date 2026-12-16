@@ -506,13 +506,31 @@ async def test_complete_skill_package_runs_script_and_preserves_resources(
     assert await sandbox.read_bytes(f"{checkout['path']}/assets/logo.png") == binary
 
 
+async def test_skill_creator_injects_core_without_sandbox():
+    from langchain.agents.middleware import ModelRequest
+
+    from ai_coding_harness.agent.middleware.skill_authoring import SkillCreatorMiddleware
+
+    model = _TrialModel(role=SKILL_CREATOR_FORM, calls=[])
+    stack = get_middleware(
+        profile_for("skill-manager"), model=model,
+        context=MiddlewareContext(settings=Settings(_env_file=None)),
+    )
+    middleware = next(item for item in stack if isinstance(item, SkillCreatorMiddleware))
+    request = ModelRequest(model=model, messages=[], system_message=SystemMessage("原提示词"))
+    handler = AsyncMock()
+    await middleware.awrap_model_call(request, handler)
+    prompt = handler.await_args.args[0].system_message.text
+    assert prompt.startswith("原提示词\n\n## Skill 的目录结构和正文规范")
+    assert "https://agentskills.io/specification" in prompt
+
+
 async def test_skill_creator_graph_uses_the_chat_checkpoint_and_loads_guides(
     skill_env, monkeypatch
 ):
     database, sandbox, _ = skill_env
     checkpointer = InMemorySaver()
     settings = Settings(_env_file=None, context_summary_enabled=False)
-    await sandbox.write_file("/ai_coding/skill-creator/guides/core.md", "Preinstalled core")
     await sandbox.write_file("/ai_coding/skill-creator/guides/test-cases.md", "Preinstalled cases")
 
     @tool

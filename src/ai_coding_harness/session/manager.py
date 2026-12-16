@@ -352,7 +352,6 @@ class SessionManager:
             skill_draft_root=draft_root(session.public_id) if is_skill_creator else None,
             skill_import_root=import_root(session.public_id) if is_skill_creator else None,
             main_skill_role=main_skill_role,
-            skill_authoring_sandbox=runtime.sandbox if is_skill_creator else None,
         )
 
         def middleware_for(role: str, model: BaseChatModel) -> list[AgentMiddleware]:
