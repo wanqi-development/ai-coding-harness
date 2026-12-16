@@ -2,17 +2,15 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
-from dataclasses import dataclass, replace
+from dataclasses import replace
 
-from deepagents.backends.protocol import BackendProtocol
 from langchain.agents.middleware import (
     AgentMiddleware,
     ModelRetryMiddleware,
     ToolCallLimitMiddleware,
 )
-from langchain_core.language_models.chat_models import BaseChatModel
 
+from ai_coding_harness.agent.middleware.base import MiddlewareContext
 from ai_coding_harness.agent.middleware.boundary import BoundaryMiddleware
 from ai_coding_harness.agent.middleware.context_inject import PromptContextMiddleware
 from ai_coding_harness.agent.middleware.delegation_gate import DelegationGateMiddleware
@@ -40,56 +38,26 @@ from ai_coding_harness.agent.middleware.tool_integrity import (
     ToolCallIdMiddleware,
 )
 from ai_coding_harness.agent.model_errors import is_retryable_model_error
-from ai_coding_harness.agent.profiles import PLAN_FORM, QA_FORM, AgentProfile
-from ai_coding_harness.config import Settings
-from ai_coding_harness.core.codeplatform import RepoSpec
-from ai_coding_harness.infra.circuit import CircuitStore
-from ai_coding_harness.observability.logging import MAIN_AGENT
+from ai_coding_harness.agent.profiles import PLAN_FORM, QA_FORM
+from ai_coding_harness.constants.paths import draft_root, import_root
 from ai_coding_harness.safety.credential_pii import build_credential_middleware, credential_terms
 from ai_coding_harness.safety.git_approval import GitApprovalContext
-from ai_coding_harness.safety.permissions import CommandSafety
 from ai_coding_harness.safety.policy import policy_for
+from ai_coding_harness.session.workspace import workspace_directory, workspace_task
 
 
-@dataclass(frozen=True, slots=True)
-class MiddlewareContext:
-    settings: Settings
-    repo: RepoSpec | None = None
-    backend: BackendProtocol | None = None
-    safety: CommandSafety | None = None
-    git_approval: GitApprovalContext | None = None
-    fallback_model_for: Callable[[str], BaseChatModel | None] | None = None
-    circuit_store: CircuitStore | None = None
-    skill_draft_root: str | None = None
-    skill_import_root: str | None = None
-    main_skill_role: str | None = None
-    user_id: int | None = None
-    project_root_override: str | None = None
-    needs_repository: bool = False
-
-
-def get_middleware(
-    profile: AgentProfile,
-    *,
-    model: BaseChatModel,
-    context: MiddlewareContext,
-    role: str = MAIN_AGENT,
-) -> list[AgentMiddleware]:
-    """Create fresh middleware instances for the intent profile and agent role."""
-    is_main = role == MAIN_AGENT
-    if not is_main and role not in profile.subagents:
-        raise ValueError(f"Role {role!r} is not enabled for this agent profile")
-
-    settings = context.settings
-    model_role = profile.form if is_main else role
-    planning_policy = is_main and (profile.form == PLAN_FORM or profile.review_only)
+def _build_boundary(context: MiddlewareContext) -> BoundaryMiddleware:
+    session, runtime = context.session, context.runtime
+    task = workspace_task(runtime)
     policy = policy_for(
-        "planning" if planning_policy else model_role,
-        settings,
-        skill_draft_root=context.skill_draft_root,
-        skill_import_root=context.skill_import_root,
-        project_root_override=context.project_root_override,
+        "planning" if context.planning_policy else context.model_role,
+        context.settings,
+        skill_draft_root=draft_root(session.public_id) if context.is_skill_creator else None,
+        skill_import_root=import_root(session.public_id) if context.is_skill_creator else None,
+        project_root_override=task.repo_dir if task else None,
     )
+    if context.is_skill_creator:
+        return BoundaryMiddleware(policy, None, None)
     if context.needs_repository:
         policy = replace(policy, writes_project=False, write_roots=(), hidden_tools=policy.hidden_tools | {
             "execute", "ls", "read_file", "glob", "grep", "edit_file", "write_file",
@@ -97,6 +65,24 @@ def get_middleware(
             "getActiveWorkTask", "recordTaskSubmission", "updateWorkTask",
             "get_pr_info", "list_pr_comments", "create_pr", "comment_pr", "close_pr",
         })
+    approval = GitApprovalContext(
+        database=context.services.database,
+        session_id=session.db_id,
+        repo_dir=workspace_directory(context.settings, session, runtime),
+        backend=runtime.backend,
+    )
+    return BoundaryMiddleware(policy, context.services.safety, approval)
+
+
+def get_middleware(context: MiddlewareContext) -> list[AgentMiddleware]:
+    """Create fresh middleware instances for the intent profile and agent role."""
+    profile, role, is_main = context.profile, context.role, context.is_main
+    if not is_main and role not in profile.subagents:
+        raise ValueError(f"Role {role!r} is not enabled for this agent profile")
+
+    settings = context.settings
+    repo = None if context.is_skill_creator else context.session.repo
+    backend = context.runtime.backend
     form = profile.form if is_main else None
 
     # The shared budget counts requests before the boundary can reject them.
@@ -106,17 +92,17 @@ def get_middleware(
         ToolBudgetMiddleware(
             agent=role, limit=settings.turn_tool_call_limit, warning=settings.turn_tool_call_warning,
         ),
-        BoundaryMiddleware(policy, context.safety, context.git_approval),
+        _build_boundary(context),
     ]
-    if not context.needs_repository and context.repo is not None and context.backend is not None:
+    if not context.needs_repository and repo is not None and backend is not None:
         middleware.append(
             build_memory_middleware(
                 settings,
-                context.repo,
-                context.backend,
+                repo,
+                backend,
                 form=form,
                 role=None if is_main else role,
-                persist_migration=not planning_policy,
+                persist_migration=not context.planning_policy,
             )
         )
 
@@ -129,7 +115,7 @@ def get_middleware(
             LoopGuardMiddleware(agent=role, settings=settings, repeats=settings.loop_guard_repeats),
             ToolCallIdMiddleware(),
             PromptContextMiddleware(is_main=is_main),
-            build_credential_middleware(credential_terms(settings, context.repo)),
+            build_credential_middleware(credential_terms(settings, repo)),
             RedactionMiddleware(),
             SkillToolValidationMiddleware(),
             ModelRedactionMiddleware(),
@@ -140,24 +126,23 @@ def get_middleware(
         middleware.append(PlanStepContextMiddleware())
 
     # Fallback retries reuse the redacted, compacted request.
-    if context.backend is not None:
-        summary = build_summarization(model, context.backend, settings, agent=role, form=form)
+    if backend is not None:
+        summary = build_summarization(context.model, backend, settings, agent=role, form=form)
         if summary is not None:
             middleware.append(summary)
-    if context.fallback_model_for is not None:
-        fallback = context.fallback_model_for(model_role)
-        if fallback is not None:
-            middleware.append(
-                FallbackMiddleware(
-                    role=model_role,
-                    agent=role,
-                    fallback=fallback,
-                    circuit_threshold=settings.fallback_circuit_threshold,
-                    circuit_cooldown=settings.fallback_circuit_cooldown_seconds,
-                    circuit=context.circuit_store,
-                    user_id=context.user_id,
-                )
+    fallback = context.services.fallback_model_for(context.model_role, context.session.user_id)
+    if fallback is not None:
+        middleware.append(
+            FallbackMiddleware(
+                role=context.model_role,
+                agent=role,
+                fallback=fallback,
+                circuit_threshold=settings.fallback_circuit_threshold,
+                circuit_cooldown=settings.fallback_circuit_cooldown_seconds,
+                circuit=context.services.circuit_store,
+                user_id=context.session.user_id,
             )
+        )
     middleware.extend(
         [
             ReasoningHistoryMiddleware(),
@@ -172,9 +157,9 @@ def get_middleware(
             ),
         ]
     )
-    skill_role = context.main_skill_role if is_main else role
-    if skill_role is not None and context.backend is not None:
-        middleware.append(RoleSkillsMiddleware(context.backend, settings.sandbox_skills_dir, skill_role))
+    skill_role = context.skill_role
+    if skill_role is not None and backend is not None:
+        middleware.append(RoleSkillsMiddleware(backend, settings.sandbox_skills_dir, skill_role))
     # Fallback and model logging receive one final outcome after this retry chain.
     middleware.append(ModelRetryMiddleware(
         max_retries=3, retry_on=is_retryable_model_error, on_failure="error",

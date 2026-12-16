@@ -27,7 +27,7 @@ from pydantic import ValidationError
 from sqlalchemy import create_engine, inspect, select
 
 from ai_coding_harness.agent.middleware import role_skills
-from ai_coding_harness.agent.middleware.assembly import MiddlewareContext, get_middleware
+from ai_coding_harness.agent.middleware.base import MiddlewareServices
 from ai_coding_harness.agent.middleware.role_skills import package_for_role
 from ai_coding_harness.agent.middleware.skill_validation import SkillToolValidationMiddleware
 from ai_coding_harness.agent.profiles import SKILL_CREATOR_FORM, profile_for
@@ -69,6 +69,7 @@ from ai_coding_harness.tools.skills import (
     build_skill_management,
     build_skill_queries,
 )
+from tests.agent_middleware import graph_middleware
 from tests.postgres_database import PostgresTestDatabase, postgres_url
 from tests.session_factory import single_repo_session
 
@@ -541,10 +542,9 @@ async def test_skill_creator_graph_uses_the_chat_checkpoint_and_loads_guides(
         settings_for=lambda session: settings,
         _model_for=lambda role, actor_id: _TrialModel(role=role, calls=[]),
         _skill_model_for=lambda role, actor_id: _TrialModel(role=role, calls=[]),
-        _fallback_for=lambda role, actor_id: None,
+        _middleware_services=MiddlewareServices(database, None, None, lambda role, actor_id: None),
         _store=InMemoryStore(),
         _db=database,
-        _circuit_store=None,
         _checkpointer=checkpointer,
         _web_search=web_search_tool,
         _fetch_url=fetch_url,
@@ -982,19 +982,14 @@ async def test_role_loading_refreshes_from_database_after_assignment_and_delete(
     runtime.context.skills = await new_turn()
     profile = profile_for("coding")
     model = _TrialModel(role=profile.form, calls=[])
-    context = MiddlewareContext(
-        settings=Settings(_env_file=None, context_summary_enabled=False),
-        backend=OpenSandboxBackend(sandbox),
-        main_skill_role=profile.form,
-    )
+    backend = OpenSandboxBackend(sandbox)
+    settings = Settings(_env_file=None, context_summary_enabled=False)
     main, planner, coder = [
         next(
-            middleware for middleware in get_middleware(
-                profile, model=model, context=context, **kwargs
-            )
+            middleware for middleware in graph_middleware(role, model, profile=profile, settings=settings, backend=backend)
             if isinstance(middleware, role_skills.RoleSkillsMiddleware)
         )
-        for kwargs in ({}, {"role": "planner"}, {"role": "coder"})
+        for role in ("main", "planner", "coder")
     ]
     await main.abefore_agent({}, runtime, {})
     planner_state = await planner.abefore_agent({}, runtime, {})

@@ -11,7 +11,7 @@ import functools
 import inspect
 import logging
 from collections.abc import Callable, Coroutine, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any
 from uuid import uuid4
 
@@ -25,13 +25,12 @@ from langgraph.prebuilt import ToolNode
 from langgraph.store.base import BaseStore
 
 from ai_coding_harness.agent.graph import build_agent
-from ai_coding_harness.agent.middleware.assembly import MiddlewareContext, get_middleware
+from ai_coding_harness.agent.middleware.assembly import get_middleware
+from ai_coding_harness.agent.middleware.base import MiddlewareContext, MiddlewareServices
 from ai_coding_harness.agent.middleware.role_skills import package_for_role
 from ai_coding_harness.agent.profiles import (
     ORCHESTRATE_FORM,
-    PLAN_FORM,
     QA_FORM,
-    SKILL_CREATOR_FORM,
     AgentProfile,
 )
 from ai_coding_harness.agent.prompts import build_main_prompt
@@ -40,14 +39,12 @@ from ai_coding_harness.backends.composite import build_composite_backend
 from ai_coding_harness.backends.opensandbox_backend import OpenSandboxBackend
 from ai_coding_harness.backends.user_preferences import UserPreferenceStore
 from ai_coding_harness.config import Settings
-from ai_coding_harness.constants.paths import draft_root, import_root
 from ai_coding_harness.core.codeplatform import Platform, RepoSpec
 from ai_coding_harness.db import Database, dao
 from ai_coding_harness.db.dao.session_repositories import add_binding, list_bindings
 from ai_coding_harness.infra.circuit import CircuitStore
 from ai_coding_harness.infra.temporary_credentials import TemporaryCredentials
 from ai_coding_harness.observability.logging import MAIN_AGENT
-from ai_coding_harness.safety.git_approval import GitApprovalContext
 from ai_coding_harness.safety.permissions import CommandSafety
 from ai_coding_harness.sandbox.client import SandboxClient
 from ai_coding_harness.sandbox.factory import build_sandbox_provider
@@ -185,16 +182,20 @@ class SessionManager:
         self._settings = settings
         self._model_for = _model_factory(model_for)
         self._skill_model_for = _model_factory(skill_model_for) if skill_model_for else self._model_for
-        self._fallback_for = _model_factory(fallback_for)
         self._web_search = web_search_tool
         self._fetch_url = build_fetch_url_tool()
         self._store = store
         self._checkpointer = checkpointer
         self._db = database
-        self._circuit_store = circuit_store
         self._temporary_credentials = temporary_credentials
         self._provider = build_sandbox_provider(settings)
         self._safety = CommandSafety()
+        self._middleware_services = MiddlewareServices(
+            database=database,
+            safety=self._safety,
+            circuit_store=circuit_store,
+            fallback_model_for=_model_factory(fallback_for),
+        )
         self.workspaces = WorkspaceManager(settings=settings, database=database, store=store, safety=self._safety)
         self._runtimes: dict[str, SandboxRuntime] = {}
         self._pending: dict[str, _Pending] = {}
@@ -313,49 +314,33 @@ class SessionManager:
         在设置页改完要重启才生效。每轮现建的代价是一次装配（毫秒级），换来的是「改完立刻生效」。
         """
         settings = self.settings_for(session)
-        is_skill_creator = profile.form == SKILL_CREATOR_FORM
+        user_id = session.user_id
+        main_model = self._model_for(profile.form, user_id)
+        main_context = MiddlewareContext(
+            settings=settings,
+            session=session,
+            runtime=runtime,
+            profile=profile,
+            role=MAIN_AGENT,
+            model=main_model,
+            services=self._middleware_services,
+        )
+        is_skill_creator = main_context.is_skill_creator
+        main_skill_role = main_context.skill_role
+        needs_repository = main_context.needs_repository
         task = workspace_task(runtime)
         repo_dir = task.repo_dir if task else None
         binding_id = task.session_repo_id if task else None
         cwd = workspace_directory(settings, session, runtime) if not is_skill_creator else None
-        user_id = getattr(session, "user_id", None)
         script_runner = build_script_runner(settings)
         preference_tools = (
             build_user_preference_tools(UserPreferenceStore(self._store, user_id))
             if user_id is not None and not is_skill_creator
             else []
         )
-        git_approval = (
-            GitApprovalContext(
-                database=self._db,
-                session_id=session.db_id,
-                repo_dir=cwd,
-                backend=runtime.backend,
-            )
-            if not is_skill_creator else None
-        )
-        main_skill_role = (
-            None if is_skill_creator else "planner" if profile.form == PLAN_FORM else profile.form
-        )
-        needs_repository = not is_skill_creator and binding_id is None
-        middleware_context = MiddlewareContext(
-            needs_repository=needs_repository,
-            settings=settings,
-            repo=None if is_skill_creator else session.repo,
-            backend=runtime.backend,
-            safety=None if is_skill_creator else self._safety,
-            git_approval=git_approval,
-            project_root_override=repo_dir,
-            fallback_model_for=lambda role: self._fallback_for(role, user_id),
-            circuit_store=self._circuit_store,
-            user_id=user_id,
-            skill_draft_root=draft_root(session.public_id) if is_skill_creator else None,
-            skill_import_root=import_root(session.public_id) if is_skill_creator else None,
-            main_skill_role=main_skill_role,
-        )
 
         def middleware_for(role: str, model: BaseChatModel) -> list[AgentMiddleware]:
-            return get_middleware(profile, model=model, context=middleware_context, role=role)
+            return get_middleware(replace(main_context, role=role, model=model))
 
         def assigned_script_tool(role: str) -> BaseTool:
             async def lookup(name: str):
@@ -406,9 +391,6 @@ class SessionManager:
         )
         if profile.can_deliver or profile.form == QA_FORM:
             main_tools.extend(artifact_tools)
-        # 主控的模型只建一次：压缩中间件要用**同一个实例** —— 触发线是按它 profile 上
-        # 那个窗口算的（``agent/llm.py::_model_from`` 写进去的那一格）
-        main_model = self._model_for(profile.form, user_id)
         sandbox_backend = getattr(runtime.backend, "default", None)
         main_uses_credentials = profile.form in (QA_FORM, ORCHESTRATE_FORM) and not profile.review_only
         coder_uses_credentials = "coder" in profile.subagents and not profile.review_only
@@ -468,7 +450,7 @@ class SessionManager:
                 "\n本轮尚未绑定仓库。规划时可列出会话仓库并给步骤指定归属；"
                 "用 listPlanRepositories 获取仓库绑定 ID；需要操作或查看仓库时，用 openWorkTask 绑定对应仓库。" if needs_repository else ""
             ),
-            middleware=middleware_for(MAIN_AGENT, main_model),
+            middleware=get_middleware(main_context),
             subagents=subagents,
         )
         logger.info(

@@ -2,12 +2,16 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
+from langchain.agents.middleware import AgentMiddleware
 
 from ai_coding_harness.agent import profiles as profiles_module
-from ai_coding_harness.agent.middleware.assembly import MiddlewareContext, get_middleware
+from ai_coding_harness.agent.middleware.assembly import get_middleware
+from ai_coding_harness.agent.middleware.base import MiddlewareProvider
 from ai_coding_harness.agent.profiles import PLAN_FORM
 from ai_coding_harness.agent.prompts import (
     CODER_PROMPT,
@@ -19,11 +23,13 @@ from ai_coding_harness.agent.prompts import (
 )
 from ai_coding_harness.agent.subagents import build_subagents
 from ai_coding_harness.config import Settings
+from ai_coding_harness.constants.paths import draft_root, import_root
 from ai_coding_harness.server.intent import TASK_TYPES
 from ai_coding_harness.session.sandbox_runtime import SandboxRuntime
 from ai_coding_harness.tools.git import GiteeRepo
 from ai_coding_harness.tools.handoff import HandoffContext
 from ai_coding_harness.tools.register import build_main_tools
+from tests.agent_middleware import middleware_context
 from tests.session_factory import single_repo_session
 
 REPO = GiteeRepo(owner="owner", repo="repo", token="test-token")
@@ -95,17 +101,13 @@ class TestMiddlewareAssembly:
         ],
     )
     def test_order_and_policy_per_intent(self, intent, role, policy_name, memory_writable):
-        safety, approval = SimpleNamespace(), SimpleNamespace()
         profile = profiles_module.profile_for(intent)
-        context = MiddlewareContext(
+        context = middleware_context(
+            role, SimpleNamespace(), profile=profile,
             settings=Settings(_env_file=None, context_summary_enabled=False),
-            repo=REPO,
             backend=SimpleNamespace(),
-            safety=safety,
-            git_approval=approval,
-            main_skill_role="planner" if profile.form == profiles_module.PLAN_FORM else profile.form,
         )
-        stack = get_middleware(profile, role=role, model=SimpleNamespace(), context=context)
+        stack = get_middleware(context)
 
         expected = [
             "ExecutionAuditMiddleware", "ToolCallLimitMiddleware", "ToolBudgetMiddleware", "BoundaryMiddleware",
@@ -128,33 +130,70 @@ class TestMiddlewareAssembly:
         assert [type(middleware).__name__ for middleware in stack] == expected
         boundary, memory = stack[3:5]
         assert boundary._policy.name == policy_name
-        assert boundary._safety is safety
-        assert boundary._approval is approval
+        assert boundary._safety is context.services.safety
+        assert boundary._approval.session_id == context.session.db_id
+        assert boundary._approval.repo_dir == boundary._policy.project_root == context.runtime.task.repo_dir
+        assert boundary._approval.backend is context.runtime.backend
         assert memory._persist_migration is memory_writable
+        assert stack[-2]._role == ("planner" if intent == "plan" else context.model_role)
 
     def test_instances_are_local_to_each_build(self):
-        profile = profiles_module.profile_for("coding")
-        context = MiddlewareContext(
+        context = middleware_context(
+            "coder", SimpleNamespace(),
             settings=Settings(_env_file=None, context_summary_enabled=False),
-            repo=REPO,
             backend=SimpleNamespace(),
         )
-        model = SimpleNamespace()
-        first = get_middleware(profile, role="coder", model=model, context=context)
-        second = get_middleware(profile, role="coder", model=model, context=context)
-        main = get_middleware(profile, model=model, context=context)
+        first = get_middleware(context)
+        second = get_middleware(context)
+        main = get_middleware(replace(context, role="main"))
 
         assert all(left is not right for left, right in zip(first, second, strict=True))
         assert first[3] is not main[3]
 
     def test_role_outside_the_profile_is_rejected(self):
         with pytest.raises(ValueError, match="coder"):
-            get_middleware(
-                profiles_module.profile_for("plan"),
-                role="coder",
-                model=SimpleNamespace(),
-                context=MiddlewareContext(settings=Settings(_env_file=None)),
-            )
+            get_middleware(middleware_context("coder", SimpleNamespace(), intent="plan"))
+
+    def test_unbound_session_keeps_repository_tools_hidden(self):
+        context = middleware_context(
+            "main", SimpleNamespace(), settings=Settings(_env_file=None, context_summary_enabled=False),
+        )
+        context = replace(context, runtime=SandboxRuntime(None, SimpleNamespace()))
+        stack = get_middleware(context)
+        assert context.needs_repository
+        assert {"execute", "read_file", "create_pr"} <= stack[3]._policy.hidden_tools
+        assert stack[3]._policy.write_roots == ()
+        assert not any(type(item).__name__ == "MemoryMiddleware" for item in stack)
+
+    def test_skill_creator_without_workspace_only_uses_session_skill_paths(self):
+        context = middleware_context(
+            "main", SimpleNamespace(), intent="skill-manager",
+            settings=Settings(_env_file=None, context_summary_enabled=False),
+        )
+        context = replace(context, runtime=SandboxRuntime(None, SimpleNamespace()))
+        stack = get_middleware(context)
+        assert not context.needs_repository
+        assert context.skill_role is None
+        boundary = stack[3]
+        assert boundary._approval is None and boundary._safety is None
+        assert boundary._policy.write_roots == (draft_root(context.session.public_id),)
+        assert boundary._policy.read_roots == (import_root(context.session.public_id),)
+        assert {"MemoryMiddleware", "RoleSkillsMiddleware"}.isdisjoint(type(item).__name__ for item in stack)
+
+    def test_shared_services_resolve_fallback_per_role_and_user(self):
+        lookup = Mock(return_value=None)
+        context = middleware_context("main", SimpleNamespace(), fallback_model_for=lookup)
+        get_middleware(context)
+        get_middleware(replace(context, role="coder", session=replace(context.session, user_id=42)))
+        assert [call.args for call in lookup.call_args_list] == [(ORCHESTRATE_FORM, context.session.user_id), ("coder", 42)]
+
+    def test_default_provider_builds_fresh_instances(self):
+        class Probe(AgentMiddleware, MiddlewareProvider):
+            pass
+
+        context = middleware_context("main", SimpleNamespace())
+        assert Probe.should_load(context)
+        assert Probe.build(context) is not Probe.build(context)
 
 
 def test_planner_can_discover_bootstrap_skill_in_the_configured_directory():

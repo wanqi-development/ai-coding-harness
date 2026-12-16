@@ -36,7 +36,6 @@ from ai_coding_harness.agent.middleware import (
     StreamUsageMiddleware,
 )
 from ai_coding_harness.agent.middleware import fallback as fallback_module
-from ai_coding_harness.agent.middleware.assembly import MiddlewareContext
 from ai_coding_harness.agent.middleware.execution_audit import ExecutionModelAuditMiddleware
 from ai_coding_harness.agent.middleware.fallback import (
     CIRCUIT_LOG_TAG,
@@ -781,11 +780,9 @@ class TestWiring:
         captured: dict[str, Any] = {}
         monkeypatch.setattr(graph_module, "create_deep_agent", lambda **kw: captured.update(kw))
         model = _model("glm-5.3-flash")
-        context = MiddlewareContext(
-            settings=Settings(_env_file=None),
-            fallback_model_for=lambda role: _model("deepseek-v4-pro"),
+        stack = graph_middleware(
+            MAIN_AGENT, model, fallback_model_for=lambda role, user_id: _model("deepseek-v4-pro"),
         )
-        stack = graph_middleware(MAIN_AGENT, model, context=context)
         build_agent(
             model=model, backend=None, tools=[], store=None, checkpointer=None,
             system_prompt="SYS", middleware=stack,
@@ -803,11 +800,7 @@ class TestWiring:
 
     def test_build_agent_without_a_fallback_only_logs(self):
         model = _model("glm-5.3-flash")
-        context = MiddlewareContext(
-            settings=Settings(_env_file=None),
-            fallback_model_for=lambda role: None,
-        )
-        stack = graph_middleware(MAIN_AGENT, model, context=context)
+        stack = graph_middleware(MAIN_AGENT, model)
 
         assert isinstance(stack[-6], HistoryRepairMiddleware)
         assert isinstance(stack[-5], ReasoningHistoryMiddleware)
@@ -818,14 +811,12 @@ class TestWiring:
 
     def test_subagents_take_a_fallback_each(self):
         fallback_model = _model("deepseek-v4-pro")
-        context = MiddlewareContext(
-            settings=Settings(_env_file=None),
-            fallback_model_for=lambda role: fallback_model if role == "planner" else None,
-        )
         specs = build_subagents(
             tools_by_role={"planner": [], "coder": []},
             model_for=lambda role: _model("glm-5.3-flash"),
-            middleware_for=lambda role, model: graph_middleware(role, model, context=context),
+            middleware_for=lambda role, model: graph_middleware(
+                role, model, fallback_model_for=lambda name, user_id: fallback_model if name == "planner" else None,
+            ),
         )
 
         by_name = {spec["name"]: spec for spec in specs}
