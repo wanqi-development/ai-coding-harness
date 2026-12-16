@@ -22,7 +22,6 @@ from ai_coding_harness.agent.middleware.execution_audit import (
 from ai_coding_harness.agent.middleware.fallback import FallbackMiddleware
 from ai_coding_harness.agent.middleware.guard import LoopGuardMiddleware, ToolBudgetMiddleware
 from ai_coding_harness.agent.middleware.logging import LoggingMiddleware
-from ai_coding_harness.agent.middleware.plan_step_context import PlanStepContextMiddleware
 from ai_coding_harness.agent.middleware.read_guard import ReadGuardMiddleware
 from ai_coding_harness.agent.middleware.reasoning_hygiene import ReasoningHistoryMiddleware
 from ai_coding_harness.agent.middleware.redaction import (
@@ -55,7 +54,6 @@ _PROVIDERS: tuple[type[MiddlewareProvider], ...] = (
     SkillToolValidationMiddleware,
     ModelRedactionMiddleware,
     HistoryRepairMiddleware,
-    PlanStepContextMiddleware,
     # Fallback reuses the redacted, compacted request.
     SummarizationAdapter,
     FallbackMiddleware,

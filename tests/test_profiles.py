@@ -122,10 +122,6 @@ class TestMiddlewareAssembly:
             "LoopGuardMiddleware", "ToolCallIdMiddleware", "PromptContextMiddleware",
             "PIIMiddleware", "RedactionMiddleware", "SkillToolValidationMiddleware", "ModelRedactionMiddleware",
             "HistoryRepairMiddleware",
-        ])
-        if role == "coder":
-            expected.append("PlanStepContextMiddleware")
-        expected.extend([
             "ReasoningHistoryMiddleware", "StreamUsageMiddleware", "ExecutionModelAuditMiddleware",
             "LoggingMiddleware", "RoleSkillsMiddleware", "ModelRetryMiddleware",
         ])

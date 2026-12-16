@@ -16,7 +16,6 @@ from langgraph.types import Command
 from pydantic import Field
 
 from ai_coding_harness.agent.graph import build_agent
-from ai_coding_harness.agent.middleware.plan_step_context import PlanStepContextMiddleware
 from ai_coding_harness.agent.profiles import profile_for
 from ai_coding_harness.agent.subagents import build_subagents
 from ai_coding_harness.agent.turn_context import TurnContext, TurnEvents, TurnRequest
@@ -722,30 +721,6 @@ async def test_failed_plan_repair_preserves_evidence_and_requires_a_change(plans
 def test_invalid_dependency_graphs_are_rejected(graph):
     with pytest.raises(ValueError):
         validate_dependencies(graph)
-
-
-async def test_completed_steps_are_compacted_only_in_model_requests():
-    first = ToolMessage(
-        content='{"plan_id":42,"step_id":"S1","content_md":"S1 原始正文"}',
-        tool_call_id="read1", name="get_plan",
-    )
-    complete = ToolMessage(
-        content='{"plan_id":42,"step_id":"S1","status":"done"}',
-        tool_call_id="done1", name="recordPlanStep",
-    )
-    active = ToolMessage(
-        content='{"plan_id":42,"step_id":"S2","content_md":"S2 原始正文"}',
-        tool_call_id="read2", name="get_plan",
-    )
-    request = SimpleNamespace(messages=[first, complete, active], override=SimpleNamespace)
-
-    async def handler(modified):
-        return modified.messages
-
-    result = await PlanStepContextMiddleware().awrap_model_call(request, handler)
-    assert "S1 原始正文" not in result[0].content
-    assert "S1 原始正文" in request.messages[0].content
-    assert result[2] == active
 
 
 async def test_plan_conflict_counts_same_and_cross_session_without_details(plans):
