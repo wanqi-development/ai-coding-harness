@@ -489,7 +489,7 @@ async def open_repository_task(
     if len(tasks) > 1:
         return _task_choices(tasks)
     current = await _with_submissions(ctx, tasks[0]) if tasks else None
-    if state is not None and state.confirmed_plan_id is not None and ctx.plan_id is None:
+    if (turn := current_turn()) and turn.plan.confirmed_plan_id is not None and ctx.plan_id is None:
         return "本轮尚未绑定方案工作区，请按方案编号重新进入执行。"
     if ctx.branch is not None:
         if base_ref.strip() and base_ref.strip() != ctx.base_ref:

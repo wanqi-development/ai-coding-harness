@@ -21,6 +21,7 @@ from ai_coding_harness.agent.middleware import (
     LoopGuardMiddleware,
     TurnState,
 )
+from tests.turn_context import tool_config, turn_context
 
 
 @pytest.fixture
@@ -107,11 +108,12 @@ async def test_coder_waits_for_planning_and_confirmation(use_state, waiting):
     state = TurnState()
     coder = {"name": "task", "args": {"subagent_type": "coder"}, "id": "coder"}
     calls = [coder]
+    context = turn_context(state)
     if waiting:
-        state.awaiting_plan_confirmation_id = 42
+        context.plan.awaiting_confirmation_id = 42
     else:
         calls.append({"name": "task", "args": {"subagent_type": "planner"}, "id": "planner"})
-    use_state(state)
+    var_child_runnable_config.set(tool_config(context))
     request = ToolCallRequest(
         tool_call=coder, tool=None, runtime=None,
         state={"messages": [_human(), _todo(), AIMessage(content="", tool_calls=calls)]},

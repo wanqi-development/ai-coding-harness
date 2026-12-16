@@ -11,8 +11,7 @@ from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from ai_coding_harness.agent.turn_context import current_task
-from ai_coding_harness.agent.turn_state import TurnState
+from ai_coding_harness.agent.turn_context import current_plan, current_task
 from ai_coding_harness.config import Settings
 from ai_coding_harness.db import Database, dao
 from ai_coding_harness.db.dao import structured_plans as structured
@@ -25,7 +24,6 @@ from ai_coding_harness.db.dao.session_repositories import list_bindings
 from ai_coding_harness.db.models import AgentSession, Plan, PlanStep
 from ai_coding_harness.server.plan_delivery import list_repository_stages, next_repository_stage
 from ai_coding_harness.session.context import Session
-from ai_coding_harness.tools.context import get_configurable
 
 DRAFT_TOOLS = ("listPlanRepositories", "create_plan", "get_plan", "updatePlanStatus")
 PLANNER_TOOLS = (*DRAFT_TOOLS, "deletePlan")
@@ -249,7 +247,7 @@ def build_structured_plan_tools(
         if ids & removed:
             return "同一步骤不能同时修改和移除。"
 
-        state = get_configurable("turn_state")
+        state = current_plan()
         try:
             patches = {step.step_id: _revision_fields(step) for step in steps}
             async with database.session() as db:
@@ -275,7 +273,7 @@ def build_structured_plan_tools(
                     rows = await structured.list_plan_steps(db, plan_id)
 
                 repairing = plan.status == "failed"
-                if repairing and isinstance(state, TurnState) and state.confirmed_plan_id not in (None, plan.id):
+                if repairing and state is not None and state.confirmed_plan_id not in (None, plan.id):
                     raise ValueError("修正方案编号与本轮已获授权的方案编号不一致。")
                 if repairing and removed:
                     raise ValueError("失败方案只能修改已有的失败或待执行步骤。")
@@ -334,12 +332,8 @@ def build_structured_plan_tools(
         except ValueError as exc:
             return str(exc)
 
-        if repairing and isinstance(state, TurnState):
-            state.plan_id = result["plan_id"]
-            if state.awaiting_plan_confirmation_id == state.plan_id:
-                state.awaiting_plan_confirmation_id = None
-            for step_id in reset:
-                state.plan_step_attempts.pop((result["plan_id"], step_id), None)
+        if repairing and state is not None:
+            state.repaired(result["plan_id"], reset)
         return _json(result)
 
     async def publish_plan(plan_id: int, replaces_plan_id: int | None = None) -> str:
@@ -400,10 +394,10 @@ def build_structured_plan_tools(
                     )
                     plan.replaces_plan_id = previous.id
                 plan.status = structured.AWAITING_CONFIRMATION
-        state = get_configurable("turn_state")
-        if isinstance(state, TurnState):
+        state = current_plan()
+        if state is not None:
             state.plan_id = plan_id
-            state.awaiting_plan_confirmation_id = plan_id
+            state.awaiting_confirmation_id = plan_id
         return f"方案 #{plan_id} 已发布。请用户查看后回复「确认实施 #{plan_id}」。"
 
     @tool(args_schema=PlanStatusArgs)
@@ -418,10 +412,10 @@ def build_structured_plan_tools(
             return await publish_plan(plan_id, replaces_plan_id)
         if replaces_plan_id is not None:
             return "replaces_plan_id 仅可用于发布动作。"
-        state = get_configurable("turn_state")
+        state = current_plan()
         if action == "confirm":
             # User confirmation is resolved by the turn entry point, not inferred from a tool argument.
-            if not isinstance(state, TurnState) or state.confirmed_plan_id != plan_id:
+            if state is None or state.confirmed_plan_id != plan_id:
                 return "请由用户确认实施该方案。"
         transition = {
             "confirm": (structured.AWAITING_CONFIRMATION, "pending"),
@@ -455,7 +449,7 @@ def build_structured_plan_tools(
                     if running is not None:
                         return f"请先记录正在执行的步骤 {running} 的结果和失败原因。"
             await dao.set_plan_status(db, plan_id, status, session_id=session.db_id)
-        if isinstance(state, TurnState):
+        if state is not None:
             state.plan_id = plan_id
         return f"方案 {plan_id} 状态已更新为 {status}。"
 
@@ -497,9 +491,9 @@ def build_structured_plan_tools(
             ):
                 return "未找到本会话正在执行的分步方案。"
             plan = await db.get(Plan, plan_id)
-            state = get_configurable("turn_state")
+            state = current_plan()
             if (
-                isinstance(state, TurnState)
+                state is not None
                 and state.confirmed_plan_id is not None
                 and state.confirmed_plan_id != plan_id
             ):
@@ -514,10 +508,9 @@ def build_structured_plan_tools(
                 item for item in (evidence.get("attempts") or [])
                 if isinstance(item, dict)
             ]
-            attempt_key = (plan_id, step_id)
             attempts_this_turn = (
-                state.plan_step_attempts.get(attempt_key, 0)
-                if isinstance(state, TurnState)
+                state.attempt_count(plan_id, step_id)
+                if state is not None
                 else len(attempts)
             )
             if status == "running":
@@ -564,8 +557,6 @@ def build_structured_plan_tools(
                     db, plan_id=plan_id, session_id=session.db_id, paths=step.write_scope,
                     session_repo_id=target_id,
                 )
-                if isinstance(state, TurnState):
-                    state.plan_step_attempts[attempt_key] = attempt_number
                 attempts.append({"attempt": attempt_number, "status": "running"})
                 step.evidence = {**evidence, "attempts": attempts}
             else:
@@ -615,6 +606,8 @@ def build_structured_plan_tools(
                 plan.status = "executing"
                 plan.finished_at = None
             plan_status = plan.status
+        if status == "running" and state is not None:
+            state.record_attempt(plan_id, step_id, attempt_number)
         result = {"plan_id": plan_id, "step_id": step_id, "status": status, "plan_status": plan_status}
         if overlap:
             result["conflict_warning"] = (

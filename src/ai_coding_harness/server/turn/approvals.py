@@ -10,6 +10,7 @@ from langchain_core.messages import AIMessage, HumanMessage
 from langgraph.types import Command
 
 from ai_coding_harness.agent.profiles import TASK_TYPES, profile_for
+from ai_coding_harness.agent.turn_context import TurnEvents
 from ai_coding_harness.agent.turn_state import TurnState
 from ai_coding_harness.config import Settings
 from ai_coding_harness.db import Database, dao
@@ -310,11 +311,11 @@ class ApprovalFlow:
     ) -> AsyncIterator[dict[str, Any]]:
         # Keep the original Git checkpoint intact until deletePlan commits.
         thread_id = f"{self._manager.thread_id(session)}:plan-close:{git_id}"
-        state = TurnState()
+        events = TurnEvents()
         config = {
             "configurable": {
                 "thread_id": thread_id,
-                "turn_state": state,
+                "turn_events": events,
                 "allow_stopped_plan_close": True,
                 "plan_close_git_approval": git_id,
             }
@@ -391,8 +392,8 @@ class ApprovalFlow:
         reply = redact(result["messages"][-1].text, terms)
         await self._records.record(session, type="assistant", summary=reply[:200], content=reply)
         yield {"type": "ai", "content": reply}
-        for closed_plan_id in state.closed_plan_ids:
-            yield {"type": "plan_closed", "plan_id": closed_plan_id}
+        for event in events.drain():
+            yield event
         if pending := await self._approvals.pending(session):
             yield {"type": "approval", "approval": pending}
         yield {"type": "done"}

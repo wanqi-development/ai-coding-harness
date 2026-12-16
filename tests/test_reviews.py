@@ -17,7 +17,11 @@ from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from ai_coding_harness.agent.turn_state import TurnState
 from ai_coding_harness.config import Settings
 from ai_coding_harness.db import Base, dao
-from ai_coding_harness.db.dao.session_repositories import add_binding, list_bindings, repository_index
+from ai_coding_harness.db.dao.session_repositories import (
+    add_binding,
+    list_bindings,
+    repository_index,
+)
 from ai_coding_harness.db.models import (
     AgentSession,
     PullRequest,
@@ -38,6 +42,7 @@ from ai_coding_harness.tools.review import (
 )
 from ai_coding_harness.tools.work_task import WorkTaskContext
 from tests.postgres_database import postgres_url
+from tests.turn_context import tool_config, turn_context
 
 
 @asynccontextmanager
@@ -146,10 +151,10 @@ async def test_save_review_updates_turn_state_and_reminds_before_pr(
             return _version()
 
         monkeypatch.setattr(review_mod, "current_code_version", fake_version)
-        state = TurnState(plan_id=17)
-        token = var_child_runnable_config.set(
-            {"configurable": {"turn_state": state}}
-        )
+        state = TurnState()
+        context = turn_context(state)
+        context.plan.plan_id = 17
+        token = var_child_runnable_config.set(tool_config(context))
         try:
             tool = next(
                 item

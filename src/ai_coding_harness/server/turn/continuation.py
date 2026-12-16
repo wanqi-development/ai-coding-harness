@@ -7,6 +7,7 @@ from dataclasses import asdict, dataclass
 from typing import Any
 
 from ai_coding_harness.agent.guard_state import GuardState
+from ai_coding_harness.agent.plan_state import PlanState
 from ai_coding_harness.agent.skill_snapshot import SkillSnapshot
 from ai_coding_harness.agent.turn_state import (
     PrReviewTarget,
@@ -23,7 +24,6 @@ _RUNTIME_FIELDS = (
     "expired_credential_names",
     "review_id",
     "review_payload",
-    "awaiting_plan_confirmation_id",
 )
 
 
@@ -56,8 +56,9 @@ class TurnContinuation:
         collector: TurnStreamCollector,
         terms: tuple[str, ...],
         *, guard: GuardState, task: TaskContext | None = None, binding_failed: bool = False,
-        skills: SkillSnapshot | None = None,
+        skills: SkillSnapshot | None = None, plan: PlanState | None = None,
     ) -> TurnContinuation:
+        plan = plan or PlanState()
         result = collector.snapshot()
         guard_fields = guard.checkpoint()
         validation_version = guard_fields.pop("validation_version")
@@ -67,8 +68,7 @@ class TurnContinuation:
                     "previous_intent": state.intent_context.previous_intent,
                     "dialogue": [dict(item) for item in state.intent_context.dialogue],
                 },
-                "plan_id": state.plan_id,
-                "confirmed_plan_id": state.confirmed_plan_id,
+                **plan.checkpoint(),
                 "pr": state.pr,
                 "task_context": task.checkpoint() if task else None,
                 "intent_usage": dict(state.accounting.intent_usage),
@@ -80,6 +80,7 @@ class TurnContinuation:
                 "review_snapshot_dirs": sorted(state.review_snapshot_dirs),
                 "runtime_state": {
                     **{name: getattr(state, name) for name in _RUNTIME_FIELDS},
+                    "awaiting_plan_confirmation_id": plan.awaiting_confirmation_id,
                     "work_target_binding_failed": binding_failed,
                     "validation_version": validation_version,
                     "skill_snapshot": skills.checkpoint() if skills else None,
@@ -140,6 +141,9 @@ class TurnContinuation:
     def restore_skills(self) -> SkillSnapshot:
         return SkillSnapshot.restore(self.state.get("runtime_state", {}).get("skill_snapshot"))
 
+    def restore_plan(self) -> PlanState:
+        return PlanState.restore(self.state)
+
     def restore_guard(self) -> GuardState:
         return GuardState.restore({
             **self.state,
@@ -161,8 +165,6 @@ class TurnContinuation:
             message=message,
             accounting=accounting,
             intent_context=TurnRequest(**(saved.get("intent_context") or {})),
-            plan_id=saved.get("plan_id"),
-            confirmed_plan_id=saved.get("confirmed_plan_id"),
             pr=saved.get("pr"),
         )
         state._handoffs = saved.get("handoffs", 0)

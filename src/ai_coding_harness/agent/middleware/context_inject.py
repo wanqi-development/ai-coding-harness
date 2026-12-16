@@ -31,7 +31,6 @@ from ai_coding_harness.agent.clarification import CLARIFY_CLOSE, CLARIFY_INTENTS
 from ai_coding_harness.agent.turn_context import TurnContext
 from ai_coding_harness.tools.context import (
     get_clarification,
-    get_configurable,
 )
 
 # 平台面向国内 Gitee 用户，日志与记忆里的日期都按这个时区口径
@@ -125,7 +124,6 @@ class PromptContextMiddleware(AgentMiddleware):
         request: ModelRequest,
         handler: Callable[[ModelRequest], Awaitable[ModelResponse]],
     ) -> ModelResponse:
-        state = get_configurable("turn_state")
         context = request.runtime.context
         preferences = None
         if isinstance(context, TurnContext):
@@ -138,7 +136,7 @@ class PromptContextMiddleware(AgentMiddleware):
         if self._is_main:
             if isinstance(context, TurnContext) and context.workspace:
                 blocks.append(work_task_block(context.workspace.task_payload()))
-            confirmed_plan_id = getattr(state, "confirmed_plan_id", None)
+            confirmed_plan_id = context.plan.confirmed_plan_id if isinstance(context, TurnContext) else None
             if confirmed_plan_id is not None:
                 blocks.append(
                     f"## 本轮已确认实施方案\n本轮已获授权实施 plan_id={confirmed_plan_id}。"

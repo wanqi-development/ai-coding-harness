@@ -136,8 +136,10 @@ def build_pr_tools(
             return "PR 已创建，但登记失败：平台返回的 PR 编号不合法。", None
         if number <= 0:
             return "PR 已创建，但登记失败：平台没有返回 PR 编号。", None
-        state = get_configurable("turn_state")
-        plan_id = state.plan_id if isinstance(state, TurnState) else None
+        context = current_turn()
+        plan_id = None
+        if context:
+            plan_id = context.task.plan_id if context.task else context.plan.plan_id
         try:
             pull = await tracker.record(data, source=source, plan_id=plan_id, mark_synced=mark_synced)
         except Exception:
@@ -187,7 +189,6 @@ def build_pr_tools(
                 if work_task_ctx.plan_id is not None:
                     if not isinstance(state, TurnState) or (
                         bound is None or bound.plan_id != work_task_ctx.plan_id
-                        or state.plan_id != work_task_ctx.plan_id
                         or session_id is None
                     ):
                         return "创建 PR 被拒绝：本轮没有匹配的方案执行上下文。"

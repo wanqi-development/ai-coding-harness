@@ -6,6 +6,7 @@ import pytest
 from langchain_core.messages import AIMessage
 
 from ai_coding_harness.agent.guard_state import GuardState
+from ai_coding_harness.agent.plan_state import PlanState
 from ai_coding_harness.agent.turn_state import PrReviewTarget, TurnRequest, TurnState
 from ai_coding_harness.core.stream import RUN_EVENT_KIND
 from ai_coding_harness.server.turn.collector import StreamSignal, ToolFinished, TurnStreamCollector
@@ -27,14 +28,15 @@ def test_checkpoint_keeps_only_binding_identity_and_does_not_grant_execution():
 
     task = TaskContext(1, 4, "/old/checkout", task_id=9, plan_id=79, branch="feature/test",
                        base_ref="main", operation="verify")
-    state = TurnState(plan_id=88)
+    state = TurnState()
+    plan = PlanState(plan_id=88)
     assert task.task_id == 9 and task.plan_id == 79 and task.delivery_only
-    assert task.session_repo_id == 4 and state.confirmed_plan_id is None
+    assert task.session_repo_id == 4 and plan.confirmed_plan_id is None
     collector = SimpleNamespace(
         snapshot=lambda: SimpleNamespace(text="", parts=[], run_events=[]),
         run_log=SimpleNamespace(usage_snapshot=dict),
     )
-    snapshot = TurnContinuation.capture(state, collector, (), guard=GuardState(), task=task, binding_failed=True).to_details()
+    snapshot = TurnContinuation.capture(state, collector, (), guard=GuardState(), task=task, binding_failed=True, plan=plan).to_details()
     encoded = json.dumps(snapshot)
     assert "/old/checkout" not in encoded and "old summary" not in encoded
     assert "work_task_id" not in encoded and "execution_plan_id" not in encoded
@@ -42,7 +44,7 @@ def test_checkpoint_keeps_only_binding_identity_and_does_not_grant_execution():
     assert saved.workspace_checkpoint() == task.checkpoint()
     assert saved.binding_failed
     resumed = saved.restore_state(message="continue")
-    assert resumed.plan_id == 88 and not hasattr(resumed, "task_context")
+    assert saved.restore_plan().plan_id == 88 and not hasattr(resumed, "task_context")
 
 
 def test_parallel_tools_keep_their_names_and_emit_signals_after_their_frames():
@@ -90,7 +92,7 @@ def test_approval_snapshot_round_trip_restores_usage_and_replay_state():
     collector = _collector()
     list(collector.feed(message_finish(usage={"input_tokens": 10, "output_tokens": 2})))
     list(collector.feed(tool_start("execute", call_id="resume-call")))
-    state = TurnState(message="继续", intent_context=TurnRequest(previous_intent="coding", dialogue=[{"role": "user", "content": "旧消息"}]), plan_id=7)
+    state = TurnState(message="继续", intent_context=TurnRequest(previous_intent="coding", dialogue=[{"role": "user", "content": "旧消息"}]))
     state.accounting.intent_usage.update(input=20, output=2, calls=1)
     state.accounting.count_model("main")
     state.accounting.count_tool("coder", "resume-call", task_id="first-task")
@@ -102,7 +104,9 @@ def test_approval_snapshot_round_trip_restores_usage_and_replay_state():
     assert guard.should_notify("coder", 1)
     state.review_snapshot_dirs.add("snapshot")
     state.review_targets[2] = PrReviewTarget(2, "main", "base", "feature/test", "head", "snapshot")
-    paused = TurnContinuation.capture(state, collector, (), guard=guard)
+    plan = PlanState(plan_id=7, confirmed_plan_id=6, awaiting_confirmation_id=8)
+    plan.record_attempt(6, "S1", 2)
+    paused = TurnContinuation.capture(state, collector, (), guard=guard, plan=plan)
     payload = json.loads(json.dumps(paused.to_details()))
     assert set(payload["state"]["intent_context"]) == {"previous_intent", "dialogue"}
     payload["state"]["pr_state_known"] = True  # legacy field
@@ -112,7 +116,12 @@ def test_approval_snapshot_round_trip_restores_usage_and_replay_state():
     restored = resumed.restore_state(
         message="继续",
     )
-    assert restored.intent_context == state.intent_context and restored.plan_id == 7
+    assert restored.intent_context == state.intent_context and resumed.restore_plan() == plan
+    restored_plan = resumed.restore_plan()
+    restored_plan.record_attempt(6, "S2", 1)
+    restored_plan.repaired(6, ["S2"])
+    assert restored_plan.attempt_count(6, "S2") == 0
+    assert restored_plan.attempt_count(6, "S1") == 2
     assert restored.accounting.intent_usage == {"input": 20, "output": 2, "calls": 1}
     restored.accounting.count_tool("coder", "resume-call", task_id="first-task")
     restored.accounting.count_tool("coder", "resume-call", task_id="second-task")
@@ -155,3 +164,19 @@ def test_publish_interrupt_persists_and_restores_repeat_counts(legacy):
     restored = TurnContinuation.from_details(json.loads(json.dumps(payload))).restore_guard()
     assert restored.note_call("run_skill_trial", args, "main", input_version="rev-1") == 3
     assert restored.note_call("run_skill_trial", args, "main", input_version="rev-2") == 1
+
+
+def test_plan_retry_budget_survives_multiple_interrupts_and_legacy_snapshot():
+    plan = PlanState.restore({"plan_id": 79, "runtime_state": {"awaiting_plan_confirmation_id": 79}})
+    plan.bind(79, delivery_only=True)
+    assert plan.confirmed_plan_id is None and plan.awaiting_confirmation_id == 79
+    plan.bind(79)
+    assert plan.awaiting_confirmation_id is None
+    plan.plan_id = 81
+    for count in (1, 2):
+        plan.record_attempt(79, "S1", count)
+        snapshot = TurnContinuation.capture(TurnState(), _collector(), (), guard=GuardState(), plan=plan)
+        plan = TurnContinuation.from_details(json.loads(json.dumps(snapshot.to_details()))).restore_plan()
+        assert plan.attempt_count(79, "S1") == count
+        assert plan.attempt_count(81, "S1") == 0
+        assert plan.confirmed_plan_id == 79 and plan.plan_id == 81

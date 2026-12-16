@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING
 from langgraph.runtime import get_runtime
 
 from ai_coding_harness.agent.guard_state import GuardState
+from ai_coding_harness.agent.plan_state import PlanState
 from ai_coding_harness.agent.skill_snapshot import SkillSnapshot
 from ai_coding_harness.agent.turn_state import TurnRequest, TurnState
 from ai_coding_harness.backends.user_preferences import TurnPreferences
@@ -18,13 +19,29 @@ if TYPE_CHECKING:
     from ai_coding_harness.session.workspace import Workspace
 
 
+class TurnEvents:
+    """Transient notifications emitted after a successful tool transaction."""
+
+    def __init__(self) -> None:
+        self._pending: list[dict[str, object]] = []
+
+    def plan_closed(self, plan_id: int) -> None:
+        self._pending.append({"type": "plan_closed", "plan_id": plan_id})
+
+    def drain(self) -> list[dict[str, object]]:
+        pending, self._pending = self._pending, []
+        return pending
+
+
 class TurnContext:
     """Opaque runtime resources, never recursively validated as tool arguments."""
 
-    __slots__ = ("binding_failed", "guard", "preferences", "runtime", "session", "skills", "state")
+    __slots__ = ("binding_failed", "events", "plan", "guard", "preferences", "runtime", "session", "skills", "state")
 
     def __init__(self, session: Session, runtime: SandboxRuntime | Workspace, state: TurnState) -> None:
         self.guard = GuardState()
+        self.events = TurnEvents()
+        self.plan = PlanState()
         self.preferences = TurnPreferences()
         self.skills = SkillSnapshot()
         self.binding_failed = False
@@ -67,3 +84,8 @@ def current_turn() -> TurnContext | None:
 def current_task() -> TaskContext | None:
     context = current_turn()
     return context.task if context else None
+
+
+def current_plan() -> PlanState | None:
+    context = current_turn()
+    return context.plan if context else None

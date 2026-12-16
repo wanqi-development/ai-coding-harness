@@ -101,6 +101,7 @@ class TurnExecutor:
         if continuation is not None:
             context.binding_failed = continuation.binding_failed
             context.guard = continuation.restore_guard()
+            context.plan = continuation.restore_plan()
             context.skills = continuation.restore_skills()
         audit = None
         if self._database is not None:
@@ -330,13 +331,12 @@ class TurnExecutor:
                                     if latest is not None:
                                         await self._records.record_plan_once(session, latest)
                                     yield {"type": "plan", "plan": latest}
-                                while state.closed_plan_ids:
-                                    yield {
-                                        "type": "plan_closed",
-                                        "plan_id": state.closed_plan_ids.pop(0),
-                                    }
+                            for event in context.events.drain():
+                                yield event
                         else:
                             yield item
+                for event in context.events.drain():
+                    yield event
                 interrupts = await stream.interrupts() if callable(getattr(stream, "interrupts", None)) else ()
                 internal = [item for item in interrupts if isinstance(item.value, dict)
                             and item.value.get("kind") == WORK_TARGET_INTERRUPT]
@@ -357,6 +357,8 @@ class TurnExecutor:
                     result = "无法安全准备目标工作区。"
                 else:
                     context.bind_workspace(session, runtime)
+                    if runtime.task.plan_id is not None:
+                        context.plan.bind(runtime.task.plan_id, delivery_only=runtime.task.delivery_only)
                     config["configurable"]["project_id"] = session.repo.full_name
                     agent = self._manager.get_agent(runtime, session, profile)
                     result = {**(runtime.task_payload() or {}), "worktree": runtime.task.repo_dir,
@@ -385,7 +387,7 @@ class TurnExecutor:
                         **approval_turn,
                         **TurnContinuation.capture(
                             state, collector, terms, guard=context.guard, task=context.task,
-                            binding_failed=context.binding_failed, skills=context.skills,
+                            binding_failed=context.binding_failed, skills=context.skills, plan=context.plan,
                         ).to_details(),
                     )
                     yield {"type": "approval", "approval": redact_run_payload(approval, terms)}

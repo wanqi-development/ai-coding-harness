@@ -17,7 +17,7 @@ from deepagents.backends.protocol import BackendProtocol
 from langchain_core.tools import BaseTool, tool
 from sqlalchemy.exc import IntegrityError
 
-from ai_coding_harness.agent.turn_context import current_task
+from ai_coding_harness.agent.turn_context import current_plan, current_task
 from ai_coding_harness.agent.turn_state import PrReviewTarget, TurnState
 from ai_coding_harness.core.codeplatform import Platform
 from ai_coding_harness.db import Database, dao
@@ -367,8 +367,8 @@ def build_review_tools(ctx: ReviewContext) -> list[BaseTool]:
         if isinstance(state, TurnState):
             if bound := current_task():
                 plan_id = bound.plan_id
-            elif plan_id is None:
-                plan_id = state.plan_id
+            elif plan_id is None and (plan := current_plan()):
+                plan_id = plan.plan_id
         try:
             if target is None:
                 version = await current_code_version(
