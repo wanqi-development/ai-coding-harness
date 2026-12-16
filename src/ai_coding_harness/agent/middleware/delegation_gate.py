@@ -41,6 +41,8 @@ from langchain.agents.middleware import AgentMiddleware, ToolCallRequest
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from langgraph.types import Command
 
+from ai_coding_harness.agent.middleware.base import MiddlewareContext, MiddlewareProvider
+from ai_coding_harness.agent.profiles import PLAN_FORM, QA_FORM
 from ai_coding_harness.agent.turn_context import current_plan, current_task
 from ai_coding_harness.core.stream import TASK_TOOL, TODO_TOOL, subagent_name
 from ai_coding_harness.observability.logging import MAIN_AGENT
@@ -48,8 +50,12 @@ from ai_coding_harness.observability.logging import MAIN_AGENT
 logger = logging.getLogger(__name__)
 
 
-class DelegationGateMiddleware(AgentMiddleware):
+class DelegationGateMiddleware(AgentMiddleware, MiddlewareProvider):
     """主控专用：每次 ``task`` 之前都必须有一段新的 ``write_todos``。"""
+
+    @classmethod
+    def should_load(cls, context: MiddlewareContext) -> bool:
+        return context.is_main and context.profile.form not in (QA_FORM, PLAN_FORM)
 
     async def awrap_tool_call(
         self,

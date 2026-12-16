@@ -23,6 +23,7 @@ from langchain_core.messages import SystemMessage, ToolMessage
 from langgraph.types import Command
 
 from ai_coding_harness.agent.guard_state import GuardState
+from ai_coding_harness.agent.middleware.base import MiddlewareContext, MiddlewareProvider
 from ai_coding_harness.agent.middleware.validation_input import (
     is_validation_command,
     validation_input_version,
@@ -80,8 +81,16 @@ def _context(request: ToolCallRequest | ModelRequest) -> TurnContext | None:
     return context if isinstance(context, TurnContext) else current_turn()
 
 
-class ToolBudgetMiddleware(AgentMiddleware):
+class ToolBudgetMiddleware(AgentMiddleware, MiddlewareProvider):
     """Count each attempted tool call once in the shared turn state."""
+
+    @classmethod
+    def build(cls, context: MiddlewareContext) -> ToolBudgetMiddleware:
+        return cls(
+            agent=context.role,
+            limit=context.settings.turn_tool_call_limit,
+            warning=context.settings.turn_tool_call_warning,
+        )
 
     def __init__(
         self, *, agent: str = MAIN_AGENT, limit: int = DEFAULT_TURN_TOOL_CALL_LIMIT,
@@ -143,8 +152,12 @@ class ToolBudgetMiddleware(AgentMiddleware):
         return await handler(request)
 
 
-class LoopGuardMiddleware(AgentMiddleware):
+class LoopGuardMiddleware(AgentMiddleware, MiddlewareProvider):
     """按角色和有效输入统计本轮重复请求。"""
+
+    @classmethod
+    def build(cls, context: MiddlewareContext) -> LoopGuardMiddleware:
+        return cls(agent=context.role, settings=context.settings, repeats=context.settings.loop_guard_repeats)
 
     def __init__(self, *, agent: str = MAIN_AGENT, repeats: int = 5, settings: Settings | None = None) -> None:
         self._repeats = repeats

@@ -20,6 +20,7 @@
 from __future__ import annotations
 
 from collections.abc import Awaitable, Callable, Mapping
+from dataclasses import replace
 from typing import Any
 
 from langchain.agents.middleware import (
@@ -33,7 +34,9 @@ from langchain_core.messages import AIMessage, ToolMessage
 from langgraph.types import Command, interrupt
 
 from ai_coding_harness.agent.guard_state import TurnStop
+from ai_coding_harness.agent.middleware.base import MiddlewareContext, MiddlewareProvider
 from ai_coding_harness.agent.turn_context import current_turn
+from ai_coding_harness.constants.paths import draft_root, import_root
 from ai_coding_harness.db import dao
 from ai_coding_harness.safety.git_approval import (
     GitApprovalContext,
@@ -46,7 +49,8 @@ from ai_coding_harness.safety.git_policy import (
     evaluate_git_command,
 )
 from ai_coding_harness.safety.permissions import CommandSafety
-from ai_coding_harness.safety.policy import AgentPolicy
+from ai_coding_harness.safety.policy import AgentPolicy, policy_for
+from ai_coding_harness.session.workspace import workspace_directory, workspace_task
 from ai_coding_harness.tools.context import get_configurable
 
 
@@ -57,7 +61,7 @@ def _tool_name(tool: Any) -> str:
     return str(getattr(tool, "name", "") or "")
 
 
-class BoundaryMiddleware(AgentMiddleware):
+class BoundaryMiddleware(AgentMiddleware, MiddlewareProvider):
     """把某个智能体的活动范围落到实处。
 
     ``safety`` 只对 ``execute`` 生效（其它工具没有命令文本）：全局底线在
@@ -65,6 +69,34 @@ class BoundaryMiddleware(AgentMiddleware):
     那道 —— 在中间件拒绝，模型收到的是一条能照着改的错误消息，而不是一段看起来像命令
     输出的文字（后端把拒绝理由塞在 ``ExecuteResponse.output`` 里）。
     """
+
+    @classmethod
+    def build(cls, context: MiddlewareContext) -> BoundaryMiddleware:
+        session, runtime = context.session, context.runtime
+        task = workspace_task(runtime)
+        policy = policy_for(
+            "planning" if context.planning_policy else context.model_role,
+            context.settings,
+            skill_draft_root=draft_root(session.public_id) if context.is_skill_creator else None,
+            skill_import_root=import_root(session.public_id) if context.is_skill_creator else None,
+            project_root_override=task.repo_dir if task else None,
+        )
+        if context.is_skill_creator:
+            return cls(policy)
+        if context.needs_repository:
+            policy = replace(policy, writes_project=False, write_roots=(), hidden_tools=policy.hidden_tools | {
+                "execute", "ls", "read_file", "glob", "grep", "edit_file", "write_file",
+                "sync_repo_code", "getExecutionEnvironment", "read_repo_memory", "save_repo_memory",
+                "getActiveWorkTask", "recordTaskSubmission", "updateWorkTask",
+                "get_pr_info", "list_pr_comments", "create_pr", "comment_pr", "close_pr",
+            })
+        approval = GitApprovalContext(
+            database=context.services.database,
+            session_id=session.db_id,
+            repo_dir=workspace_directory(context.settings, session, runtime),
+            backend=runtime.backend,
+        )
+        return cls(policy, context.services.safety, approval)
 
     def __init__(
         self,

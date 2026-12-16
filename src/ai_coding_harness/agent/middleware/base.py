@@ -54,6 +54,10 @@ class MiddlewareContext:
         return self.profile.form if self.is_main else self.role
 
     @property
+    def main_form(self) -> str | None:
+        return self.profile.form if self.is_main else None
+
+    @property
     def is_skill_creator(self) -> bool:
         return self.profile.form == SKILL_CREATOR_FORM
 
@@ -81,7 +85,8 @@ class MiddlewareProvider:
         return True
 
     @classmethod
-    def build(cls, context: MiddlewareContext) -> AgentMiddleware:
+    def build(cls, context: MiddlewareContext) -> AgentMiddleware | None:
+        """仅在调用工厂后才能确定是否启用时，允许返回 None。"""
         if not issubclass(cls, AgentMiddleware):
             raise NotImplementedError(f"{cls.__name__} must implement build()")
         return cls()

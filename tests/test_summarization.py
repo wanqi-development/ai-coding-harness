@@ -27,7 +27,7 @@ from langgraph.checkpoint.memory import InMemorySaver
 
 from ai_coding_harness.agent import graph as graph_mod
 from ai_coding_harness.agent.guard_state import TurnStop
-from ai_coding_harness.agent.middleware import assembly
+from ai_coding_harness.agent.middleware import adapters
 from ai_coding_harness.agent.middleware.compaction_controller import (
     CompactionPolicy,
     ContextCompactionController,
@@ -244,7 +244,7 @@ class TestPlacement:
             seen[agent] = model
             return build_summarization(model, backend, settings, agent=agent, form=form)
 
-        monkeypatch.setattr(assembly, "build_summarization", make_summary)
+        monkeypatch.setattr(adapters, "build_summarization", make_summary)
         specs = build_subagents(
             tools_by_role={"coder": []},
             model_for=_model_for_role,

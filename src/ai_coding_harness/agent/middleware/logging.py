@@ -24,6 +24,7 @@ from langgraph.runtime import Runtime
 from langgraph.types import Command
 
 from ai_coding_harness.agent.guard_state import TurnStop
+from ai_coding_harness.agent.middleware.base import MiddlewareContext, MiddlewareProvider
 from ai_coding_harness.agent.turn_context import TurnAccounting, current_turn
 from ai_coding_harness.observability.logging import MAIN_AGENT
 from ai_coding_harness.observability.run_log import usage_numbers
@@ -104,8 +105,17 @@ def log_turn_calls(accounting: TurnAccounting, *, interrupted: bool = False) -> 
     )
 
 
-class LoggingMiddleware(AgentMiddleware):
+class LoggingMiddleware(AgentMiddleware, MiddlewareProvider):
     """Log execution attempts; tool exceptions become replies, model exceptions propagate."""
+
+    @classmethod
+    def build(cls, context: MiddlewareContext) -> LoggingMiddleware:
+        return cls(
+            agent=context.role,
+            arg_limit=context.settings.log_tool_arg_max,
+            result_limit=context.settings.log_tool_result_max,
+            delegation_result_limit=context.settings.log_delegation_result_max,
+        )
 
     def __init__(
         self,

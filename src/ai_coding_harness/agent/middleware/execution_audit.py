@@ -21,6 +21,7 @@ from langgraph.runtime import Runtime
 from langgraph.types import Command
 
 from ai_coding_harness.agent.guard_state import TurnStop
+from ai_coding_harness.agent.middleware.base import MiddlewareContext, MiddlewareProvider
 from ai_coding_harness.agent.middleware.logging import current_model_route, model_name
 from ai_coding_harness.observability.execution_audit import current_recorder, parent_call
 from ai_coding_harness.observability.run_log import usage_numbers
@@ -46,8 +47,12 @@ def _error_status(exc: BaseException) -> str:
     return "error"
 
 
-class ExecutionAuditMiddleware(AgentMiddleware):
+class ExecutionAuditMiddleware(AgentMiddleware, MiddlewareProvider):
     """Record tool attempts outside the guards and link delegated graph activity."""
+
+    @classmethod
+    def build(cls, context: MiddlewareContext) -> ExecutionAuditMiddleware:
+        return cls(actor=context.role)
 
     def __init__(self, actor: str) -> None:
         self.actor = actor
@@ -117,8 +122,12 @@ class ExecutionAuditMiddleware(AgentMiddleware):
         return result
 
 
-class ExecutionModelAuditMiddleware(AgentMiddleware):
+class ExecutionModelAuditMiddleware(AgentMiddleware, MiddlewareProvider):
     """Record individual provider attempts inside the fallback wrapper."""
+
+    @classmethod
+    def build(cls, context: MiddlewareContext) -> ExecutionModelAuditMiddleware:
+        return cls(actor=context.role)
 
     def __init__(self, actor: str) -> None:
         self.actor = actor

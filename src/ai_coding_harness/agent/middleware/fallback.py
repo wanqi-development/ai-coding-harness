@@ -20,6 +20,7 @@ from langchain.agents.middleware import (
 from langchain_core.language_models.chat_models import BaseChatModel
 from langgraph.errors import GraphBubbleUp
 
+from ai_coding_harness.agent.middleware.base import MiddlewareContext, MiddlewareProvider
 from ai_coding_harness.agent.middleware.logging import model_log_route, model_name
 from ai_coding_harness.agent.model_errors import is_retryable_model_error
 from ai_coding_harness.infra.circuit import (
@@ -121,8 +122,25 @@ class _PrimarySkipped(Exception):
     """
 
 
-class FallbackMiddleware(ModelFallbackMiddleware):
+class FallbackMiddleware(ModelFallbackMiddleware, MiddlewareProvider):
     """Route primary failures to the backup, scoring only final primary outcomes."""
+
+    @classmethod
+    def build(cls, context: MiddlewareContext) -> FallbackMiddleware | None:
+        # 工厂在读取配置时就会创建模型，每个角色只调用一次。
+        user_id = context.session.user_id
+        fallback = context.services.fallback_model_for(context.model_role, user_id)
+        if fallback is None:
+            return None
+        return cls(
+            role=context.model_role,
+            agent=context.role,
+            fallback=fallback,
+            circuit_threshold=context.settings.fallback_circuit_threshold,
+            circuit_cooldown=context.settings.fallback_circuit_cooldown_seconds,
+            circuit=context.services.circuit_store,
+            user_id=user_id,
+        )
 
     def __init__(
         self,

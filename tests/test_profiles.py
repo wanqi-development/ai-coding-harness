@@ -10,8 +10,11 @@ import pytest
 from langchain.agents.middleware import AgentMiddleware
 
 from ai_coding_harness.agent import profiles as profiles_module
+from ai_coding_harness.agent.middleware import adapters
 from ai_coding_harness.agent.middleware.assembly import get_middleware
 from ai_coding_harness.agent.middleware.base import MiddlewareProvider
+from ai_coding_harness.agent.middleware.logging import LoggingMiddleware
+from ai_coding_harness.agent.model_errors import is_retryable_model_error
 from ai_coding_harness.agent.profiles import PLAN_FORM
 from ai_coding_harness.agent.prompts import (
     CODER_PROMPT,
@@ -194,6 +197,35 @@ class TestMiddlewareAssembly:
         context = middleware_context("main", SimpleNamespace())
         assert Probe.should_load(context)
         assert Probe.build(context) is not Probe.build(context)
+
+    def test_disabled_providers_skip_factories(self, monkeypatch):
+        memory, summary = Mock(), Mock()
+        monkeypatch.setattr(adapters, "build_memory_middleware", memory)
+        monkeypatch.setattr(adapters, "build_summarization", summary)
+        context = middleware_context(
+            "main", SimpleNamespace(), intent="skill-manager", backend=SimpleNamespace(),
+            settings=Settings(_env_file=None, context_summary_enabled=False),
+        )
+        get_middleware(context)
+        memory.assert_not_called()
+        summary.assert_not_called()
+
+    def test_adapters_preserve_limits_retry_behavior_and_role_logging(self):
+        context = middleware_context(
+            "coder", SimpleNamespace(),
+            settings=Settings(
+                _env_file=None, agent_tool_call_limit=17, log_tool_arg_max=123,
+                log_tool_result_max=456, log_delegation_result_max=789,
+            ),
+        )
+        stack = get_middleware(context)
+        limit, retry = stack[1], stack[-1]
+        assert (limit.run_limit, limit.exit_behavior) == (17, "end")
+        assert (retry.max_retries, retry.on_failure) == (3, "error")
+        assert retry.retry_on is is_retryable_model_error
+        log = next(item for item in stack if isinstance(item, LoggingMiddleware))
+        assert log.agent == "coder"
+        assert (log.arg_limit, log.result_limit, log.delegation_result_limit) == (123, 456, 789)
 
 
 def test_planner_can_discover_bootstrap_skill_in_the_configured_directory():

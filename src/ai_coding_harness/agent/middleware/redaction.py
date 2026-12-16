@@ -23,6 +23,7 @@ from langchain.agents.middleware import (
 from langchain_core.messages import ToolMessage
 from langgraph.types import Command
 
+from ai_coding_harness.agent.middleware.base import MiddlewareProvider
 from ai_coding_harness.safety.redact import redact
 from ai_coding_harness.tools.context import get_redact_terms
 
@@ -69,7 +70,7 @@ def _redact_command(command: Command, terms: Sequence[str]) -> Command:
     return replace(command, update={**update, "messages": new_messages})
 
 
-class RedactionMiddleware(AgentMiddleware):
+class RedactionMiddleware(AgentMiddleware, MiddlewareProvider):
     """工具返回值进对话状态前的凭据脱敏。
 
     这是四条出口里最关键的一条：结果一旦进 state，就会落进 Postgres checkpoint，
@@ -116,7 +117,7 @@ def _redact_model_response(response: Any, terms: Sequence[str]) -> Any:
     return _redact_message(response, terms)
 
 
-class ModelRedactionMiddleware(AgentMiddleware):
+class ModelRedactionMiddleware(AgentMiddleware, MiddlewareProvider):
     """模型输出进 graph state（进而进 Postgres checkpoint）前的凭据脱敏。
 
     工具那条出口只管得住工具返回值；模型自己写的正文是另一条路 —— 它同样会被写进 state、

@@ -9,6 +9,7 @@ from deepagents.middleware.skills import (
     SkillsStateUpdate,
 )
 
+from ai_coding_harness.agent.middleware.base import MiddlewareContext, MiddlewareProvider
 from ai_coding_harness.agent.turn_context import TurnContext, current_turn
 from ai_coding_harness.core.skill_spec import SkillDraft
 from ai_coding_harness.db import Database
@@ -34,8 +35,18 @@ async def package_for_role(database: Database, role: str, name: str) -> SkillDra
         return snapshot.packages[version]
 
 
-class RoleSkillsMiddleware(SkillsMiddleware):
+class RoleSkillsMiddleware(SkillsMiddleware, MiddlewareProvider):
     """Refresh the role catalog even when a previous turn checkpointed its metadata."""
+
+    @classmethod
+    def should_load(cls, context: MiddlewareContext) -> bool:
+        return context.skill_role is not None and context.runtime.backend is not None
+
+    @classmethod
+    def build(cls, context: MiddlewareContext) -> RoleSkillsMiddleware:
+        role = context.skill_role
+        assert role is not None
+        return cls(context.runtime.backend, context.settings.sandbox_skills_dir, role)
 
     def __init__(
         self, backend: BackendProtocol, root: str, role: str

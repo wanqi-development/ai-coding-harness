@@ -8,8 +8,14 @@ from collections.abc import Awaitable, Callable
 from langchain.agents.middleware import AgentMiddleware, ModelRequest, ModelResponse
 from langchain_core.messages import ToolMessage
 
+from ai_coding_harness.agent.middleware.base import MiddlewareContext, MiddlewareProvider
 
-class PlanStepContextMiddleware(AgentMiddleware):
+
+class PlanStepContextMiddleware(AgentMiddleware, MiddlewareProvider):
+    @classmethod
+    def should_load(cls, context: MiddlewareContext) -> bool:
+        return context.role == "coder"
+
     async def awrap_model_call(
         self,
         request: ModelRequest,

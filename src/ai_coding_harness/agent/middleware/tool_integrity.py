@@ -54,6 +54,8 @@ from langchain_core.messages import (
 from langgraph.graph.message import REMOVE_ALL_MESSAGES
 from langgraph.runtime import Runtime
 
+from ai_coding_harness.agent.middleware.base import MiddlewareProvider
+
 logger = logging.getLogger(__name__)
 
 INVALID = "invalid_tool_call"
@@ -317,7 +319,7 @@ def _retry_request(
     return request.override(system_message=SystemMessage(content=text))
 
 
-class ToolCallIdMiddleware(AgentMiddleware):
+class ToolCallIdMiddleware(AgentMiddleware, MiddlewareProvider):
     """模型出口就把空 id 的 tool_call 补成真 id。
 
     这里补的意义是让**同一轮**内就配得上：``ToolNode`` 按 state 里那条 AI 消息的 id
@@ -353,7 +355,7 @@ class ToolCallIdMiddleware(AgentMiddleware):
         return _normalize_response(response)
 
 
-class HistoryRepairMiddleware(AgentMiddleware):
+class HistoryRepairMiddleware(AgentMiddleware, MiddlewareProvider):
     """每轮开工前把历史修成自洽的：孤儿补响应，空 id 补真 id。
 
     只在真需要时整表重写（``repair_messages`` 返回 ``None`` 就什么都不做）——
