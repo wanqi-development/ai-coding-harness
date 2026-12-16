@@ -15,13 +15,15 @@ from ai_coding_harness.core.skill_spec import SkillDraft
 class SkillSnapshot:
     catalog: dict[str, list[SkillMetadata]] = field(default_factory=dict)
     versions: dict[tuple[str, str], int] = field(default_factory=dict)
+    published_versions: set[int] = field(default_factory=set)
     packages: dict[int, SkillDraft] = field(default_factory=dict)
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
 
     def checkpoint(self) -> dict[str, Any] | None:
-        if not self.catalog:
+        if not (self.catalog or self.versions or self.published_versions):
             return None
         return {
+            "published_versions": sorted(self.published_versions),
             "catalog": dict(self.catalog),
             "versions": [[role, name, version] for (role, name), version in self.versions.items()],
         }
@@ -31,6 +33,7 @@ class SkillSnapshot:
         if not snapshot:
             return cls()
         return cls(
+            published_versions=set(snapshot.get("published_versions", ())),
             catalog=dict(snapshot["catalog"]),
             versions={(role, name): version for role, name, version in snapshot["versions"]},
         )

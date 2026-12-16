@@ -36,6 +36,7 @@ async def sync_skill_workspace(
                 digest=version.digest, paths=publication.paths,
             )
             manifests.append(manifest)
+            snapshot.published_versions.add(version.id)
             for role in publication.roles:
                 snapshot.catalog.setdefault(role, []).append({
                     "name": version.name,
@@ -73,3 +74,27 @@ async def sync_skill_workspace(
 
 async def restore_session_drafts(database, sandbox, session, actor_id: int | None) -> None:
     await sync_skill_workspace(database, sandbox, session, actor_id)
+
+
+class MissingResumeSkills(ValueError):
+    """An exact published package required by a paused turn is unavailable."""
+
+
+async def restore_published_skills(database, sandbox, root: str, snapshot: SkillSnapshot) -> None:
+    expected = snapshot.published_versions | set(snapshot.versions.values())
+    if not expected:
+        return
+    publications = await skills.published_manifests(database, version_ids=expected)
+    missing = expected - {item.version.id for item in publications}
+    if missing:
+        ids = "、".join(str(version_id) for version_id in sorted(missing))
+        raise MissingResumeSkills(f"本轮依赖的 Skill 原版本已不可用（版本 ID {ids}）。本轮已结束，请重新发起请求。")
+    manifests = [
+        SkillManifest.published(
+            root, version_id=item.version.id, name=item.version.name,
+            digest=item.version.digest, paths=item.paths,
+        )
+        for item in publications
+    ]
+    result = await SkillSynchronizer(database, sandbox, root).sync(manifests, packages=snapshot.packages)
+    snapshot.packages.update(result.packages)

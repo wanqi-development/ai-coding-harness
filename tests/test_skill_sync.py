@@ -103,3 +103,42 @@ async def test_workspace_combines_only_session_owner_drafts(monkeypatch, include
         drafts.assert_not_awaited()
         assert len(entries) == 1
     assert snapshot.versions == {("qa", "first"): 11}
+
+
+@pytest.mark.asyncio
+async def test_recreated_sandbox_installs_exact_published_versions(monkeypatch):
+    from ai_coding_harness.agent.skill_snapshot import SkillSnapshot
+    from ai_coding_harness.db.dao import skills
+    from ai_coding_harness.session.skill_drafts import restore_published_skills
+
+    snapshot = SkillSnapshot.restore(json.loads(json.dumps(SkillSnapshot(
+        versions={("coder", "first"): 11}, published_versions={11, 22},
+    ).checkpoint())))
+    versions = [
+        skills.PublishedManifest(
+            SimpleNamespace(id=version_id, name=name, digest=digest), (), ("SKILL.md",),
+        )
+        for version_id, name, digest in [(11, "first", "old"), (22, "second", "unpinned-role")]
+    ]
+    query = AsyncMock(return_value=versions)
+    monkeypatch.setattr(skills, "published_manifests", query)
+    packages = {
+        version_id: SkillDraft(document=f"---\nname: {name}\ndescription: Example\n---\nSkill instructions.\n")
+        for version_id, name in [(11, "first"), (22, "second")]
+    }
+    load = AsyncMock(return_value=packages)
+    monkeypatch.setattr(skill_sync, "load_packages", load)
+    sandbox = SimpleNamespace(
+        write_file=AsyncMock(),
+        run=AsyncMock(return_value=SimpleNamespace(ok=True, stdout='[{"0":"marker","1":"marker"},[]]')),
+    )
+    await restore_published_skills(None, sandbox, "/skills", snapshot)
+
+    query.assert_awaited_once_with(None, version_ids={11, 22})
+    load.assert_awaited_once_with(None, {11, 22})
+    sandbox.run.assert_awaited_once()
+    assert snapshot.packages == packages
+    assert snapshot.versions == {("coder", "first"): 11}
+    assert "/skills/_platform/old/first/SKILL.md" in [
+        call.args[0] for call in sandbox.write_file.await_args_list
+    ]

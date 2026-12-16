@@ -113,7 +113,7 @@ class PublishedManifest:
 
 
 async def published_manifests(
-    database, *, version_ids: set[int] | None = None,
+    database, *, version_ids: set[int] | None = None, name: str | None = None,
 ) -> list[PublishedManifest]:
     """Read current publications with their roles, or exact published versions for resume."""
     if version_ids is not None and not version_ids:
@@ -125,6 +125,8 @@ async def published_manifests(
         query = query.join(Skill, Skill.current_version_id == Version.id).add_columns(roles)
     else:
         query = query.where(Version.id.in_(version_ids))
+    if name is not None:
+        query = query.where(Version.name == name)
     async with database.session() as db:
         rows = (await db.execute(query)).all()
     return [
