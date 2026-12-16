@@ -100,10 +100,8 @@ class TurnExecutor:
         audit = None
         if self._database is not None:
             audit = ExecutionRecorder(
-                self._database, session_id=session.db_id,
-                thread_id=self._manager.thread_id(session),
-                project=getattr(getattr(session, "repo", None), "full_name", ""),
-                intent=intent, terms=terms, task_id=context.task.task_id if context.task else None,
+                self._database, session=session, intent=intent, terms=terms,
+                task_id=context.task.task_id if context.task else None,
                 run_id=continuation.audit_run_id if continuation is not None else None,
             )
             await audit.start()

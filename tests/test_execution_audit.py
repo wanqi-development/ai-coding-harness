@@ -28,6 +28,7 @@ from ai_coding_harness.agent.middleware.fallback import FallbackMiddleware
 from ai_coding_harness.agent.middleware.guard import LoopGuardMiddleware
 from ai_coding_harness.agent.prompts import QA_AGENT_PROMPT
 from ai_coding_harness.config import Settings
+from ai_coding_harness.core.codeplatform import Platform, RepoSpec
 from ai_coding_harness.db import AgentSession
 from ai_coding_harness.db.models import ExecutionEvent, ExecutionRun
 from ai_coding_harness.observability.execution_audit import (
@@ -37,6 +38,7 @@ from ai_coding_harness.observability.execution_audit import (
 from ai_coding_harness.observability.tool_audit_policy import tool_evidence
 from ai_coding_harness.tools.execution_audit import build_execution_audit_tools
 from tests.postgres_database import PostgresTestDatabase, postgres_url
+from tests.session_factory import single_repo_session
 from tests.turn_context import turn_context
 
 
@@ -137,19 +139,19 @@ async def test_native_task_collects_delegated_events_and_scopes_qa_reads(tmp_pat
     database = PostgresTestDatabase(settings)
     await database.prepare()
     try:
-        thread = str(uuid4())
         async with database.session() as db:
             session = AgentSession(public_id=uuid4())
             db.add(session)
             await db.flush()
             session_id = session.id
+            thread = str(session.public_id)
 
         marker = "test-sensitive-value-54321"
         record = ExecutionRecorder(
             database,
-            session_id=session_id,
-            thread_id=thread,
-            project="owner/project",
+            session=single_repo_session(
+                thread, session_id, RepoSpec(platform=Platform.GITHUB, owner="owner", repo="project"),
+            ),
             intent="coding",
             terms=(marker,),
             task_id=None,
@@ -247,6 +249,8 @@ async def test_native_task_collects_delegated_events_and_scopes_qa_reads(tmp_pat
             await record.finish("completed", {}, task_id=8)
 
         async with database.session() as db:
+            run = await db.get(ExecutionRun, record.run_id)
+            assert (run.session_id, run.thread_id, run.project) == (session_id, thread, "owner/project")
             finished = await db.scalars(
                 select(ExecutionEvent).where(
                     ExecutionEvent.run_id == record.run_id,

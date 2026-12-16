@@ -16,6 +16,7 @@ from ai_coding_harness.db import Database
 from ai_coding_harness.db.execution_summary import summarize_execution
 from ai_coding_harness.db.models import ExecutionEvent, ExecutionRun
 from ai_coding_harness.safety.redact import redact
+from ai_coding_harness.session.context import Session
 
 logger = logging.getLogger(__name__)
 AUDIT_RUN_METADATA_KEY = "execution_audit_run_id"
@@ -59,9 +60,7 @@ class ExecutionRecorder:
         self,
         database: Database,
         *,
-        session_id: int,
-        thread_id: str,
-        project: str,
+        session: Session,
         intent: str,
         terms: tuple[str, ...],
         task_id: int | None,
@@ -70,9 +69,9 @@ class ExecutionRecorder:
         self.run_id = run_id or str(uuid4())
         self.terms = terms
         self._database = database
-        self._session_id = session_id
-        self._thread_id = thread_id
-        self._project = project
+        self._session_id = session.db_id
+        self._thread_id = str(session.public_id)
+        self._project = getattr(getattr(session, "repo", None), "full_name", "")
         self._intent = intent
         self._task_id = task_id
         self._resume = run_id is not None
