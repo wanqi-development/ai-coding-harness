@@ -1,12 +1,21 @@
+import asyncio
 import json
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
+from langchain.agents.middleware import ModelRequest
+from langgraph.errors import GraphInterrupt
+from langgraph.runtime import Runtime
 
+from ai_coding_harness.agent.middleware.role_skills import RoleSkillsMiddleware
+from ai_coding_harness.agent.middleware.skill_sync import SkillSyncMiddleware
+from ai_coding_harness.agent.skill_snapshot import SkillSnapshot
 from ai_coding_harness.core.skill_spec import SkillPackage
+from ai_coding_harness.db.dao import skills
 from ai_coding_harness.sandbox import skill_sync
 from ai_coding_harness.sandbox.skill_sync import SkillManifest, SkillSynchronizer
+from tests.turn_context import turn_context
 
 
 def _manifest(version_id, name):
@@ -77,7 +86,6 @@ async def test_failed_package_write_does_not_restore_ready_marker(monkeypatch):
 @pytest.mark.asyncio
 @pytest.mark.parametrize(("include_drafts", "actor_id"), [(True, 3), (True, 4), (False, 3)])
 async def test_workspace_combines_only_session_owner_drafts(monkeypatch, include_drafts, actor_id):
-    from ai_coding_harness.db.dao import skills
     from ai_coding_harness.session.skill_drafts import sync_skill_workspace
 
     session = SimpleNamespace(db_id=12, public_id="session", user_id=3)
@@ -110,12 +118,9 @@ async def test_workspace_combines_only_session_owner_drafts(monkeypatch, include
 
 @pytest.mark.asyncio
 async def test_recreated_sandbox_installs_exact_published_versions(monkeypatch):
-    from ai_coding_harness.agent.skill_snapshot import SkillSnapshot
-    from ai_coding_harness.db.dao import skills
-    from ai_coding_harness.session.skill_drafts import restore_published_skills
-
     snapshot = SkillSnapshot.restore(json.loads(json.dumps(SkillSnapshot(
-        versions={("coder", "first"): 11}, published_versions={11, 22},
+        catalog={"coder": [{"name": "first"}]},
+        versions={("coder", "first"): 11}, published_versions={11, 22}, initialized=True,
     ).checkpoint())))
     versions = [
         skills.PublishedManifest(
@@ -135,13 +140,137 @@ async def test_recreated_sandbox_installs_exact_published_versions(monkeypatch):
         write_file=AsyncMock(),
         run=AsyncMock(return_value=SimpleNamespace(ok=True, stdout='[{"0":"marker","1":"marker"},[]]')),
     )
-    await restore_published_skills(None, sandbox, "/skills", snapshot)
+    assert not snapshot.initialized
+    turn = turn_context(session=SimpleNamespace(db_id=12, request_actor_id=None))
+    turn.runtime.sandbox = sandbox
+    turn.skills = snapshot
+    middleware = SkillSyncMiddleware(None, "/skills")
+    await middleware.ensure_synced(turn, resume=True)
+    await middleware.abefore_agent({}, Runtime(context=turn))
 
     query.assert_awaited_once_with(None, version_ids={11, 22})
-    load.assert_awaited_once_with(None, {11, 22})
+    load.assert_awaited_once_with(None, {11, 22}, skip_invalid=True)
     sandbox.run.assert_awaited_once()
     assert snapshot.packages == packages
     assert snapshot.versions == {("coder", "first"): 11}
+    assert snapshot.catalog == {"coder": [{"name": "first"}]}
     assert "/skills/_platform/old/first/SKILL.md" in [
         call.args[0] for call in sandbox.write_file.await_args_list
     ]
+
+
+def _runtime():
+    session = SimpleNamespace(public_id="work", db_id=42, user_id=3, request_actor_id=3)
+    turn = turn_context(session=session)
+    turn.runtime.sandbox = SimpleNamespace(
+        write_file=AsyncMock(), run=AsyncMock(return_value=SimpleNamespace(ok=True, stdout="[{},[]]")),
+    )
+    return Runtime(context=turn)
+
+
+def _publication(version_id, name, role):
+    version = SimpleNamespace(
+        id=version_id, name=name, description=name, digest=name, session_id=42, user_id=3, revision=1,
+    )
+    return skills.PublishedManifest(version, (role,), ("SKILL.md",))
+
+
+@pytest.mark.asyncio
+async def test_main_graphs_share_one_batch_and_only_expose_assigned_skills(monkeypatch):
+    runtime = _runtime()
+    publications = AsyncMock(return_value=[_publication(1, "read", "qa"), _publication(2, "build", "coder")])
+    draft = SimpleNamespace(id=3, name="draft", digest="pending", revision=1)
+    drafts = AsyncMock(return_value=[(draft, ["SKILL.md"])])
+    monkeypatch.setattr(skills, "published_manifests", publications)
+    monkeypatch.setattr(skills, "draft_manifests", drafts)
+    main = SkillSyncMiddleware(None, "/skills")
+    handoff = SkillSyncMiddleware(None, "/skills")
+    await asyncio.gather(main.abefore_agent({}, runtime), handoff.abefore_agent({}, runtime))
+    await handoff.abefore_agent({}, runtime)
+
+    publications.assert_awaited_once_with(None)
+    drafts.assert_awaited_once_with(None, session_id=42, user_id=3)
+    sandbox = runtime.context.runtime.sandbox
+    sandbox.run.assert_awaited_once()
+    entries, _ = json.loads(sandbox.write_file.call_args.args[1])
+    assert len(entries) == 3 and entries[-1][1].endswith("/drafts/work/draft")
+    for role, expected in [("qa", ["read"]), ("coder", ["build"]), ("planner", [])]:
+        state = await RoleSkillsMiddleware(None, "/skills", role).abefore_agent({}, runtime, {})
+        assert [item["name"] for item in state["skills_metadata"]] == expected
+
+
+@pytest.mark.asyncio
+async def test_partial_sync_skips_failed_skill_without_cleaning_its_draft(monkeypatch, caplog):
+    runtime = _runtime()
+    sandbox = runtime.context.runtime.sandbox
+    sandbox.run.return_value.stdout = '[{"0":"marker","1":"marker"},[0,1]]'
+    monkeypatch.setattr(skills, "published_manifests", AsyncMock(return_value=[
+        _publication(1, "broken", "qa"), _publication(2, "working", "qa"), _publication(3, "cached", "qa"),
+    ]))
+    monkeypatch.setattr(skills, "draft_manifests", AsyncMock(return_value=[]))
+    monkeypatch.setattr(skill_sync, "load_packages", AsyncMock(return_value={1: object(), 2: object()}))
+    monkeypatch.setattr(skill_sync, "write_package", AsyncMock(side_effect=[OSError("disk error"), None]))
+    clear = AsyncMock()
+    monkeypatch.setattr(skill_sync, "clear_published_draft", clear)
+    await SkillSyncMiddleware(None, "/skills").abefore_agent({}, runtime)
+
+    snapshot = runtime.context.skills
+    assert snapshot.published_versions == {2, 3}
+    assert set(snapshot.packages) == {2}
+    assert [item["name"] for item in snapshot.catalog["qa"]] == ["working", "cached"]
+    assert ("qa", "broken") not in snapshot.versions
+    clear.assert_awaited_once()
+    assert clear.await_args.args[1].endswith("/working")
+    assert "disk error" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_resume_failure_clears_stale_checkpoint_prompt_and_does_not_retry(monkeypatch, caplog):
+    runtime = _runtime()
+    turn = runtime.context
+    old = [{"name": "removed"}]
+    turn.skills = SkillSnapshot(catalog={"qa": old}, versions={("qa", "removed"): 9})
+    query = AsyncMock(side_effect=OSError("database unavailable"))
+    monkeypatch.setattr(skills, "published_manifests", query)
+    main = SkillSyncMiddleware(None, "/skills")
+    await main.ensure_synced(turn, resume=True)
+    await main.abefore_agent({}, runtime)
+    query.assert_awaited_once_with(None, version_ids={9})
+    assert any(record.exc_info and "Skill 同步失败" in record.message for record in caplog.records)
+    assert not turn.skills.versions and turn.skills.initialized
+    request = ModelRequest(model=None, messages=[], runtime=runtime, state={"skills_metadata": old})
+    prompt = RoleSkillsMiddleware(None, "/skills", "qa").modify_request(request).system_message.text
+    assert "当前没有可用技能" in prompt and "removed" not in prompt
+
+
+@pytest.mark.asyncio
+async def test_resume_empty_snapshot_only_restores_drafts(monkeypatch):
+    runtime = _runtime()
+    query = AsyncMock()
+    drafts = AsyncMock(return_value=[(SimpleNamespace(id=3, name="draft", digest="x", revision=2), ["SKILL.md"])])
+    monkeypatch.setattr(skills, "published_manifests", query)
+    monkeypatch.setattr(skills, "draft_manifests", drafts)
+    await SkillSyncMiddleware(None, "/skills").ensure_synced(runtime.context, resume=True)
+    query.assert_not_awaited()
+    drafts.assert_awaited_once_with(None, session_id=42, user_id=3)
+    runtime.context.runtime.sandbox.run.assert_awaited_once()
+    assert not runtime.context.skills.published_versions
+
+
+@pytest.mark.asyncio
+async def test_graph_without_sandbox_does_not_query_skills(monkeypatch):
+    query = AsyncMock()
+    monkeypatch.setattr(skills, "published_manifests", query)
+    turn = turn_context()
+    await SkillSyncMiddleware(None, "/skills").abefore_agent({}, Runtime(context=turn))
+    query.assert_not_awaited()
+    assert not turn.skills.initialized
+
+
+@pytest.mark.asyncio
+async def test_sync_does_not_swallow_graph_interrupt(monkeypatch):
+    runtime = _runtime()
+    monkeypatch.setattr(skills, "published_manifests", AsyncMock(side_effect=GraphInterrupt()))
+    with pytest.raises(GraphInterrupt):
+        await SkillSyncMiddleware(None, "/skills").abefore_agent({}, runtime)
+    assert not runtime.context.skills.initialized

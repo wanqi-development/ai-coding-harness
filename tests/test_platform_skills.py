@@ -50,10 +50,7 @@ from ai_coding_harness.sandbox.skill_sync import SkillManifest
 from ai_coding_harness.sandbox.types import CommandResult
 from ai_coding_harness.server.service import HarnessService
 from ai_coding_harness.session.manager import SessionManager
-from ai_coding_harness.session.skill_drafts import (
-    restore_session_drafts,
-    sync_skill_workspace,
-)
+from ai_coding_harness.session.skill_drafts import sync_skill_workspace
 from ai_coding_harness.tools import github_import
 from ai_coding_harness.tools import skills as skill_tools
 from ai_coding_harness.tools.skill_args import (
@@ -563,15 +560,26 @@ async def test_skill_creator_graph_uses_the_chat_checkpoint_and_loads_guides(
     catalog_query = AsyncMock(wraps=skill_tools.library.catalog)
     monkeypatch.setattr(skill_tools.library, "catalog", catalog_query)
     config = {"configurable": {"thread_id": "work"}}
+    session.request_actor_id = session.user_id
+    query = AsyncMock(wraps=skills.published_manifests)
+    monkeypatch.setattr(skills, "published_manifests", query)
     agent = SessionManager.get_agent(manager, runtime, session, profile_for("skill-manager"))
-    first_result = await agent.ainvoke({"messages": [HumanMessage(content="创建一个技能")]}, config)
+    query.assert_not_awaited()
+    turn = TurnContext(session, runtime, TurnRequest(message="创建一个技能"))
+    first_result = await agent.ainvoke({"messages": [HumanMessage(content="创建一个技能")]}, config, context=turn)
+    query.assert_awaited_once_with(database)
+    assert turn.skills.initialized and turn.skills.published_versions
     catalog_query.assert_awaited_once_with(database, None)
     assert [
         (message.tool_call_id, message.status)
         for message in first_result["messages"] if isinstance(message, ToolMessage)
     ] == [("invalid-query", "error"), ("fixed-query", "success")]
     next_agent = SessionManager.get_agent(manager, runtime, session, profile_for("skill-manager"))
-    result = await next_agent.ainvoke({"messages": [HumanMessage(content="确认")]}, config)
+    result = await next_agent.ainvoke(
+        {"messages": [HumanMessage(content="确认")]}, config,
+        context=TurnContext(session, runtime, TurnRequest(message="确认")),
+    )
+    assert query.await_count == 2
     assert [
         message.content for message in result["messages"] if isinstance(message, HumanMessage)
     ] == [
@@ -768,10 +776,10 @@ async def test_recreated_sandbox_only_loads_drafts_for_the_request_owner(skill_e
     assert (await tools()["save_skill_draft"].ainvoke({"name": "release-notes"}))["revision"] == 1
     recreated = SandboxFiles(tmp_path / "recreated")
     session = SimpleNamespace(public_id="work", db_id=1, user_id=1)
-    await restore_session_drafts(database, recreated, session, None)
-    await restore_session_drafts(database, recreated, session, 2)
+    await sync_skill_workspace(database, recreated, session, None)
+    await sync_skill_workspace(database, recreated, session, 2)
     assert await recreated.read_optional_file(f"{root}/SKILL.md") is None
-    await restore_session_drafts(database, recreated, session, 1)
+    await sync_skill_workspace(database, recreated, session, 1)
     assert await recreated.read_file(f"{root}/SKILL.md") == DOCUMENT
     assert await recreated.read_bytes(f"{root}/assets/image.bin") == b"\x00\xff"
 
@@ -787,7 +795,7 @@ async def test_recreated_sandbox_skips_published_draft_until_edited(skill_env, t
 
     recreated = SandboxFiles(tmp_path / "recreated")
     session = SimpleNamespace(public_id="work", db_id=1, user_id=1)
-    await restore_session_drafts(database, recreated, session, 1)
+    await sync_skill_workspace(database, recreated, session, 1)
     assert await recreated.read_optional_file(f"{root}/SKILL.md") is None
 
     updated = DOCUMENT + "\nUnpublished draft change.\n"
@@ -796,7 +804,7 @@ async def test_recreated_sandbox_skips_published_draft_until_edited(skill_env, t
         {"name": "release-notes", "base_version": 1}
     )
     assert saved["revision"] == 1
-    await restore_session_drafts(database, recreated, session, 1)
+    await sync_skill_workspace(database, recreated, session, 1)
     assert await recreated.read_file(f"{root}/SKILL.md") == updated
 
 
@@ -1099,6 +1107,10 @@ async def test_published_manifests_keep_old_versions_addressable(skill_env):
     assert old.version.id == old_id
     assert old.paths == current.paths
     assert set(await skills.load_packages(database, {old_id, current_id})) == {old_id, current_id}
+
+    with pytest.raises(skills.SkillConflict, match="缺少 SKILL.md"):
+        await skills.load_packages(database, {old_id, -1})
+    assert set(await skills.load_packages(database, {old_id, -1}, skip_invalid=True)) == {old_id}
 
 
 async def test_batch_sync_repairs_missing_file_on_disk(tmp_path, monkeypatch):

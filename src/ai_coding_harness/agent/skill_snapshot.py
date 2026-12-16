@@ -17,6 +17,8 @@ class SkillSnapshot:
     versions: dict[tuple[str, str], int] = field(default_factory=dict)
     published_versions: set[int] = field(default_factory=set)
     packages: dict[int, SkillPackage] = field(default_factory=dict)
+    # 只在当前运行时去重。恢复时沙箱可能已重建，需要重新核验。
+    initialized: bool = False
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
 
     def checkpoint(self) -> dict[str, Any] | None:

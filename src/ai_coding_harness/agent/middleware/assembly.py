@@ -29,6 +29,7 @@ from ai_coding_harness.agent.middleware.redaction import (
     RedactionMiddleware,
 )
 from ai_coding_harness.agent.middleware.role_skills import RoleSkillsMiddleware
+from ai_coding_harness.agent.middleware.skill_sync import SkillSyncMiddleware
 from ai_coding_harness.agent.middleware.skill_validation import SkillToolValidationMiddleware
 from ai_coding_harness.agent.middleware.stream_usage import StreamUsageMiddleware
 from ai_coding_harness.agent.middleware.tool_integrity import (
@@ -60,6 +61,7 @@ _CALLS: MiddlewareStack = (
     RedactionMiddleware,
     SkillToolValidationMiddleware,
     ModelRedactionMiddleware,
+    SkillSyncMiddleware,
     HistoryRepairMiddleware,
     # 备用模型复用已脱敏、已压缩的请求。
     SummarizationAdapter,

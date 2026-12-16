@@ -64,3 +64,12 @@ class RoleSkillsMiddleware(SkillsMiddleware, MiddlewareProvider):
         context = getattr(runtime, "context", None) or current_turn()
         managed = context.skills.catalog.get(self._role, []) if isinstance(context, TurnContext) else []
         return SkillsStateUpdate(skills_metadata=managed, skills_load_errors=[])
+
+    def modify_request(self, request):
+        # 恢复可能跳过 abefore_agent，不能继续展示 checkpoint 内已失效的技能。
+        turn = getattr(request.runtime, "context", None) or current_turn()
+        if isinstance(turn, TurnContext) and turn.skills.initialized:
+            managed = turn.skills.catalog.get(self._role, [])
+            if request.state.get("skills_metadata") != managed:
+                request = request.override(state={**request.state, "skills_metadata": managed})
+        return super().modify_request(request)

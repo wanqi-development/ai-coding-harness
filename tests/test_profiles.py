@@ -143,6 +143,7 @@ class TestMiddlewareAssembly:
         expected.extend([
             "LoopGuardMiddleware", "ToolCallIdMiddleware", "PromptContextMiddleware",
             "PIIMiddleware", "RedactionMiddleware", "SkillToolValidationMiddleware", "ModelRedactionMiddleware",
+            *(["SkillSyncMiddleware"] if role == "main" else []),
             "HistoryRepairMiddleware",
             "ReasoningHistoryMiddleware", "StreamUsageMiddleware", "ExecutionModelAuditMiddleware",
             "LoggingMiddleware", "RoleSkillsMiddleware", "ModelRetryMiddleware",
@@ -204,7 +205,7 @@ class TestMiddlewareAssembly:
             "BoundaryMiddleware", "ReadGuardMiddleware", "DelegationGateMiddleware",
             "LoopGuardMiddleware", "ToolCallIdMiddleware", "PromptContextMiddleware",
             "PIIMiddleware", "RedactionMiddleware", "SkillToolValidationMiddleware",
-            "ModelRedactionMiddleware", "HistoryRepairMiddleware", "ReasoningHistoryMiddleware",
+            "ModelRedactionMiddleware", "SkillSyncMiddleware", "HistoryRepairMiddleware", "ReasoningHistoryMiddleware",
             "StreamUsageMiddleware", "ExecutionModelAuditMiddleware", "LoggingMiddleware",
             "ModelRetryMiddleware",
         ]

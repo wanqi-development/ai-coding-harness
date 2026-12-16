@@ -51,7 +51,6 @@ from ai_coding_harness.sandbox.factory import build_sandbox_provider
 from ai_coding_harness.sandbox.skill_scripts import build_script_runner
 from ai_coding_harness.session.context import Session, git_credentials_for
 from ai_coding_harness.session.sandbox_runtime import SandboxRuntime
-from ai_coding_harness.session.skill_drafts import restore_session_drafts
 from ai_coding_harness.session.user_runtime import (
     load_user_runtime_settings,
     settings_for_user,
@@ -298,9 +297,6 @@ class SessionManager:
         graph.add_edge(START, "delete_plan")
         graph.add_edge("delete_plan", END)
         return graph.compile(checkpointer=self._checkpointer)
-
-    async def prepare_skill_drafts(self, session: Session, runtime: SandboxRuntime | Workspace) -> None:
-        await restore_session_drafts(self._db, runtime.sandbox, session, session.request_actor_id)
 
     def get_agent(
         self, runtime: SandboxRuntime | Workspace, session: Session, profile: AgentProfile
