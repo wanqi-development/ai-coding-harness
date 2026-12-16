@@ -17,7 +17,7 @@ def _manifest(version_id, name):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("stale", [{}, {"0": "missing_files", "1": "marker"}])
-async def test_batch_sync_only_loads_stale_packages(monkeypatch, stale):
+async def test_batch_sync_only_loads_stale_packages(monkeypatch, stale, caplog):
     first = _manifest(11, "first")
     second = SkillManifest.draft(
         "session", version_id=22, name="second", revision=3, digest="saved", paths=("SKILL.md",),
@@ -32,9 +32,12 @@ async def test_batch_sync_only_loads_stale_packages(monkeypatch, stale):
         run=AsyncMock(return_value=SimpleNamespace(ok=True, stdout=json.dumps([stale, []]))),
     )
 
-    result = await SkillSynchronizer(database, sandbox, "/skills").sync(
-        [first, first, second], packages={11: first_package},
-    )
+    with caplog.at_level("INFO", logger=skill_sync.__name__):
+        result = await SkillSynchronizer(database, sandbox, "/skills").sync(
+            [first, first, second], packages={11: first_package},
+        )
+    assert "total=2" in caplog.text
+    assert f"cached={2 - len(stale)} installed={len(stale)}" in caplog.text
 
     sandbox.run.assert_awaited_once()
     entries, cleanup = json.loads(sandbox.write_file.await_args_list[0].args[1])
@@ -86,7 +89,7 @@ async def test_workspace_combines_only_session_owner_drafts(monkeypatch, include
     monkeypatch.setattr(skills, "published_manifests", AsyncMock(return_value=[
         skills.PublishedManifest(published, ("qa",), ("SKILL.md",)),
     ]))
-    monkeypatch.setattr(skills, "sync_manifests", drafts)
+    monkeypatch.setattr(skills, "draft_manifests", drafts)
     sandbox = SimpleNamespace(
         write_file=AsyncMock(), run=AsyncMock(return_value=SimpleNamespace(ok=True, stdout="[{},[]]")),
     )
@@ -97,7 +100,7 @@ async def test_workspace_combines_only_session_owner_drafts(monkeypatch, include
     entries, _ = json.loads(sandbox.write_file.call_args.args[1])
     assert entries[0][1] == "/skills/_platform/abc/first"
     if include_drafts and actor_id == session.user_id:
-        drafts.assert_awaited_once_with(None, draft_owner=(12, 3))
+        drafts.assert_awaited_once_with(None, session_id=12, user_id=3)
         assert entries[1][1].endswith("/drafts/session/second")
     else:
         drafts.assert_not_awaited()

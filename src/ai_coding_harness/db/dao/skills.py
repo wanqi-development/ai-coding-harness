@@ -138,22 +138,14 @@ async def published_manifests(
     ]
 
 
-async def sync_manifests(database, *, draft_owner: tuple[int, int] | None = None):
+async def draft_manifests(database, *, session_id: int, user_id: int) -> list[tuple[Version, list[str]]]:
     """Read version metadata and paths without loading file contents."""
     query = (
         select(Version, File.path)
         .outerjoin(File, File.version_id == Version.id)
+        .where(Version.status == DRAFT, Version.session_id == session_id, Version.user_id == user_id)
         .order_by(Version.name, File.path)
     )
-    if draft_owner is None:
-        query = query.join(Skill, Skill.current_version_id == Version.id).where(
-            Version.status == PUBLISHED,
-        )
-    else:
-        session_id, user_id = draft_owner
-        query = query.where(
-            Version.status == DRAFT, Version.session_id == session_id, Version.user_id == user_id,
-        )
     async with database.session() as db:
         rows = (await db.execute(query)).all()
     entries: dict[int, tuple[Version, list[str]]] = {}

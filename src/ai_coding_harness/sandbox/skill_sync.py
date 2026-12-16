@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from time import perf_counter
 from uuid import uuid4
 
 from ai_coding_harness.constants.paths import draft_root
@@ -14,6 +16,8 @@ from ai_coding_harness.sandbox.skill_packages import (
     stale_packages,
     write_package,
 )
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True, slots=True)
@@ -61,6 +65,7 @@ class SkillSynchronizer:
         packages: Mapping[int, SkillDraft] | None = None,
         published_drafts: Sequence[SkillManifest] = (),
     ) -> SkillSyncResult:
+        started_at = perf_counter()
         targets = {}
         for item in manifests:
             key = (item.directory, item.ready_path, item.ready_value)
@@ -92,4 +97,11 @@ class SkillSynchronizer:
         for index in cleanup:
             item = published_drafts[index]
             await clear_published_draft(self._sandbox, item.directory, item.ready_path, item.ready_value)
-        return SkillSyncResult(set(entries) - set(installed), set(installed), loaded)
+        result = SkillSyncResult(set(entries) - set(installed), set(installed), loaded)
+        if entries or cleanup:
+            logger.info(
+                "Skill 同步完成 total=%d cached=%d installed=%d drafts_cleaned=%d elapsed_ms=%.0f",
+                len(entries), len(result.cached), len(result.installed), len(cleanup),
+                (perf_counter() - started_at) * 1000,
+            )
+        return result

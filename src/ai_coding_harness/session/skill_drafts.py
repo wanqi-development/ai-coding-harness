@@ -14,11 +14,6 @@ def draft_ready_value(version) -> str:
     return f"{version.id}:{version.revision}:{version.digest}"
 
 
-def published_location(root: str, name: str, digest: str) -> tuple[str, str]:
-    cache = f"{root.rstrip('/')}/_platform/{digest}"
-    return f"{cache}/{name}", f"{cache}/.ready"
-
-
 async def sync_skill_workspace(
     database, sandbox, session, actor_id: int | None, *,
     published_root: str | None = None, include_drafts: bool = True,
@@ -57,8 +52,8 @@ async def sync_skill_workspace(
                     revision=version.revision, digest=version.digest, paths=(),
                 ))
     if can_edit:
-        for version, paths in await skills.sync_manifests(
-            database, draft_owner=(session.db_id, actor_id),
+        for version, paths in await skills.draft_manifests(
+            database, session_id=session.db_id, user_id=actor_id,
         ):
             manifests.append(SkillManifest.draft(
                 session.public_id, version_id=version.id, name=version.name,

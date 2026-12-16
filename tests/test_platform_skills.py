@@ -46,11 +46,11 @@ from ai_coding_harness.db.models import (
 from ai_coding_harness.db.skill_schema import _normalized_tables
 from ai_coding_harness.db.skill_version_schema import upgrade_unified_skill_schema
 from ai_coding_harness.sandbox import skill_scripts as scripts
+from ai_coding_harness.sandbox.skill_sync import SkillManifest
 from ai_coding_harness.sandbox.types import CommandResult
 from ai_coding_harness.server.service import HarnessService
 from ai_coding_harness.session.manager import SessionManager
 from ai_coding_harness.session.skill_drafts import (
-    published_location,
     restore_session_drafts,
     sync_skill_workspace,
 )
@@ -830,7 +830,10 @@ async def test_global_draft_name_and_in_place_publish_repair_with_one_batch(skil
     await sandbox.write_file(f"{pending}/assets/pending.bin", b"pending")
     assert (await tools()["save_skill_draft"].ainvoke({"name": "next-notes"}))["revision"] == 1
     # A matching marker alone cannot hide missing files.
-    published, marker = published_location(SANDBOX_SKILLS_DIR, name, official.digest)
+    manifest = SkillManifest.published(
+        SANDBOX_SKILLS_DIR, version_id=official.id, name=name, digest=official.digest, paths=(),
+    )
+    published, marker = manifest.directory, manifest.ready_path
     assert await sandbox.read_file(marker) == official.digest
     sandbox.local(f"{published}/assets/file.bin").unlink()
     sandbox.local(f"{pending}/assets/pending.bin").unlink()
@@ -876,7 +879,10 @@ async def test_skill_publish_defers_draft_cleanup_until_sandbox_refresh_succeeds
     session = SimpleNamespace(public_id="work", db_id=1, user_id=1)
     await sync_skill_workspace(database, sandbox, session, 1, published_root=SANDBOX_SKILLS_DIR)
     [official] = await skills.catalog(database, name)
-    directory, marker = published_location(SANDBOX_SKILLS_DIR, name, official.version.digest)
+    manifest = SkillManifest.published(
+        SANDBOX_SKILLS_DIR, version_id=official.version.id, name=name, digest=official.version.digest, paths=(),
+    )
+    directory, marker = manifest.directory, manifest.ready_path
     assert await sandbox.read_file(f"{directory}/SKILL.md") == DOCUMENT
     assert await sandbox.read_file(marker) == official.version.digest
     assert await sandbox.read_optional_file(f"{work}/SKILL.md") is None
@@ -1017,7 +1023,7 @@ async def test_turn_skill_snapshot_reuses_all_publications_across_roles(monkeypa
     ])
     drafts = AsyncMock()
     monkeypatch.setattr(skills, "published_manifests", query)
-    monkeypatch.setattr(skills, "sync_manifests", drafts)
+    monkeypatch.setattr(skills, "draft_manifests", drafts)
     sandbox = SimpleNamespace(
         write_file=AsyncMock(), run=AsyncMock(return_value=SimpleNamespace(ok=True, stdout="[{},[]]")),
     )
@@ -1083,3 +1089,29 @@ async def test_published_manifests_keep_old_versions_addressable(skill_env):
     assert old.version.id == old_id
     assert old.paths == current.paths
     assert set(await skills.load_packages(database, {old_id, current_id})) == {old_id, current_id}
+
+
+async def test_batch_sync_repairs_missing_file_on_disk(tmp_path, monkeypatch):
+    from ai_coding_harness.core.skill_spec import SkillDraft, SkillFile
+    from ai_coding_harness.sandbox import skill_sync
+
+    sandbox = SandboxFiles(tmp_path / "sandbox")
+    manifest = SkillManifest.published(
+        "/skills", version_id=12, name="release-notes", digest="published",
+        paths=("SKILL.md", "assets/file.bin"),
+    )
+    await sandbox.write_file(manifest.ready_path, manifest.ready_value)
+    await sandbox.write_file(f"{manifest.directory}/SKILL.md", DOCUMENT)
+    package = SkillDraft(document=DOCUMENT, files={"assets/file.bin": SkillFile(content=b"file")})
+    load = AsyncMock(return_value={12: package})
+    monkeypatch.setattr(skill_sync, "load_packages", load)
+    synchronizer = skill_sync.SkillSynchronizer(None, sandbox, "/skills")
+
+    repaired = await synchronizer.sync([manifest])
+    assert repaired.installed == {manifest}
+    assert await sandbox.read_bytes(f"{manifest.directory}/assets/file.bin") == b"file"
+    assert await sandbox.read_file(manifest.ready_path) == manifest.ready_value
+
+    warm = await synchronizer.sync([manifest])
+    assert warm.cached == {manifest}
+    load.assert_awaited_once_with(None, {12})
