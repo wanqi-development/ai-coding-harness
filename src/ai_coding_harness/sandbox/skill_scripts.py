@@ -14,7 +14,7 @@ from opensandbox.exceptions import SandboxException
 from opensandbox.models.sandboxes import NetworkPolicy
 
 from ai_coding_harness.config import Settings
-from ai_coding_harness.core.skill_spec import SkillDraft, SkillSpecError, valid_package_path
+from ai_coding_harness.core.skill_spec import SkillPackage, SkillSpecError, valid_package_path
 from ai_coding_harness.sandbox.factory import build_sandbox_provider
 from ai_coding_harness.sandbox.skill_packages import write_package
 
@@ -27,7 +27,7 @@ _LANGUAGES = {
     ".cjs": "node",
 }
 ScriptRunner = Callable[
-    [SkillDraft, str, list[str], dict[str, str], list[str]],
+    [SkillPackage, str, list[str], dict[str, str], list[str]],
     Awaitable[dict],
 ]
 logger = logging.getLogger(__name__)
@@ -70,7 +70,7 @@ print(json.dumps(result, ensure_ascii=True))
 """
 
 
-def can_run_script(draft: SkillDraft, path: str) -> bool:
+def can_run_script(draft: SkillPackage, path: str) -> bool:
     file = draft.files.get(path)
     return file is not None and (
         file.executable or PurePosixPath(path).suffix.lower() in _LANGUAGES
@@ -79,7 +79,7 @@ def can_run_script(draft: SkillDraft, path: str) -> bool:
 
 def build_script_runner(settings: Settings) -> ScriptRunner:
     async def run(
-        draft: SkillDraft,
+        draft: SkillPackage,
         path: str,
         args: list[str],
         inputs: dict[str, str],

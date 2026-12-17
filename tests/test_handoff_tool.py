@@ -495,16 +495,13 @@ async def test_configured_handoff_limit_allocates_separate_threads(ambient):
     ]
 
 
-async def test_handoff_to_skill_manager_prepares_only_drafts(ambient):
-    from unittest.mock import AsyncMock
-
+async def test_handoff_to_skill_manager_reuses_initialized_skills(ambient):
     context = ambient(TurnRequest(message="管理技能"))
+    context.skills.initialized = True
     inner = _Inner([AIMessage("已完成")])
     ctx = _context(inner)
-    prepare = AsyncMock()
-    ctx.manager.prepare_skill_drafts = prepare
 
     await _call(build_handoff_tools(ctx)[0], target_intent="skill-manager")
 
-    prepare.assert_awaited_once_with(context.session, context.runtime)
     assert inner.context.skills is context.skills
+    assert inner.context.skills.initialized

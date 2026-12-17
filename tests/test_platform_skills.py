@@ -27,7 +27,7 @@ from pydantic import ValidationError
 from sqlalchemy import create_engine, inspect, select
 
 from ai_coding_harness.agent.middleware import role_skills
-from ai_coding_harness.agent.middleware.assembly import MiddlewareContext, get_middleware
+from ai_coding_harness.agent.middleware.base import MiddlewareServices
 from ai_coding_harness.agent.middleware.role_skills import package_for_role
 from ai_coding_harness.agent.middleware.skill_validation import SkillToolValidationMiddleware
 from ai_coding_harness.agent.profiles import SKILL_CREATOR_FORM, profile_for
@@ -50,10 +50,7 @@ from ai_coding_harness.sandbox.skill_sync import SkillManifest
 from ai_coding_harness.sandbox.types import CommandResult
 from ai_coding_harness.server.service import HarnessService
 from ai_coding_harness.session.manager import SessionManager
-from ai_coding_harness.session.skill_drafts import (
-    restore_session_drafts,
-    sync_skill_workspace,
-)
+from ai_coding_harness.session.skill_drafts import sync_skill_workspace
 from ai_coding_harness.tools import github_import
 from ai_coding_harness.tools import skills as skill_tools
 from ai_coding_harness.tools.skill_args import (
@@ -69,6 +66,7 @@ from ai_coding_harness.tools.skills import (
     build_skill_management,
     build_skill_queries,
 )
+from tests.agent_middleware import graph_middleware
 from tests.postgres_database import PostgresTestDatabase, postgres_url
 from tests.session_factory import single_repo_session
 
@@ -541,10 +539,9 @@ async def test_skill_creator_graph_uses_the_chat_checkpoint_and_loads_guides(
         settings_for=lambda session: settings,
         _model_for=lambda role, actor_id: _TrialModel(role=role, calls=[]),
         _skill_model_for=lambda role, actor_id: _TrialModel(role=role, calls=[]),
-        _fallback_for=lambda role, actor_id: None,
+        _middleware_services=MiddlewareServices(database, None, None, lambda role, actor_id: None),
         _store=InMemoryStore(),
         _db=database,
-        _circuit_store=None,
         _checkpointer=checkpointer,
         _web_search=web_search_tool,
         _fetch_url=fetch_url,
@@ -563,15 +560,26 @@ async def test_skill_creator_graph_uses_the_chat_checkpoint_and_loads_guides(
     catalog_query = AsyncMock(wraps=skill_tools.library.catalog)
     monkeypatch.setattr(skill_tools.library, "catalog", catalog_query)
     config = {"configurable": {"thread_id": "work"}}
+    session.request_actor_id = session.user_id
+    query = AsyncMock(wraps=skills.published_manifests)
+    monkeypatch.setattr(skills, "published_manifests", query)
     agent = SessionManager.get_agent(manager, runtime, session, profile_for("skill-manager"))
-    first_result = await agent.ainvoke({"messages": [HumanMessage(content="创建一个技能")]}, config)
+    query.assert_not_awaited()
+    turn = TurnContext(session, runtime, TurnRequest(message="创建一个技能"))
+    first_result = await agent.ainvoke({"messages": [HumanMessage(content="创建一个技能")]}, config, context=turn)
+    query.assert_awaited_once_with(database)
+    assert turn.skills.initialized and turn.skills.published_versions
     catalog_query.assert_awaited_once_with(database, None)
     assert [
         (message.tool_call_id, message.status)
         for message in first_result["messages"] if isinstance(message, ToolMessage)
     ] == [("invalid-query", "error"), ("fixed-query", "success")]
     next_agent = SessionManager.get_agent(manager, runtime, session, profile_for("skill-manager"))
-    result = await next_agent.ainvoke({"messages": [HumanMessage(content="确认")]}, config)
+    result = await next_agent.ainvoke(
+        {"messages": [HumanMessage(content="确认")]}, config,
+        context=TurnContext(session, runtime, TurnRequest(message="确认")),
+    )
+    assert query.await_count == 2
     assert [
         message.content for message in result["messages"] if isinstance(message, HumanMessage)
     ] == [
@@ -768,10 +776,10 @@ async def test_recreated_sandbox_only_loads_drafts_for_the_request_owner(skill_e
     assert (await tools()["save_skill_draft"].ainvoke({"name": "release-notes"}))["revision"] == 1
     recreated = SandboxFiles(tmp_path / "recreated")
     session = SimpleNamespace(public_id="work", db_id=1, user_id=1)
-    await restore_session_drafts(database, recreated, session, None)
-    await restore_session_drafts(database, recreated, session, 2)
+    await sync_skill_workspace(database, recreated, session, None)
+    await sync_skill_workspace(database, recreated, session, 2)
     assert await recreated.read_optional_file(f"{root}/SKILL.md") is None
-    await restore_session_drafts(database, recreated, session, 1)
+    await sync_skill_workspace(database, recreated, session, 1)
     assert await recreated.read_file(f"{root}/SKILL.md") == DOCUMENT
     assert await recreated.read_bytes(f"{root}/assets/image.bin") == b"\x00\xff"
 
@@ -787,7 +795,7 @@ async def test_recreated_sandbox_skips_published_draft_until_edited(skill_env, t
 
     recreated = SandboxFiles(tmp_path / "recreated")
     session = SimpleNamespace(public_id="work", db_id=1, user_id=1)
-    await restore_session_drafts(database, recreated, session, 1)
+    await sync_skill_workspace(database, recreated, session, 1)
     assert await recreated.read_optional_file(f"{root}/SKILL.md") is None
 
     updated = DOCUMENT + "\nUnpublished draft change.\n"
@@ -796,7 +804,7 @@ async def test_recreated_sandbox_skips_published_draft_until_edited(skill_env, t
         {"name": "release-notes", "base_version": 1}
     )
     assert saved["revision"] == 1
-    await restore_session_drafts(database, recreated, session, 1)
+    await sync_skill_workspace(database, recreated, session, 1)
     assert await recreated.read_file(f"{root}/SKILL.md") == updated
 
 
@@ -939,7 +947,10 @@ def test_unified_skill_schema_migrates_legacy_data_and_checks_duplicates(duplica
         upgrade_unified_skill_schema(connection)
         upgrade_unified_skill_schema(connection)
         version_table = PlatformSkillVersion.__table__
-        official, draft = connection.execute(select(version_table).order_by(version_table.c.id)).all()
+        rows = connection.execute(select(version_table)).all()
+        assert len(rows) == 2
+        by_status = {row.status: row for row in rows}
+        official, draft = by_status["published"], by_status["draft"]
         assert (official.id, official.version, official.status, official.user_id) == (12, 4, "published", 1)
         assert (draft.status, draft.session_id, draft.user_id, draft.revision, draft.base_version) == (
             "draft", 1, 1, 3, 4,
@@ -982,19 +993,14 @@ async def test_role_loading_refreshes_from_database_after_assignment_and_delete(
     runtime.context.skills = await new_turn()
     profile = profile_for("coding")
     model = _TrialModel(role=profile.form, calls=[])
-    context = MiddlewareContext(
-        settings=Settings(_env_file=None, context_summary_enabled=False),
-        backend=OpenSandboxBackend(sandbox),
-        main_skill_role=profile.form,
-    )
+    backend = OpenSandboxBackend(sandbox)
+    settings = Settings(_env_file=None, context_summary_enabled=False)
     main, planner, coder = [
         next(
-            middleware for middleware in get_middleware(
-                profile, model=model, context=context, **kwargs
-            )
+            middleware for middleware in graph_middleware(role, model, profile=profile, settings=settings, backend=backend)
             if isinstance(middleware, role_skills.RoleSkillsMiddleware)
         )
-        for kwargs in ({}, {"role": "planner"}, {"role": "coder"})
+        for role in ("main", "planner", "coder")
     ]
     await main.abefore_agent({}, runtime, {})
     planner_state = await planner.abefore_agent({}, runtime, {})
@@ -1102,9 +1108,13 @@ async def test_published_manifests_keep_old_versions_addressable(skill_env):
     assert old.paths == current.paths
     assert set(await skills.load_packages(database, {old_id, current_id})) == {old_id, current_id}
 
+    with pytest.raises(skills.SkillConflict, match="缺少 SKILL.md"):
+        await skills.load_packages(database, {old_id, -1})
+    assert set(await skills.load_packages(database, {old_id, -1}, skip_invalid=True)) == {old_id}
+
 
 async def test_batch_sync_repairs_missing_file_on_disk(tmp_path, monkeypatch):
-    from ai_coding_harness.core.skill_spec import SkillDraft, SkillFile
+    from ai_coding_harness.core.skill_spec import SkillFile, SkillPackage
     from ai_coding_harness.sandbox import skill_sync
 
     sandbox = SandboxFiles(tmp_path / "sandbox")
@@ -1114,7 +1124,7 @@ async def test_batch_sync_repairs_missing_file_on_disk(tmp_path, monkeypatch):
     )
     await sandbox.write_file(manifest.ready_path, manifest.ready_value)
     await sandbox.write_file(f"{manifest.directory}/SKILL.md", DOCUMENT)
-    package = SkillDraft(document=DOCUMENT, files={"assets/file.bin": SkillFile(content=b"file")})
+    package = SkillPackage(document=DOCUMENT, files={"assets/file.bin": SkillFile(content=b"file")})
     load = AsyncMock(return_value={12: package})
     monkeypatch.setattr(skill_sync, "load_packages", load)
     synchronizer = skill_sync.SkillSynchronizer(None, sandbox, "/skills")

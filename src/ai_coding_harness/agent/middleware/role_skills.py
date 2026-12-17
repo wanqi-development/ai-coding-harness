@@ -9,8 +9,9 @@ from deepagents.middleware.skills import (
     SkillsStateUpdate,
 )
 
+from ai_coding_harness.agent.middleware.base import MiddlewareContext, MiddlewareProvider
 from ai_coding_harness.agent.turn_context import TurnContext, current_turn
-from ai_coding_harness.core.skill_spec import SkillDraft
+from ai_coding_harness.core.skill_spec import SkillPackage
 from ai_coding_harness.db import Database
 from ai_coding_harness.db.dao.skills import load_package
 
@@ -20,7 +21,7 @@ _SKILL_PROMPT = """{skills_locations}## 本轮分配给当前角色的技能
 根据适用场景读取 SKILL.md，并按相对路径读取所需资源。执行技能脚本时调用 run_assigned_skill_script。"""
 
 
-async def package_for_role(database: Database, role: str, name: str) -> SkillDraft | None:
+async def package_for_role(database: Database, role: str, name: str) -> SkillPackage | None:
     context = current_turn()
     if context is None:
         return None
@@ -34,8 +35,18 @@ async def package_for_role(database: Database, role: str, name: str) -> SkillDra
         return snapshot.packages[version]
 
 
-class RoleSkillsMiddleware(SkillsMiddleware):
+class RoleSkillsMiddleware(SkillsMiddleware, MiddlewareProvider):
     """Refresh the role catalog even when a previous turn checkpointed its metadata."""
+
+    @classmethod
+    def should_load(cls, context: MiddlewareContext) -> bool:
+        return context.skill_role is not None and context.runtime.backend is not None
+
+    @classmethod
+    def build(cls, context: MiddlewareContext) -> RoleSkillsMiddleware:
+        role = context.skill_role
+        assert role is not None
+        return cls(context.runtime.backend, context.settings.sandbox_skills_dir, role)
 
     def __init__(
         self, backend: BackendProtocol, root: str, role: str
@@ -53,3 +64,12 @@ class RoleSkillsMiddleware(SkillsMiddleware):
         context = getattr(runtime, "context", None) or current_turn()
         managed = context.skills.catalog.get(self._role, []) if isinstance(context, TurnContext) else []
         return SkillsStateUpdate(skills_metadata=managed, skills_load_errors=[])
+
+    def modify_request(self, request):
+        # 恢复可能跳过 abefore_agent，不能继续展示 checkpoint 内已失效的技能。
+        turn = getattr(request.runtime, "context", None) or current_turn()
+        if isinstance(turn, TurnContext) and turn.skills.initialized:
+            managed = turn.skills.catalog.get(self._role, [])
+            if request.state.get("skills_metadata") != managed:
+                request = request.override(state={**request.state, "skills_metadata": managed})
+        return super().modify_request(request)

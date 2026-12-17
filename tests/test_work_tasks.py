@@ -79,7 +79,7 @@ def _tool(db, user_id: int, name: str):
 @pytest.mark.asyncio
 @pytest.mark.parametrize("relation", ["new", "unclear"])
 async def test_creating_task_does_not_query_unrelated_open_pull_requests(tmp_path, relation):
-    async with _database(tmp_path) as (db, user_id):
+    async with _database(tmp_path) as (db, _):
         async with db.session() as sql:
             await dao.upsert_pull_request(
                 sql, platform="gitee", owner="owner", repo="repo", number=7, state="open",
@@ -103,7 +103,7 @@ async def test_creating_task_does_not_query_unrelated_open_pull_requests(tmp_pat
 @pytest.mark.asyncio
 @pytest.mark.parametrize("terminal", ["merged", "closed"])
 async def test_target_pr_rework_and_new_work_after_remote_completion(tmp_path, terminal):
-    async with _database(tmp_path) as (db, user_id):
+    async with _database(tmp_path) as (db, _):
         session_id = db.owner.db_id
         raw = {
             "number": 34, "title": "原需求", "state": "open",
@@ -117,7 +117,7 @@ async def test_target_pr_rework_and_new_work_after_remote_completion(tmp_path, t
         tracker = PullTracker(
             Settings(_env_file=None), db,
             RepoSpec(platform=Platform.GITEE, owner="owner", repo="repo", token=""),
-            session_id, client, runtime=runtime, repo_url="https://gitee.com/owner/repo.git",
+            session_id, client, runtime=runtime, repo_url="https://gitee.com/owner/repo.git", repo_dir="/repo",
         )
         open_task = next(t for t in build_work_task_tools(
             WorkTaskContext(db, db.owner, pulls=tracker, repo_dir="/repo"),
@@ -427,35 +427,34 @@ async def test_same_relation_without_a_task_or_pr_is_rejected(
 async def test_plan_task_scope_separates_same_repo_and_direct_tasks(tmp_path):
     from ai_coding_harness.db.models import Plan, PlanRepository
 
-    async with _database(tmp_path) as (db, user_id):
-        async with db.session() as sql:
-            plans = [Plan(session_id=db.owner.db_id, content="separate") for _ in range(2)]
-            sql.add_all(plans)
-            await sql.flush()
-            sql.add_all([PlanRepository(plan_id=plan.id, session_repo_id=db.binding_id, position=1)
-                         for plan in plans])
-            await sql.flush()
-            tasks = [await dao.create_work_task(
-                sql, session=db.owner, session_repo_id=db.binding_id, plan_id=pid,
-                title="task", requirement_summary="req",
-            ) for pid in (plans[0].id, plans[1].id, None)]
-            for plan, expected in zip(plans, tasks[:2], strict=True):
-                task = await dao.get_task_by_plan(
-                    sql, session=db.owner, session_repo_id=db.binding_id, plan_id=plan.id,
-                )
-                assert task is expected
-                assert await dao.get_task_by_id(sql, session=db.owner, task_id=expected.id) is expected
-                assert await dao.update_work_task(
-                    sql, session=db.owner, session_repo_id=db.binding_id, task_id=expected.id, status="closed",
-                ) is None
-            assert await dao.list_repository_tasks(
-                sql, session=db.owner, session_repo_id=db.binding_id,
-            ) == [tasks[-1]]
+    async with _database(tmp_path) as (db, _), db.session() as sql:
+        plans = [Plan(session_id=db.owner.db_id, content="separate") for _ in range(2)]
+        sql.add_all(plans)
+        await sql.flush()
+        sql.add_all([PlanRepository(plan_id=plan.id, session_repo_id=db.binding_id, position=1)
+                     for plan in plans])
+        await sql.flush()
+        tasks = [await dao.create_work_task(
+            sql, session=db.owner, session_repo_id=db.binding_id, plan_id=pid,
+            title="task", requirement_summary="req",
+        ) for pid in (plans[0].id, plans[1].id, None)]
+        for plan, expected in zip(plans, tasks[:2], strict=True):
+            task = await dao.get_task_by_plan(
+                sql, session=db.owner, session_repo_id=db.binding_id, plan_id=plan.id,
+            )
+            assert task is expected
+            assert await dao.get_task_by_id(sql, session=db.owner, task_id=expected.id) is expected
+            assert await dao.update_work_task(
+                sql, session=db.owner, session_repo_id=db.binding_id, task_id=expected.id, status="closed",
+            ) is None
+        assert await dao.list_repository_tasks(
+            sql, session=db.owner, session_repo_id=db.binding_id,
+        ) == [tasks[-1]]
 
 
 @pytest.mark.asyncio
 async def test_same_repository_tasks_require_a_unique_or_explicit_target(tmp_path):
-    async with _database(tmp_path) as (db, user_id):
+    async with _database(tmp_path) as (db, _):
         async with db.session() as sql:
             earlier = await dao.create_work_task(
                 sql, session=db.owner, session_repo_id=db.binding_id, title="修复付款失败", requirement_summary="修付款", branch="fix/payment",

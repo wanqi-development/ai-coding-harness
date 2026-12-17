@@ -459,7 +459,6 @@ def _agents(**kwargs: Any) -> Any:
         system_prompt="SYS",
         middleware=graph_middleware("main", model),
         subagents=kwargs.pop("subagents", None),
-        skills=None,
         **kwargs,
     )
 

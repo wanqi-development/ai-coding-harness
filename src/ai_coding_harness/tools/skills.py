@@ -24,7 +24,7 @@ from ai_coding_harness.constants.paths import (
 )
 from ai_coding_harness.core.skill_spec import (
     SkillCase,
-    SkillDraft,
+    SkillPackage,
     SkillRole,
     SkillSpecError,
     valid_package_path,
@@ -187,7 +187,7 @@ def build_skill_management(
             actor = await dao.get_user(db, user_id)
             return actor is not None and actor.is_active and actor.role == "admin"
 
-    async def stage_draft(name: str, draft: SkillDraft) -> dict:
+    async def stage_draft(name: str, draft: SkillPackage) -> dict:
         target = f"{root}/{name}"
         result = await sandbox.run(
             f"mkdir -p -- {shlex.quote(root)} && mkdir -- {shlex.quote(target)}",
@@ -266,7 +266,7 @@ def build_skill_management(
                         files[path] = snapshot.files[path]
                     else:
                         files.pop(path, None)
-                bundle = SkillDraft(
+                bundle = SkillPackage(
                     document=snapshot.document if path == "SKILL.md" else existing.document,
                     files=files,
                 )
@@ -507,7 +507,7 @@ def build_authoring_guide_tool(sandbox: Any) -> BaseTool:
 
 
 def build_assigned_script_tool(
-    lookup: Callable[[str], Awaitable[SkillDraft | None]], runner: ScriptRunner
+    lookup: Callable[[str], Awaitable[SkillPackage | None]], runner: ScriptRunner
 ) -> BaseTool:
     @tool(args_schema=RunAssignedSkillScriptArgs)
     async def run_assigned_skill_script(

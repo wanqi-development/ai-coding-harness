@@ -34,7 +34,6 @@ from ai_coding_harness.agent.middleware import (
     TurnStop,
     guard,
 )
-from ai_coding_harness.agent.middleware.assembly import MiddlewareContext
 from ai_coding_harness.agent.subagents import build_subagents
 from ai_coding_harness.config import Settings
 from tests.agent_middleware import graph_middleware
@@ -128,7 +127,7 @@ async def test_budget_counts_rejected_main_requests_and_stops_inside_subagent():
         return "completed"
 
     context = turn_context()
-    limits = MiddlewareContext(settings=Settings(_env_file=None, turn_tool_call_limit=3, turn_tool_call_warning=2))
+    limits = Settings(_env_file=None, turn_tool_call_limit=3, turn_tool_call_warning=2)
     context.guard.last_validation = "mvn test（退出码 0）"
     delegation = {
         "name": "task", "args": {"subagent_type": "reviewer", "description": "Run the probe"},
@@ -141,10 +140,10 @@ async def test_budget_counts_rejected_main_requests_and_stops_inside_subagent():
     reviewer = _ToolScript(script=[{"name": "record_probe", "args": {}}])
     agent = build_agent(
         model=model, backend=None, tools=[], store=None, checkpointer=None,
-        system_prompt="Coding", middleware=graph_middleware("main", model, context=limits),
+        system_prompt="Coding", middleware=graph_middleware("main", model, settings=limits),
         subagents=build_subagents(
             tools_by_role={"reviewer": [record_probe]}, model_for=lambda _: reviewer,
-            middleware_for=lambda role, model: graph_middleware(role, model, context=limits),
+            middleware_for=lambda role, model: graph_middleware(role, model, settings=limits),
         ),
     )
     with pytest.raises(TurnStop) as error:
@@ -186,18 +185,16 @@ async def test_agent_limit_applies_per_delegation_and_main_keeps_its_own_budget(
     main_calls.append({"name": "probe", "args": {"label": "blocked-main"}})
     context = turn_context()
     main_model = _ToolScript(script=main_calls)
-    main_context = MiddlewareContext(settings=Settings(_env_file=None, turn_tool_call_limit=10, agent_tool_call_limit=4))
-    reviewer_context = MiddlewareContext(
-        settings=Settings(_env_file=None, turn_tool_call_limit=10, agent_tool_call_limit=1)
-    )
+    main_settings = Settings(_env_file=None, turn_tool_call_limit=10, agent_tool_call_limit=4)
+    reviewer_settings = Settings(_env_file=None, turn_tool_call_limit=10, agent_tool_call_limit=1)
     agent = build_agent(
         model=main_model, backend=None, tools=[probe], store=None,
         checkpointer=None, system_prompt="Coding",
-        middleware=graph_middleware("main", main_model, context=main_context),
+        middleware=graph_middleware("main", main_model, settings=main_settings),
         subagents=build_subagents(
             tools_by_role={"reviewer": [probe]}, model_for=lambda _: reviewer,
             middleware_for=lambda role, model: graph_middleware(
-                role, model, context=reviewer_context,
+                role, model, settings=reviewer_settings,
             ),
         ),
     )

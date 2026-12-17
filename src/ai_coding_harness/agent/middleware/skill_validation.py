@@ -13,10 +13,11 @@ from langgraph.prebuilt.tool_node import ToolCallRequest
 from langgraph.types import Command
 from pydantic import ValidationError
 
+from ai_coding_harness.agent.middleware.base import MiddlewareProvider
 from ai_coding_harness.tools.skill_args import SkillToolArgs
 
 
-class SkillToolValidationMiddleware(AgentMiddleware):
+class SkillToolValidationMiddleware(AgentMiddleware, MiddlewareProvider):
     async def awrap_tool_call(
         self,
         request: ToolCallRequest,

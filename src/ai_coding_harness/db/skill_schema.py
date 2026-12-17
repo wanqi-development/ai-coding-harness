@@ -19,7 +19,7 @@ from sqlalchemy import (
 )
 from sqlalchemy.schema import AddConstraint
 
-from ai_coding_harness.core.skill_spec import SkillDraft
+from ai_coding_harness.core.skill_spec import SkillPackage
 from ai_coding_harness.db.dao.skills import package_rows
 from ai_coding_harness.db.models import (
     PlatformSkill,
@@ -107,7 +107,7 @@ def upgrade_skill_schema(connection) -> None:
         )
     for old in connection.execute(select(old_versions)).mappings():
         skill_id, current = ids[old["skill_name"]]
-        draft = SkillDraft.restore(old["document"], old.get("files"), old["references"])
+        draft = SkillPackage.restore(old["document"], old.get("files"), old["references"])
         version_id = connection.scalar(
             versions.insert()
             .values(

@@ -27,8 +27,7 @@ from langgraph.checkpoint.memory import InMemorySaver
 
 from ai_coding_harness.agent import graph as graph_mod
 from ai_coding_harness.agent.guard_state import TurnStop
-from ai_coding_harness.agent.middleware import assembly
-from ai_coding_harness.agent.middleware.assembly import MiddlewareContext
+from ai_coding_harness.agent.middleware import adapters
 from ai_coding_harness.agent.middleware.compaction_controller import (
     CompactionPolicy,
     ContextCompactionController,
@@ -196,7 +195,7 @@ class TestIdentityAndExclusion:
 class TestPlacement:
     """摘要位于兜底外侧，工具裁剪由摘要中间件负责。"""
 
-    def _captured_stack(self, monkeypatch, context: MiddlewareContext) -> list[Any]:
+    def _captured_stack(self, monkeypatch, **options) -> list[Any]:
         seen: dict[str, Any] = {}
 
         def fake_create_deep_agent(**captured: Any) -> Any:
@@ -205,24 +204,22 @@ class TestPlacement:
 
         monkeypatch.setattr(graph_mod, "create_deep_agent", fake_create_deep_agent)
         model = _model()
+        backend = _backend()
         graph_mod.build_agent(
             model=model,
-            backend=context.backend,
+            backend=backend,
             tools=[],
             store=_backend(),
             checkpointer=_backend(),
             system_prompt="SYS",
-            middleware=graph_middleware(MAIN_AGENT, model, context=context),
+            middleware=graph_middleware(MAIN_AGENT, model, backend=backend, **options),
         )
         return list(seen["middleware"])
 
     def test_the_main_agent_puts_it_before_the_fallback(self, monkeypatch):
-        context = MiddlewareContext(
-            settings=_settings(),
-            backend=_backend(),
-            fallback_model_for=lambda role: _model(),
+        stack = self._captured_stack(
+            monkeypatch, settings=_settings(), fallback_model_for=lambda role, user_id: _model(),
         )
-        stack = self._captured_stack(monkeypatch, context)
 
         summary_and_fallback = [
             type(middleware)
@@ -232,17 +229,13 @@ class TestPlacement:
         assert summary_and_fallback == [HarnessSummarizationMiddleware, FallbackMiddleware]
 
     def test_the_main_agent_list_carries_only_ours(self, monkeypatch):
-        context = MiddlewareContext(settings=_settings(), backend=_backend())
-        assert [type(mw) for mw in _summaries(self._captured_stack(monkeypatch, context))] == [
+        assert [type(mw) for mw in _summaries(self._captured_stack(monkeypatch, settings=_settings()))] == [
             HarnessSummarizationMiddleware,
         ]
 
     def test_disabling_compression_leaves_no_summarization_middleware(self, monkeypatch):
-        context = MiddlewareContext(
-            settings=_settings(context_summary_enabled=False),
-            backend=_backend(),
-        )
-        assert _summaries(self._captured_stack(monkeypatch, context)) == []
+        stack = self._captured_stack(monkeypatch, settings=_settings(context_summary_enabled=False))
+        assert _summaries(stack) == []
 
     def test_a_subagent_gets_one_built_from_its_own_model(self, monkeypatch):
         seen: dict[str, Any] = {}
@@ -251,26 +244,23 @@ class TestPlacement:
             seen[agent] = model
             return build_summarization(model, backend, settings, agent=agent, form=form)
 
-        monkeypatch.setattr(assembly, "build_summarization", make_summary)
-        context = MiddlewareContext(settings=_settings(), backend=_backend())
+        monkeypatch.setattr(adapters, "build_summarization", make_summary)
         specs = build_subagents(
             tools_by_role={"coder": []},
             model_for=_model_for_role,
-            middleware_for=lambda role, model: graph_middleware(role, model, context=context),
+            middleware_for=lambda role, model: graph_middleware(role, model, settings=_settings(), backend=_backend()),
         )
         spec = specs[0]
         assert seen["coder"] is spec["model"]
         assert len(_summaries(spec["middleware"])) == 1
 
     def test_a_subagent_without_it_simply_does_not_compress(self):
-        context = MiddlewareContext(
-            settings=_settings(context_summary_enabled=False),
-            backend=_backend(),
-        )
         specs = build_subagents(
             tools_by_role={"coder": []},
             model_for=_model_for_role,
-            middleware_for=lambda role, model: graph_middleware(role, model, context=context),
+            middleware_for=lambda role, model: graph_middleware(
+                role, model, settings=_settings(context_summary_enabled=False), backend=_backend(),
+            ),
         )
         assert _summaries(specs[0]["middleware"]) == []
 

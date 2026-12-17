@@ -12,10 +12,11 @@ from langchain.agents.middleware import (
     ModelResponse,
 )
 
+from ai_coding_harness.agent.middleware.base import MiddlewareProvider
 from ai_coding_harness.agent.reasoning_history import strip_reasoning_history
 
 
-class ReasoningHistoryMiddleware(AgentMiddleware):
+class ReasoningHistoryMiddleware(AgentMiddleware, MiddlewareProvider):
     """Strip unrelated reasoning but retain tagged DeepSeek output for later turns.
 
     Provider stream events are emitted before the response is saved to graph state.

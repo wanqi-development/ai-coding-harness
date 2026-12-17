@@ -28,6 +28,7 @@ from langchain.agents.middleware import AgentMiddleware, ModelRequest, ModelResp
 from langchain_core.messages import SystemMessage
 
 from ai_coding_harness.agent.clarification import CLARIFY_CLOSE, CLARIFY_INTENTS, CLARIFY_OPEN
+from ai_coding_harness.agent.middleware.base import MiddlewareContext, MiddlewareProvider
 from ai_coding_harness.agent.turn_context import TurnContext
 from ai_coding_harness.tools.context import (
     get_clarification,
@@ -113,8 +114,12 @@ _USER_PREFERENCE_RULES = (
 )
 
 
-class PromptContextMiddleware(AgentMiddleware):
+class PromptContextMiddleware(AgentMiddleware, MiddlewareProvider):
     """Share account preferences and add task context to the main agent prompt."""
+
+    @classmethod
+    def build(cls, context: MiddlewareContext) -> PromptContextMiddleware:
+        return cls(is_main=context.is_main)
 
     def __init__(self, *, is_main: bool) -> None:
         self._is_main = is_main

@@ -17,6 +17,7 @@ from ai_coding_harness.agent.clarification import (
 )
 from ai_coding_harness.agent.guard_state import TurnStop
 from ai_coding_harness.agent.middleware.logging import log_turn_calls
+from ai_coding_harness.agent.middleware.skill_sync import SkillSyncMiddleware
 from ai_coding_harness.agent.profiles import (
     PLAN_FORM,
     QA_FORM,
@@ -33,11 +34,6 @@ from ai_coding_harness.observability.logging import MAIN_AGENT
 from ai_coding_harness.safety.redact import redact
 from ai_coding_harness.server.output_run_context import current_output_run
 from ai_coding_harness.session.manager import SessionManager
-from ai_coding_harness.session.skill_drafts import (
-    MissingResumeSkills,
-    restore_published_skills,
-    sync_skill_workspace,
-)
 from ai_coding_harness.tools.review import SAVE_REVIEW_TOOL, cleanup_pr_review_snapshots
 from ai_coding_harness.tools.work_task import WORK_TARGET_INTERRUPT
 
@@ -100,10 +96,8 @@ class TurnExecutor:
         audit = None
         if self._database is not None:
             audit = ExecutionRecorder(
-                self._database, session_id=session.db_id,
-                thread_id=self._manager.thread_id(session),
-                project=getattr(getattr(session, "repo", None), "full_name", ""),
-                intent=intent, terms=terms, task_id=context.task.task_id if context.task else None,
+                self._database, session=session, intent=intent, terms=terms,
+                task_id=context.task.task_id if context.task else None,
                 run_id=continuation.audit_run_id if continuation is not None else None,
             )
             await audit.start()
@@ -112,23 +106,13 @@ class TurnExecutor:
         status = "completed"
         detail: dict[str, Any] = {}
         try:
-            sandbox = getattr(context.runtime, "sandbox", None)
-            if self._database is not None and sandbox is not None:
+            # Command(resume=...) 从中断节点继续，可能跳过主图的 abefore_agent。
+            if resume is not None and self._database is not None:
                 settings_for = getattr(self._manager, "settings_for", None)
                 settings = settings_for(session) if settings_for is not None else self._settings
-                actor_id = getattr(session, "request_actor_id", None)
-                if intent == "skill-manager" or (continuation is None and resume is None):
-                    context.skills = await sync_skill_workspace(
-                        self._database, sandbox, session, actor_id,
-                        published_root=settings.sandbox_skills_dir, include_drafts=intent == "skill-manager",
-                    )
-                elif continuation is not None:
-                    await restore_published_skills(
-                        self._database, sandbox, settings.sandbox_skills_dir, context.skills,
-                    )
-                    pending = context.handoff.approval
-                    if pending is not None and pending["intent"] == "skill-manager":
-                        await sync_skill_workspace(self._database, sandbox, session, actor_id)
+                await SkillSyncMiddleware(self._database, settings.sandbox_skills_dir).ensure_synced(
+                    context, resume=True,
+                )
             async with aclosing(self._execute(
                 context, intent, terms,
                 clarification=clarification, started_at=started_at,
@@ -139,11 +123,6 @@ class TurnExecutor:
                         paused = True
                         status = "paused"
                     yield frame
-        except MissingResumeSkills as exc:
-            status = "failed"
-            detail = {"error_type": type(exc).__name__, "message": str(exc)}
-            logger.warning("恢复 Skill 失败 session_id=%s %s", session.db_id, exc)
-            yield {"type": "error", "error": str(exc)}
         except (asyncio.CancelledError, GeneratorExit):
             status = "cancelled"
             raise

@@ -723,36 +723,25 @@ class TestUserVisibleStream:
 
 
 @pytest.mark.parametrize("intent", ["qa", "skill-manager"])
-async def test_executor_prepares_skills_before_graph(monkeypatch, intent):
+async def test_executor_leaves_skill_sync_to_main_middleware(monkeypatch, intent):
     from unittest.mock import AsyncMock
 
-    from ai_coding_harness.agent.skill_snapshot import SkillSnapshot
-
-    snapshot = SkillSnapshot()
-    sync = AsyncMock(return_value=snapshot)
-    monkeypatch.setattr("ai_coding_harness.server.turn.runner.sync_skill_workspace", sync)
-
-    class Manager(_FakeManager):
-        def get_agent(self, runtime, session, profile):
-            sync.assert_awaited_once()
-            return super().get_agent(runtime, session, profile)
+    query = AsyncMock(return_value=[])
+    monkeypatch.setattr("ai_coding_harness.db.dao.skills.published_manifests", query)
 
     database = _FakeDb()
-    svc = HarnessService(settings=FAKE_SETTINGS, manager=Manager([]), database=database)
+    svc = HarnessService(settings=FAKE_SETTINGS, manager=_FakeManager([]), database=database)
     session = SimpleNamespace(public_id=uuid.uuid4(), db_id=42, request_actor_id=7)
     runtime = SimpleNamespace(sandbox=object(), backend=None, agents={})
     context = TurnContext(session, runtime, TurnRequest(message="开始"))
     async for _ in svc._executor.execute(context, intent, ()):
         pass
 
-    sync.assert_awaited_once_with(
-        database, runtime.sandbox, session, 7,
-        published_root=FAKE_SETTINGS.sandbox_skills_dir, include_drafts=intent == "skill-manager",
-    )
-    assert context.skills is snapshot
+    query.assert_not_awaited()
+    assert not context.skills.initialized
 
 
-async def test_removed_skill_ends_turn_before_resuming_graph(monkeypatch):
+async def test_removed_skill_does_not_block_resuming_graph(monkeypatch, caplog):
     from unittest.mock import AsyncMock
 
     from langgraph.types import Command
@@ -762,12 +751,9 @@ async def test_removed_skill_ends_turn_before_resuming_graph(monkeypatch):
     query = AsyncMock(return_value=[])
     monkeypatch.setattr("ai_coding_harness.db.dao.skills.published_manifests", query)
 
-    class Manager(_FakeManager):
-        def get_agent(self, runtime, session, profile):
-            raise AssertionError("Graph must not run without the pinned Skill version")
-
-    svc = HarnessService(settings=FAKE_SETTINGS, manager=Manager([]), database=_FakeDb())
-    session = SimpleNamespace(public_id=uuid.uuid4(), db_id=42)
+    manager = _FakeManager([text_delta("继续执行")])
+    svc = HarnessService(settings=FAKE_SETTINGS, manager=manager, database=_FakeDb())
+    session = SimpleNamespace(public_id=uuid.uuid4(), db_id=42, request_actor_id=None)
     runtime = SimpleNamespace(sandbox=object(), backend=None, agents={})
     continuation = TurnContinuation.from_details({
         "state": {"runtime_state": {"skill_snapshot": {
@@ -780,6 +766,7 @@ async def test_removed_skill_ends_turn_before_resuming_graph(monkeypatch):
     )]
 
     query.assert_awaited_once_with(svc._executor._database, version_ids={7})
-    assert [event["type"] for event in events] == ["error"]
-    assert "版本 ID 7" in events[0]["error"]
-    assert "本轮已结束" in events[0]["error"]
+    assert context.skills.initialized and not context.skills.versions
+    assert "version_ids=[7]" in caplog.text
+    assert all(event["type"] != "error" for event in events)
+    assert any(event.get("content") == "继续执行" for event in events)

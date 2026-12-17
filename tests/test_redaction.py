@@ -344,7 +344,6 @@ class TestGraphWiring:
             system_prompt="SYS",
             middleware=graph_middleware("main", model),
             subagents=None,
-            skills=None,
         )
         state = await agent.ainvoke(
             {"messages": [{"role": "user", "content": "读一下"}]},
@@ -386,7 +385,6 @@ class TestGraphWiring:
             system_prompt="SYS",
             middleware=graph_middleware("main", model),
             subagents=None,
-            skills=None,
         )
         state = await agent.ainvoke(
             {"messages": [{"role": "user", "content": "读一下"}]},

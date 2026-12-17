@@ -33,13 +33,19 @@ async def get_user_by_username(db: AsyncSession, username: str) -> User | None:
 async def get_user_with_credential(
     db: AsyncSession, *, user_id: int, for_update: bool = False
 ) -> tuple[User, LocalCredential | None] | None:
+    if for_update:
+        # PostgreSQL 不允许锁定外连接的可空侧，按固定顺序锁定用户和已有凭据。
+        user = await db.get(User, user_id, with_for_update=True)
+        if user is None:
+            return None
+        credential = await db.get(LocalCredential, user_id, with_for_update=True)
+        return user, credential
+
     query = (
         select(User, LocalCredential)
         .outerjoin(LocalCredential, LocalCredential.user_id == User.id)
         .where(User.id == user_id)
     )
-    if for_update:
-        query = query.with_for_update()
     row = (await db.execute(query)).one_or_none()
     return None if row is None else (row[0], row[1])
 

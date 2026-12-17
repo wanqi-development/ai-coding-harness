@@ -72,12 +72,12 @@ class SkillFile(BaseModel):
         return {"content": b64encode(self.content).decode("ascii"), "executable": self.executable}
 
 
-class SkillDraft(BaseModel):
+class SkillPackage(BaseModel):
     document: str = Field(min_length=1, max_length=32_000)
     files: dict[str, SkillFile] = Field(default_factory=dict, max_length=MAX_SKILL_FILES - 1)
 
     @classmethod
-    def restore(cls, document: str, files: dict | None, references: dict[str, str]) -> SkillDraft:
+    def restore(cls, document: str, files: dict | None, references: dict[str, str]) -> SkillPackage:
         if files is None:
             return cls(
                 document=document,

@@ -68,7 +68,6 @@ async def _run(
         system_prompt=_SYSTEM_PROMPT,
         middleware=graph_middleware("main", model),
         subagents=None,
-        skills=None,
     )
     configurable: dict[str, Any] = {
         # Kept in configurable for run bookkeeping, but it must not reach the prompt.

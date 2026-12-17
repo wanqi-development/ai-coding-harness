@@ -27,6 +27,8 @@ from langchain.agents.middleware import AgentMiddleware, ToolCallRequest
 from langchain_core.messages import ToolMessage
 from langgraph.types import Command
 
+from ai_coding_harness.agent.middleware.base import MiddlewareProvider
+
 #: 受保护目录与单次读取上限（行）。policies 是规则原文，只允许按小节看；
 #: project 是业务代码，按函数 / 片段看。
 POLICY_ROOT = "/ai_coding/policies"
@@ -41,7 +43,7 @@ _PREFIXES = frozenset({"sudo", "env", "time", "command", "builtin"})
 _SEPARATORS = frozenset({";", "&&", "||", "|"})
 
 
-class ReadGuardMiddleware(AgentMiddleware):
+class ReadGuardMiddleware(AgentMiddleware, MiddlewareProvider):
     """在读文件 / 执行整文件命令之前拦下，并给出可执行的替代写法。"""
 
     async def awrap_tool_call(

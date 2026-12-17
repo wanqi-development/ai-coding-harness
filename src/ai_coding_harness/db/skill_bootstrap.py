@@ -5,7 +5,7 @@ from uuid import NAMESPACE_URL, uuid5
 
 from sqlalchemy import Connection, MetaData, Table, func, select
 
-from ai_coding_harness.core.skill_spec import DEFAULT_BUILTINS, SkillDraft, SkillFile
+from ai_coding_harness.core.skill_spec import DEFAULT_BUILTINS, SkillFile, SkillPackage
 from ai_coding_harness.db.dao.skills import package_rows
 from ai_coding_harness.db.models import PlatformSkillVersionFile
 
@@ -30,7 +30,7 @@ def seed_builtin_skills(
         if connection.scalar(select(skills.c.name).where(skills.c.name == name)) is not None:
             continue
         directory = source / name
-        draft = SkillDraft(
+        draft = SkillPackage(
             document=(directory / "SKILL.md").read_text(encoding="utf-8"),
             files={
                 file.relative_to(directory).as_posix(): SkillFile(
@@ -96,7 +96,7 @@ def backfill_skill_files(connection: Connection) -> None:
         columns.references,
     ).where(columns.files.is_(None))
     for row in connection.execute(selection).all():
-        draft = SkillDraft.restore(row.document, None, row.references)
+        draft = SkillPackage.restore(row.document, None, row.references)
         connection.execute(
             versions.update()
             .where(

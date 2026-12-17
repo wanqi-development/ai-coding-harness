@@ -10,8 +10,8 @@ from ai_coding_harness.core.skill_spec import (
     MAX_SKILL_BYTES,
     MAX_SKILL_FILE_BYTES,
     MAX_SKILL_FILES,
-    SkillDraft,
     SkillFile,
+    SkillPackage,
     SkillSpecError,
     valid_name,
     valid_package_path,
@@ -42,7 +42,7 @@ print(json.dumps(files, ensure_ascii=True))
 """
 
 
-async def read_draft(sandbox, root: str, name: str) -> SkillDraft:
+async def read_draft(sandbox, root: str, name: str) -> SkillPackage:
     if not valid_name(name):
         raise SkillSpecError("无效的 Skill 名称")
     directory = f"{root}/{name}"
@@ -79,14 +79,14 @@ async def read_draft(sandbox, root: str, name: str) -> SkillDraft:
             files[path] = SkillFile(content=content, executable=executable)
     if document is None:
         raise SkillSpecError("草稿根目录缺少 SKILL.md")
-    draft = SkillDraft(document=document, files=files)
+    draft = SkillPackage(document=document, files=files)
     actual, _ = draft.metadata()
     if actual != name:
         raise SkillSpecError("Skill 名称必须与草稿目录名一致")
     return draft
 
 
-async def write_package(sandbox, directory: str, draft: SkillDraft) -> None:
+async def write_package(sandbox, directory: str, draft: SkillPackage) -> None:
     draft.metadata()
     await sandbox.write_file(f"{directory}/SKILL.md", draft.document.encode("utf-8"), mode=0o644)
     for path, file in draft.files.items():

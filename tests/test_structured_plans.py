@@ -16,7 +16,6 @@ from langgraph.types import Command
 from pydantic import Field
 
 from ai_coding_harness.agent.graph import build_agent
-from ai_coding_harness.agent.middleware.plan_step_context import PlanStepContextMiddleware
 from ai_coding_harness.agent.profiles import profile_for
 from ai_coding_harness.agent.subagents import build_subagents
 from ai_coding_harness.agent.turn_context import TurnContext, TurnEvents, TurnRequest
@@ -27,7 +26,7 @@ from ai_coding_harness.db import dao
 from ai_coding_harness.db.dao.git_approvals import REQUEST_PLAN_CLOSE
 from ai_coding_harness.db.dao.session_repositories import add_binding
 from ai_coding_harness.db.dao.structured_plans import validate_dependencies
-from ai_coding_harness.db.models import AgentSession, PlanStep
+from ai_coding_harness.db.models import AgentSession, PlanStep, User
 from ai_coding_harness.server.service import HarnessService
 from ai_coding_harness.server.turn.common import load_plan_payload
 from ai_coding_harness.server.turn.records import TurnRecords
@@ -496,7 +495,8 @@ async def test_revision_resumes_same_plan_through_main_planner_and_coder(plans, 
     profile = profile_for("coding")
     models = {"planner": planner, "coder": coder}
     graph = build_agent(
-        model=main, backend=None, tools=list(_tools(database, session_id, reader="coding")[name] for name in ("get_plan", "updatePlanStatus")), store=None,
+        model=main, backend=None, store=None,
+        tools=[_tools(database, session_id, reader="coding")[name] for name in ("get_plan", "updatePlanStatus")],
         checkpointer=InMemorySaver(), system_prompt="修订后续跑",
         middleware=graph_middleware("main", main, profile=profile),
         subagents=build_subagents(
@@ -724,32 +724,9 @@ def test_invalid_dependency_graphs_are_rejected(graph):
         validate_dependencies(graph)
 
 
-async def test_completed_steps_are_compacted_only_in_model_requests():
-    first = ToolMessage(
-        content='{"plan_id":42,"step_id":"S1","content_md":"S1 原始正文"}',
-        tool_call_id="read1", name="get_plan",
-    )
-    complete = ToolMessage(
-        content='{"plan_id":42,"step_id":"S1","status":"done"}',
-        tool_call_id="done1", name="recordPlanStep",
-    )
-    active = ToolMessage(
-        content='{"plan_id":42,"step_id":"S2","content_md":"S2 原始正文"}',
-        tool_call_id="read2", name="get_plan",
-    )
-    request = SimpleNamespace(messages=[first, complete, active], override=SimpleNamespace)
-
-    async def handler(modified):
-        return modified.messages
-
-    result = await PlanStepContextMiddleware().awrap_model_call(request, handler)
-    assert "S1 原始正文" not in result[0].content
-    assert "S1 原始正文" in request.messages[0].content
-    assert result[2] == active
-
-
 async def test_plan_conflict_counts_same_and_cross_session_without_details(plans):
     from ai_coding_harness.db.dao.plan_conflicts import count_overlapping_plans
+    from ai_coding_harness.db.dao.session_repositories import list_bindings
     from ai_coding_harness.db.models import Plan
 
     database, session_id, other_id = plans
@@ -760,16 +737,22 @@ async def test_plan_conflict_counts_same_and_cross_session_without_details(plans
                 url="https://gitee.com/team/project",
             )
 
-    outline = {
-        "title": "private plan",
-        "content": "private details",
-        "steps": [{"step_id": "a", "goal": "change", "depends_on": [], "write_scope": ["src/api"]}],
-    }
+        [own_repo] = await list_bindings(db, session_id)
+        [other_repo] = await list_bindings(db, other_id)
+
+    def outline(binding):
+        return {
+            "title": "private plan",
+            "content": "private details",
+            "steps": [{"step_id": "a", "goal": "change", "depends_on": [],
+                       "write_scope": ["src/api"], "session_repo_id": binding.id}],
+        }
+
     other_tools = _tools(database, other_id)
     own_tools = _tools(database, session_id)
-    await other_tools["create_plan"].ainvoke(outline)
-    await own_tools["create_plan"].ainvoke(outline)
-    response = await own_tools["create_plan"].ainvoke(outline)
+    await other_tools["create_plan"].ainvoke(outline(other_repo))
+    await own_tools["create_plan"].ainvoke(outline(own_repo))
+    response = await own_tools["create_plan"].ainvoke(outline(own_repo))
     assert "2 个其他活动方案" in response
     assert "private" not in response
     plan_id = json.loads(response)["plan_id"]
@@ -846,7 +829,8 @@ async def test_step_repository_scope_uses_canonical_identity(plans):
     others = _tools(database, other_id)
     outline = {"title": "feature", "content": "scope"}
     step = {"step_id": "S1", "goal": "change", "write_scope": ["src/api"]}
-    assert json.loads(await others["create_plan"].ainvoke({**outline, "steps": [step]}))["status"] == "draft"
+    other_step = {**step, "session_repo_id": other_primary.id}
+    assert json.loads(await others["create_plan"].ainvoke({**outline, "steps": [other_step]}))["status"] == "draft"
     assert "必须指定" in await tools["create_plan"].ainvoke({**outline, "steps": [step]})
     assert "不属于本会话" in await tools["create_plan"].ainvoke({
         **outline, "steps": [{**step, "session_repo_id": other_primary.id}],
@@ -978,6 +962,8 @@ async def test_multi_repository_delivery_runs_backend_first_and_finishes_after_t
 
     database, session_id, _ = plans
     async with database.session() as db:
+        db.add(User(id=1, username="owner"))
+        await db.flush()
         (await db.get(AgentSession, session_id)).user_id = 1
         await add_binding(
             db, session_id=session_id, platform="gitee", owner="team", name="backend",

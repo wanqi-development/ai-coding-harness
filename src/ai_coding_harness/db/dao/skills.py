@@ -1,12 +1,13 @@
 """Transactional Skill catalog and packages."""
 
+import logging
 from dataclasses import dataclass, field
 
 from sqlalchemy import delete, func, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import load_only
 
-from ai_coding_harness.core.skill_spec import SkillDraft, SkillFile, file_kind
+from ai_coding_harness.core.skill_spec import SkillFile, SkillPackage, file_kind
 from ai_coding_harness.db.models import (
     PlatformSkill as Skill,
 )
@@ -19,6 +20,8 @@ from ai_coding_harness.db.models import (
 from ai_coding_harness.db.models import (
     PlatformSkillVersionFile as File,
 )
+
+logger = logging.getLogger(__name__)
 
 
 class SkillConflict(ValueError):
@@ -36,7 +39,7 @@ class PublishedSkill:
     roles: list[str] = field(default_factory=list)
 
 
-def package_rows(draft: SkillDraft):
+def package_rows(draft: SkillPackage):
     for path, file in {
         "SKILL.md": SkillFile(content=draft.document.encode("utf-8")),
         **draft.files,
@@ -49,12 +52,12 @@ def package_rows(draft: SkillDraft):
         }
 
 
-def restore_package(rows) -> SkillDraft:
+def restore_package(rows) -> SkillPackage:
     files = {row.path: SkillFile(content=row.content, executable=row.executable) for row in rows}
     main = files.pop("SKILL.md", None)
     if main is None:
         raise SkillConflict("Skill 包缺少 SKILL.md")
-    return SkillDraft(document=main.content.decode("utf-8"), files=files)
+    return SkillPackage(document=main.content.decode("utf-8"), files=files)
 
 
 async def get_or_create_skill(db, name: str) -> Skill:
@@ -90,11 +93,11 @@ async def catalog(database, name=None, *, roles=None) -> list[PublishedSkill]:
     return list(entries.values())
 
 
-async def load_package(database, version_id: int) -> SkillDraft:
+async def load_package(database, version_id: int) -> SkillPackage:
     return (await load_packages(database, {version_id}))[version_id]
 
 
-async def load_packages(database, version_ids: set[int]) -> dict[int, SkillDraft]:
+async def load_packages(database, version_ids: set[int], *, skip_invalid: bool = False) -> dict[int, SkillPackage]:
     if not version_ids:
         return {}
     grouped = {version_id: [] for version_id in version_ids}
@@ -102,7 +105,15 @@ async def load_packages(database, version_ids: set[int]) -> dict[int, SkillDraft
         rows = (await db.scalars(select(File).where(File.version_id.in_(version_ids)))).all()
     for row in rows:
         grouped[row.version_id].append(row)
-    return {version_id: restore_package(rows) for version_id, rows in grouped.items()}
+    packages = {}
+    for version_id, files in grouped.items():
+        try:
+            packages[version_id] = restore_package(files)
+        except ValueError:
+            if not skip_invalid:
+                raise
+            logger.exception("跳过损坏的 Skill 包 version_id=%s", version_id)
+    return packages
 
 
 @dataclass(frozen=True, slots=True)

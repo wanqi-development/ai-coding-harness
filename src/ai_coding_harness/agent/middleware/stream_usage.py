@@ -30,6 +30,7 @@ from langchain.agents.middleware import (
 )
 from langchain_core.language_models.chat_models import BaseChatModel
 
+from ai_coding_harness.agent.middleware.base import MiddlewareContext, MiddlewareProvider
 from ai_coding_harness.observability.logging import MAIN_AGENT
 
 logger = logging.getLogger(__name__)
@@ -70,8 +71,12 @@ def _without_stream_usage(model: BaseChatModel) -> BaseChatModel:
     return model.model_copy(update={"stream_usage": False})
 
 
-class StreamUsageMiddleware(AgentMiddleware):
+class StreamUsageMiddleware(AgentMiddleware, MiddlewareProvider):
     """流式用量的自动降级；``agent`` 只用于日志 ``%(agent)s`` 那一列。"""
+
+    @classmethod
+    def build(cls, context: MiddlewareContext) -> StreamUsageMiddleware:
+        return cls(agent=context.role)
 
     def __init__(self, *, agent: str = MAIN_AGENT) -> None:
         super().__init__()

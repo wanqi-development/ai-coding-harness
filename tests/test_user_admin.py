@@ -59,6 +59,17 @@ async def user_admin_env():
     await engine.dispose()
 
 
+async def test_lock_user_without_local_credential(user_admin_env) -> None:
+    _, db, _, _ = user_admin_env
+    async with db.session() as session:
+        user = User(username="external", role="member")
+        session.add(user)
+        await session.flush()
+        found = await dao.get_user_with_credential(session, user_id=user.id, for_update=True)
+        assert found == (user, None)
+        assert await dao.get_user_with_credential(session, user_id=-1, for_update=True) is None
+
+
 async def test_user_lifecycle_and_password_reset(user_admin_env) -> None:
     settings, db, service, owner_id = user_admin_env
     created = await service.create_user(
