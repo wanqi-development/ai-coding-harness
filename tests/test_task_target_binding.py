@@ -23,9 +23,9 @@ from ai_coding_harness.db.dao.session_repositories import (
 )
 from ai_coding_harness.db.models import Plan, PlanCheckout, PlanRepository, PlanStep, User, WorkTask
 from ai_coding_harness.server.intent import SOURCE_LLM, IntentDecision
-from ai_coding_harness.server.turn.approvals import ApprovalFlow
 from ai_coding_harness.server.turn.chat import ChatTurn
 from ai_coding_harness.server.turn.records import TurnRecords
+from ai_coding_harness.server.turn.resume import ResumeTurn
 from ai_coding_harness.server.turn.runner import TurnExecutor
 from ai_coding_harness.server.turn.usage import TurnUsage
 from ai_coding_harness.session.manager import Session, SessionManager
@@ -204,7 +204,7 @@ async def test_target_is_bound_inside_executor_ignoring_old_task_9(tmp_path, mon
             changes=SimpleNamespace(for_round=AsyncMock(return_value=None)),
             clarifications=clarifications, records=records, usage=TurnUsage(settings=settings), database=database,
         )
-        turn = ChatTurn(settings=settings, manager=manager, intents=intents,
+        turn = ChatTurn(settings=settings, database=database, manager=manager, intents=intents,
                         clarifications=clarifications, records=records, executor=executor)
         frames = [frame async for frame in turn.chat(session, message)]
         assert any(frame["type"] == "ai" and frame["content"] == "bound" for frame in frames), frames
@@ -213,7 +213,7 @@ async def test_target_is_bound_inside_executor_ignoring_old_task_9(tmp_path, mon
             [None, None, binding.id, binding.id] if qa_handoff else [None, binding.id]
         )
         if not delivery:
-            flow = ApprovalFlow(settings=settings, database=database, manager=manager,
+            flow = ResumeTurn(settings=settings, database=database, manager=manager,
                                 approvals=None, records=records, executor=executor)
             current = assemblies[-1][0].task
             execution = current.checkpoint()
@@ -389,7 +389,7 @@ async def test_plain_task_is_bound_once_and_reopened_by_exact_id(tmp_path, multi
             task, = await dao.list_repository_tasks(db, session=session, session_repo_id=binding.id)
             assert task.id == workspace.task.task_id
             task.current_summary = "updated"
-        flow = ApprovalFlow(settings=settings, database=database, manager=manager,
+        flow = ResumeTurn(settings=settings, database=database, manager=manager,
                             approvals=None, records=None, executor=None)
         execution = workspace.task.checkpoint()
         _, restored = await flow._restore_workspace(session, runtime, execution)

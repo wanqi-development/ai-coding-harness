@@ -1,7 +1,7 @@
 """Dangerous Git tools wait on a LangGraph checkpoint before executing."""
 
-from contextlib import asynccontextmanager
 from types import SimpleNamespace
+from uuid import uuid4
 
 import pytest
 from langchain.agents.middleware import ToolCallRequest
@@ -10,19 +10,32 @@ from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
 from langgraph.graph import START, StateGraph
 from langgraph.types import Command
 
-from ai_coding_harness.agent.guard_state import TurnStop
 from ai_coding_harness.agent.middleware import boundary as boundary_module
 from ai_coding_harness.agent.middleware.boundary import BoundaryMiddleware
 from ai_coding_harness.agent.middleware.guard import ToolBudgetMiddleware
+from ai_coding_harness.config import Settings
+from ai_coding_harness.db.dao import interrupts as interrupt_dao
+from ai_coding_harness.db.models import AgentSession, TurnInterrupt
+from ai_coding_harness.safety import git_approval
 from ai_coding_harness.safety.git_approval import GitApprovalContext
 from ai_coding_harness.safety.policy import policy_for
-from tests.postgres_database import postgres_dsn
+from ai_coding_harness.server.interrupts import service as interrupts
+from tests.interrupt_helpers import submit_choice
+from tests.postgres_database import PostgresTestDatabase, postgres_dsn, postgres_url
 
 
-class _Db:
-    @asynccontextmanager
-    async def session(self):
-        yield object()
+@pytest.fixture
+async def git_db():
+    database = PostgresTestDatabase(Settings(_env_file=None, database_url=postgres_url()))
+    await database.prepare()
+    try:
+        async with database.session() as db:
+            session = AgentSession(public_id=uuid4())
+            db.add(session)
+            await db.flush()
+        yield database, session.id
+    finally:
+        await database.dispose()
 
 
 @pytest.mark.asyncio
@@ -33,30 +46,27 @@ class _Db:
         ("allow", "unchanged", "executed"),
         ("allow", "changed", "Git 工作区已变化"),
         ("deny", "unchanged", "用户拒绝执行"),
-        ("terminate", "unchanged", None),
     ],
 )
-async def test_git_tool_interrupt_and_resume(monkeypatch, tmp_path, nested, choice, fingerprint, expected):
-    row = SimpleNamespace(id="approval-1", choice=None, details={"fingerprint": "unchanged"})
-    payload = {"approval_id": row.id, "kind": "git_approval"}
+async def test_git_tool_interrupt_and_resume(monkeypatch, git_db, nested, choice, fingerprint, expected):
+    database, session_id = git_db
     executed = []
 
-    async def create(*_args, **_kwargs):
-        return row
+    async def snapshot(*_args, **_kwargs):
+        return {"head_sha": "snapshot-head"}
 
-    async def consume(*_args, **_kwargs):
-        return True
+    async def original_fingerprint(*_args):
+        return "unchanged"
 
     async def current_fingerprint(*_args):
         return fingerprint
 
-    monkeypatch.setattr(boundary_module, "create_git_approval", create)
-    monkeypatch.setattr(boundary_module, "interrupt_payload", lambda _: payload)
+    monkeypatch.setattr(git_approval, "_snapshot", snapshot)
+    monkeypatch.setattr(git_approval, "workspace_fingerprint", original_fingerprint)
     monkeypatch.setattr(boundary_module, "workspace_fingerprint", current_fingerprint)
-    monkeypatch.setattr(boundary_module.dao, "consume_approval", consume)
     middleware = BoundaryMiddleware(
         policy_for("coder"),
-        approval=GitApprovalContext(_Db(), 1, "/ai_coding/project/repo", SimpleNamespace()),
+        approval=GitApprovalContext(database, session_id, "/ai_coding/project/repo", SimpleNamespace()),
     )
     request = ToolCallRequest(
         tool_call={"id": "call-1", "name": "execute", "args": {"command": "git reset --hard"}},
@@ -102,8 +112,18 @@ async def test_git_tool_interrupt_and_resume(monkeypatch, tmp_path, nested, choi
         async for _ in stream:
             pass
         [pending] = await stream.interrupts()
-        assert pending.value == payload
+        assert pending.value["kind"] == "git_approval"
         assert executed == []
+
+    approval_id = pending.value["approval_id"]
+    async with database.session() as db:
+        row = await interrupts.get_request(db, session_id=session_id, interrupt_id=approval_id, lock=True)
+        assert isinstance(row, TurnInterrupt)
+        await interrupt_dao.bind_checkpoint(
+            db, session_id=session_id, interrupt_id=approval_id, graph_interrupt_id=pending.id, continuation={},
+        )
+        await submit_choice(db, row, choice)
+        response = await interrupts.begin_resume(db, row=row, choice=choice)
 
     async with AsyncPostgresSaver.from_conn_string(checkpoint) as saver:
         await saver.setup()
@@ -113,13 +133,11 @@ async def test_git_tool_interrupt_and_resume(monkeypatch, tmp_path, nested, choi
         assert context.guard.tool_attempts == 1
         resumed = turn_context()
         resumed.guard = context.guard.restore(context.guard.checkpoint())
-        row.choice = choice
-        resume = Command(resume={pending.id: {"approval_id": row.id, "choice": choice}})
-        if choice == "terminate":
-            with pytest.raises(TurnStop):
-                await graph.ainvoke(resume, config, context=resumed)
-        else:
-            result = await graph.ainvoke(resume, config, context=resumed)
-            assert expected in result["result"]
+        resume = Command(resume={pending.id: response})
+        result = await graph.ainvoke(resume, config, context=resumed)
+        assert expected in result["result"]
     assert resumed.guard.tool_attempts == 1
     assert executed == ([request] if expected == "executed" else [])
+    async with database.session() as db:
+        row = await interrupt_dao.get_interrupt(db, session_id=session_id, interrupt_id=approval_id)
+        assert (row.consumed_at is not None) == bool(executed)

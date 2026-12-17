@@ -39,6 +39,7 @@ from ai_coding_harness.observability.run_log import (
 from ai_coding_harness.server.turn.records import TurnRecords
 from ai_coding_harness.server.turn.usage import TurnUsage
 from tests.postgres_database import PostgresTestDatabase, postgres_url
+from tests.session_cache_fake import StubSessionCache
 from tests.v3_events import MAIN_NS, RunLogFeed, message_finish, sub_ns
 
 #: 各「智能体行」给的窗口（2026-10-15 起窗口写在行里，不再是 ``.env`` 的逐家常量）
@@ -521,7 +522,7 @@ def _app() -> FastAPI:
     app = FastAPI()
     app.include_router(sessions_route.router)
     app.state.database = SimpleNamespace(session=_db_session)
-    app.state.sessions = {}
+    app.state.session_cache = StubSessionCache({})
     # 真配置：接口里要用它算 context 的窗口
     app.state.settings = Settings(_env_file=None)
     return app
@@ -542,7 +543,7 @@ async def _get(
     monkeypatch.setattr(dao, "get_session_by_public_id", fake_session)
     monkeypatch.setattr(dao, "list_records_with_detail", fake_records)
     app = _app()
-    app.state.sessions[SESSION] = SimpleNamespace(user_id=None, db_id=1)
+    app.state.session_cache.sessions[SESSION] = SimpleNamespace(user_id=None, db_id=1)
     transport = httpx.ASGITransport(app=app)
     async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
         return await client.get(path)
@@ -571,7 +572,7 @@ async def test_history_preserves_persisted_tool_counts(tmp_path) -> None:
         app = _app()
         app.state.database = database
         app.state.settings = settings
-        app.state.sessions[SESSION] = session
+        app.state.session_cache.sessions[SESSION] = session
         async with httpx.AsyncClient(
             transport=httpx.ASGITransport(app=app), base_url="http://test",
         ) as client:

@@ -251,7 +251,7 @@ export interface SessionDetail extends SessionItem {
   workspace_status: WorkspaceStatus
   /** 本会话有一轮对话正在跑：刷新后据它决定要不要接回直播流。 */
   running: boolean
-  run_id?: string | null
+  execution_id?: string | null
 }
 
 export interface RecordItem {
@@ -519,15 +519,17 @@ export interface ClarificationInfo {
 }
 
 export interface GitApprovalOption {
-  id: 'allow' | 'deny' | 'terminate' | string
+  id: 'allow' | 'deny' | string
   label: string
   description?: string
   tone?: 'safe' | 'danger' | 'neutral' | string
 }
 
-export interface GitApprovalInfo {
+export interface InterruptInfo {
   run_id?: string | null
-  approval_id: string
+  execution_id: string | null
+  resume_execution_id: string | null
+  interrupt_id: string
   kind?: 'git_approval' | 'plan_delete' | 'skill_publish' | 'command_environment'
   request_hash: string
   tool_call_id: string
@@ -576,7 +578,7 @@ export interface ChatEvent {
     | 'usage'
     | 'changes'
     | 'clarification'
-    | 'approval'
+    | 'interrupt'
     | 'run'
     | 'done'
     | 'error'
@@ -596,7 +598,7 @@ export interface ChatEvent {
   plan_id?: number
   review?: ReviewInfo
   clarification?: ClarificationInfo
-  approval?: GitApprovalInfo
+  interrupt?: InterruptInfo
   /**
    * `usage` 帧：本轮收尾时下发的那份账。
    *
@@ -750,42 +752,32 @@ export async function getClarification(id: string): Promise<ClarificationInfo | 
   return r.json()
 }
 
-/** Current Git approval needed by the running turn; null means none. */
-export async function getGitApproval(id: string): Promise<GitApprovalInfo | null> {
-  const r = await fetch(`/sessions/${id}/git-approval`)
-  if (!r.ok) throw new Error(`审批状态加载失败：${r.status}`)
+export async function getPendingInterrupt(id: string): Promise<InterruptInfo | null> {
+  const r = await fetch(`/sessions/${encodeURIComponent(id)}/interrupts/pending`, { cache: 'no-store' })
+  if (!r.ok) throw new Error(`中断状态加载失败：${r.status}`)
   return r.json()
 }
 
 export type CredentialMode = 'task' | 'command'
-
-export class CredentialRequestExpiredError extends Error {}
-
-export async function submitCommandCredentials(
-  id: string, approvalId: string, mode: CredentialMode, values: Record<string, string>,
-): Promise<GitApprovalInfo> {
-  const r = await fetch(`/sessions/${encodeURIComponent(id)}/environment-requests/${encodeURIComponent(approvalId)}`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ mode, values }),
-  })
-  if (r.status === 410) throw new CredentialRequestExpiredError(await errorDetail(r, '凭证申请已过期'))
-  if (!r.ok) throw new Error(await errorDetail(r, `凭证提交失败：${r.status}`))
-  return r.json()
+export type InterruptResponse = { choice: string } | { mode: CredentialMode; values: Record<string, string> }
+export interface ResumeResult {
+  interrupt_id: string
+  run_id: string | null
+  execution_id: string
 }
 
-/** Resolve the current approval. The response identifies the continuation stream. */
-export async function resolveGitApproval(
-  id: string,
-  approvalId: string,
-  choice: string,
-): Promise<GitApprovalInfo> {
-  const r = await fetch(`/sessions/${id}/git-approval`, {
+export class InterruptExpiredError extends Error {}
+
+export async function resumeInterrupt(
+  id: string, interruptId: string, body: InterruptResponse,
+): Promise<ResumeResult> {
+  const r = await fetch(`/sessions/${encodeURIComponent(id)}/interrupts/${encodeURIComponent(interruptId)}/resume`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ approval_id: approvalId, choice }),
+    body: JSON.stringify(body),
   })
-  if (!r.ok) throw new Error(await errorDetail(r, `审批提交失败：${r.status}`))
+  if (r.status === 410) throw new InterruptExpiredError(await errorDetail(r, '中断已过期'))
+  if (!r.ok) throw new Error(await errorDetail(r, `恢复提交失败：${r.status}`))
   return r.json()
 }
 
@@ -1216,18 +1208,34 @@ export async function postChat(
 }
 
 /** 只订阅、不发起：带着游标接回本轮的事件流（刷新 / 断线后重连用）。 */
-export async function resumeChat(
+export async function subscribeExecution(
   id: string,
+  executionId: string,
   after: number,
   signal?: AbortSignal,
-  runId?: string | null,
 ): Promise<Response> {
-  const params = new URLSearchParams({ after: String(after) })
-  if (runId) params.set('run_id', runId)
-  const resp = await fetch(`/chat/${id}/stream?${params}`, { signal })
-  if (resp.status === 410) throw new StreamExpired()
-  if (!resp.ok || !resp.body) throw new Error(`接回本轮失败：${resp.status}`)
-  return resp
+  const params = new URLSearchParams({ after: String(after), execution_id: executionId })
+  for (;;) {
+    const resp = await fetch(`/chat/${id}/stream?${params}`, { signal })
+    if (resp.status === 425) {
+      await new Promise<void>((resolve, reject) => {
+        const abort = () => {
+          clearTimeout(timer)
+          reject(new DOMException('Aborted', 'AbortError'))
+        }
+        const timer = setTimeout(() => {
+          signal?.removeEventListener('abort', abort)
+          resolve()
+        }, 2000)
+        if (signal?.aborted) abort()
+        else signal?.addEventListener('abort', abort, { once: true })
+      })
+      continue
+    }
+    if (resp.status === 410) throw new StreamExpired()
+    if (!resp.ok || !resp.body) throw new Error(`接回本轮失败：${resp.status}`)
+    return resp
+  }
 }
 
 /** 终止该会话正在跑的那一轮。返回后端是否真停了一轮（没在跑就是 false，幂等）。 */
@@ -1494,16 +1502,17 @@ export async function consumeStream(
   signal?: AbortSignal,
 ): Promise<boolean> {
   const cursor = { last: 0 }
-  const runId = first.headers.get('X-Run-ID')
+  const executionId = first.headers.get('X-Execution-ID')
   let resp = first
-  let awaitingApproval = false
+  let awaitingInterrupt = false
   const handleEvent = (event: ChatEvent) => {
-    if (event.type === 'approval' && event.approval) awaitingApproval = true
+    if (event.type === 'interrupt' && event.interrupt) awaitingInterrupt = true
     onEvent(event)
   }
   const resume = async () => {
+    if (!executionId) return null
     try {
-      return await resumeChat(id, cursor.last, signal, runId)
+      return await subscribeExecution(id, executionId, cursor.last, signal)
     } catch (error) {
       if (error instanceof StreamExpired) return null
       throw error
@@ -1513,7 +1522,7 @@ export async function consumeStream(
     try {
       if (await readStream(resp, handleEvent, cursor)) return true
     } catch (e) {
-      if (e instanceof StreamExpired || awaitingApproval) return false
+      if (e instanceof StreamExpired || awaitingInterrupt) return false
       // 用户自己点的终止：本地主动断的，不是传输故障 —— 再重连一次就白跑一个请求
       if (signal?.aborted) throw e
       if (attempt >= 1) throw e
@@ -1522,7 +1531,7 @@ export async function consumeStream(
       resp = next
       continue
     }
-    if (awaitingApproval || attempt >= 1) return false
+    if (awaitingInterrupt || attempt >= 1) return false
     const next = await resume()
     if (!next) return false
     resp = next

@@ -104,13 +104,17 @@ flowchart TD
 
 - `allow`：状态、diff、add/commit、普通 push 等正常开发命令直接执行；
 - `approval`：reset/clean/restore、历史改写、force-with-lease、非保护分支远端删除等，
-  先保存 `.git/harness-recovery/` 快照，再通过 SSE `approval` 帧暂停当前 run；
+  先保存 `.git/harness-recovery/` 快照，再通过 SSE `interrupt` 帧暂停当前逻辑轮次；
 - `deny`：filter-repo/filter-branch、reflog expire、gc --prune=now、mirror push、
   受保护分支强推/删除等直接返回 ToolMessage，不进入审批。
 
-前端显示单选选择器：拒绝、允许本次执行、终止本轮。审批请求只更新 PG 中的
-`git_approvals`，不调用 `POST /chat`，不新建 user record；当前 run 的 middleware
-轮询到决定后继续同一 tool call。刷新页面会从 pending approval 恢复弹窗。
+Git 审批仅提供允许和拒绝，不提供关闭方案或终止本轮选项。关闭方案由 deletePlan 独立发起确认，使用普通中断恢复流程，不与 Git 审批联动。
+
+前端通过统一中断接口提交决定，恢复会沿用原 run_id，并生成新的 execution_id。
+决定与投递记录先写入 PostgreSQL，再由 Gateway 投递 ResumeJob。Worker 从 LangGraph
+检查点继续原工具调用，不新增用户消息。刷新页面通过待处理中断查询恢复弹窗，
+并按 execution_id 订阅输出。超时由 Gateway 扫描处理，Redis 投递失败自动重试。
+完整接口和恢复机制见 [Gateway / Worker 分离](asgi-worker-split.md#统一中断和恢复)。
 
 ---
 

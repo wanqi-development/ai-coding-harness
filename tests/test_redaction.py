@@ -457,6 +457,8 @@ class TestServiceOutputs:
             async for e in svc._executor.execute(
                 TurnContext(session, SimpleNamespace(sandbox=None, backend=None), TurnRequest(message="做点事")),
                 "coding", (FAKE,),
+                agent=svc._manager.get_agent(None, session, None),
+                graph_input={"messages": [{"role": "user", "content": "做点事"}]},
             )
         ]
 

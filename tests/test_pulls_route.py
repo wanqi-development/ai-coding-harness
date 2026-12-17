@@ -15,8 +15,6 @@ from typing import Any
 
 import httpx
 import pytest
-
-from tests.session_factory import single_repo_session
 from fastapi import FastAPI
 
 from ai_coding_harness.agent.middleware import memory_reconcile
@@ -24,6 +22,8 @@ from ai_coding_harness.api.routes import sessions as sessions_route
 from ai_coding_harness.config import Settings
 from ai_coding_harness.core.codeplatform import Platform, RepoSpec
 from ai_coding_harness.tools.pr_client import PrLookupError, pull_state
+from tests.session_cache_fake import StubSessionCache
+from tests.session_factory import single_repo_session
 
 
 def _pull(number: int, *, state: str = "open", merged: bool = False, **over: Any) -> dict:
@@ -66,7 +66,7 @@ def _app(client: _FakeClient, session: Any = "auto") -> FastAPI:
     app = FastAPI()
     app.include_router(sessions_route.router)
     app.state.settings = Settings(_env_file=None)
-    app.state.sessions = {"s-1": _session() if session == "auto" else session}
+    app.state.session_cache = StubSessionCache({"s-1": _session() if session == "auto" else session})
     return app
 
 

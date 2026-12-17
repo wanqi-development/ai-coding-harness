@@ -30,8 +30,8 @@ class MemoryRunBuffer:
         self._runs: dict[str, _MemoryRun] = {}
         self._latest: dict[str, str] = {}
 
-    async def open(self, session_id: str) -> str:
-        run_id = uuid.uuid4().hex
+    async def open(self, session_id: str, *, execution_id: str | None = None) -> str:
+        run_id = execution_id or uuid.uuid4().hex
         self._runs[run_buffer_key(session_id, run_id)] = _MemoryRun(
             frames=deque(maxlen=self._max_frames),
         )

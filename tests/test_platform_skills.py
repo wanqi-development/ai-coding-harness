@@ -36,7 +36,7 @@ from ai_coding_harness.backends.opensandbox_backend import OpenSandboxBackend
 from ai_coding_harness.config import Settings
 from ai_coding_harness.constants.paths import SANDBOX_SKILLS_DIR, draft_root, import_root
 from ai_coding_harness.core.codeplatform import Platform, RepoSpec
-from ai_coding_harness.db.dao import git_approvals, skills
+from ai_coding_harness.db.dao import skills
 from ai_coding_harness.db.models import (
     AgentSession,
     PlatformSkillVersion,
@@ -48,6 +48,7 @@ from ai_coding_harness.db.skill_version_schema import upgrade_unified_skill_sche
 from ai_coding_harness.sandbox import skill_scripts as scripts
 from ai_coding_harness.sandbox.skill_sync import SkillManifest
 from ai_coding_harness.sandbox.types import CommandResult
+from ai_coding_harness.server.interrupts import service as interrupts
 from ai_coding_harness.server.service import HarnessService
 from ai_coding_harness.session.manager import SessionManager
 from ai_coding_harness.session.skill_drafts import sync_skill_workspace
@@ -67,6 +68,7 @@ from ai_coding_harness.tools.skills import (
     build_skill_queries,
 )
 from tests.agent_middleware import graph_middleware
+from tests.interrupt_helpers import submit_choice
 from tests.postgres_database import PostgresTestDatabase, postgres_url
 from tests.session_factory import single_repo_session
 
@@ -363,9 +365,12 @@ async def publish_tested(database, tools, revision, *, call_id="publish", roles=
     approval_id = item.value["approval_id"]
     choice = "allow:" + roles
     async with database.session() as db:
-        await git_approvals.resolve_approval(
-            db, session_id=1, approval_id=approval_id, choice=choice
+        row = await interrupts.get_request(db, session_id=1, interrupt_id=approval_id, lock=True)
+        await interrupts.dao.bind_checkpoint(
+            db, session_id=1, interrupt_id=row.id, graph_interrupt_id=item.id, continuation={},
         )
+        await submit_choice(db, row, choice)
+        await interrupts.begin_resume(db, row=row, choice=choice)
     result = await agent.ainvoke(
         Command(resume={item.id: {"approval_id": approval_id, "choice": choice}}), config
     )
@@ -691,8 +696,8 @@ async def test_trial_and_publish_are_bound_to_the_session_draft(skill_env):
     }
 
 
-@pytest.mark.parametrize("legacy", [False, True], ids=["current", "legacy-expired"])
-async def test_skill_publish_resumes_through_chat_approval(skill_env, legacy):
+@pytest.mark.parametrize("expired", [False, True], ids=["current", "expired"])
+async def test_skill_publish_resumes_through_chat_approval(skill_env, expired):
     database, sandbox, tools = skill_env
     manager_tools = tools()
     name = "release-notes"
@@ -729,43 +734,44 @@ async def test_skill_publish_resumes_through_chat_approval(skill_env, legacy):
     message = "发布 release-notes"
     before = [
         event async for event in service._executor.execute(
-            TurnContext(session, runtime, TurnRequest(message=message)), "skill-manager", ()
+            TurnContext(session, runtime, TurnRequest(message=message)), "skill-manager", (),
+            agent=agent, graph_input={"messages": [{"role": "user", "content": message}]},
         )
     ]
     [approval] = [event["approval"] for event in before if event["type"] == "approval"]
     approval_id = approval["approval_id"]
     assert before[-1] == {"type": "done", "paused": True}
     async with database.session() as db:
-        row = await git_approvals.get_approval(db, session_id=1, approval_id=approval_id)
-        assert row.details["_turn"]["intent"] == "skill-manager"
-        assert row.details["_turn"]["message"] == message
-        if legacy:
-            row.details = {
-                **row.details,
-                "_turn": {
-                    key: value for key, value in row.details["_turn"].items()
-                    if key not in {"intent", "message", "clarification"}
-                },
-            }
+        row = await interrupts.get_request(db, session_id=1, interrupt_id=approval_id)
+        assert row.continuation["intent"] == "skill-manager"
+        assert row.continuation["message"] == message
+        if expired:
+            from ai_coding_harness.server.interrupts import delivery
+            from ai_coding_harness.server.interrupts.schema import InterruptDecision
+
             row.expires_at = datetime.now(UTC) - timedelta(minutes=1)
+            await db.flush()
+            await delivery.submit(db, row, InterruptDecision("expired", {"decision": "expired"}), expired=True)
+        else:
+            await submit_choice(db, row, "allow:planner")
 
     after = [
-        event async for event in service.resume_git_approval(session, approval_id, "allow:planner")
+        event async for event in service.resume_interrupt(session, approval_id, "expired" if expired else "allow:planner")
     ]
     assert after[-1] == {"type": "done"}
     assert not any(event["type"] == "error" for event in after)
-    assert await service.pending_git_approval(session) is None
+    assert await service.pending_interrupt(session) is None
     query = build_skill_queries(database)[0]
     result = await query.ainvoke({"name": name})
-    if legacy:
+    if expired:
         assert "error" in result
         assert any("发布确认无效或已过期" in event.get("content", "") for event in after)
     else:
         assert result["roles"] == ["planner"]
     async with database.session() as db:
-        row = await git_approvals.get_approval(db, session_id=1, approval_id=approval_id)
-        assert row.status == ("expired" if legacy else "approved")
-        assert row.details["_resume_finished"] == "yes"
+        row = await interrupts.get_request(db, session_id=1, interrupt_id=approval_id)
+        assert row.status == ("expired" if expired else "completed")
+        assert row.completed_at is not None
 
 
 async def test_recreated_sandbox_only_loads_drafts_for_the_request_owner(skill_env, tmp_path):

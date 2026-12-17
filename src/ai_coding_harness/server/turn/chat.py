@@ -5,8 +5,10 @@ import time
 from collections.abc import AsyncIterator
 from typing import Any
 
+from ai_coding_harness.agent.profiles import profile_for
 from ai_coding_harness.agent.turn_context import TurnAccounting, TurnContext
 from ai_coding_harness.config import Settings
+from ai_coding_harness.db import Database
 from ai_coding_harness.safety.credential_pii import (
     credential_detector,
     credential_terms,
@@ -17,6 +19,7 @@ from ai_coding_harness.server.intent import (
     SOURCE_CLARIFY_CHOICE,
     IntentDecision,
 )
+from ai_coding_harness.server.session_branch import inherited_checkpoint_messages
 from ai_coding_harness.session.manager import (
     Session,
     SessionManager,
@@ -41,6 +44,7 @@ class ChatTurn:
             self,
             *,
             settings: Settings,
+            database: Database,
             manager: SessionManager,
             intents: TurnIntent,
             clarifications: TurnClarifications,
@@ -48,6 +52,7 @@ class ChatTurn:
             executor: TurnExecutor,
     ) -> None:
         self._settings = settings
+        self._database = database
         self._manager = manager
         self._intents = intents
         self._clarifications = clarifications
@@ -156,8 +161,18 @@ class ChatTurn:
         context = TurnContext(session, runtime, request, accounting)
         paused = False
         try:
+            agent = self._manager.get_agent(runtime, session, profile_for(intent))
+            inherited = await inherited_checkpoint_messages(self._database, self._manager, session.db_id)
+            if inherited:
+                snapshot = await agent.aget_state({"configurable": {"thread_id": self._manager.thread_id(session)}})
+                if snapshot.values.get("messages"):
+                    inherited = []
             async for event in self._executor.execute(
-                context, intent, terms, clarification=clarification, started_at=started_at,
+                context, intent, terms,
+                agent=agent,
+                graph_input={"messages": [*inherited, {"role": "user", "content": message}]},
+                clarification=clarification,
+                started_at=started_at,
             ):
                 paused |= event["type"] == "approval"
                 yield event

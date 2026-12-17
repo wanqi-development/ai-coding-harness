@@ -12,7 +12,7 @@ from ai_coding_harness.agent.llm import build_fallback, build_model
 from ai_coding_harness.auth.service import AuthService
 from ai_coding_harness.auth.user_service import UserAdminService
 from ai_coding_harness.config import Settings
-from ai_coding_harness.db import Database, dao
+from ai_coding_harness.db import Database
 from ai_coding_harness.infra.circuit import CircuitStore
 from ai_coding_harness.infra.temporary_credentials import TemporaryCredentials
 from ai_coding_harness.observability.logging import setup_logging
@@ -24,7 +24,6 @@ from ai_coding_harness.server.model_settings import (
 )
 from ai_coding_harness.server.runs import RunAccess
 from ai_coding_harness.server.service import HarnessService
-from ai_coding_harness.server.session_loader import load_worker_session
 from ai_coding_harness.session.manager import SessionManager
 from ai_coding_harness.session.session_cache import SessionSnapshotCache
 from ai_coding_harness.session.state import build_checkpointer, build_store, close_persistence
@@ -53,23 +52,6 @@ async def refresh_models(settings: Settings, database: Database) -> None:
     await apply_model_endpoints(settings, database)
     await apply_model_providers(settings, database)
     await apply_provider_models(settings, database)
-
-
-async def restore_git_approval_timers(runtime: Runtime) -> None:
-    try:
-        async with runtime.database.session() as db:
-            suspended = await dao.sessions_with_git_interrupts(db)
-        for public_id in suspended:
-            session = await load_worker_session(
-                settings=runtime.settings,
-                database=runtime.database,
-                cache=runtime.session_cache,
-                public_id=public_id,
-            )
-            if session is not None:
-                await runtime.runs.pending_git_approval(session)
-    except Exception:
-        logger.exception("恢复 Git 审批超时调度失败")
 
 
 @asynccontextmanager
@@ -124,5 +106,4 @@ async def open_runtime(
             user_admin_service=UserAdminService(database=database),
             redis=redis, run_jobs=run_jobs,
         )
-        await restore_git_approval_timers(runtime)
         yield runtime

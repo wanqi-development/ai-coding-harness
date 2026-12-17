@@ -6,12 +6,15 @@ from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
 
 from ai_coding_harness.api.routes.command_environment import (
-    CredentialInputRoute, InitialEnvironmentVariable, audit_change, require_cipher,
+    CredentialInputRoute,
+    audit_change,
+    require_cipher,
 )
 from ai_coding_harness.api.session_lookup import current_user_id
 from ai_coding_harness.db.dao.command_environment import EnvironmentScope, save_variable
 from ai_coding_harness.db.dao.session_repositories import ensure_repository_identity
 from ai_coding_harness.db.models import CommandEnvironmentVariable, RegisteredRepository
+from ai_coding_harness.server.interrupts.schema import InitialEnvironmentVariable
 from ai_coding_harness.tools.repo_access import repository_spec
 
 router = APIRouter(prefix="/me/repositories", tags=["repository-catalog"], route_class=CredentialInputRoute)

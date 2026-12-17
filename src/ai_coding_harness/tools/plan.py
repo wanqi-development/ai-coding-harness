@@ -20,11 +20,15 @@ from pydantic import BaseModel, Field
 
 from ai_coding_harness.agent.turn_context import current_plan, current_task, current_turn
 from ai_coding_harness.config import Settings
+from ai_coding_harness.core.interrupts import InterruptKind
 from ai_coding_harness.db import Database, dao
-from ai_coding_harness.db.dao import git_approvals
 from ai_coding_harness.db.dao import structured_plans as structured
 from ai_coding_harness.db.dao.plan_conflicts import count_overlapping_plans
 from ai_coding_harness.db.models import PlanStep
+from ai_coding_harness.server.interrupts import service as interrupts
+from ai_coding_harness.server.interrupts.handlers import (
+    PLAN_DELETE_ACTION,
+)
 from ai_coding_harness.session.context import Session
 from ai_coding_harness.tools.context import get_configurable
 from ai_coding_harness.tools.structured_plan import build_structured_plan_tools, format_manifest
@@ -33,10 +37,6 @@ _PLAN_CLOSE_OPTIONS = [
     {"id": "deny", "label": "保留方案", "tone": "safe"},
     {"id": "allow", "label": "确认关闭方案", "tone": "danger"},
 ]
-
-
-class PlanCloseError(ValueError):
-    """The plan or its suspended execution no longer matches the confirmation."""
 
 
 class PlanReferenceArgs(BaseModel):
@@ -158,51 +158,37 @@ def build_plan_tools(
             call_id = getattr(runtime, "tool_call_id", None)
             if not thread_id or not call_id:
                 return "关闭方案需要用户确认，请在会话中发起关闭。"
-            git_id = get_configurable("plan_close_git_approval")
             reason = "关闭后将移除聊天进度卡片，保留方案正文和步骤记录。"
-            if git_id is not None:
-                reason += "此方案的待审批 Git 操作也会取消。"
-            approval = await dao.create_or_get_approval(
-                db, session_id=session.db_id,
+            approval = await interrupts.create_request(
+                db, session_id=session.db_id, kind=InterruptKind.PLAN_CLOSE, thread_id=thread_id,
                 request_hash=hashlib.sha256(repr((thread_id, call_id, "deletePlan", plan_id)).encode()).hexdigest(),
-                tool_call_id=call_id, command="", action=git_approvals.PLAN_DELETE_ACTION,
+                tool_call_id=call_id, command="", action=PLAN_DELETE_ACTION,
                 risk="plan_close", options=_PLAN_CLOSE_OPTIONS,
                 details={
                     "plan_id": plan_id, "plan_title": plan.title or "实施方案", "reason": reason,
                     "_plan_status": plan.status, "_plan_updated_at": plan.updated_at.isoformat(),
-                    "_git_approval_id": git_id, "_turn": get_configurable("git_approval_turn"),
                 },
                 expires_at=datetime.now(UTC) + timedelta(minutes=10),
             )
             await db.refresh(approval)
-            payload = dao.approval_payload(approval)
+            payload = interrupts.graph_payload(approval)
 
         response = interrupt(payload)
         if response != {"approval_id": payload["approval_id"], "choice": "allow"}:
             return f"方案 {plan_id} 已保留，关闭未确认。"
 
-        try:
-            async with database.session() as db:
-                # PostgreSQL also locks the plan row.
-                if not await dao.consume_approval(db, session_id=session.db_id, approval_id=approval.id):
-                    return "关闭确认已失效，请重新发起。"
-                plan = await dao.get_plan(db, session_id=session.db_id, plan_id=plan_id, for_update=True)
-                if (
-                    plan is None or plan.status != approval.details["_plan_status"]
-                    or plan.updated_at.isoformat() != approval.details["_plan_updated_at"]
-                ):
-                    return "方案状态已变化，请重新发起关闭确认。"
-                if git_id := approval.details.get("_git_approval_id"):
-                    pending = await dao.get_approval(db, session_id=session.db_id, approval_id=git_id)
-                    if (
-                        pending is None or git_approvals.paused_git_plan_id(pending) != plan_id
-                        or not await git_approvals.abandon_plan_git_approval(db, row=pending)
-                    ):
-                        raise PlanCloseError("原 Git 审批已变化，请刷新后重新关闭方案。")
-                await dao.set_plan_status(db, plan_id, "closed", session_id=session.db_id)
-                await dao.delete_plan_record(db, session_id=session.db_id, plan_id=plan_id)
-        except PlanCloseError as exc:
-            return str(exc)
+        async with database.session() as db:
+            # PostgreSQL also locks the plan row.
+            if not await interrupts.consume_decision(db, row=approval, decision="allow"):
+                return "关闭确认已失效，请重新发起。"
+            plan = await dao.get_plan(db, session_id=session.db_id, plan_id=plan_id, for_update=True)
+            if (
+                plan is None or plan.status != interrupts.details_for(approval)["_plan_status"]
+                or plan.updated_at.isoformat() != interrupts.details_for(approval)["_plan_updated_at"]
+            ):
+                return "方案状态已变化，请重新发起关闭确认。"
+            await dao.set_plan_status(db, plan_id, "closed", session_id=session.db_id)
+            await dao.delete_plan_record(db, session_id=session.db_id, plan_id=plan_id)
         context = current_turn()
         events = context.events if context else get_configurable("turn_events")
         if events is not None:

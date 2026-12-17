@@ -10,9 +10,9 @@ import pytest
 from ai_coding_harness.config import Settings
 from ai_coding_harness.server.agent_worker import AgentWorker
 from ai_coding_harness.server.distributed_runs import DistributedRunHub
-from ai_coding_harness.server.run_queue import AgentJob, RedisRunQueue
-from tests.memory_run_store import MemoryRunBuffer, MemoryRunLock
+from ai_coding_harness.server.run_queue import ChatJob, RedisRunQueue, ResumeJob
 from ai_coding_harness.server.runs import RunInProgress
+from tests.memory_run_store import MemoryRunBuffer, MemoryRunLock
 
 
 class _Queue:
@@ -29,8 +29,8 @@ class _Queue:
         self.reserved.add(session_id)
         return True
 
-    async def publish_reserved(self, **kwargs) -> None:
-        self.jobs.append(kwargs)
+    async def publish_reserved(self, job) -> None:
+        self.jobs.append(job)
 
     async def release_marker(self, session_id: str) -> None:
         self.reserved.discard(session_id)
@@ -53,16 +53,11 @@ async def test_distributed_start_only_opens_buffer_and_enqueues() -> None:
     )
 
     assert await hub._buffer.exists("session-1")
-    assert queue.jobs == [
-        {
-            "session_id": "session-1",
-            "message": "hello",
-            "clarification_id": None,
-            "choice": None,
-            "answers": None,
-            "run_id": run_id,
-        }
-    ]
+    [job] = queue.jobs
+    assert isinstance(job, ChatJob)
+    assert job.message == "hello"
+    assert job.session_id == "session-1"
+    assert job.execution_id == run_id and job.run_id != run_id
     assert await hub.is_running("session-1")
 
     with pytest.raises(RunInProgress):
@@ -110,6 +105,41 @@ class _Redis:
 
     async def xack(self, _stream, _group, message_id):
         self.acked.append(message_id)
+
+
+async def test_resume_dispatch_keeps_the_original_run_and_opens_a_new_stream():
+    redis = _Redis()
+    queue = RedisRunQueue(redis, prefix="harness:")
+    buffer = MemoryRunBuffer()
+    hub = DistributedRunHub(SimpleNamespace(), queue=queue, buffer=buffer, lock=MemoryRunLock())
+    session = SimpleNamespace(public_id="session-1", request_actor_id=3)
+    first = await hub.start(session.public_id, session, "hello")
+    chat = await queue.claim(consumer="w1")
+    assert isinstance(chat, ChatJob)
+    await queue.ack(session_id=session.public_id, message_id=chat.message_id)
+    await buffer.finish(f"{session.public_id}:{first}")
+
+    resumed = await hub.start_resume(
+        session, interrupt_id="interrupt", decision="allow", logical_run_id=chat.run_id,
+    )
+    resume = await queue.claim(consumer="w1")
+    assert isinstance(resume, ResumeJob)
+    assert resume.run_id == chat.run_id
+    assert resume.execution_id == resumed != first
+    assert resume.actor_id == chat.actor_id == 3
+    assert (resume.interrupt_id, resume.decision) == ("interrupt", "allow")
+    assert await hub.is_run_finished(session.public_id, first)
+    assert not await hub.is_run_finished(session.public_id, resumed)
+
+
+async def test_worker_decodes_already_queued_legacy_resume():
+    queue = RedisRunQueue(_Redis(), prefix="harness:")
+    job = await queue._decode(
+        message_id=b"1-1", fields={b"job": b'{"session_id":"s","run_id":"old","approval":["i","deny"]}'},
+    )
+    assert job == ResumeJob(
+        session_id="s", run_id="old", execution_id="old", interrupt_id="i", decision="deny", message_id="1-1",
+    )
 
 
 @pytest.mark.asyncio
@@ -181,9 +211,9 @@ async def test_worker_starts_run_and_acks_completed_job() -> None:
                 await asyncio.sleep(0)
                 return None
             self.given = True
-            return AgentJob(
+            return ChatJob(
                 message_id="1-1",
-                session_id="s1",
+                session_id="s1", run_id=None, execution_id=None,
                 message="hello",
             )
 
@@ -195,8 +225,8 @@ async def test_worker_starts_run_and_acks_completed_job() -> None:
             self.started = False
             self.waited = False
 
-        async def start(self, *_args, **kwargs):
-            self.started = kwargs["open_buffer"] is False
+        async def execute_job(self, _session, job):
+            self.started = isinstance(job, ChatJob)
 
         async def wait(self, _session_id):
             self.waited = True
@@ -298,7 +328,7 @@ async def test_reclaimed_job_with_durable_output_interruption_is_not_executed_ag
     runs = SimpleNamespace(
         is_run_finished=AsyncMock(return_value=False),
         is_output_interrupted=AsyncMock(return_value=True),
-        start=AsyncMock(),
+        execute_job=AsyncMock(),
     )
     queue = SimpleNamespace(ack=AsyncMock())
     worker = AgentWorker(
@@ -306,9 +336,71 @@ async def test_reclaimed_job_with_durable_output_interruption_is_not_executed_ag
         session_loader=AsyncMock(return_value=session),
     )
     await worker._execute(
-        AgentJob("1-0", "session", "request", run_id="run", reclaimed=True),
+        ChatJob(message_id="1-0", session_id="session", message="request", run_id="turn", execution_id="run", reclaimed=True),
         asyncio.Semaphore(0),
     )
     runs.is_output_interrupted.assert_awaited_once_with(session, "run")
-    runs.start.assert_not_awaited()
+    runs.execute_job.assert_not_awaited()
     queue.ack.assert_awaited_once_with(session_id="session", message_id="1-0")
+
+
+
+async def test_redis_lost_resume_ack_reuses_the_output_and_job():
+    class AmbiguousRedis(_Redis):
+        async def eval(self, script, key_count, stream, marker, dedup, payload, ttl):
+            assert key_count == 3 and "XADD" in script
+            if dedup in self.values:
+                return 1
+            if marker in self.values:
+                return 0
+            await self.xadd(stream, {"job": payload})
+            self.values[dedup] = self.values[marker] = "1"
+            raise TimeoutError("reply lost after publish")
+
+    redis = AmbiguousRedis()
+    buffer = MemoryRunBuffer()
+    hub = DistributedRunHub(SimpleNamespace(), queue=RedisRunQueue(redis, prefix="h:"),
+                            buffer=buffer, lock=MemoryRunLock())
+    session = SimpleNamespace(public_id="session")
+    args = {"interrupt_id": "pause", "decision": "allow", "logical_run_id": "turn", "execution_id": "resume"}
+    with pytest.raises(TimeoutError):
+        await hub.start_resume(session, **args)
+    await buffer.append("session:resume", {"type": "ai", "content": "started"})
+    assert await hub.start_resume(session, **args) == "resume"
+    assert len(redis.stream) == 1
+    assert (await buffer.read("session:resume", 0))[0][1]["content"] == "started"
+
+
+@pytest.mark.parametrize("failure", ["missing", "preparation", "redis"])
+async def test_resume_worker_failure_finalization_and_reclaim(failure):
+    from unittest.mock import AsyncMock
+
+    from redis.exceptions import ConnectionError as RedisConnectionError
+
+    runs = SimpleNamespace(
+        is_run_finished=AsyncMock(return_value=False),
+        fail_resume_execution=AsyncMock(), fail_external_run=AsyncMock(),
+        execute_job=AsyncMock(), wait=AsyncMock(),
+    )
+    loader = AsyncMock(return_value=SimpleNamespace(public_id="session"))
+    if failure == "missing":
+        loader.return_value = None
+    elif failure == "preparation":
+        loader.side_effect = RuntimeError("workspace preparation failed")
+    else:
+        loader.side_effect = RedisConnectionError("Redis unavailable")
+    queue = SimpleNamespace(ack=AsyncMock())
+    worker = AgentWorker(settings=Settings(_env_file=None), runs=runs, queue=queue, session_loader=loader)
+    job = ResumeJob(session_id="session", run_id="turn", execution_id="execution",
+                    message_id="1-0", interrupt_id="pause", decision="allow")
+    slots = asyncio.Semaphore(0)
+    await worker._execute(job, slots)
+    assert slots._value == 1
+    runs.execute_job.assert_not_awaited()
+    if failure == "redis":
+        runs.fail_resume_execution.assert_not_awaited()
+        queue.ack.assert_not_awaited()
+    else:
+        runs.fail_resume_execution.assert_awaited_once_with(job)
+        runs.fail_external_run.assert_awaited_once()
+        queue.ack.assert_awaited_once_with(session_id="session", message_id="1-0")

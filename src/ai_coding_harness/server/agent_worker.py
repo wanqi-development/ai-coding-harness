@@ -13,7 +13,7 @@ from redis.exceptions import TimeoutError as RedisTimeoutError
 
 from ai_coding_harness.config import Settings
 from ai_coding_harness.observability.context import reset_session_id, set_session_id
-from ai_coding_harness.server.run_queue import AgentJob, RedisRunQueue
+from ai_coding_harness.server.run_queue import AgentJob, RedisRunQueue, ResumeJob
 from ai_coding_harness.server.runs import RunHub, RunInProgress
 
 logger = logging.getLogger(__name__)
@@ -97,9 +97,9 @@ class AgentWorker:
             self._heartbeat(job.session_id),
             name=f"agent-job-heartbeat:{job.session_id}",
         )
-        run_args = {"run_id": job.run_id} if job.run_id else {}
+        stream_args = {"run_id": job.execution_id} if job.execution_id else {}
         try:
-            if job.run_id and await self._runs.is_run_finished(job.session_id, job.run_id):
+            if job.execution_id and await self._runs.is_run_finished(job.session_id, job.execution_id):
                 await self._queue.ack(session_id=job.session_id, message_id=job.message_id)
                 return
             if self._refresh_settings is not None:
@@ -107,13 +107,15 @@ class AgentWorker:
                     await self._refresh_settings()
             session = await self._load_session(job.session_id)
             if session is None:
-                await self._runs.fail_external_run(job.session_id, WORKER_ERROR, **run_args)
+                if isinstance(job, ResumeJob):
+                    await self._runs.fail_resume_execution(job)
+                await self._runs.fail_external_run(job.session_id, WORKER_ERROR, **stream_args)
                 await self._queue.ack(
                     session_id=job.session_id,
                     message_id=job.message_id,
                 )
                 return
-            if job.reclaimed and job.run_id and await self._runs.is_output_interrupted(session, job.run_id):
+            if job.reclaimed and job.execution_id and await self._runs.is_output_interrupted(session, job.execution_id):
                 await self._queue.ack(session_id=job.session_id, message_id=job.message_id)
                 return
             try:
@@ -122,17 +124,7 @@ class AgentWorker:
 
                     session = copy(session)
                     session.request_actor_id = job.actor_id
-                await self._runs.start(
-                    job.session_id,
-                    session,
-                    job.message,
-                    clarification_id=job.clarification_id,
-                    choice=job.choice,
-                    answers=job.answers,
-                    open_buffer=False,
-                    **({"approval": job.approval} if job.approval else {}),
-                    **run_args,
-                )
+                await self._runs.execute_job(session, job)
             except RunInProgress:
                 logger.warning(
                     "重复 Agent job 遇到运行权占用，稍后重投：session=%s msg=%s",
@@ -155,13 +147,19 @@ class AgentWorker:
             )
         except asyncio.CancelledError:
             raise
+        except (RedisConnectionError, RedisTimeoutError):
+            # Leave the job pending. Redis recovery and stream reclaim retry
+            # the same execution rather than losing its submitted decision.
+            logger.exception("Redis 暂不可用，保留 Agent job 等待重领：session=%s", job.session_id)
         except Exception:
             logger.exception(
                 "Agent job 执行失败：session=%s msg=%s",
                 job.session_id,
                 job.message_id,
             )
-            await self._runs.fail_external_run(job.session_id, WORKER_ERROR, **run_args)
+            if isinstance(job, ResumeJob):
+                await self._runs.fail_resume_execution(job)
+            await self._runs.fail_external_run(job.session_id, WORKER_ERROR, **stream_args)
             await self._queue.ack(
                 session_id=job.session_id,
                 message_id=job.message_id,

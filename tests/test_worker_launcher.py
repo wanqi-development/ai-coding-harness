@@ -79,13 +79,13 @@ async def test_worker_entrypoint_loads_session_and_executes_job(monkeypatch):
     from unittest.mock import AsyncMock
 
     from ai_coding_harness.server.agent_worker import AgentWorker
-    from ai_coding_harness.server.run_queue import AgentJob
+    from ai_coding_harness.server.run_queue import ChatJob
 
     settings = SimpleNamespace(agent_worker_concurrency=1, run_poll_interval_seconds=0.01)
     session = SimpleNamespace(public_id="session-1")
-    job = AgentJob(message_id="1-1", session_id=session.public_id, message="hello")
+    job = ChatJob(message_id="1-1", session_id=session.public_id, message="hello", run_id=None, execution_id=None)
     queue = SimpleNamespace(prepare=AsyncMock(), ack=AsyncMock(), touch=AsyncMock())
-    runs = SimpleNamespace(start=AsyncMock(), wait=AsyncMock(), fail_external_run=AsyncMock())
+    runs = SimpleNamespace(execute_job=AsyncMock(), wait=AsyncMock(), fail_external_run=AsyncMock())
     runtime = SimpleNamespace(
         runs=runs, run_jobs=queue, database=object(), manager=object(), session_cache=object()
     )
@@ -112,10 +112,7 @@ async def test_worker_entrypoint_loads_session_and_executes_job(monkeypatch):
     await worker_main.serve_worker()
 
     assert loaded == [(settings, runtime.database, runtime.session_cache, session.public_id)]
-    runs.start.assert_awaited_once_with(
-        session.public_id, session, "hello", clarification_id=None, choice=None,
-        answers=None, open_buffer=False,
-    )
+    runs.execute_job.assert_awaited_once_with(session, job)
     runs.wait.assert_awaited_once_with(session.public_id)
     runs.fail_external_run.assert_not_awaited()
     queue.ack.assert_awaited_once_with(session_id=session.public_id, message_id="1-1")
@@ -132,7 +129,7 @@ async def test_worker_logs_record_each_session_and_restore_context(tmp_path):
     )
     from ai_coding_harness.observability.logging import _DATEFMT, _FORMAT, _TraceIdFilter
     from ai_coding_harness.server.agent_worker import AgentWorker
-    from ai_coding_harness.server.run_queue import AgentJob
+    from ai_coding_harness.server.run_queue import ChatJob
 
     path = tmp_path / "worker.log"
     log = logging.Logger("ai_coding_harness.agent.middleware.logging")
@@ -145,11 +142,11 @@ async def test_worker_logs_record_each_session_and_restore_context(tmp_path):
     other_id = "11111111-2222-3333-4444-555555555555"
 
     class Runs:
-        async def start(self, _session_id, _session, message, **kwargs):
+        async def execute_job(self, _session, job):
             async def agent_task():
                 await asyncio.sleep(0)
-                log.info("model call: %s", message)
-                log.info("tool completed: %s", message)
+                log.info("model call: %s", job.message)
+                log.info("tool completed: %s", job.message)
 
             self.task = asyncio.create_task(agent_task())
 
@@ -164,9 +161,9 @@ async def test_worker_logs_record_each_session_and_restore_context(tmp_path):
     )
     outer = set_session_id("outer-session")
     try:
-        await worker._execute(AgentJob("1-1", session_id, "target"), asyncio.Semaphore(0))
+        await worker._execute(ChatJob(message_id="1-1", session_id=session_id, message="target", run_id=None, execution_id=None), asyncio.Semaphore(0))
         assert get_session_id() == "outer-session"
-        await worker._execute(AgentJob("1-2", other_id, "unrelated"), asyncio.Semaphore(0))
+        await worker._execute(ChatJob(message_id="1-2", session_id=other_id, message="unrelated", run_id=None, execution_id=None), asyncio.Semaphore(0))
         assert get_session_id() == "outer-session"
     finally:
         reset_session_id(outer)

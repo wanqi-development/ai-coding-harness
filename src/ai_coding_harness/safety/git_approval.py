@@ -10,10 +10,11 @@ from typing import Any
 
 from deepagents.backends.protocol import BackendProtocol
 
-from ai_coding_harness.db import Database, dao
-from ai_coding_harness.db.models import GitApproval
+from ai_coding_harness.core.interrupts import InterruptKind
+from ai_coding_harness.db import Database
+from ai_coding_harness.db.models import TurnInterrupt
 from ai_coding_harness.safety.git_policy import GitPolicyDecision
-from ai_coding_harness.tools.context import get_configurable
+from ai_coding_harness.server.interrupts import service as interrupts
 
 APPROVAL_OPTIONS: list[dict[str, Any]] = [
     {
@@ -27,12 +28,6 @@ APPROVAL_OPTIONS: list[dict[str, Any]] = [
         "label": "允许本次执行",
         "description": "只允许这一条命令执行一次。",
         "tone": "danger",
-    },
-    {
-        "id": "terminate",
-        "label": "终止本轮",
-        "description": "不执行命令，结束当前运行并保留已产生内容。",
-        "tone": "neutral",
     },
 ]
 
@@ -130,13 +125,14 @@ async def create_git_approval(
     thread_id: str,
     decision: GitPolicyDecision,
     ttl: timedelta = timedelta(minutes=10),
-) -> GitApproval:
+) -> TurnInterrupt:
     request_hash = hashlib.sha256(
         repr((ctx.session_id, thread_id, tool_call_id, command)).encode()
     ).hexdigest()
     async with ctx.database.session() as db:
-        existing = await dao.get_approval_by_hash(
-            db, session_id=ctx.session_id, request_hash=request_hash
+        existing = await interrupts.find_request(
+            db, session_id=ctx.session_id, request_hash=request_hash,
+            kind=InterruptKind.GIT_APPROVAL, thread_id=thread_id,
         )
         if existing is not None:
             return existing
@@ -150,11 +146,10 @@ async def create_git_approval(
         preview_commands=list(decision.preview_commands),
         thread_id=thread_id,
         fingerprint=fingerprint,
-        _turn=get_configurable("git_approval_turn"),
     )
     async with ctx.database.session() as db:
-        row = await dao.create_or_get_approval(
-            db,
+        row = await interrupts.create_request(
+            db, kind=InterruptKind.GIT_APPROVAL, thread_id=thread_id,
             session_id=ctx.session_id,
             request_hash=request_hash,
             tool_call_id=tool_call_id,
@@ -167,12 +162,6 @@ async def create_git_approval(
         )
         await db.refresh(row)
         return row
-
-
-def interrupt_payload(row: GitApproval) -> dict[str, Any]:
-    payload = dao.approval_payload(row)
-    payload["kind"] = "git_approval"
-    return payload
 
 
 async def workspace_fingerprint(ctx: GitApprovalContext, risk: str) -> str:

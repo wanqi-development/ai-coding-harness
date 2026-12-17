@@ -10,8 +10,11 @@ from pathlib import Path
 import pytest
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
-from ai_coding_harness.db import Base, dao
+from ai_coding_harness.core.interrupts import InterruptKind
+from ai_coding_harness.db import Base
 from ai_coding_harness.db.models import AgentSession
+from ai_coding_harness.server.interrupts import service as interrupts
+from tests.interrupt_helpers import submit_choice
 from tests.postgres_database import postgres_url
 
 
@@ -48,7 +51,6 @@ async def _database(tmp_path: Path):
 OPTIONS = [
     {"id": "deny", "label": "拒绝", "description": "", "tone": "safe"},
     {"id": "allow", "label": "允许", "description": "", "tone": "danger"},
-    {"id": "terminate", "label": "终止", "description": "", "tone": "neutral"},
 ]
 
 
@@ -57,9 +59,9 @@ async def test_approval_is_one_shot_and_resolution_is_persisted(
     tmp_path: Path,
 ) -> None:
     async with _database(tmp_path) as (db, session_id), db.session() as session:
-        row = await dao.create_or_get_approval(
+        row = await interrupts.create_request(
             session,
-            session_id=session_id,
+            session_id=session_id, kind=InterruptKind.GIT_APPROVAL, thread_id="thread",
             request_hash="a" * 64,
             tool_call_id="call-1",
             command="git reset --hard",
@@ -69,9 +71,9 @@ async def test_approval_is_one_shot_and_resolution_is_persisted(
             details={"branch": "feature/x", "head_sha": "b" * 40},
             expires_at=datetime.now(UTC) + timedelta(minutes=10),
         )
-        same = await dao.create_or_get_approval(
+        same = await interrupts.create_request(
             session,
-            session_id=session_id,
+            session_id=session_id, kind=InterruptKind.GIT_APPROVAL, thread_id="thread",
             request_hash="a" * 64,
             tool_call_id="ignored",
             command="ignored",
@@ -83,28 +85,15 @@ async def test_approval_is_one_shot_and_resolution_is_persisted(
         )
         assert same.id == row.id
 
-        resolved = await dao.resolve_approval(
-            session,
-            session_id=session_id,
-            approval_id=row.id,
-            choice="allow",
-        )
-        assert resolved is not None
-        assert resolved.status == "approved"
-        assert await dao.consume_approval(
-            session,
-            session_id=session_id,
-            approval_id=row.id,
-        )
-        assert not await dao.consume_approval(
-            session,
-            session_id=session_id,
-            approval_id=row.id,
-        )
-        assert (
-            await dao.pending_approval(session, session_id=session_id)
-            is None
-        )
+        assert interrupts.graph_payload(row) == {"kind": "git_approval", "approval_id": row.id}
+        await interrupts.bind_pause(session, row=row, graph_interrupt_id="graph", thread_id="thread", continuation={})
+        await submit_choice(session, row, "allow")
+        resolved = await interrupts.begin_resume(session, row=row, choice="allow")
+        assert resolved == {"approval_id": row.id, "choice": "allow"}
+        assert await interrupts.consume_decision(session, row=row, decision="allow")
+        assert not await interrupts.consume_decision(session, row=row, decision="allow")
+        await interrupts.finish_request(session, row=row)
+        assert await interrupts.pending_request(session, session_id=session_id) is None
 
 
 @pytest.mark.asyncio
@@ -112,9 +101,9 @@ async def test_invalid_approval_choice_does_not_change_pending_state(
     tmp_path: Path,
 ) -> None:
     async with _database(tmp_path) as (db, session_id), db.session() as session:
-        row = await dao.create_or_get_approval(
+        row = await interrupts.create_request(
             session,
-            session_id=session_id,
+            session_id=session_id, kind=InterruptKind.GIT_APPROVAL, thread_id="thread",
             request_hash="c" * 64,
             tool_call_id="call-2",
             command="git clean -fd",
@@ -124,14 +113,10 @@ async def test_invalid_approval_choice_does_not_change_pending_state(
             details={},
             expires_at=datetime.now(UTC) + timedelta(minutes=10),
         )
+        await interrupts.bind_pause(session, row=row, graph_interrupt_id="graph", thread_id="thread", continuation={})
         with pytest.raises(ValueError):
-            await dao.resolve_approval(
-                session,
-                session_id=session_id,
-                approval_id=row.id,
-                choice="something-else",
-            )
-        pending = await dao.pending_approval(session, session_id=session_id)
+            await submit_choice(session, row, "something-else")
+        pending = await interrupts.pending_request(session, session_id=session_id)
         assert pending is not None
         assert pending.status == "pending"
 
@@ -140,30 +125,27 @@ async def test_invalid_approval_choice_does_not_change_pending_state(
 async def test_restart_only_finds_unfinished_checkpoint_approvals(tmp_path: Path) -> None:
     async with _database(tmp_path) as (db, session_id):
         async with db.session() as session:
-            row = await dao.create_or_get_approval(
-                session, session_id=session_id, request_hash="d" * 64,
+            row = await interrupts.create_request(
+                session, session_id=session_id, kind=InterruptKind.GIT_APPROVAL, thread_id="thread", request_hash="d" * 64,
                 tool_call_id="call-3", command="git reset --hard",
                 action="reset", risk="discard_worktree", options=OPTIONS, details={},
                 expires_at=datetime.now(UTC) + timedelta(minutes=10),
             )
             approval_id = row.id
-            assert await dao.sessions_with_git_interrupts(session) == []
-            row.details = {"_interrupt_id": "persisted-checkpoint"}
-        async with db.session() as session:
-            assert len(await dao.sessions_with_git_interrupts(session)) == 1
-            pending = await dao.resumable_approval(session, session_id=session_id)
-            assert pending is not None
-            assert datetime.fromisoformat(dao.approval_payload(pending)["expires_at"]).tzinfo is UTC
-            await dao.resolve_approval(
-                session, session_id=session_id, approval_id=approval_id, choice="allow"
+            assert await interrupts.pending_request(session, session_id=session_id) is None
+            await interrupts.bind_pause(
+                session, row=row, graph_interrupt_id="persisted-checkpoint", thread_id="thread", continuation={},
             )
         async with db.session() as session:
-            row = await dao.resumable_approval(session, session_id=session_id)
-            assert row is not None and row.id == approval_id and row.status == "approved"
-            assert await dao.consume_approval(
-                session, session_id=session_id, approval_id=approval_id
-            )
-            row.details = {**row.details, "_resume_finished": "yes"}
+            pending = await interrupts.pending_request(session, session_id=session_id)
+            assert pending.graph_interrupt_id == "persisted-checkpoint"
+            assert datetime.fromisoformat(interrupts.public_payload(pending)["expires_at"]).tzinfo is UTC
+            await submit_choice(session, pending, "allow")
+            await interrupts.begin_resume(session, row=pending, choice="allow")
         async with db.session() as session:
-            assert await dao.resumable_approval(session, session_id=session_id) is None
-            assert await dao.sessions_with_git_interrupts(session) == []
+            row = await interrupts.pending_request(session, session_id=session_id)
+            assert row.id == approval_id and row.status == "resuming"
+            assert await interrupts.consume_decision(session, row=row, decision="allow")
+            await interrupts.finish_request(session, row=row)
+        async with db.session() as session:
+            assert await interrupts.pending_request(session, session_id=session_id) is None

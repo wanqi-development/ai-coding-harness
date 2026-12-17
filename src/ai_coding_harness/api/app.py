@@ -13,6 +13,7 @@ from ai_coding_harness.api.routes import (
     chat,
     command_environment,
     health,
+    interrupts,
     me,
     model_config,
     repo,
@@ -46,6 +47,7 @@ def create_app(settings: Settings, runtime_factory: RuntimeFactory) -> FastAPI:
     app.include_router(command_environment.router)
     app.include_router(me.router)
     app.include_router(sessions.router)
+    app.include_router(interrupts.router)
     app.include_router(chat.router)
     app.include_router(repo.router)
     app.include_router(resources.router)

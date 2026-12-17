@@ -1,9 +1,9 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue'
-import type { CredentialMode, GitApprovalInfo } from '../lib/api'
+import type { CredentialMode, InterruptInfo } from '../lib/api'
 import EnvironmentEyeButton from './EnvironmentEyeButton.vue'
 
-const props = defineProps<{ info: GitApprovalInfo; busy: boolean }>()
+const props = defineProps<{ info: InterruptInfo; busy: boolean }>()
 const emit = defineEmits<{
   submit: [mode: CredentialMode, values: Record<string, string>]
   cancel: []

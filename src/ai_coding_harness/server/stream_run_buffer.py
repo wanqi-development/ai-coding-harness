@@ -12,7 +12,11 @@ from redis.exceptions import AuthenticationError, AuthorizationError
 from redis.exceptions import ConnectionError as RedisConnectionError
 from redis.exceptions import TimeoutError as RedisTimeoutError
 
-from ai_coding_harness.server.run_store import RunCursorExpired, RunOutputUnavailable, run_buffer_key
+from ai_coding_harness.server.run_store import (
+    RunCursorExpired,
+    RunOutputUnavailable,
+    run_buffer_key,
+)
 
 logger = logging.getLogger(__name__)
 _APPEND_RETRY_DELAYS = (0.2, 0.4, 0.8)
@@ -62,8 +66,8 @@ class RedisStreamRunBuffer:
         run_id = await self.latest_run_id(key)
         return run_buffer_key(key, run_id) if run_id else None
 
-    async def open(self, session_id: str) -> str:
-        run_id = uuid.uuid4().hex
+    async def open(self, session_id: str, *, execution_id: str | None = None) -> str:
+        run_id = execution_id or uuid.uuid4().hex
         key = run_buffer_key(session_id, run_id)
         pipe = self._redis.pipeline(transaction=True)
         pipe.set(self._key(key, "state"), "open", ex=self._ttl)

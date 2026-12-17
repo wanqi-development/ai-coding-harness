@@ -19,11 +19,11 @@ from ai_coding_harness.db.dao.command_environment import (
     command_variables,
     environment_cipher,
 )
+from ai_coding_harness.db.dao.work_tasks import active_credential_task
 from ai_coding_harness.infra.temporary_credentials import TemporaryCredentials
 from ai_coding_harness.safety.redact import redact
 from ai_coding_harness.tools.command_credentials import (
     CredentialInputError,
-    active_credential_task,
     request_command_variables,
 )
 from ai_coding_harness.tools.context import get_redact_terms

@@ -9,6 +9,7 @@ from contextlib import aclosing
 from typing import Any
 
 from langchain_core.runnables import RunnableConfig
+from langgraph.graph.state import CompiledStateGraph
 from langgraph.types import Command
 
 from ai_coding_harness.agent.clarification import (
@@ -17,7 +18,6 @@ from ai_coding_harness.agent.clarification import (
 )
 from ai_coding_harness.agent.guard_state import TurnStop
 from ai_coding_harness.agent.middleware.logging import log_turn_calls
-from ai_coding_harness.agent.middleware.skill_sync import SkillSyncMiddleware
 from ai_coding_harness.agent.profiles import (
     PLAN_FORM,
     QA_FORM,
@@ -32,7 +32,7 @@ from ai_coding_harness.observability.execution_audit import (
 )
 from ai_coding_harness.observability.logging import MAIN_AGENT
 from ai_coding_harness.safety.redact import redact
-from ai_coding_harness.server.output_run_context import current_output_run
+from ai_coding_harness.server.output_run_context import current_execution_id, current_logical_run
 from ai_coding_harness.session.manager import SessionManager
 from ai_coding_harness.tools.review import SAVE_REVIEW_TOOL, cleanup_pr_review_snapshots
 from ai_coding_harness.tools.work_task import WORK_TARGET_INTERRUPT
@@ -86,11 +86,11 @@ class TurnExecutor:
         intent: str,
         terms: tuple[str, ...],
         *,
+        agent: CompiledStateGraph,
+        graph_input: dict[str, Any] | Command,
         clarification: dict[str, Any] | None = None,
         started_at: float | None = None,
-        resume: Command | None = None,
         continuation: TurnContinuation | None = None,
-        agent: Any = None,
     ) -> AsyncIterator[dict[str, Any]]:
         session = context.session
         audit = None
@@ -106,17 +106,10 @@ class TurnExecutor:
         status = "completed"
         detail: dict[str, Any] = {}
         try:
-            # Command(resume=...) 从中断节点继续，可能跳过主图的 abefore_agent。
-            if resume is not None and self._database is not None:
-                settings_for = getattr(self._manager, "settings_for", None)
-                settings = settings_for(session) if settings_for is not None else self._settings
-                await SkillSyncMiddleware(self._database, settings.sandbox_skills_dir).ensure_synced(
-                    context, resume=True,
-                )
             async with aclosing(self._execute(
                 context, intent, terms,
                 clarification=clarification, started_at=started_at,
-                resume=resume, continuation=continuation, agent=agent,
+                agent=agent, graph_input=graph_input, continuation=continuation,
             )) as stream:
                 async for frame in stream:
                     if frame["type"] == "approval" or (frame["type"] == "done" and frame.get("paused")):
@@ -150,18 +143,14 @@ class TurnExecutor:
         intent: str,
         terms: tuple[str, ...],
         *,
+        agent: CompiledStateGraph,
+        graph_input: dict[str, Any] | Command,
         clarification: dict[str, Any] | None = None,
         started_at: float | None = None,
-        resume: Command | None = None,
         continuation: TurnContinuation | None = None,
-        agent: Any = None,
     ) -> AsyncIterator[dict[str, Any]]:
-        session, runtime, message = context.session, context.runtime, context.request.message
-        # 装配形态按本轮意图定：qa / plan 单智能体，coding 挂三个子智能体
-        # （表见 agent/profiles.py）。同一会话换形态不影响历史 —— thread 是共享的。
+        session, message = context.session, context.request.message
         profile = profile_for(intent)
-        if agent is None:
-            agent = self._manager.get_agent(runtime, session, profile)
         if started_at is None:
             started_at = time.perf_counter()
         approval_turn = {"message": message, "intent": intent, "clarification": clarification}
@@ -180,7 +169,6 @@ class TurnExecutor:
                 "log_outer_turn_calls": True,
                 # RunHub grants one turn at a time. A planning turn has no active coder.
                 "allow_stopped_plan_close": profile.form == PLAN_FORM,
-                "git_approval_turn": approval_turn,
             },
             recursion_limit=self._settings.agent_recursion_limit,
         )
@@ -248,12 +236,12 @@ class TurnExecutor:
             )
             return changes
 
-        output_run_id = current_output_run.get()
+        logical_run_id = current_logical_run.get() or current_execution_id.get()
         last_checkpoint: str | None = None
 
-        async def save_partial() -> None:
+        async def save_partial(*, status: str = "partial") -> None:
             nonlocal last_checkpoint
-            if output_run_id is None:
+            if logical_run_id is None:
                 return
             result = collector.snapshot(include_draft=True)
             usage = self._usage.snapshot(
@@ -265,9 +253,9 @@ class TurnExecutor:
                 "parts": result.record_parts(result.text, terms),
             }
             fingerprint = json.dumps([result.text, extra], ensure_ascii=False, sort_keys=True)
-            if fingerprint != last_checkpoint:
+            if status == "paused" or fingerprint != last_checkpoint:
                 saved = await self._records.save_output_snapshot(
-                    session, output_run_id, result.text, extra, status="partial",
+                    session, logical_run_id, result.text, extra, status=status,
                 )
                 if saved is not None:
                     last_checkpoint = fingerprint
@@ -278,20 +266,12 @@ class TurnExecutor:
                 try:
                     await save_partial()
                 except Exception:
-                    logger.exception("输出快照任务失败：run_id=%s", output_run_id)
+                    logger.exception("输出快照任务失败：run_id=%s", logical_run_id)
 
-        checkpoint = asyncio.create_task(checkpoint_loop()) if output_run_id else None
+        checkpoint = asyncio.create_task(checkpoint_loop()) if logical_run_id else None
 
         # v3 的 astream_events 返回的是协程，得先 await 出流（v2 直接就是流）
         try:
-            inherited = []
-            if resume is None and self._database is not None:
-                from ai_coding_harness.server.session_branch import inherited_checkpoint_messages
-
-                inherited = await inherited_checkpoint_messages(self._database, self._manager, session.db_id)
-                if inherited and (await agent.aget_state(config)).values.get("messages"):
-                    inherited = []
-            graph_input = resume if resume is not None else {"messages": [*inherited, {"role": "user", "content": message}]}
             while True:
                 stream = await agent.astream_events(
                     graph_input,
@@ -383,7 +363,7 @@ class TurnExecutor:
                 if checkpoint is not None:
                     checkpoint.cancel()
                     await asyncio.gather(checkpoint, return_exceptions=True)
-                    await save_partial()
+                    await save_partial(status="paused")
                 yield {"type": "done", "paused": True}
                 return
         except asyncio.CancelledError:

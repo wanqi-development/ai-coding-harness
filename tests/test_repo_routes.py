@@ -18,8 +18,9 @@ from fastapi import FastAPI
 from ai_coding_harness.api.routes import repo as repo_route
 from ai_coding_harness.config import Settings
 from ai_coding_harness.tools.git import GiteeRepo
-from tests.session_factory import single_repo_session
 from tests.git_repo import make_origin, requires_git
+from tests.session_cache_fake import StubSessionCache
+from tests.session_factory import single_repo_session
 
 #: 本机没装 git 时整个文件跳过（与夹具模块同一个判据）
 pytestmark = requires_git
@@ -48,7 +49,7 @@ def _app(settings: Settings, session: Any = None) -> FastAPI:
     app = FastAPI()
     app.include_router(repo_route.router)
     app.state.settings = settings
-    app.state.sessions = {"s-1": session} if session is not None else {}
+    app.state.session_cache = StubSessionCache({"s-1": session} if session is not None else {})
     return app
 
 
@@ -279,7 +280,7 @@ class TestErrors:
             "ai_coding_harness.api.session_lookup.dao.get_session_by_public_id", _missing
         )
         app.state.database = type("_Db", (), {"session": staticmethod(_session)})()
-        app.state.sessions = {}
+        app.state.session_cache = StubSessionCache({})
 
         async with _client(app) as client:
             resp = await client.get(

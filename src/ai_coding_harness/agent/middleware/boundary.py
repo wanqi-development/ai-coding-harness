@@ -33,15 +33,12 @@ from langchain.agents.middleware import (
 from langchain_core.messages import AIMessage, ToolMessage
 from langgraph.types import Command, interrupt
 
-from ai_coding_harness.agent.guard_state import TurnStop
 from ai_coding_harness.agent.middleware.base import MiddlewareContext, MiddlewareProvider
 from ai_coding_harness.agent.turn_context import current_turn
 from ai_coding_harness.constants.paths import draft_root, import_root
-from ai_coding_harness.db import dao
 from ai_coding_harness.safety.git_approval import (
     GitApprovalContext,
     create_git_approval,
-    interrupt_payload,
     workspace_fingerprint,
 )
 from ai_coding_harness.safety.git_policy import (
@@ -50,6 +47,7 @@ from ai_coding_harness.safety.git_policy import (
 )
 from ai_coding_harness.safety.permissions import CommandSafety
 from ai_coding_harness.safety.policy import AgentPolicy, policy_for
+from ai_coding_harness.server.interrupts import service as interrupts
 from ai_coding_harness.session.workspace import workspace_directory, workspace_task
 from ai_coding_harness.tools.context import get_configurable
 
@@ -209,16 +207,11 @@ class BoundaryMiddleware(AgentMiddleware, MiddlewareProvider):
                 request,
                 f"需要审批，但无法创建恢复快照，命令未执行：{exc}",
             )
-        payload = interrupt_payload(row)
-        response = interrupt(payload)
+        response = interrupt(interrupts.graph_payload(row))
         if not isinstance(response, dict) or response.get("approval_id") != row.id:
             return self._tool_error(request, "审批与当前 Git 命令不匹配，命令未执行。")
-        choice = row.choice if response.get("choice") == row.choice else None
-        if choice == "terminate":
-            raise TurnStop(
-                "〔已由用户终止：拒绝了需要审批的 Git 命令〕",
-                {"aborted": "git_approval_terminated"},
-            )
+        recorded_choice = interrupts.decision_for(row)
+        choice = recorded_choice if response.get("choice") == recorded_choice else None
         if choice != "allow":
             return self._tool_error(
                 request,
@@ -228,14 +221,10 @@ class BoundaryMiddleware(AgentMiddleware, MiddlewareProvider):
             fingerprint = await workspace_fingerprint(self._approval, decision.risk)
         except Exception:  # noqa: BLE001 - fingerprint failure must fail closed
             return self._tool_error(request, "无法复核 Git 工作区，命令未执行。")
-        if fingerprint != row.details.get("fingerprint"):
+        if fingerprint != interrupts.details_for(row).get("fingerprint"):
             return self._tool_error(request, "Git 工作区已变化，命令未执行，请重新发起审批。")
         async with self._approval.database.session() as db:
-            consumed = await dao.consume_approval(
-                db,
-                session_id=self._approval.session_id,
-                approval_id=row.id,
-            )
+            consumed = await interrupts.consume_decision(db, row=row, decision="allow")
         if not consumed:
             return self._tool_error(
                 request,

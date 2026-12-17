@@ -53,9 +53,6 @@ async def resolve_session(
         snapshot = await cache.get(session_id)
         if snapshot is not None:
             cached = snapshot.to_session()
-    legacy = getattr(state, "sessions", None)
-    if cached is None and isinstance(legacy, dict):
-        cached = legacy.get(session_id)
     if cached is not None:
         owner_id = getattr(cached, "user_id", None)
         if not can_read_session(request, owner_id, allow_admin=allow_admin_read):
@@ -104,8 +101,6 @@ async def resolve_session(
         raise HTTPException(status_code=409, detail="会话缺少仓库信息，请新建会话。")
     if cache is not None:
         await cache.put_if_absent(SessionSnapshot.from_session(session))
-    elif isinstance(legacy, dict):
-        legacy[session_id] = session
     result = copy(session)
     result.request_actor_id = user_id
     return result

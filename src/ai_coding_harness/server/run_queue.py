@@ -5,23 +5,47 @@ from __future__ import annotations
 import json
 import logging
 from dataclasses import dataclass, replace
-from typing import Any
+from typing import Any, TypeAlias
+from uuid import uuid4
 
 logger = logging.getLogger(__name__)
 
 
-@dataclass(frozen=True)
-class AgentJob:
-    message_id: str
+@dataclass(frozen=True, kw_only=True)
+class _Job:
     session_id: str
+    run_id: str | None
+    execution_id: str | None
+    actor_id: int | None = None
+    message_id: str = ""
+    reclaimed: bool = False
+
+
+@dataclass(frozen=True, kw_only=True)
+class ChatJob(_Job):
     message: str
     clarification_id: str | None = None
     choice: int | str | None = None
     answers: list[dict[str, Any]] | None = None
-    run_id: str | None = None
-    approval: tuple[str, str] | None = None
-    actor_id: int | None = None
-    reclaimed: bool = False
+
+
+@dataclass(frozen=True, kw_only=True)
+class ResumeJob(_Job):
+    interrupt_id: str
+    decision: str
+
+
+AgentJob: TypeAlias = ChatJob | ResumeJob
+
+
+_PUBLISH_RESUME = """
+if redis.call('EXISTS', KEYS[3]) == 1 then return 1 end
+if redis.call('EXISTS', KEYS[2]) == 1 then return 0 end
+redis.call('XADD', KEYS[1], '*', 'job', ARGV[1])
+redis.call('SET', KEYS[2], '1', 'EX', ARGV[2])
+redis.call('SET', KEYS[3], '1', 'EX', ARGV[2])
+return 1
+"""
 
 
 class RedisRunQueue:
@@ -89,13 +113,10 @@ class RedisRunQueue:
         if not await self.reserve(session_id):
             return False
         try:
-            await self.publish_reserved(
-                session_id=session_id,
-                message=message,
-                clarification_id=clarification_id,
-                choice=choice,
-                answers=answers,
-            )
+            await self.publish_reserved(ChatJob(
+                session_id=session_id, run_id=uuid4().hex, execution_id=uuid4().hex,
+                message=message, clarification_id=clarification_id, choice=choice, answers=answers,
+            ))
         except Exception:
             await self.release_marker(session_id)
             raise
@@ -110,32 +131,30 @@ class RedisRunQueue:
         )
         return bool(marker)
 
-    async def publish_reserved(
-        self,
-        *,
-        session_id: str,
-        message: str,
-        clarification_id: str | None = None,
-        choice: int | str | None = None,
-        answers: list[dict[str, Any]] | None = None,
-        run_id: str | None = None,
-        approval: tuple[str, str] | None = None,
-        actor_id: int | None = None,
-    ) -> None:
+    @staticmethod
+    def _encode(job: AgentJob) -> str:
         payload = {
-            "session_id": session_id,
-            "message": message,
-            "clarification_id": clarification_id,
-            "choice": choice,
-            "answers": answers,
-            "run_id": run_id,
-            "approval": approval,
-            "actor_id": actor_id,
+            "session_id": job.session_id, "run_id": job.run_id, "execution_id": job.execution_id,
+            "actor_id": job.actor_id,
         }
-        await self._redis.xadd(
-            self._stream,
-            {"job": json.dumps(payload, ensure_ascii=False)},
-        )
+        if isinstance(job, ChatJob):
+            payload.update(
+                kind="chat", message=job.message, clarification_id=job.clarification_id,
+                choice=job.choice, answers=job.answers,
+            )
+        else:
+            payload.update(kind="resume", interrupt_id=job.interrupt_id, decision=job.decision)
+        return json.dumps(payload, ensure_ascii=False)
+
+    async def publish_reserved(self, job: AgentJob) -> None:
+        await self._redis.xadd(self._stream, {"job": self._encode(job)})
+
+    async def publish_resume(self, job: ResumeJob) -> bool:
+        """One atomic reservation + enqueue, including retries after a lost reply."""
+        return bool(await self._redis.eval(
+            _PUBLISH_RESUME, 3, self._stream, self._queued_key(job.session_id),
+            f"{self._prefix}resume:{job.execution_id}", self._encode(job), self._marker_ttl,
+        ))
 
     async def has_job(self, session_id: str) -> bool:
         return bool(await self._redis.exists(self._queued_key(session_id)))
@@ -183,25 +202,34 @@ class RedisRunQueue:
         return decoded
 
     async def _decode(self, *, message_id: str | bytes, fields: dict) -> AgentJob | None:
-        raw = fields.get(b"job") or fields.get("job")
-        if isinstance(raw, bytes):
-            raw = raw.decode()
+        entry_id = message_id.decode() if isinstance(message_id, bytes) else message_id
         try:
-            payload = json.loads(str(raw))
-            return AgentJob(
-                message_id=message_id.decode() if isinstance(message_id, bytes) else message_id,
-                session_id=str(payload["session_id"]),
-                message=str(payload.get("message") or ""),
-                clarification_id=payload.get("clarification_id"),
-                choice=payload.get("choice"),
+            raw = fields.get(b"job") or fields.get("job")
+            payload = json.loads(raw)
+            # Legacy queue entries used one ID for the turn and the output stream.
+            fields = {
+                "message_id": entry_id, "session_id": str(payload["session_id"]),
+                "run_id": payload.get("run_id"), "actor_id": payload.get("actor_id"),
+                "execution_id": payload.get("execution_id") or payload.get("run_id"),
+            }
+            kind = payload.get("kind")
+            if kind is not None and (not fields["run_id"] or not fields["execution_id"]):
+                raise ValueError("Agent job is missing its run or execution ID")
+            if kind == "resume":
+                return ResumeJob(**fields, interrupt_id=payload["interrupt_id"], decision=payload["decision"])
+            if kind is None and payload.get("approval"):
+                interrupt_id, decision = payload["approval"]
+                return ResumeJob(**fields, interrupt_id=interrupt_id, decision=decision)
+            if kind not in (None, "chat"):
+                raise ValueError("Unknown agent job kind")
+            return ChatJob(
+                **fields, message=str(payload.get("message") or ""),
+                clarification_id=payload.get("clarification_id"), choice=payload.get("choice"),
                 answers=payload.get("answers"),
-                run_id=payload.get("run_id"),
-                approval=tuple(payload["approval"]) if payload.get("approval") else None,
-                actor_id=payload.get("actor_id"),
             )
-        except Exception:
-            logger.exception("无法解析 Agent job，直接确认丢弃：%s", message_id)
-            await self.ack(session_id="", message_id=str(message_id))
+        except (TypeError, ValueError, KeyError):
+            logger.exception("无法解析 Agent job，直接确认丢弃：%s", entry_id)
+            await self.ack(session_id="", message_id=entry_id)
             return None
 
     async def activate(self, session_id: str, *, consumer: str) -> None:
@@ -232,4 +260,4 @@ class RedisRunQueue:
         await self.release_marker(session_id)
 
 
-__all__ = ["AgentJob", "RedisRunQueue"]
+__all__ = ["AgentJob", "ChatJob", "RedisRunQueue", "ResumeJob"]
