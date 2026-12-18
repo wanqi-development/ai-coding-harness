@@ -1,7 +1,6 @@
 """Execute a prepared turn, shared by new requests and approval resume."""
 
 import asyncio
-import json
 import logging
 import time
 from collections.abc import AsyncIterator
@@ -29,7 +28,6 @@ from ai_coding_harness.db import Database
 from ai_coding_harness.observability.execution_audit import AUDIT_RUN_METADATA_KEY
 from ai_coding_harness.observability.logging import MAIN_AGENT
 from ai_coding_harness.safety.redact import redact
-from ai_coding_harness.server.output_run_context import current_logical_run
 from ai_coding_harness.session.manager import SessionManager
 from ai_coding_harness.tools.review import SAVE_REVIEW_TOOL
 from ai_coding_harness.tools.work_task import WORK_TARGET_INTERRUPT
@@ -44,6 +42,7 @@ from .common import (
 from .continuation import TurnContinuation
 from .execution import TurnExecution
 from .execution_scope import TurnExecutionScope
+from .output_checkpoint import TurnOutputCheckpoint
 from .records import TurnRecords
 from .task_target import WorkTarget, bind_work_target
 from .usage import TurnUsage
@@ -204,39 +203,12 @@ class TurnExecutor:
             )
             return changes
 
-        logical_run_id = current_logical_run.get()
-        last_checkpoint: str | None = None
-
-        async def save_partial(*, status: str = "partial") -> None:
-            nonlocal last_checkpoint
-            if logical_run_id is None:
-                return
-            result = collector.snapshot(include_draft=True)
-            usage = self._usage.snapshot(
-                session, intent, run_log, accounting=context.accounting,
-                commit_context=False, model_role=profile.form,
-            )
-            extra = {
-                "intent": intent, "usage": usage,
-                "parts": result.record_parts(result.text, terms),
-            }
-            fingerprint = json.dumps([result.text, extra], ensure_ascii=False, sort_keys=True)
-            if status == "paused" or fingerprint != last_checkpoint:
-                saved = await self._records.save_output_snapshot(
-                    session, logical_run_id, result.text, extra, status=status,
-                )
-                if saved is not None:
-                    last_checkpoint = fingerprint
-
-        async def checkpoint_loop() -> None:
-            while True:
-                await asyncio.sleep(self._settings.run_output_checkpoint_interval_seconds)
-                try:
-                    await save_partial()
-                except Exception:
-                    logger.exception("输出快照任务失败：run_id=%s", logical_run_id)
-
-        checkpoint = asyncio.create_task(checkpoint_loop()) if logical_run_id else None
+        checkpoint = TurnOutputCheckpoint(
+            context=context, collector=collector, records=self._records, usage=self._usage,
+            intent=intent, terms=terms, model_role=profile.form,
+            interval=self._settings.run_output_checkpoint_interval_seconds,
+        )
+        checkpoint.start()
 
         # v3 的 astream_events 返回的是协程，得先 await 出流（v2 直接就是流）
         try:
@@ -328,10 +300,7 @@ class TurnExecutor:
                         **TurnContinuation.capture(context, collector, terms).to_details(),
                     )
                     yield {"type": "approval", "approval": redact_run_payload(approval, terms)}
-                if checkpoint is not None:
-                    checkpoint.cancel()
-                    await asyncio.gather(checkpoint, return_exceptions=True)
-                    await save_partial(status="paused")
+                await checkpoint.save_paused()
                 yield {"type": "done", "paused": True}
                 return
         except asyncio.CancelledError:
@@ -347,9 +316,7 @@ class TurnExecutor:
             await record_interrupted(exc=exc, include_changes=True)
             raise
         finally:
-            if checkpoint is not None:
-                checkpoint.cancel()
-                await asyncio.gather(checkpoint, return_exceptions=True)
+            await checkpoint.stop()
 
         result = collector.snapshot()
         if context.guard.aborted is not None:
