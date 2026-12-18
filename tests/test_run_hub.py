@@ -24,6 +24,7 @@ from ai_coding_harness.api.routes import sessions as sessions_route
 from ai_coding_harness.server.run_queue import ResumeJob
 from ai_coding_harness.server.run_store import RunInProgress
 from ai_coding_harness.server.worker_runs import RUN_ERROR_MESSAGE, WorkerRunHub
+from tests.memory_run_store import MemoryRunLock
 from tests.run_fakes import (
     BoomService,
     GatedService,
@@ -41,77 +42,11 @@ async def _drain(hub: WorkerRunHub, session_id: str, after: int = 0) -> list[tup
     return [(seq, frame) async for seq, frame in output_gateway_for(hub).subscribe(session_id, after)]
 
 
-class _FlakyLock:
-    """续期失败、但**能不能重新拿回**由构造参数决定的运行权。
-
-    模拟 2026-10-12 真机上那次：SSH 隧道抖了一下 → 续期失败 → 钥匙 TTL 到点消失 → 之后
-    每次 `renew` 都失败（`renew` 只查+续，不会重建），而 `acquire`（SET NX）还能拿回来。
-    """
-
+class _FlakyLock(MemoryRunLock):
     cross_process = True
 
-    def __init__(self, *, reacquire: bool, held: bool = True) -> None:
-        self._reacquire = reacquire
-        self._held = held
-        self.acquires = 0
-        self.renews = 0
-
-    async def acquire(self, session_id: str) -> bool:
-        self.acquires += 1
-        if self.acquires == 1:
-            return True  # 第一次执行任务时：这一轮本来就持有它
-        return self._reacquire
-
-    async def renew(self, session_id: str) -> bool:
-        self.renews += 1
-        return False
-
-    async def release(self, session_id: str) -> None:
-        return None
-
     async def held(self, session_id: str) -> bool:
-        return self._held
-
-
-async def test_a_lapsed_lock_is_taken_back_and_the_run_keeps_going(caplog) -> None:
-    """钥匙过期（Redis 抖动）时先**重新拿回**，这一轮继续跑。
-
-    实测那次：从 20:43:50 起 `renew` 每 30 秒失败一次、一直失败到轮次结束 —— 那 95 分钟里
-    这一轮是「无主」跑的，UI 的订阅还先收尾了（界面显示成跑完了）。
-    """
-    lock = _FlakyLock(reacquire=True)
-    # 一帧都不放行：这一轮停在「跑到一半」，好让续期那一步真的发生
-    hub = build_test_run_hub(
-        GatedService([{"type": "ai", "content": "a"}]),
-        lock=lock,
-        renew_interval=0.01,
-        poll_interval=0.01,
-    )
-    caplog.set_level("INFO", logger="ai_coding_harness.server.worker_runs")
-    await execute_test_chat(hub, "s", StubSession(), "hi")
-
-    await settle()
-    await asyncio.sleep(0.05)
-
-    assert lock.renews >= 1 and lock.acquires >= 1, "续期失败后必须尝试重新拿回"
-    assert await hub.is_running("s") is True, "拿回来了就该继续跑"
-    assert any("重新取回" in r.getMessage() for r in caplog.records)
-    await hub.shutdown()
-
-
-async def test_a_lock_stolen_by_another_worker_ends_this_run(caplog) -> None:
-    """真被别人拿走时**干净收尾**：别在没有所有权的情况下继续写同一个会话。"""
-    lock = _FlakyLock(reacquire=False)
-    service = GatedService([{"type": "done"}])
-    hub = build_test_run_hub(service, lock=lock, renew_interval=0.01, poll_interval=0.01)
-    caplog.set_level("WARNING", logger="ai_coding_harness.server.worker_runs")
-    await execute_test_chat(hub, "s", StubSession(), "hi")
-
-    await asyncio.sleep(0.05)
-
-    assert await hub.is_running("s") is False, "被抢走就不该再报在跑"
-    assert any("已被别的 worker 持有" in r.getMessage() for r in caplog.records)
-    await hub.shutdown()
+        return False
 
 
 async def test_a_lock_blip_does_not_close_a_live_local_subscription() -> None:
@@ -122,8 +57,7 @@ async def test_a_lock_blip_does_not_close_a_live_local_subscription() -> None:
     service = GatedService([{"type": "ai", "content": "a"}, {"type": "done"}])
     hub = build_test_run_hub(
         service,
-        lock=_FlakyLock(reacquire=True, held=False),
-        renew_interval=30.0,
+        lock=_FlakyLock(),
         poll_interval=0.01,
     )
     await execute_test_chat(hub, "s", StubSession(), "hi")
@@ -545,7 +479,7 @@ async def test_resume_updates_the_original_assistant_record():
         current_logical_run,
     )
     from ai_coding_harness.server.turn.records import TurnRecords
-    from tests.memory_run_store import MemoryRunBuffer, MemoryRunLock
+    from tests.memory_run_store import MemoryRunBuffer
     from tests.postgres_database import PostgresTestDatabase, postgres_url
 
     database = PostgresTestDatabase(Settings(_env_file=None, database_url=postgres_url()))

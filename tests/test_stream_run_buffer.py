@@ -21,10 +21,11 @@ from ai_coding_harness.db.dao import interrupts
 from ai_coding_harness.db.models import AgentSession, ExecutionRun, TurnInterrupt
 from ai_coding_harness.server import job_delivery
 from ai_coding_harness.server.agent_worker import AgentWorker
+from ai_coding_harness.server.execution_lock import RedisRunLock
 from ai_coding_harness.server.gateway_runs import GatewayRunHub
 from ai_coding_harness.server.interrupts import service as interrupt_service
 from ai_coding_harness.server.run_queue import ChatJob, RedisRunQueue, ResumeJob
-from ai_coding_harness.server.run_store import RedisRunLock, RunCursorExpired, run_buffer_key
+from ai_coding_harness.server.run_store import RunCursorExpired, run_buffer_key
 from ai_coding_harness.server.stream_run_buffer import RedisStreamRunBuffer
 from ai_coding_harness.server.worker_runs import WorkerRunHub
 from tests.interrupt_helpers import submit_choice

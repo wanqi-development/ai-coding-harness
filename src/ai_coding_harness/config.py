@@ -479,7 +479,7 @@ class Settings(BaseSettings):
     # 1 = 关闭字符聚合；0 = 关闭定时刷新。工具、思考、Todo、审批等帧始终立即刷新。
     sse_text_batch_chars: int = int(os.getenv("SSE_TEXT_BATCH_CHARS", "10"))
     sse_text_flush_ms: int = int(os.getenv("SSE_TEXT_FLUSH_MS", "40"))
-    # 会话运行权的 TTL（持有者进程被 kill 后的兜底）与续期间隔
+    # Watchdog 每 TTL / 4 续期，取消请求单独按 run_poll_interval_seconds 轮询。
     run_lock_ttl_seconds: int = int(os.getenv("RUN_LOCK_TTL_SECONDS", "120"))
     run_poll_interval_seconds: float = float(os.getenv("RUN_POLL_INTERVAL_SECONDS", "0.2"))
     archive_minio_endpoint: str = "192.168.220.128:9000"

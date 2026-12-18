@@ -9,10 +9,10 @@ from typing import cast
 from ai_coding_harness.config import Settings
 from ai_coding_harness.infra.circuit import PROBE_LEASE_SECONDS, RedisCircuitStore
 from ai_coding_harness.infra.redis_cache import build_redis, command_guard_seconds
+from ai_coding_harness.server.execution_lock import RedisRunLock
 from ai_coding_harness.server.gateway_runs import GatewayRunHub
 from ai_coding_harness.server.interrupts.delivery import delivery_loop
 from ai_coding_harness.server.run_queue import RedisRunQueue
-from ai_coding_harness.server.run_store import RedisRunLock
 from ai_coding_harness.server.runtime import Runtime, open_runtime
 from ai_coding_harness.server.stream_run_buffer import RedisStreamRunBuffer
 from ai_coding_harness.server.worker_runs import WorkerRunHub
@@ -48,7 +48,6 @@ async def _open_multi_runtime(
         lock = RedisRunLock(
             redis, prefix=settings.redis_prefix,
             ttl_seconds=settings.run_lock_ttl_seconds,
-            cooldown_seconds=settings.redis_degrade_cooldown_seconds,
             guard_seconds=command_guard_seconds(settings),
         )
         queue = RedisRunQueue(
@@ -69,7 +68,6 @@ async def _open_multi_runtime(
                 return WorkerRunHub(
                     service, buffer=buffer, lock=lock,
                     poll_interval=settings.run_poll_interval_seconds,
-                    renew_interval=max(settings.run_lock_ttl_seconds / 4, 1.0),
                     text_batch_chars=settings.sse_text_batch_chars,
                     text_batch_flush_seconds=settings.sse_text_flush_ms / 1000,
                 )

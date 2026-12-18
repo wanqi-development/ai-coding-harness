@@ -1,7 +1,7 @@
 """Execute Agent jobs and manage Worker-local tasks.
 
 Workers share Redis Streams and use a watcher for cross-process cancellation
-and lock renewal.
+and a separate watchdog for lock renewal.
 """
 
 from __future__ import annotations
@@ -28,6 +28,7 @@ from ai_coding_harness.server.run_store import (
     RunBuffer,
     RunCursorExpired,
     RunInProgress,
+    RunLease,
     RunLock,
     has_running_output,
     request_output_cancel,
@@ -53,6 +54,8 @@ class _Local:
     execution_id: str
     task: asyncio.Task | None = None
     started: bool = False
+    finishing: bool = False
+    lease_lost: bool = False
     cancel_requested: bool = False
     done: bool = False
     watcher: asyncio.Task | None = None
@@ -63,8 +66,7 @@ class WorkerRunHub:
     """Worker 运行注册表：执行、监控、写入输出和清理。
 
     由 Worker 注入 Redis 缓冲和运行锁。
-    ``poll_interval`` 只用于 distributed 的 watcher（检查终止请求及
-    运行权续期），与订阅等待无关。
+    poll_interval 仅控制跨进程取消请求的轮询间隔。
     """
 
     def __init__(
@@ -74,7 +76,6 @@ class WorkerRunHub:
         buffer: RunBuffer,
         lock: RunLock,
         poll_interval: float = 0.2,
-        renew_interval: float = 30.0,
         text_batch_chars: int = 1,
         text_batch_flush_seconds: float = 0.0,
     ) -> None:
@@ -82,7 +83,6 @@ class WorkerRunHub:
         self._buffer = buffer
         self._lock = lock
         self._poll = poll_interval
-        self._renew_interval = renew_interval
         self._text_batch_chars = max(1, int(text_batch_chars))
         self._text_batch_flush_seconds = max(0.0, float(text_batch_flush_seconds))
         self._runs: dict[str, _Local] = {}
@@ -95,7 +95,15 @@ class WorkerRunHub:
         current = self._runs.get(session_id)
         if current is not None and not current.done:
             raise RunInProgress(session_id)
-        if not await self._lock.acquire(session_id):
+        run = _Local(execution_id=job.execution_id or "", session=session)
+
+        def on_lost() -> None:
+            run.lease_lost = True
+            if not run.finishing:
+                self._request_local_cancel(run)
+
+        lease = await self._lock.acquire(session_id, on_lost=on_lost)
+        if lease is None:
             raise RunInProgress(session_id)
         try:
             if isinstance(job, ChatJob) and await self._has_pending_interrupt(session):
@@ -105,13 +113,15 @@ class WorkerRunHub:
                 execution_id = await self._buffer.latest_run_id(session_id)
             if execution_id is None:
                 raise RunCursorExpired(session_id)
+            if run.lease_lost:
+                raise RunInProgress(session_id)
         except BaseException:
-            await self._lock.release(session_id)
+            await lease.release()
             raise
         job = replace(job, execution_id=execution_id, run_id=job.run_id or execution_id)
-        run = _Local(execution_id=execution_id, session=session)
+        run.execution_id = execution_id
         self._runs[session_id] = run
-        run.task = asyncio.create_task(self._pump(session, job, run, finalize), name=f"run:{session_id}")
+        run.task = asyncio.create_task(self._pump(session, job, run, finalize, lease), name=f"run:{session_id}")
         if self._lock.cross_process:
             run.watcher = asyncio.create_task(
                 self._watch(session_id, run), name=f"watch:{session_id}"
@@ -132,6 +142,7 @@ class WorkerRunHub:
 
     async def _pump(
         self, session: Session, job: AgentJob, run: _Local, finalize: FinalizeExecution | None,
+        lease: RunLease,
     ) -> None:
         session_id = job.session_id
         output_key = run_buffer_key(session_id, run.execution_id)
@@ -189,19 +200,22 @@ class WorkerRunHub:
             outcome.status = ExecutionStatus.FAILED
             output.offer({"type": "error", "error": RUN_ERROR_MESSAGE})
         finally:
+            run.finishing = True
             current_logical_run.reset(run_token)
             current_execution_id.reset(execution_token)
             current_execution_outcome.reset(outcome_token)
             try:
                 await output.finish()
                 if finalize:
+                    if run.lease_lost:
+                        outcome.status = ExecutionStatus.INTERRUPTED
                     await finalize(outcome.status, outcome.detail)
                     await self._close_output(output_key, final_frame)
                 else:
                     await self._buffer.finish(output_key)
             finally:
                 try:
-                    await self._lock.release(session_id)
+                    await lease.release()
                 finally:
                     run.done = True
 
@@ -213,13 +227,7 @@ class WorkerRunHub:
             logger.warning("输出流结束事件发送失败 execution=%s", key, exc_info=True)
 
     async def _watch(self, session_id: str, run: _Local) -> None:
-        """盯两件事：别处发来的终止请求（跨 worker），以及运行权的续期。
-
-        本进程的取消不走这条路（``cancel`` 直接 cancel task，用户不用等一个轮询周期）；
-        这里兜的是「用户在 A 上点了终止，而这一轮挂在 B 上」。轮次结束时自己退出。
-        """
-        loop = asyncio.get_running_loop()
-        next_renew = loop.time() + self._renew_interval
+        """轮询其他进程发出的取消请求。"""
         while True:
             await asyncio.sleep(self._poll)
             if run.task is None or run.task.done():
@@ -229,30 +237,8 @@ class WorkerRunHub:
                     logger.info("收到别处的终止请求，取消本轮：public_id=%s", session_id)
                     self._request_local_cancel(run)
                     return
-                if loop.time() >= next_renew:
-                    next_renew = loop.time() + self._renew_interval
-                    if not await self._lock.renew(session_id):
-                        # 续期失败有两种，处理完全不同：
-                        # ① **钥匙只是过期了**（Redis 抖动时续期失败最常见：隧道抖一下 →
-                        #    TTL 到点 → 钥匙没了 → 之后每次 renew 都失败）。实测 2026-10-12：
-                        #    一轮从 20:43 起就这样「无主」跑了 95 分钟，UI 的订阅还先收尾了。
-                        # ② 真被别的 worker 抢走。先试着**重新拿回**：自己的钥匙过期时这一下
-                        #    就拿回来了；拿不回来说明确实有别人在跑。
-                        if await self._lock.acquire(session_id):
-                            logger.info(
-                                "运行权已过期，本进程重新取回（Redis 抖动后常见）：%s",
-                                session_id,
-                            )
-                        else:
-                            logger.warning(
-                                "会话运行权已被别的 worker 持有，本轮收尾（不无主地继续写同一个"
-                                "会话）：%s",
-                                session_id,
-                            )
-                            self._request_local_cancel(run)
-                            return
-            except Exception:  # pragma: no cover —— 两个实现都自己吞了，兜个底
-                logger.exception("检查运行状态时出错：public_id=%s", session_id)
+            except Exception:
+                logger.exception("检查取消请求时出错：session_id=%s", session_id)
 
     async def _has_pending_interrupt(self, session: Session) -> bool:
         lookup = getattr(self._service, "pending_interrupt", None)
