@@ -67,15 +67,15 @@ class _DisconnectedModel(_FakeModel):
 
 @pytest.mark.parametrize("paused", [False, True])
 async def test_closing_executor_preserves_snapshots_only_after_approval(monkeypatch, paused):
-    context = turn_context()
+    context = turn_context(session=SimpleNamespace(public_id="thread-1"))
     context.pr.review_snapshot_dirs.add("/review/snapshot")
     executor = TurnExecutor(
-        settings=Mock(), manager=Mock(), approvals=Mock(), changes=Mock(),
+        settings=Settings(_env_file=None), manager=Mock(), approvals=Mock(), changes=Mock(),
         clarifications=Mock(), records=Mock(), usage=Mock(),
     )
     calls = []
 
-    async def execute(execution, **kwargs):
+    async def run_graph(execution, graph, **kwargs):
         try:
             if paused:
                 execution.mark_paused()
@@ -86,7 +86,7 @@ async def test_closing_executor_preserves_snapshots_only_after_approval(monkeypa
     async def cleanup(backend, pr):
         calls.append("cleanup")
 
-    monkeypatch.setattr(executor, "_execute", execute)
+    monkeypatch.setattr(executor._graph_runner, "run", run_graph)
     monkeypatch.setattr(execution_scope, "cleanup_pr_review_snapshots", cleanup)
     outcome = ExecutionOutcome()
     token = current_execution_outcome.set(outcome)
@@ -157,21 +157,23 @@ async def test_pause_and_resume_keep_distinct_executions_under_one_logical_run(m
 
         context = turn_context(session=SimpleNamespace(db_id=session_id, public_id=thread))
         executor = TurnExecutor(
-            settings=Mock(), manager=Mock(), approvals=Mock(), changes=Mock(),
-            clarifications=Mock(), records=Mock(), usage=Mock(), database=database,
+            settings=Settings(_env_file=None), manager=Mock(_checkpointer=None), approvals=Mock(), changes=Mock(),
+            clarifications=Mock(), records=Mock(record=AsyncMock(), save_output_snapshot=AsyncMock()),
+            usage=Mock(snapshot=Mock(return_value={})), database=database,
         )
 
-        async def execute(execution, *, continuation, **kwargs):
+        async def run_graph(execution, graph, **kwargs):
             audit = execution.context.execution_audit
+            resuming = isinstance(graph.graph_input, Command)
             await audit.start_record(
-                kind="decision", actor="main", name="resume" if continuation else "pause",
+                kind="decision", actor="main", name="resume" if resuming else "pause",
                 status="success",
             )
-            if continuation is None:
+            if not resuming:
                 execution.mark_paused()
-            yield {"type": "done", "paused": continuation is None}
+                yield {"type": "approval", "approval": {"id": "approval-1"}}
 
-        monkeypatch.setattr(executor, "_execute", execute)
+        monkeypatch.setattr(executor._graph_runner, "run", run_graph)
         continuation = TurnContinuation.from_details({"audit_run_id": str(uuid4())})
         for execution_id, saved in ((first_id, None), (resume_id, continuation)):
             async with database.session() as db:
@@ -189,9 +191,17 @@ async def test_pause_and_resume_keep_distinct_executions_under_one_logical_run(m
             outcome_token = current_execution_outcome.set(outcome)
             token = current_execution_id.set(execution_id)
             try:
-                assert [frame async for frame in executor.execute(
-                    context, "coding", (), agent=Mock(), graph_input={}, continuation=saved,
-                )] == [{"type": "done", "paused": saved is None}]
+                frames = [frame async for frame in executor.execute(
+                    context, "coding", (), agent=Mock(),
+                    graph_input=Command(resume={"graph-1": "allow"}) if saved else {}, continuation=saved,
+                )]
+                if saved:
+                    assert frames == [{"type": "usage", "usage": {}}]
+                else:
+                    assert frames == [
+                        {"type": "approval", "approval": {"id": "approval-1"}},
+                        {"type": "done", "paused": True},
+                    ]
             finally:
                 current_execution_id.reset(token)
                 current_execution_outcome.reset(outcome_token)

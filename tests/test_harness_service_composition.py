@@ -52,8 +52,8 @@ async def test_overlapping_chats_do_not_share_intent_usage_or_live_throttle(monk
         database=SimpleNamespace(session=session),
     )
     monkeypatch.setattr(service._clarifications, "clear", AsyncMock())
-    monkeypatch.setattr(service._executor._records, "record", AsyncMock())
-    monkeypatch.setattr(service._executor._records, "name_session", AsyncMock())
+    monkeypatch.setattr(service._records, "record", AsyncMock())
+    monkeypatch.setattr(service._records, "name_session", AsyncMock())
 
     def chat(id, message):
         return service.chat(
