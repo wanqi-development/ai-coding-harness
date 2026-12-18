@@ -16,7 +16,8 @@ from ai_coding_harness.server import execution_lifecycle, job_delivery
 from ai_coding_harness.server.agent_worker import AgentWorker
 from ai_coding_harness.server.distributed_runs import DistributedRunHub
 from ai_coding_harness.server.run_queue import ChatJob, RedisRunQueue, ResumeJob
-from ai_coding_harness.server.runs import RunHub, RunInProgress
+from ai_coding_harness.server.run_store import run_buffer_key
+from ai_coding_harness.server.runs import RunAccess, RunHub, RunInProgress
 from tests.memory_run_store import MemoryRunBuffer, MemoryRunLock
 from tests.postgres_database import PostgresTestDatabase, postgres_url
 
@@ -126,6 +127,25 @@ async def test_distributed_start_enqueues_without_creating_output() -> None:
             SimpleNamespace(public_id="session-1"),
             "duplicate",
         )
+
+
+async def test_gateway_uses_shared_state_and_cancel_fallbacks():
+    buffer, lock = MemoryRunBuffer(), MemoryRunLock()
+    lock.cross_process = True
+    gateway = DistributedRunHub(SimpleNamespace(), queue=_Queue(), buffer=buffer, lock=lock)
+    assert isinstance(gateway, RunAccess)
+    assert not isinstance(gateway, RunHub)
+    assert not await gateway.cancel("session-1")
+
+    execution_id = await buffer.open("session-1")
+    key = run_buffer_key("session-1", execution_id)
+    await lock.acquire("session-1")
+    assert await gateway.is_running("session-1")
+    assert await gateway.cancel("session-1")
+    assert await buffer.cancel_requested(key)
+    await buffer.finish(key)
+    assert not await gateway.is_running("session-1")
+    assert not await gateway.cancel("session-1")
 
 
 class _Redis:

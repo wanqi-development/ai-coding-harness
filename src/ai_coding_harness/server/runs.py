@@ -152,10 +152,6 @@ class RunAccess:
         """当前会话的待澄清项（刷新页面时前端恢复弹窗用）。"""
         return await self._service.pending_clarification(session)
 
-    async def fail_resume_execution(self, job: AgentJob) -> None:
-        if isinstance(job, ResumeJob) and job.execution_id:
-            await self._service.fail_resume_execution(job.session_id, job.interrupt_id, job.execution_id)
-
     async def pending_interrupt(self, session: Session) -> dict[str, Any] | None:
         lookup = getattr(self._service, "pending_interrupt", None)
         return await lookup(session) if lookup is not None else None
@@ -430,6 +426,10 @@ class RunHub(RunAccess):
         if local is None or local.task is None:
             return
         await asyncio.shield(local.task)
+
+    async def fail_resume_execution(self, job: AgentJob) -> None:
+        if isinstance(job, ResumeJob) and job.execution_id:
+            await self._service.fail_resume_execution(job.session_id, job.interrupt_id, job.execution_id)
 
     async def fail_external_run(
         self, session_id: str, error: str, *, run_id: str | None = None

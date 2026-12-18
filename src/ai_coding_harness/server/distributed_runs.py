@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import replace
-from typing import Any
+from typing import TYPE_CHECKING
 from uuid import uuid4
 
 from sqlalchemy import select
@@ -12,19 +12,26 @@ from ai_coding_harness.db import Database
 from ai_coding_harness.db.dao.execution_runs import ACTIVE
 from ai_coding_harness.db.models import AgentSession, ExecutionRun
 from ai_coding_harness.server.run_queue import AgentJob, ChatJob, RedisRunQueue
-from ai_coding_harness.server.run_store import RunCursorExpired, run_buffer_key
-from ai_coding_harness.server.runs import RunHub, RunInProgress
+from ai_coding_harness.server.run_store import RunBuffer, RunCursorExpired, RunLock, run_buffer_key
+from ai_coding_harness.server.runs import RunAccess, RunInProgress
+
+if TYPE_CHECKING:
+    from ai_coding_harness.server.service import HarnessService
+    from ai_coding_harness.session.context import Session
 
 
-class DistributedRunHub(RunHub):
+class DistributedRunHub(RunAccess):
     """Gateway coordinator: no local Agent task is started here."""
 
-    def __init__(self, service, *, queue: RedisRunQueue, database: Database | None = None, **kwargs: Any) -> None:
-        super().__init__(service, **kwargs)
+    def __init__(
+        self, service: HarnessService, *, queue: RedisRunQueue, buffer: RunBuffer, lock: RunLock,
+        database: Database | None = None,
+    ) -> None:
+        super().__init__(service, buffer=buffer, lock=lock)
         self._queue = queue
         self._database = database
 
-    async def _dispatch(self, session, job: AgentJob) -> str:
+    async def _dispatch(self, session: Session, job: AgentJob) -> str:
         if isinstance(job, ChatJob) and await self.pending_interrupt(session):
             raise RunInProgress(job.session_id)
         return await self.publish_job(replace(job, execution_id=job.execution_id or uuid4().hex))

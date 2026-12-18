@@ -11,7 +11,7 @@ from ai_coding_harness.server.distributed_runs import DistributedRunHub
 from ai_coding_harness.server.interrupts.delivery import delivery_loop
 from ai_coding_harness.server.run_queue import RedisRunQueue
 from ai_coding_harness.server.run_store import RedisRunLock
-from ai_coding_harness.server.runs import RunHub
+from ai_coding_harness.server.runs import RunAccess, RunHub
 from ai_coding_harness.server.runtime import open_runtime
 from ai_coding_harness.server.stream_run_buffer import RedisStreamRunBuffer
 from ai_coding_harness.session.session_cache import build_session_cache
@@ -60,16 +60,16 @@ async def _open_multi_runtime(settings: Settings, *, worker: bool):
             guard_seconds=command_guard_seconds(settings),
         )
 
-        def make_runs(service, database):
-            options = {
-                "buffer": buffer, "lock": lock, "poll_interval": settings.run_poll_interval_seconds,
-                "renew_interval": max(settings.run_lock_ttl_seconds / 4, 1.0),
-                "text_batch_chars": settings.sse_text_batch_chars,
-                "text_batch_flush_seconds": settings.sse_text_flush_ms / 1000,
-            }
+        def make_runs(service, database) -> RunAccess:
             if worker:
-                return RunHub(service, **options)
-            return DistributedRunHub(service, queue=queue, database=database, **options)
+                return RunHub(
+                    service, buffer=buffer, lock=lock,
+                    poll_interval=settings.run_poll_interval_seconds,
+                    renew_interval=max(settings.run_lock_ttl_seconds / 4, 1.0),
+                    text_batch_chars=settings.sse_text_batch_chars,
+                    text_batch_flush_seconds=settings.sse_text_flush_ms / 1000,
+                )
+            return DistributedRunHub(service, queue=queue, buffer=buffer, lock=lock, database=database)
 
         worker_log_id = f"{socket.gethostname()}-{os.getpid()}" if worker else None
         async with open_runtime(

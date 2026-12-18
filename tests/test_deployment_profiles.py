@@ -1,9 +1,15 @@
 """Multi Worker deployment configuration."""
 
+from contextlib import asynccontextmanager
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+
 import pytest
 
 from ai_coding_harness.config import Settings
 from ai_coding_harness.server import multi_runtime
+from ai_coding_harness.server.distributed_runs import DistributedRunHub
+from ai_coding_harness.server.runs import RunHub
 
 
 def test_default_database_uses_postgres() -> None:
@@ -26,3 +32,30 @@ def test_multi_entrypoints_require_redis_even_with_legacy_inline_config(monkeypa
         multi_runtime.get_settings()
     monkeypatch.setenv("REDIS_URL", "redis://127.0.0.1:6379/0")
     assert multi_runtime.get_settings().redis_required
+
+
+@pytest.mark.parametrize(("open_mode", "hub_type"), [
+    (multi_runtime.open_http_runtime, DistributedRunHub),
+    (multi_runtime.open_worker_runtime, RunHub),
+])
+async def test_runtime_builds_the_hub_for_its_role(monkeypatch, open_mode, hub_type):
+    redis = SimpleNamespace(aclose=AsyncMock())
+    monkeypatch.setattr(multi_runtime, "build_redis", AsyncMock(return_value=redis))
+
+    @asynccontextmanager
+    async def open_runtime(settings, *, make_runs, **kwargs):
+        database = SimpleNamespace()
+        yield SimpleNamespace(database=database, runs=make_runs(SimpleNamespace(), database))
+
+    @asynccontextmanager
+    async def delivery_loop(database, runs):
+        yield
+
+    monkeypatch.setattr(multi_runtime, "open_runtime", open_runtime)
+    monkeypatch.setattr(multi_runtime, "delivery_loop", delivery_loop)
+    settings = Settings(
+        _env_file=None, redis_url="redis://127.0.0.1:6379/0", session_cache_encryption_key="a1" * 32,
+    )
+    async with open_mode(settings) as runtime:
+        assert type(runtime.runs) is hub_type
+    redis.aclose.assert_awaited_once()
