@@ -31,7 +31,7 @@ async def test_resolve_session_marks_the_log_context() -> None:
     """会话 id 是在 ``resolve_session`` 里设的（每个会话级请求的必经点）。
 
     设置点放这儿而不是 ``service.chat``：连 ``/workspace`` 触发的 provisioning 也算这个
-    会话的日志；``RunHub`` 起的那一轮跑在 ``create_task`` 里，会把这个上下文复制过去。
+    会话的日志；``WorkerRunHub`` 起的那一轮跑在 ``create_task`` 里，会把这个上下文复制过去。
     """
     from ai_coding_harness.api.session_lookup import resolve_session
     from ai_coding_harness.observability.context import get_session_id

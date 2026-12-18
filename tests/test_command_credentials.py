@@ -26,14 +26,14 @@ from ai_coding_harness.infra.temporary_credentials import TemporaryCredentials
 from ai_coding_harness.observability.logging import _TraceIdFilter
 from ai_coding_harness.sandbox.types import CommandResult
 from ai_coding_harness.server.agent_worker import AgentWorker
-from ai_coding_harness.server.distributed_runs import DistributedRunHub
+from ai_coding_harness.server.gateway_runs import GatewayRunHub
 from ai_coding_harness.server.interrupts import delivery
 from ai_coding_harness.server.interrupts import service as interrupts
 from ai_coding_harness.server.run_queue import RedisRunQueue
-from ai_coding_harness.server.runs import RunHub
 from ai_coding_harness.server.session_loader import load_worker_session
 from ai_coding_harness.server.turn.approvals import ApprovalStore
 from ai_coding_harness.server.turn.resume import ResumeTurn
+from ai_coding_harness.server.worker_runs import WorkerRunHub
 from ai_coding_harness.session.manager import SessionManager
 from ai_coding_harness.session.sandbox_runtime import SandboxRuntime
 from ai_coding_harness.session.task_context import TaskContext
@@ -124,7 +124,7 @@ async def test_credentials_are_submitted_once_and_restored_by_replacement_worker
     manager.start_provisioning = lambda _session: None
 
     gateway_queue = RedisRunQueue(redis, prefix=settings.redis_prefix)
-    gateway = DistributedRunHub(SimpleNamespace(), queue=gateway_queue, buffer=buffer, lock=lock)
+    gateway = GatewayRunHub(queue=gateway_queue, buffer=buffer, lock=lock)
     app = FastAPI()
     app.state.database, app.state.settings, app.state.runs, app.state.redis = database, settings, gateway, redis
     app.state.manager = manager
@@ -289,7 +289,7 @@ async def test_credentials_are_submitted_once_and_restored_by_replacement_worker
         timed_out = mode == "request-timeout"
         temp = TemporaryCredentials(redis, settings)
         input_key = temp.submission_key(approval_id)
-        gateway._service.pending_interrupt = approvals.pending
+        app.state.service = SimpleNamespace(pending_interrupt=approvals.pending)
         if timed_out:
             async with database.session() as db:
                 row = await interrupts.get_request(db, session_id=session.db_id, interrupt_id=approval_id)
@@ -385,7 +385,7 @@ async def test_credentials_are_submitted_once_and_restored_by_replacement_worker
             records=None, executor=SimpleNamespace(execute=execute),
         )
         service = SimpleNamespace(resume_interrupt=flow.resume)
-        hub = RunHub(service, buffer=buffer, lock=lock)
+        hub = WorkerRunHub(service, buffer=buffer, lock=lock)
         # The old worker claimed the job but died before resuming the graph.
         old_job = await gateway_queue.claim(consumer="old-worker")
         assert old_job is not None
@@ -406,7 +406,7 @@ async def test_credentials_are_submitted_once_and_restored_by_replacement_worker
 
         if timed_out:
             sandbox.run.assert_not_awaited()
-            frames = [frame async for _, frame in hub.subscribe(session.public_id, run_id=job.execution_id)]
+            frames = [frame async for _, frame in gateway.subscribe(session.public_id, run_id=job.execution_id)]
             assert any("等待凭证 TEST_TOKEN 超时" in str(frame) for frame in frames)
             assert frames[-1]["type"] == "done" and not frames[-1].get("paused")
             assert await resumed_approvals.pending(session) is None
@@ -417,7 +417,7 @@ async def test_credentials_are_submitted_once_and_restored_by_replacement_worker
             return
         if mode == "consumed-before-restart":
             sandbox.run.assert_not_awaited()
-            frames = [frame async for _, frame in hub.subscribe(session.public_id, run_id=job.execution_id)]
+            frames = [frame async for _, frame in gateway.subscribe(session.public_id, run_id=job.execution_id)]
             assert any("请核对结果" in str(frame) for frame in frames)
             assert await redis.get(input_key) is None
             await hub.shutdown()
@@ -450,7 +450,7 @@ async def test_credentials_are_submitted_once_and_restored_by_replacement_worker
         assert after_run.status_code == 200 and after_run.json()["execution_id"] == job.execution_id
         assert redis.streams.stream == [] and await redis.get(input_key) is None
         checkpoint = repr(await checkpointer.aget_tuple(restore_config))
-        frames = repr([frame async for _, frame in hub.subscribe(session.public_id, run_id=job.execution_id)])
+        frames = repr([frame async for _, frame in gateway.subscribe(session.public_id, run_id=job.execution_id)])
         assert "sandbox diagnostic" in caplog.text and "[已脱敏]" in caplog.text and "[已脱敏]" in frames
         assert all(value not in artifact for artifact in (checkpoint, frames, caplog.text) for value in credentials)
         async with database.session() as db:

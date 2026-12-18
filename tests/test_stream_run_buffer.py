@@ -18,11 +18,11 @@ from ai_coding_harness.config import Settings
 from ai_coding_harness.db.models import AgentSession, ExecutionRun
 from ai_coding_harness.server import job_delivery
 from ai_coding_harness.server.agent_worker import AgentWorker
-from ai_coding_harness.server.distributed_runs import DistributedRunHub
+from ai_coding_harness.server.gateway_runs import GatewayRunHub
 from ai_coding_harness.server.run_queue import ChatJob, RedisRunQueue, ResumeJob
 from ai_coding_harness.server.run_store import RedisRunLock, RunCursorExpired, run_buffer_key
-from ai_coding_harness.server.runs import RunHub
 from ai_coding_harness.server.stream_run_buffer import RedisStreamRunBuffer
+from ai_coding_harness.server.worker_runs import WorkerRunHub
 from tests.postgres_database import PostgresTestDatabase, postgres_url
 from tests.run_fakes import chat_job
 from tests.session_cache_fake import StubSessionCache
@@ -78,9 +78,9 @@ async def test_distributed_output_can_resume_from_each_gateway(redis_namespace, 
         await db.flush()
     session = SimpleNamespace(public_id=str(owner.public_id), db_id=owner.id)
     lock = RedisRunLock(redis, prefix=prefix)
-    gateway = DistributedRunHub(Service(), queue=queue, buffer=new_buffer(), lock=lock, database=execution_database)
-    other_gateway = DistributedRunHub(
-        Service(), queue=queue, buffer=new_buffer(), lock=lock, database=execution_database,
+    gateway = GatewayRunHub(queue=queue, buffer=new_buffer(), lock=lock, database=execution_database)
+    other_gateway = GatewayRunHub(
+        queue=queue, buffer=new_buffer(), lock=lock, database=execution_database,
     )
     run_id, logical_id = uuid.uuid4().hex, uuid.uuid4().hex
     async with execution_database.session() as db:
@@ -97,7 +97,7 @@ async def test_distributed_output_can_resume_from_each_gateway(redis_namespace, 
     async def load_session(_):
         return session
 
-    worker_hub = RunHub(Service(), buffer=new_buffer(), lock=RedisRunLock(redis, prefix=prefix))
+    worker_hub = WorkerRunHub(Service(), buffer=new_buffer(), lock=RedisRunLock(redis, prefix=prefix))
     worker = AgentWorker(
         settings=Settings(_env_file=None),
         runs=worker_hub,

@@ -39,7 +39,7 @@ async def resolve_session(
     优先读取会话快照，未命中时根据数据库记录组装会话描述。工作区到真正要用时再按需重连或重建。
 
     **这里也是「会话」这个日志维度的唯一设置点**：每个会话级请求都从这里过，所以它下面
-    的所有日志（含 ``/workspace`` 触发的 provisioning）都带上会话 id；``RunHub`` 起的那一轮
+    的所有日志（含 ``/workspace`` 触发的 provisioning）都带上会话 id；``WorkerRunHub`` 起的那一轮
     跑在 ``create_task`` 里，创建时会把当前上下文复制过去，于是那一轮的日志也带着它。
     请求各自在自己的 task 里跑，所以这个 set 不会串到别的请求上。
     """

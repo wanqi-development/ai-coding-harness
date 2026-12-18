@@ -35,6 +35,10 @@ class RunCursorExpired(ValueError):
     """The requested run or some of its unread frames expired."""
 
 
+class RunInProgress(RuntimeError):
+    """Another execution already owns or is queued for this session."""
+
+
 def run_buffer_key(session_id: str, run_id: str) -> str:
     return f"{session_id}:{run_id}"
 
@@ -42,7 +46,7 @@ def run_buffer_key(session_id: str, run_id: str) -> str:
 class RunLock(Protocol):
     """一个会话的**运行权**：同一会话同一时刻只该有一个 worker 在跑。"""
 
-    #: 这份实现是不是跨进程的。``RunHub`` 只给跨进程的那份挂「盯终止请求 + 续期」的
+    #: 这份实现是不是跨进程的。``WorkerRunHub`` 只给跨进程的那份挂「盯终止请求 + 续期」的
     #: 后台任务：进程内的取消本来就够快，多一个 0.2s 的轮询只是白忙。
     cross_process: bool
 
@@ -60,8 +64,27 @@ class RunLock(Protocol):
 
         给「这一轮还有人推进吗」当存活信号：运行权带 TTL 且由持有者定期续期，持有者进程被
         kill / 重启之后锁最多一个 TTL 就没了 —— 而缓冲只是数据、没有心跳，有 ``seq`` 但
-        永远等不到 ``done`` 的残留状态会一直骗人（见 ``RunHub.is_running`` 的注释）。
+        永远等不到 ``done`` 的残留状态会一直骗人。
         """
+
+
+async def has_running_output(buffer: RunBuffer, lock: RunLock, session_id: str) -> bool:
+    if not await buffer.exists(session_id) or await buffer.is_done(session_id):
+        return False
+    if not await lock.held(session_id):
+        logger.warning("本轮已无持有者（进程重启或被杀），按未在跑处理：%s", session_id)
+        return False
+    return True
+
+
+async def request_output_cancel(buffer: RunBuffer, session_id: str, execution_id: str | None) -> bool:
+    if execution_id is None:
+        return False
+    key = run_buffer_key(session_id, execution_id)
+    if await buffer.is_done(key):
+        return False
+    await buffer.request_cancel(key)
+    return True
 
 
 class RedisRunLock(RedisBacked):

@@ -1,11 +1,11 @@
-"""``RunHub``：把一轮对话从 HTTP 请求的生命周期里剥出来。
+"""``WorkerRunHub``：把一轮对话从 HTTP 请求的生命周期里剥出来。
 
 守的就是这个 bug：``EventSourceResponse`` 收到 ``http.disconnect`` 时会取消整个 task
 group，而运行原来直接挂在那个请求上 —— **浏览器一刷新，这一轮就被杀掉**，``_run_agent``
 走不到收尾的落库，成果与 token 一起丢。这里钉住「订阅者弃流不影响运行」，以及重放、
 游标、并发拒绝这几条。假件见 ``tests/run_fakes.py``。
 
-末尾两节是「终止」：用户点按钮 → ``POST /sessions/{id}/cancel`` → ``RunHub.cancel``。
+末尾两节是「终止」：用户点按钮 → ``POST /sessions/{id}/cancel`` → ``WorkerRunHub.cancel``。
 取消不是故障，所以流要干净收尾（不产 error 帧）、重按要幂等。
 """
 
@@ -22,7 +22,8 @@ from fastapi import FastAPI
 from ai_coding_harness.agent.turn_context import TurnContext, TurnRequest
 from ai_coding_harness.api.routes import sessions as sessions_route
 from ai_coding_harness.server.run_queue import ResumeJob
-from ai_coding_harness.server.runs import RUN_ERROR_MESSAGE, RunHub, RunInProgress
+from ai_coding_harness.server.run_store import RunInProgress
+from ai_coding_harness.server.worker_runs import RUN_ERROR_MESSAGE, WorkerRunHub
 from tests.run_fakes import (
     BoomService,
     GatedService,
@@ -30,13 +31,14 @@ from tests.run_fakes import (
     StubSession,
     build_test_run_hub,
     execute_test_chat,
+    output_gateway_for,
     settle,
 )
 from tests.session_cache_fake import StubSessionCache
 
 
-async def _drain(hub: RunHub, session_id: str, after: int = 0) -> list[tuple[int, dict]]:
-    return [(seq, frame) async for seq, frame in hub.subscribe(session_id, after)]
+async def _drain(hub: WorkerRunHub, session_id: str, after: int = 0) -> list[tuple[int, dict]]:
+    return [(seq, frame) async for seq, frame in output_gateway_for(hub).subscribe(session_id, after)]
 
 
 class _FlakyLock:
@@ -85,7 +87,7 @@ async def test_a_lapsed_lock_is_taken_back_and_the_run_keeps_going(caplog) -> No
         renew_interval=0.01,
         poll_interval=0.01,
     )
-    caplog.set_level("INFO", logger="ai_coding_harness.server.runs")
+    caplog.set_level("INFO", logger="ai_coding_harness.server.worker_runs")
     await execute_test_chat(hub, "s", StubSession(), "hi")
 
     await settle()
@@ -102,7 +104,7 @@ async def test_a_lock_stolen_by_another_worker_ends_this_run(caplog) -> None:
     lock = _FlakyLock(reacquire=False)
     service = GatedService([{"type": "done"}])
     hub = build_test_run_hub(service, lock=lock, renew_interval=0.01, poll_interval=0.01)
-    caplog.set_level("WARNING", logger="ai_coding_harness.server.runs")
+    caplog.set_level("WARNING", logger="ai_coding_harness.server.worker_runs")
     await execute_test_chat(hub, "s", StubSession(), "hi")
 
     await asyncio.sleep(0.05)
@@ -176,7 +178,7 @@ async def test_a_subscriber_joining_mid_run_replays_then_follows_live() -> None:
     got: list[tuple[int, dict]] = []
 
     async def collect() -> None:
-        async for seq, frame in hub.subscribe("s", 0):
+        async for seq, frame in output_gateway_for(hub).subscribe("s", 0):
             got.append((seq, frame))
 
     task = asyncio.create_task(collect())
@@ -199,7 +201,7 @@ async def test_abandoning_a_subscriber_does_not_kill_the_run() -> None:
     await execute_test_chat(hub, "s", StubSession(), "hi")
     await svc.advance(1)
 
-    stream = hub.subscribe("s", 0)
+    stream = output_gateway_for(hub).subscribe("s", 0)
     assert await anext(stream) == (1, {"type": "ai", "content": "a"})
     await stream.aclose()
 
@@ -239,9 +241,9 @@ async def test_a_cursor_stays_on_its_run_after_the_next_run_starts() -> None:
     try:
         await settle()
         assert first != second
-        assert await hub.latest_run_id("s") == second
+        assert await output_gateway_for(hub).latest_run_id("s") == second
         assert await hub.is_running("s")
-        assert [item async for item in hub.subscribe("s", after=1, run_id=first)] == [
+        assert [item async for item in output_gateway_for(hub).subscribe("s", after=1, run_id=first)] == [
             (2, {"type": "ai", "content": "old-2"}),
         ]
     finally:
@@ -279,7 +281,7 @@ async def test_cancel_before_pump_starts_keeps_run_owned_until_finalized() -> No
         await execute_test_chat(hub, "s", StubSession(), "too soon")
     with pytest.raises(asyncio.CancelledError):
         await hub.wait("s")
-    assert [frame async for _, frame in hub.subscribe("s", run_id=first)] == [
+    assert [frame async for _, frame in output_gateway_for(hub).subscribe("s", run_id=first)] == [
         {"type": "done", "cancelled": True},
     ]
     assert await execute_test_chat(hub, "s", StubSession(), "after cleanup") != first
@@ -355,7 +357,7 @@ async def test_cancel_ends_an_attached_stream_without_an_error_frame() -> None:
     got: list[tuple[int, dict]] = []
 
     async def collect() -> None:
-        async for seq, frame in hub.subscribe("s", 0):
+        async for seq, frame in output_gateway_for(hub).subscribe("s", 0):
             got.append((seq, frame))
 
     task = asyncio.create_task(collect())
@@ -580,7 +582,7 @@ async def test_resume_updates_the_original_assistant_record():
             ))
             yield {"type": "done"}
 
-    hub = RunHub(Service(), buffer=MemoryRunBuffer(), lock=MemoryRunLock())
+    hub = WorkerRunHub(Service(), buffer=MemoryRunBuffer(), lock=MemoryRunLock())
     try:
         async with database.session() as db:
             row = AgentSession(public_id=uuid4())
@@ -606,7 +608,7 @@ async def test_resume_updates_the_original_assistant_record():
             detail = await db.get(SessionRecordDetail, row.id)
             assert detail.content == "before pause and after resume"
             assert detail.extra["execution_id"] == execution_id
-        assert [frame async for _, frame in hub.subscribe(session.public_id, run_id=first)] == [
+        assert [frame async for _, frame in output_gateway_for(hub).subscribe(session.public_id, run_id=first)] == [
             {"type": "done", "paused": True},
         ]
     finally:

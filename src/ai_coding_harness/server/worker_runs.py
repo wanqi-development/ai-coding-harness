@@ -1,4 +1,4 @@
-"""Own background Agent runs independently of HTTP and serve per-execution replay.
+"""Execute Agent jobs and manage Worker-local tasks.
 
 Workers share Redis Streams and use a watcher for cross-process cancellation
 and lock renewal.
@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from collections.abc import AsyncIterator, Awaitable, Callable
+from collections.abc import Awaitable, Callable
 from contextlib import aclosing, suppress
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any
@@ -27,7 +27,10 @@ from ai_coding_harness.server.run_queue import AgentJob, ChatJob, ResumeJob
 from ai_coding_harness.server.run_store import (
     RunBuffer,
     RunCursorExpired,
+    RunInProgress,
     RunLock,
+    has_running_output,
+    request_output_cancel,
     run_buffer_key,
 )
 
@@ -43,9 +46,6 @@ FinalizeExecution = Callable[[ExecutionStatus, dict[str, Any] | None], Awaitable
 RUN_ERROR_MESSAGE = "本轮运行异常，请重试。"
 
 
-class RunInProgress(RuntimeError):
-    """同一会话已有一轮在跑 —— 两轮并发会互相踩（同一个 thread_id、同一个工作区）。"""
-
 @dataclass
 class _Local:
     """Local handle for one execution and its output stream."""
@@ -59,108 +59,8 @@ class _Local:
     session: Any = None
 
 
-class RunAccess:
-    """Subscribe to published frames and coordinate cancellation / interrupts.
-
-    The gateway and local executor share this contract, not an execution task registry.
-    """
-
-    def __init__(
-        self, service: HarnessService, *, buffer: RunBuffer, lock: RunLock,
-    ) -> None:
-        self._service = service
-        self._buffer = buffer
-        self._lock = lock
-
-    async def latest_run_id(self, session_id: str) -> str | None:
-        return await self._buffer.latest_run_id(session_id)
-
-    async def has_run(self, session_id: str, run_id: str) -> bool:
-        return await self._buffer.exists(run_buffer_key(session_id, run_id))
-
-    async def has_execution_lease(self, session_id: str) -> bool:
-        return await self._lock.held(session_id)
-
-    async def is_run_finished(self, session_id: str, run_id: str) -> bool:
-        return await self._buffer.is_done(run_buffer_key(session_id, run_id))
-
-    async def subscribe(
-        self, session_id: str, after: int = 0, *, run_id: str | None = None
-    ) -> AsyncIterator[tuple[int, dict[str, Any]]]:
-        """从帧号 ``after`` 之后开始产帧，直到本轮结束。
-
-        会话没有在跑（也从没跑过）就直接返回，调用方得到一条空流。订阅者随时可以弃流
-        （``aclose()`` / 被取消），**不会**影响运行本身。
-        """
-        selected = run_id or await self._buffer.latest_run_id(session_id)
-        if selected is None:
-            return
-        key = run_buffer_key(session_id, selected)
-        cursor = max(after, 0)
-        while True:
-            finished = await self._buffer.is_done(key)
-            frames = await (
-                self._buffer.read(key, cursor) if finished
-                else self._buffer.read_wait(key, cursor)
-            )
-            for seq, frame in frames:
-                cursor = seq
-                yield seq, frame
-                if frame.get("type") == "done":
-                    return
-            if finished and not frames:
-                return
-
-
-    # -- 状态与清理 ---------------------------------------------------------
-    async def pending_clarification(self, session: Session) -> dict[str, Any] | None:
-        """当前会话的待澄清项（刷新页面时前端恢复弹窗用）。"""
-        return await self._service.pending_clarification(session)
-
-    async def pending_interrupt(self, session: Session) -> dict[str, Any] | None:
-        lookup = getattr(self._service, "pending_interrupt", None)
-        return await lookup(session) if lookup is not None else None
-
-    async def is_running(self, session_id: str) -> bool:
-        """这个会话现在有没有一轮在跑（本进程的、或别的 worker 的）。"""
-        if not await self._buffer.exists(session_id):
-            return False
-        if await self._buffer.is_done(session_id):
-            return False
-        # 部署在不同进程时，Redis 输出可能仍在保留期内，但没有租约就不再算正在运行。
-        if not await self._lock.held(session_id):
-            logger.warning("本轮已无持有者（进程重启或被杀），按未在跑处理：%s", session_id)
-            return False
-        return True
-
-    async def is_busy_for_archive(self, session_id: str) -> bool:
-        if await self.is_running(session_id):
-            return True
-        # In distributed mode, an unavailable Redis lock must fail closed. A worker
-        # can still own the workspace even when the gateway cannot see its buffer.
-        return not self._lock.cross_process or await self._lock.held(session_id)
-
-    async def cancel(self, session_id: str) -> bool:
-        """Stop execution without discarding already published frames."""
-        if not self._lock.cross_process:
-            return False
-
-        selected = await self.latest_run_id(session_id)
-        if selected is None:
-            return False
-        key = run_buffer_key(session_id, selected)
-        if await self._buffer.is_done(key):
-            return False
-        await self._buffer.request_cancel(key)
-        return True
-
-
-    async def shutdown(self) -> None:
-        pass
-
-
-class RunHub(RunAccess):
-    """运行注册表：启动、订阅、取状态、取消。
+class WorkerRunHub:
+    """Worker 运行注册表：执行、监控、写入输出和清理。
 
     由 Worker 注入 Redis 缓冲和运行锁。
     ``poll_interval`` 只用于 distributed 的 watcher（检查终止请求及
@@ -178,11 +78,9 @@ class RunHub(RunAccess):
         text_batch_chars: int = 1,
         text_batch_flush_seconds: float = 0.0,
     ) -> None:
-        super().__init__(
-            service,
-            buffer=buffer,
-            lock=lock,
-        )
+        self._service = service
+        self._buffer = buffer
+        self._lock = lock
         self._poll = poll_interval
         self._renew_interval = renew_interval
         self._text_batch_chars = max(1, int(text_batch_chars))
@@ -200,11 +98,11 @@ class RunHub(RunAccess):
         if not await self._lock.acquire(session_id):
             raise RunInProgress(session_id)
         try:
-            if isinstance(job, ChatJob) and await self.pending_interrupt(session):
+            if isinstance(job, ChatJob) and await self._has_pending_interrupt(session):
                 raise RunInProgress(session_id)
             execution_id = job.execution_id
             if execution_id is None:
-                execution_id = await self.latest_run_id(session_id)
+                execution_id = await self._buffer.latest_run_id(session_id)
             if execution_id is None:
                 raise RunCursorExpired(session_id)
         except BaseException:
@@ -356,12 +254,18 @@ class RunHub(RunAccess):
             except Exception:  # pragma: no cover —— 两个实现都自己吞了，兜个底
                 logger.exception("检查运行状态时出错：public_id=%s", session_id)
 
-    # -- 订阅 ---------------------------------------------------------------
+    async def _has_pending_interrupt(self, session: Session) -> bool:
+        lookup = getattr(self._service, "pending_interrupt", None)
+        return lookup is not None and bool(await lookup(session))
+
+    async def has_execution_lease(self, session_id: str) -> bool:
+        return await self._lock.held(session_id)
+
     async def is_running(self, session_id: str) -> bool:
         local = self._runs.get(session_id)
         if local is not None and not local.done:
             return True
-        return await super().is_running(session_id)
+        return await has_running_output(self._buffer, self._lock, session_id)
 
     async def is_output_interrupted(self, session: Session, execution_id: str) -> bool:
         check = getattr(self._service, "is_output_interrupted", None)
@@ -388,7 +292,7 @@ class RunHub(RunAccess):
         self, session_id: str, error: str, *, run_id: str | None = None
     ) -> None:
         """Terminate a gateway-created run that failed before a local task started."""
-        selected = run_id or await self.latest_run_id(session_id)
+        selected = run_id or await self._buffer.latest_run_id(session_id)
         if selected is None:
             return
         key = run_buffer_key(session_id, selected)
@@ -402,11 +306,13 @@ class RunHub(RunAccess):
         local = self._runs.get(session_id)
         if local is not None and not local.done:
             return self._request_local_cancel(local)
-        return await super().cancel(session_id)
+        if not self._lock.cross_process:
+            return False
+        selected = await self._buffer.latest_run_id(session_id)
+        return await request_output_cancel(self._buffer, session_id, selected)
 
     async def shutdown(self) -> None:
         """进程退出前收掉所有在跑的轮次，别让它们在后端已经拆池子时还去写库。"""
-        await super().shutdown()
         tasks: list[asyncio.Task] = []
         sessions: list[Any] = []
         for run in list(self._runs.values()):

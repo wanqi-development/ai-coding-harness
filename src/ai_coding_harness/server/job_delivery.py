@@ -11,9 +11,9 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from ai_coding_harness.db import Database
 from ai_coding_harness.db.dao.execution_runs import ExecutionStatus
 from ai_coding_harness.db.models import AgentSession, ExecutionRun
-from ai_coding_harness.server.distributed_runs import DistributedRunHub
+from ai_coding_harness.server.gateway_runs import GatewayRunHub
 from ai_coding_harness.server.run_queue import AgentJob, ChatJob, ResumeJob
-from ai_coding_harness.server.runs import RunInProgress
+from ai_coding_harness.server.run_store import RunInProgress
 
 logger = logging.getLogger(__name__)
 
@@ -39,7 +39,7 @@ async def pending_execution(db: AsyncSession, session_id: int) -> str | None:
     )
 
 
-async def deliver(database: Database, runs: DistributedRunHub, execution_id: str, *, due_only: bool = False) -> bool:
+async def deliver(database: Database, runs: GatewayRunHub, execution_id: str, *, due_only: bool = False) -> bool:
     """Return whether delivery no longer needs to wait or retry.
 
     Background retries skip locked rows and treat them as still pending.
@@ -93,7 +93,7 @@ async def deliver(database: Database, runs: DistributedRunHub, execution_id: str
         return True
 
 
-async def retry_due(database: Database, runs: DistributedRunHub) -> None:
+async def retry_due(database: Database, runs: GatewayRunHub) -> None:
     async with database.session() as db:
         ready = list(await db.scalars(
             select(ExecutionRun.id)

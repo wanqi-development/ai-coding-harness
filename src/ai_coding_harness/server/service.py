@@ -46,7 +46,7 @@ from .turn.usage import TurnUsage
 
 
 class HarnessService:
-    """Stable API for RunHub and HTTP, with explicit workflow composition."""
+    """Stable API for WorkerRunHub and HTTP, with explicit workflow composition."""
 
     def __init__(
         self,

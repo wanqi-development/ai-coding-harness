@@ -1,8 +1,9 @@
-"""ASGI-side RunHub that submits work to separate Agent workers."""
+"""Gateway task delivery, execution status, and output replay."""
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+from collections.abc import AsyncIterator
+from typing import Any
 
 from sqlalchemy import select
 
@@ -10,21 +11,26 @@ from ai_coding_harness.db import Database
 from ai_coding_harness.db.dao.execution_runs import ACTIVE
 from ai_coding_harness.db.models import AgentSession, ExecutionRun
 from ai_coding_harness.server.run_queue import AgentJob, RedisRunQueue
-from ai_coding_harness.server.run_store import RunBuffer, RunCursorExpired, RunLock, run_buffer_key
-from ai_coding_harness.server.runs import RunAccess, RunInProgress
+from ai_coding_harness.server.run_store import (
+    RunBuffer,
+    RunCursorExpired,
+    RunInProgress,
+    RunLock,
+    has_running_output,
+    request_output_cancel,
+    run_buffer_key,
+)
 
-if TYPE_CHECKING:
-    from ai_coding_harness.server.service import HarnessService
 
-
-class DistributedRunHub(RunAccess):
+class GatewayRunHub:
     """Gateway coordinator: no local Agent task is started here."""
 
     def __init__(
-        self, service: HarnessService, *, queue: RedisRunQueue, buffer: RunBuffer, lock: RunLock,
+        self, *, queue: RedisRunQueue, buffer: RunBuffer, lock: RunLock,
         database: Database | None = None,
     ) -> None:
-        super().__init__(service, buffer=buffer, lock=lock)
+        self._buffer = buffer
+        self._lock = lock
         self._queue = queue
         self._database = database
 
@@ -41,7 +47,16 @@ class DistributedRunHub(RunAccess):
             return True
         if await self._queue.has_job(session_id):
             return True
-        return await super().is_running(session_id)
+        return await has_running_output(self._buffer, self._lock, session_id)
+
+    async def has_execution_lease(self, session_id: str) -> bool:
+        return await self._lock.held(session_id)
+
+    async def is_busy_for_archive(self, session_id: str) -> bool:
+        if await self.is_running(session_id):
+            return True
+        # The worker can still hold the lease before any output is visible.
+        return not self._lock.cross_process or await self.has_execution_lease(session_id)
 
     async def _active_execution(self, session_id: str) -> str | None:
         if self._database is None:
@@ -54,15 +69,22 @@ class DistributedRunHub(RunAccess):
             )
 
     async def latest_run_id(self, session_id: str) -> str | None:
-        return await self._active_execution(session_id) or await super().latest_run_id(session_id)
+        return await self._active_execution(session_id) or await self._buffer.latest_run_id(session_id)
+
+    async def has_run(self, session_id: str, run_id: str) -> bool:
+        return await self._buffer.exists(run_buffer_key(session_id, run_id))
 
     async def cancel(self, session_id: str) -> bool:
         if execution_id := await self._active_execution(session_id):
             await self._buffer.request_cancel(run_buffer_key(session_id, execution_id))
             return True
-        return await super().cancel(session_id)
+        if not self._lock.cross_process:
+            return False
+        return await request_output_cancel(self._buffer, session_id, await self.latest_run_id(session_id))
 
-    async def subscribe(self, session_id: str, after: int = 0, *, run_id: str | None = None):
+    async def subscribe(
+        self, session_id: str, after: int = 0, *, run_id: str | None = None,
+    ) -> AsyncIterator[tuple[int, dict[str, Any]]]:
         selected = run_id or await self.latest_run_id(session_id)
         if selected is None:
             return
@@ -85,6 +107,3 @@ class DistributedRunHub(RunAccess):
                         )
                     if status not in ACTIVE:
                         raise RunCursorExpired(key)
-
-
-__all__ = ["DistributedRunHub"]

@@ -28,7 +28,8 @@ from ai_coding_harness.observability.context import reset_session_id, set_sessio
 from ai_coding_harness.server import execution_lifecycle
 from ai_coding_harness.server.interrupts import service as interrupts
 from ai_coding_harness.server.run_queue import AgentJob, RedisRunQueue, ResumeJob
-from ai_coding_harness.server.runs import RunHub, RunInProgress
+from ai_coding_harness.server.run_store import RunInProgress
+from ai_coding_harness.server.worker_runs import WorkerRunHub
 
 logger = logging.getLogger(__name__)
 
@@ -40,7 +41,7 @@ class AgentWorker:
         self,
         *,
         settings: Settings,
-        runs: RunHub,
+        runs: WorkerRunHub,
         queue: RedisRunQueue,
         session_loader,
         refresh_settings=None,
@@ -157,7 +158,7 @@ class AgentWorker:
                 current = asyncio.current_task()
                 if current is not None and current.cancelling():
                     raise
-                # The run itself was cancelled by the user. The RunHub already
+                # The run itself was cancelled by the user. The WorkerRunHub already
                 # persisted the interrupted record; acknowledge the job so it
                 # is not replayed.
             await self._queue.ack(

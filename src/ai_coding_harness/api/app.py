@@ -24,9 +24,10 @@ from ai_coding_harness.api.routes import (
 )
 from ai_coding_harness.auth.middleware import AuthMiddleware
 from ai_coding_harness.config import Settings
+from ai_coding_harness.server.gateway_runs import GatewayRunHub
 from ai_coding_harness.server.runtime import Runtime
 
-RuntimeFactory = Callable[[Settings], AbstractAsyncContextManager[Runtime]]
+RuntimeFactory = Callable[[Settings], AbstractAsyncContextManager[Runtime[GatewayRunHub]]]
 
 
 def create_app(settings: Settings, runtime_factory: RuntimeFactory) -> FastAPI:

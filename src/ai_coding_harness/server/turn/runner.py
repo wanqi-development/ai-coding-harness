@@ -224,7 +224,7 @@ class TurnExecutor:
                 "redact_terms": terms,
                 # 仅由外层汇总整轮调用次数。
                 "log_outer_turn_calls": True,
-                # RunHub grants one turn at a time. A planning turn has no active coder.
+                # WorkerRunHub grants one turn at a time. A planning turn has no active coder.
                 "allow_stopped_plan_close": profile.form == PLAN_FORM,
             },
             recursion_limit=self._settings.agent_recursion_limit,

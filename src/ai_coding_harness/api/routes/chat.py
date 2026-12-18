@@ -1,6 +1,6 @@
 """Chat route — SSE streaming; 业务逻辑在 server 层。
 
-运行本身在 ``RunAccess`` 里，HTTP 只是订阅者：请求断了断的是订阅，不是这一轮。
+Worker 执行任务，HTTP 订阅 Gateway 的输出：断开连接时任务可以继续执行。
 """
 
 from __future__ import annotations
@@ -25,9 +25,8 @@ from ai_coding_harness.db.dao.execution_runs import ACTIVE, ExecutionStatus
 from ai_coding_harness.db.models import ExecutionRun
 from ai_coding_harness.server import job_delivery
 from ai_coding_harness.server.chat_submission import build_chat_payload
-from ai_coding_harness.server.distributed_runs import DistributedRunHub
-from ai_coding_harness.server.run_store import RunCursorExpired
-from ai_coding_harness.server.runs import RunAccess, RunInProgress
+from ai_coding_harness.server.gateway_runs import GatewayRunHub
+from ai_coding_harness.server.run_store import RunCursorExpired, RunInProgress
 
 
 class ChatInputRoute(CredentialInputRoute):
@@ -56,7 +55,7 @@ def _sse(seq: int, event: dict[str, Any]) -> dict[str, str]:
 
 
 async def _stream(
-    runs: RunAccess, session_id: str, after: int, execution_id: str | None
+    runs: GatewayRunHub, session_id: str, after: int, execution_id: str | None
 ) -> AsyncIterator[dict[str, str]]:
     try:
         kwargs = {"run_id": execution_id} if execution_id else {}
@@ -93,12 +92,12 @@ async def chat(
     （同一个 thread_id、同一个工作区）。
     """
     state = request.app.state
-    runs: DistributedRunHub = state.runs
+    runs: GatewayRunHub = state.runs
     try:
         async with session_mutation(request, session_id) as db:
             session = await resolve_session(request, session_id)
             session_id = session.public_id
-            if await job_delivery.pending_execution(db, session.db_id) or await runs.pending_interrupt(session):
+            if await job_delivery.pending_execution(db, session.db_id) or await state.service.pending_interrupt(session):
                 raise RunInProgress(session_id)
             try:
                 if await runs.is_running(session_id):
@@ -136,7 +135,7 @@ async def stream(
     本轮已结束（缓冲还在）也能用 —— 拿到的是完整重放，前端据此把这一轮补全。
     """
     session = await resolve_session(request, session_id, allow_admin_read=True)
-    runs: RunAccess = request.app.state.runs
+    runs: GatewayRunHub = request.app.state.runs
     if "run_id" in request.query_params or after < 0:
         raise HTTPException(status_code=400, detail="请使用 execution_id 和非负游标")
     if execution_id is not None:

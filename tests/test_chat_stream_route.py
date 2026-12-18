@@ -22,7 +22,7 @@ from ai_coding_harness.api.routes import chat as chat_route
 from ai_coding_harness.api.routes import interrupts
 from ai_coding_harness.config import Settings
 from ai_coding_harness.db.models import AgentSession, ExecutionRun
-from ai_coding_harness.server.distributed_runs import DistributedRunHub
+from ai_coding_harness.server.gateway_runs import GatewayRunHub
 from ai_coding_harness.server.output_run_context import current_execution_id, current_logical_run
 from tests.memory_run_store import MemoryRunBuffer, MemoryRunLock
 from tests.run_fakes import GatedService, ScriptedService, build_test_run_hub, settle
@@ -38,6 +38,10 @@ def _app(service: Any) -> FastAPI:
     app.state.session_cache = StubSessionCache({"s-1": owner})
     buffer, lock = MemoryRunBuffer(), MemoryRunLock()
     worker = build_test_run_hub(service, buffer=buffer, lock=lock)
+    app.state.worker = worker
+    app.state.service = SimpleNamespace(
+        pending_interrupt=getattr(service, "pending_interrupt", AsyncMock(return_value=None)),
+    )
 
     async def publish(job):
         session = app.state.session_cache.sessions[job.session_id]
@@ -45,7 +49,7 @@ def _app(service: Any) -> FastAPI:
         return True
 
     queue = SimpleNamespace(publish=publish, has_job=worker.is_running)
-    app.state.runs = DistributedRunHub(service, queue=queue, buffer=buffer, lock=lock)
+    app.state.runs = GatewayRunHub(queue=queue, buffer=buffer, lock=lock)
 
     # 仅在事务退出后让投递方看见新记录。数据库集成用例会替换此夹具。
     records = {}
@@ -388,7 +392,7 @@ async def test_interrupt_routes_resume_same_turn_on_new_stream(kind, choice, rou
         assert repeated.status_code == 200 and repeated.json() == result
         assert (await client.get(path, params={"run_id": info["run_id"]})).status_code == 400
         assert (await client.get(path, params={"execution_id": info["run_id"]})).status_code == 410
-    await app.state.runs.shutdown()
+    await app.state.worker.shutdown()
 
 
 async def test_queued_resume_stream_waits_even_when_redis_is_offline():
@@ -450,7 +454,7 @@ async def test_chat_delivery_survives_redis_failure_and_gateway_restart(route_da
             public_id=sid, db_id=owner.id, user_id=None, repo=SimpleNamespace(token=repo_secret),
         ),
     })
-    app.state.runs = DistributedRunHub(service, queue=queue, buffer=buffer, lock=MemoryRunLock())
+    app.state.runs = GatewayRunHub(queue=queue, buffer=buffer, lock=MemoryRunLock())
 
     client = _Client("POST", f"/chat/{sid}", body=json.dumps({
         "message": f"hello {repo_secret} {token}",
@@ -480,7 +484,7 @@ async def test_chat_delivery_survives_redis_failure_and_gateway_restart(route_da
         assert row.job_payload["answers"] == expected_answers
         row.next_attempt_at = datetime.now(UTC) - timedelta(seconds=1)
 
-    app.state.runs = DistributedRunHub(service, queue=queue, buffer=buffer, lock=MemoryRunLock())
+    app.state.runs = GatewayRunHub(queue=queue, buffer=buffer, lock=MemoryRunLock())
     redis.failure = "lost reply"
     await job_delivery.retry_due(database, app.state.runs)
     redis.failure = None

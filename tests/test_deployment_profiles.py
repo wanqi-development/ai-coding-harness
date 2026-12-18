@@ -8,8 +8,8 @@ import pytest
 
 from ai_coding_harness.config import Settings
 from ai_coding_harness.server import multi_runtime
-from ai_coding_harness.server.distributed_runs import DistributedRunHub
-from ai_coding_harness.server.runs import RunHub
+from ai_coding_harness.server.gateway_runs import GatewayRunHub
+from ai_coding_harness.server.worker_runs import WorkerRunHub
 
 
 def test_default_database_uses_postgres() -> None:
@@ -35,8 +35,8 @@ def test_multi_entrypoints_require_redis_even_with_legacy_inline_config(monkeypa
 
 
 @pytest.mark.parametrize(("open_mode", "hub_type"), [
-    (multi_runtime.open_http_runtime, DistributedRunHub),
-    (multi_runtime.open_worker_runtime, RunHub),
+    (multi_runtime.open_http_runtime, GatewayRunHub),
+    (multi_runtime.open_worker_runtime, WorkerRunHub),
 ])
 async def test_runtime_builds_the_hub_for_its_role(monkeypatch, open_mode, hub_type):
     redis = SimpleNamespace(aclose=AsyncMock())

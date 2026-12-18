@@ -3,10 +3,10 @@
 from __future__ import annotations
 
 import logging
-from collections.abc import Callable
+from collections.abc import AsyncIterator, Callable
 from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Generic, TypeVar
 
 from ai_coding_harness.agent.llm import build_fallback, build_model
 from ai_coding_harness.auth.service import AuthService
@@ -22,18 +22,19 @@ from ai_coding_harness.server.model_settings import (
     apply_model_providers,
     apply_provider_models,
 )
-from ai_coding_harness.server.runs import RunAccess
 from ai_coding_harness.server.service import HarnessService
+from ai_coding_harness.server.worker_runs import WorkerRunHub
 from ai_coding_harness.session.manager import SessionManager
 from ai_coding_harness.session.session_cache import SessionSnapshotCache
 from ai_coding_harness.session.state import build_checkpointer, build_store, close_persistence
 from ai_coding_harness.tools.web_search import build_web_search_tool
 
 logger = logging.getLogger(__name__)
+RunHubT = TypeVar("RunHubT")
 
 
 @dataclass
-class Runtime:
+class Runtime(Generic[RunHubT]):
     settings: Settings
     database: Database
     store: Any
@@ -41,7 +42,7 @@ class Runtime:
     manager: SessionManager
     service: HarnessService
     session_cache: SessionSnapshotCache
-    runs: RunAccess
+    runs: RunHubT
     auth_service: AuthService
     user_admin_service: UserAdminService
     redis: Any = None
@@ -58,13 +59,13 @@ async def refresh_models(settings: Settings, database: Database) -> None:
 async def open_runtime(
     settings: Settings,
     *,
-    make_runs: Callable[[HarnessService, Database], RunAccess],
+    make_runs: Callable[[HarnessService, Database], RunHubT],
     session_cache: SessionSnapshotCache,
     circuit_store: CircuitStore | None = None,
     redis: Any = None,
     run_jobs: Any = None,
     worker_log_id: str | None = None,
-):
+) -> AsyncIterator[Runtime[RunHubT]]:
     if worker_log_id is None:
         setup_logging(settings)
     else:
@@ -98,7 +99,8 @@ async def open_runtime(
             settings=settings, manager=manager, database=database,
         )
         runs = make_runs(service, database)
-        stack.push_async_callback(runs.shutdown)
+        if isinstance(runs, WorkerRunHub):
+            stack.push_async_callback(runs.shutdown)
         runtime = Runtime(
             settings=settings, database=database, store=store, checkpointer=checkpointer,
             manager=manager, service=service, session_cache=session_cache, runs=runs,

@@ -66,7 +66,7 @@ from ai_coding_harness.server.archive_storage import (
     archive_store,
     discard_uncommitted_archive,
 )
-from ai_coding_harness.server.distributed_runs import DistributedRunHub
+from ai_coding_harness.server.gateway_runs import GatewayRunHub
 from ai_coding_harness.server.interrupts import service as interrupts
 from ai_coding_harness.server.service import WORKSPACE_ERROR_MESSAGE
 from ai_coding_harness.server.session_archive import (
@@ -221,7 +221,7 @@ async def get_session_detail(session_id: str, request: Request) -> SessionDetail
     latest = getattr(runs, "latest_run_id", None)
     canonical_id = str(row.public_id)
     pending_delivery = None
-    if row.status == "active" and isinstance(runs, DistributedRunHub):
+    if row.status == "active" and isinstance(runs, GatewayRunHub):
         async with db.session() as connection:
             pending_delivery = await job_delivery.pending_execution(connection, row.id)
     return SessionDetail(
@@ -619,7 +619,7 @@ async def get_pending_clarification(
 ) -> ClarificationInfo | None:
     """当前待回答的意图澄清；刷新页面后前端据此恢复弹窗。"""
     session = await resolve_session(request, session_id)
-    data = await request.app.state.runs.pending_clarification(session)
+    data = await request.app.state.service.pending_clarification(session)
     return None if data is None else ClarificationInfo(**data)
 
 
