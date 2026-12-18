@@ -24,6 +24,7 @@ from ai_coding_harness.server.run_store import RedisRunLock, RunCursorExpired, r
 from ai_coding_harness.server.runs import RunHub
 from ai_coding_harness.server.stream_run_buffer import RedisStreamRunBuffer
 from tests.postgres_database import PostgresTestDatabase, postgres_url
+from tests.run_fakes import chat_job
 from tests.session_cache_fake import StubSessionCache
 from tests.test_chat_stream_route import _Client
 
@@ -177,7 +178,7 @@ async def test_distributed_output_can_resume_from_each_gateway(redis_namespace, 
         await asyncio.gather(task, return_exceptions=True)
 
     if not cancel:
-        newer = await gateway.start(session.public_id, session, "next")
+        newer = await gateway.publish_job(chat_job(session.public_id, "next"))
         assert newer and newer != run_id
         assert [seq async for seq, _ in gateway.subscribe(session.public_id, 1, run_id=run_id)] == [2, 3]
         assert [seq async for seq, _ in other_gateway.subscribe(session.public_id, 2, run_id=run_id)] == [3]

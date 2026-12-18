@@ -73,25 +73,6 @@ class RunAccess:
         self._buffer = buffer
         self._lock = lock
 
-    async def start(
-        self,
-        session_id: str,
-        session: Session,
-        message: str,
-        *,
-        logical_run_id: str | None = None,
-        clarification_id: str | None = None,
-        answers: list[dict[str, Any]] | None = None,
-    ) -> str:
-        """Build a chat job and dispatch it through the active runtime."""
-        return await self._dispatch(
-            session, ChatJob(
-                session_id=session_id, run_id=logical_run_id or uuid4().hex, execution_id=None, message=message,
-                clarification_id=clarification_id, answers=answers,
-                actor_id=getattr(session, "request_actor_id", None),
-            ),
-        )
-
     async def start_resume(
         self, session: Session, *, interrupt_id: str, decision: str, logical_run_id: str | None,
         execution_id: str | None = None,

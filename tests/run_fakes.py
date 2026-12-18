@@ -8,8 +8,9 @@ from __future__ import annotations
 
 import asyncio
 from typing import Any
+from uuid import uuid4
 
-
+from ai_coding_harness.server.run_queue import ChatJob
 from ai_coding_harness.server.runs import RunHub
 from tests.memory_run_store import MemoryRunBuffer, MemoryRunLock
 
@@ -21,6 +22,17 @@ def build_test_run_hub(service, *, buffer=None, lock=None, **kwargs) -> RunHub:
         lock=lock if lock is not None else MemoryRunLock(),
         **kwargs,
     )
+
+
+def chat_job(session_id: str, message: str, *, actor_id: int | None = None) -> ChatJob:
+    return ChatJob(
+        session_id=session_id, run_id=uuid4().hex, execution_id=uuid4().hex,
+        message=message, actor_id=actor_id,
+    )
+
+
+async def execute_test_chat(hub: RunHub, session_id: str, session: Any, message: str) -> str:
+    return await hub.execute_job(session, chat_job(session_id, message))
 
 
 class StubSession:

@@ -20,6 +20,7 @@ from ai_coding_harness.server.run_store import run_buffer_key
 from ai_coding_harness.server.runs import RunAccess, RunHub, RunInProgress
 from tests.memory_run_store import MemoryRunBuffer, MemoryRunLock
 from tests.postgres_database import PostgresTestDatabase, postgres_url
+from tests.run_fakes import chat_job
 
 
 class _Queue:
@@ -98,7 +99,7 @@ async def test_worker_claims_database_execution_without_output_and_does_not_repl
         await database.dispose()
 
 @pytest.mark.asyncio
-async def test_distributed_start_enqueues_without_creating_output() -> None:
+async def test_distributed_publish_enqueues_without_creating_output() -> None:
     queue = _Queue()
     hub = DistributedRunHub(
         SimpleNamespace(),
@@ -107,11 +108,7 @@ async def test_distributed_start_enqueues_without_creating_output() -> None:
         lock=MemoryRunLock(),
     )
 
-    run_id = await hub.start(
-        "session-1",
-        SimpleNamespace(public_id="session-1"),
-        "hello",
-    )
+    run_id = await hub.publish_job(chat_job("session-1", "hello"))
 
     assert not await hub._buffer.exists("session-1")
     [job] = queue.jobs
@@ -122,11 +119,7 @@ async def test_distributed_start_enqueues_without_creating_output() -> None:
     assert await hub.is_running("session-1")
 
     with pytest.raises(RunInProgress):
-        await hub.start(
-            "session-1",
-            SimpleNamespace(public_id="session-1"),
-            "duplicate",
-        )
+        await hub.publish_job(chat_job("session-1", "duplicate"))
 
 
 async def test_gateway_uses_shared_state_and_cancel_fallbacks():
@@ -202,7 +195,7 @@ async def test_resume_dispatch_keeps_the_original_run_and_opens_a_new_stream():
     buffer = MemoryRunBuffer()
     hub = DistributedRunHub(SimpleNamespace(), queue=queue, buffer=buffer, lock=MemoryRunLock())
     session = SimpleNamespace(public_id="session-1", request_actor_id=3)
-    first = await hub.start(session.public_id, session, "hello")
+    first = await hub.publish_job(chat_job(session.public_id, "hello", actor_id=session.request_actor_id))
     chat = await queue.claim(consumer="w1")
     assert isinstance(chat, ChatJob)
     await queue.ack(session_id=session.public_id, message_id=chat.message_id)
