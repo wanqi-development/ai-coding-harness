@@ -148,7 +148,7 @@ class SessionDetail(BaseModel):
     workspace_status: str
     running: bool = False
     read_only: bool = False
-    run_id: str | None = None
+    execution_id: str | None = None
     created_at: datetime
 
 
@@ -608,18 +608,14 @@ class ClarificationInfo(BaseModel):
     allow_other: bool = True
 
 
-class GitApprovalOption(BaseModel):
+class InterruptOption(BaseModel):
     id: str
     label: str
     description: str = ""
     tone: str = "neutral"
 
 
-class GitApprovalInfo(BaseModel):
-    """SSE ``approval`` frame and pending-approval endpoint payload."""
-
-    run_id: str | None = None
-    approval_id: str
+class InterruptFields(BaseModel):
     kind: Literal["git_approval", "plan_delete", "skill_publish", "command_environment"] = "git_approval"
     request_hash: str
     tool_call_id: str = ""
@@ -628,16 +624,34 @@ class GitApprovalInfo(BaseModel):
     risk: str = ""
     status: str = "pending"
     choice: str | None = None
-    options: list[GitApprovalOption] = Field(default_factory=list)
+    options: list[InterruptOption] = Field(default_factory=list)
     details: dict[str, Any] = Field(default_factory=dict)
     created_at: datetime
     expires_at: datetime
     resolved_at: datetime | None = None
 
 
-class GitApprovalResolveRequest(BaseModel):
-    approval_id: str
-    choice: str
+class InterruptInfo(InterruptFields):
+    interrupt_id: str
+    run_id: str | None
+    execution_id: str | None
+    resume_execution_id: str | None
+
+    @classmethod
+    def from_pending(cls, data: dict[str, Any]) -> InterruptInfo:
+        return cls.model_validate({
+            **data,
+            "interrupt_id": data["approval_id"],
+            "run_id": data.get("logical_run_id"),
+            "execution_id": data.get("execution_id"),
+            "resume_execution_id": data.get("resume_execution_id"),
+        })
+
+
+class ResumeResult(BaseModel):
+    interrupt_id: str
+    run_id: str | None
+    execution_id: str
 
 
 class PlanStepItem(BaseModel):

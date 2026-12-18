@@ -30,6 +30,7 @@ from tests.run_fakes import (
     build_test_run_hub,
     settle,
 )
+from tests.session_cache_fake import StubSessionCache
 
 
 async def _drain(hub: RunHub, session_id: str, after: int = 0) -> list[tuple[int, dict]]:
@@ -236,7 +237,7 @@ async def test_a_second_start_cannot_enter_during_approval_lookup() -> None:
     entered, resume = asyncio.Event(), asyncio.Event()
 
     class Service(ScriptedService):
-        async def pending_git_approval(self, session):
+        async def pending_interrupt(self, session):
             entered.set()
             await resume.wait()
 
@@ -375,7 +376,7 @@ def _cancel_app(service: Any) -> FastAPI:
     app = FastAPI()
     app.include_router(sessions_route.router)
     app.state.runs = build_test_run_hub(service)
-    app.state.sessions = {"s": SimpleNamespace()}
+    app.state.session_cache = StubSessionCache({"s": SimpleNamespace()})
     return app
 
 
@@ -471,6 +472,8 @@ async def test_persistent_redis_write_failure_does_not_stop_or_replay_tool(tmp_p
             runtime = SimpleNamespace(sandbox=None, backend=None, agents={})
             async for frame in harness._executor.execute(
                 TurnContext(session, runtime, TurnRequest(message=message)), "coding", (),
+                agent=harness._manager.get_agent(runtime, session, None),
+                graph_input={"messages": [{"role": "user", "content": message}]},
             ):
                 yield frame
             saved_final.set()
@@ -492,14 +495,101 @@ async def test_persistent_redis_write_failure_does_not_stop_or_replay_tool(tmp_p
         assert await hub.is_output_interrupted(session, run_id)
         assert tool_calls == 1
         assert snapshot_ids["partial"] == snapshot_ids["final"]
-        await save_snapshot(session, run_id, "stale", {}, status="partial")
         async with database.session() as db:
-            record = (await db.scalars(select(SessionRecord))).one()
+            record = (await db.scalars(select(SessionRecord).where(SessionRecord.type == "assistant"))).one()
+            logical_run_id = record.run_id
+        await save_snapshot(session, logical_run_id, "stale", {}, status="partial")
+        async with database.session() as db:
             detail = await db.get(SessionRecordDetail, record.id)
-            assert record.run_id == run_id
+            assert logical_run_id != run_id
+            assert detail.extra["execution_id"] == run_id
             assert detail.content == "partial reply complete"
             assert detail.extra["output_snapshot_status"] == "final"
     finally:
         fail_write.set()
+        await hub.shutdown()
+        await database.dispose()
+
+
+async def test_resume_updates_the_original_assistant_record():
+    from uuid import uuid4
+
+    from sqlalchemy import select
+
+    from ai_coding_harness.config import Settings
+    from ai_coding_harness.core.interrupts import InterruptKind
+    from ai_coding_harness.db.dao import interrupts
+    from ai_coding_harness.db.models import AgentSession, SessionRecord, SessionRecordDetail
+    from ai_coding_harness.server.output_run_context import (
+        current_execution_id,
+        current_logical_run,
+    )
+    from ai_coding_harness.server.turn.records import TurnRecords
+    from tests.memory_run_store import MemoryRunBuffer, MemoryRunLock
+    from tests.postgres_database import PostgresTestDatabase, postgres_url
+
+    database = PostgresTestDatabase(Settings(_env_file=None, database_url=postgres_url()))
+    await database.prepare()
+    records = TurnRecords(database=database)
+    partial_ids = []
+
+    class Service:
+        is_output_interrupted = records.is_output_interrupted
+
+        async def chat(self, session, message):
+            from datetime import UTC, datetime, timedelta
+
+            run_id = current_logical_run.get()
+            async with database.session() as db:
+                row = await interrupts.create_or_get_interrupt(
+                    db, session_id=session.db_id, run_id=run_id, execution_id=current_execution_id.get(),
+                    kind=InterruptKind.GIT_APPROVAL, thread_id=session.public_id, request_hash="git",
+                    payload={}, expires_at=datetime.now(UTC) + timedelta(minutes=5),
+                )
+                await interrupts.bind_checkpoint(
+                    db, session_id=session.db_id, interrupt_id=row.id, graph_interrupt_id="graph-id",
+                    continuation={},
+                )
+            partial_ids.append(await records.save_output_snapshot(
+                session, run_id, "before pause", {}, status="paused",
+            ))
+            yield {"type": "done", "paused": True}
+
+        async def resume_interrupt(self, session, interrupt_id, decision):
+            assert (interrupt_id, decision) == ("approval-1", "allow")
+            partial_ids.append(await records.record(
+                session, type="assistant", summary="continued", content="before pause and after resume",
+            ))
+            yield {"type": "done"}
+
+    hub = RunHub(Service(), buffer=MemoryRunBuffer(), lock=MemoryRunLock())
+    try:
+        async with database.session() as db:
+            row = AgentSession(public_id=uuid4())
+            db.add(row)
+            await db.flush()
+            session = SimpleNamespace(db_id=row.id, public_id=str(row.public_id))
+        first = await hub.start(session.public_id, session, "request")
+        await hub.wait(session.public_id)
+        assert await hub.is_output_interrupted(session, first)
+        async with database.session() as db:
+            original = (await db.scalars(select(SessionRecord))).one()
+        execution_id = await hub.start_resume(
+            session, interrupt_id="approval-1", decision="allow", logical_run_id=original.run_id,
+        )
+        await hub.wait(session.public_id)
+        assert first != execution_id and original.run_id not in (first, execution_id)
+        assert partial_ids == [original.id, original.id]
+        assert await hub.is_output_interrupted(session, execution_id)
+        assert await hub.is_output_interrupted(session, first)
+        async with database.session() as db:
+            row = (await db.scalars(select(SessionRecord))).one()
+            detail = await db.get(SessionRecordDetail, row.id)
+            assert detail.content == "before pause and after resume"
+            assert detail.extra["execution_id"] == execution_id
+        assert [frame async for _, frame in hub.subscribe(session.public_id, run_id=first)] == [
+            {"type": "done", "paused": True},
+        ]
+    finally:
         await hub.shutdown()
         await database.dispose()

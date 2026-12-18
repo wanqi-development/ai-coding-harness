@@ -20,17 +20,15 @@ flowchart TD
     A3 --> B0
     A5 --> B0
 
-    B0["② 前端 POST /chat/{session_id}（SSE 流式返回）"] --> B1{"消息里含凭据？"}
-    B1 -->|"含：拒收"| B2["原文不落库、不发给模型<br/>回一句脱敏说明"]
-    B1 -->|"不含"| B3["意图分类（三档，见 §二）"]
-    B3 --> B4["记 user 记录 + 首条消息命名会话"]
-    B4 --> B5["RunHub 起一轮（跑在独立 task 里）"]
-    B5 --> B6{"同一会话已有在跑的一轮？"}
-    B6 -->|"有"| B7["409：等它结束或刷新页面接回"]
-    B6 -->|"没有"| B8["HTTP 只是订阅者：<br/>断线 / 刷新不影响这一轮"]
-
-    B2 --> Z1["结束：流关闭"]
-    B7 --> Z1
+    B0["② 前端 POST /chat/{session_id}（SSE 流式返回）"] --> B1{"会话正在排队、执行或等待中断决定？"}
+    B1 -->|"是"| B2["409：等当前轮次结束或接回执行"]
+    B1 -->|"否"| B3["消息脱敏，创建 PostgreSQL 执行记录 queuing"]
+    B3 --> B4{"Redis 确认入队？"}
+    B4 -->|"未确认"| B5["Gateway 按退避时间用原执行 ID 重试"]
+    B5 --> B4
+    B4 -->|"已确认"| B6["queued：Worker 领取任务"]
+    B6 --> B7["取得会话执行锁，原子认领为 running"]
+    B7 -->|"普通聊天"| B8["Worker 识别意图，准备聊天记录与任务上下文"]
     B8 --> C0
 
     C0["③ ensure_runtime：重连或新建沙箱 + 按需续期"] --> C1{"工作区可用？"}
@@ -41,7 +39,12 @@ flowchart TD
     E0 --> E4
     E4["边界中间件按形态裁工具<br/>越界调用直接拒"]
     E4 --> E5["astream_events：模型 ↔ 工具 循环<br/>(循环守卫 / 错误兜底 / 脱敏)"]
-    E5 --> F1{"本轮形态挂子智能体？<br/>(coding)"}
+    E5 -->|"发生业务中断"| P0["保存中断与 checkpoint，本次执行以 paused 收尾"]
+    P0 --> P1["用户提交决定或 Gateway 处理到期"]
+    P1 --> P2["沿用 run_id，创建新的恢复 execution_id"]
+    P2 -->|"同事务写入决定和 queuing 记录"| B4
+    B7 -->|"恢复任务：从原 checkpoint 继续"| E5
+    E5 -->|"继续执行"| F1{"本轮形态挂子智能体？<br/>(coding)"}
     F1 -->|"挂：派子智能体"| F2["planner → coder → reviewer（见 §四）"]
     F1 -->|"不挂"| F3["主控自己干：<br/>qa 问答 / 解释 / 排查，或 plan 出方案"]
 
@@ -50,16 +53,18 @@ flowchart TD
     G0["⑥ 把正文与待办落库（assistant 记录）"] --> G1{"本轮形态要沉淀记忆？<br/>(coding)"}
     G1 -->|"要"| G2["轮末打底：按 Gitee 实况刷新记忆<br/>(文件头 / PR 状态 / 摘老表)"]
     G1 -->|"不要"| G3["不动记忆"]
-    G2 --> Z5["结束：done（前端渲染这一轮）"]
+    G2 --> Z5["Worker 写数据库终态，发送 done，再确认队列任务"]
     G3 --> Z5
 
     Z5 -.-> H1{"⑦ 用户接下来做什么"}
     H1 -->|"继续问"| B0
     H1 -->|"点「终止」"| H2["POST /sessions/{id}/cancel<br/>取消 task + 中断标记（不产 error 帧）"]
-    H1 -->|"刷新 / 断线重连"| H3["GET /chat/{id}/stream?after=N<br/>带游标接回同一轮"]
+    H1 -->|"刷新 / 断线重连"| H3["GET /chat/{id}/stream?execution_id=E&after=N<br/>从同一次执行的事件游标继续"]
     H1 -->|"删会话"| H4["DELETE /sessions/{id}<br/>取消运行 + 销毁沙箱 + 库里标 destroyed"]
     H1 -->|"在 Gitee 上合并 PR"| H5["下一轮刷新时状态改成「已合并」<br/>(合并永远由人工做)"]
 ```
+
+SSE 订阅可在任务排队时建立，第一条输出事件创建 Redis Stream。浏览器断线后，Worker 继续执行。Redis 事件过期或已被裁剪时，前端重新读取数据库中的聊天记录。同一逻辑轮次内的恢复执行继续更新原助手记录。
 
 ---
 
@@ -104,13 +109,15 @@ flowchart TD
 
 - `allow`：状态、diff、add/commit、普通 push 等正常开发命令直接执行；
 - `approval`：reset/clean/restore、历史改写、force-with-lease、非保护分支远端删除等，
-  先保存 `.git/harness-recovery/` 快照，再通过 SSE `approval` 帧暂停当前 run；
+  先保存 `.git/harness-recovery/` 快照，再通过 SSE `interrupt` 帧暂停当前逻辑轮次；
 - `deny`：filter-repo/filter-branch、reflog expire、gc --prune=now、mirror push、
   受保护分支强推/删除等直接返回 ToolMessage，不进入审批。
 
-前端显示单选选择器：拒绝、允许本次执行、终止本轮。审批请求只更新 PG 中的
-`git_approvals`，不调用 `POST /chat`，不新建 user record；当前 run 的 middleware
-轮询到决定后继续同一 tool call。刷新页面会从 pending approval 恢复弹窗。
+Git 审批仅提供允许和拒绝，不提供关闭方案或终止本轮选项。关闭方案由 deletePlan 独立发起确认，使用普通中断恢复流程，不与 Git 审批联动。
+
+前端通过统一中断接口提交决定。决定与新的 `execution_runs` 记录一并提交到 PostgreSQL，恢复继续使用原 `run_id`，并分配新的 `execution_id`。
+Gateway 将 `ResumeJob` 发往与普通聊天共用的 Redis 队列。Worker 据数据库认领，再从 LangGraph 检查点继续原工具调用。刷新页面时，前端查询待处理中断并按恢复执行的 `execution_id` 订阅。审批超时由 Gateway 提交到期决定，投递失败沿用同一个执行 ID 自动重试。
+完整接口和恢复机制见 [Gateway / Worker 分离](asgi-worker-split.md#统一中断和恢复)。
 
 ---
 
@@ -158,8 +165,9 @@ sequenceDiagram
     autonumber
     participant U as 用户（浏览器）
     participant FE as 前端
-    participant API as 后端 API
-    participant HUB as RunHub
+    participant API as Gateway
+    participant R as Redis
+    participant W as Worker
     participant SVC as service
     participant MW as 中间件
     participant LLM as 主控模型
@@ -185,11 +193,14 @@ sequenceDiagram
     Note over U,GIT: ② 发消息（SSE：断线不影响这一轮）
     U->>FE: 发送「按这个方案做 / 实施」
     FE->>API: POST /chat/{id}
-    API->>API: 含凭据就直接拒收（不落库、不发模型）
-    API->>HUB: start
-    Note over API,HUB: 同会话已有在跑的一轮 → 409，这一条不发
-    API-->>FE: SSE 开始（帧按序号，可带 after 游标接回）
-    HUB->>SVC: 起独立 task 跑本轮
+    Note over API,DB: 同会话已有排队、执行或待处理中断时返回 409
+    API->>DB: 脱敏并持久化 queuing 执行
+    API->>R: 投递任务，失败后按原执行 ID 重试
+    API->>DB: 确认入队后更新为 queued
+    API-->>FE: 建立 SSE 订阅，等待输出事件
+    W->>R: 领取任务
+    W->>DB: 取得会话锁，认领为 running
+    W->>SVC: 执行本轮
     end
 
     rect rgb(245, 245, 245)
@@ -241,20 +252,26 @@ sequenceDiagram
 
     rect rgb(245, 245, 245)
     Note over U,GIT: ⑤ 收尾（先呈结论，再写记忆，最后平台打底与落库）
-    SVC-->>FE: ai 帧（审查结论原样呈给用户）
+    SVC-->>W: ai 帧（审查结论）
+    W->>R: 写入输出事件
+    R-->>API: 读取输出事件
+    API-->>FE: SSE 转发输出
     SVC->>DB: 平台按 PR 实况增量写 history/changes.md
     Note over SVC,DB: 主索引只更新平台维护的 PR 头行
     SVC->>MW: 轮末打底（按 Gitee 实况再刷一遍）
     SVC->>DB: 写 assistant 记录（正文 + 待办）
-    SVC-->>HUB: done
-    HUB-->>FE: done 帧
+    SVC-->>W: 执行结束
+    W->>DB: 持久化终态
+    W->>R: 写入 done，确认任务
+    R-->>API: 读取 done
+    API-->>FE: SSE 转发 done
     FE-->>U: 渲染这一轮（正文 + 待办树 + 方案面板）
     end
 
     rect rgb(245, 245, 245)
     Note over U,GIT: ⑥ 之后（本轮已结束，这些是另外一轮）
     U->>FE: 点「终止」/ 刷新 / 删会话
-    FE->>API: POST /cancel · GET /stream?after=N · DELETE
+    FE->>API: POST /cancel · GET /stream?execution_id=E&after=N · DELETE
     U->>GIT: 人工在 Gitee 上合并 PR
     Note over DB,GIT: 下一轮刷新时状态改成「已合并」
     U->>FE: 按评审意见继续改（coding）
@@ -266,8 +283,7 @@ sequenceDiagram
 
 1. **只有 ① 是「用户访问」**（建会话 + 沙箱），②～⑤ 是每一轮的重复动作；⑥ 里的三种操作各自是**独立请求**，
    不是这一轮的一部分。
-2. **SSE 与运行是两条线**：`POST /chat` 返回的是订阅流，运行在 `RunHub` 自己的 task 里 —— 所以浏览器刷新
-   只断订阅（② 里那条虚线），运行照跑到 ⑤ 收尾。
+2. `POST /chat` 建立 SSE 订阅。浏览器刷新会断开订阅，Worker 继续执行到 ⑤ 收尾。重连时用原 `execution_id` 和 `after` 续读。
 3. **平台与模型各写哪部分**：③ 与 ⑤ 的「轮末打底」是平台在写（文件头 / PR 状态），④ 里主控的
    `create_pr` 与 ⑤ 里 `save_repo_memory` 是模型在写；coder 只负责 commit + push 与 submission
    数据 —— 分工见 §六。
@@ -297,8 +313,8 @@ PR 没建成就不写这条。
 
 | 情况 | 行为 | 在哪 |
 | --- | --- | --- |
-| 消息里含凭据 | 整条拒收：不进库（存脱敏版）、不发模型、不建沙箱 | `service.chat` 入口 |
-| 同一会话已有在跑的一轮 | 409；配了 Redis 时**跨 worker 也拦得住** | `RunHub.start` + `RedisRunLock` |
+| 消息里含凭据 | 分布式 Gateway 在写入待投递记录前脱敏，Worker 继续处理脱敏后的消息 | `api/routes/chat.py` / `server/turn/chat.py` |
+| 同一会话已有排队、执行或未处理的中断 | 409，已有执行仍可继续订阅 | `api/routes/chat.py` / `AgentWorker` |
 | 工作区建不出来 / 重连失败 | error 帧「代码工作区不可用」+ done（可点重试） | `ensure_runtime` |
 | 目标 PR 查询失败 | 回报所请求的 PR 无法核对，活跃代码任务保留原状态 | `pull_tracking` / `openWorkTask` |
 | 主导模型挂了 | 切兜底模型（`FALLBACK_PROVIDER`）；连续失败到阈值**熔断**，冷却期内不再撞主导 | `FallbackMiddleware` |
@@ -306,9 +322,10 @@ PR 没建成就不写这条。
 | 同一工具同参数反复调用 | 先警告一次；再重复即本轮收尾 | `LoopGuardMiddleware` |
 | 主控这一段没更新清单就要派子智能体 | 拦下本次 `task`，回一条可读理由；补一次 `write_todos` 后放行（每次派发都要有一段新的更新） | `DelegationGateMiddleware` |
 | 工具越界（不该它用的工具 / 不该写的目录） | 调用被拒，回一条可读理由让模型换做法 | `BoundaryMiddleware` |
-| Redis 不可用 | 退回进程内实现（运行缓冲 / 运行权 / 熔断），记 warning（带这条命令的耗时）；**冷却 60s 后自己再试一次**，成功即恢复；`REDIS_REQUIRED=true` 则拒绝启动 | `infra/redis_cache.build_redis` / `RedisBacked.run` |
+| Redis 暂不可用 | Gateway 退避补投仍为 `queuing` 的任务。输出暂时无法回放时，可在恢复后重连或读取已经落库的记录 | `server/job_delivery.py` / `server/stream_run_buffer.py` |
+| Worker 失去执行者且执行仍为 `running` | 收尾为 `interrupted`，同步处理关联的待恢复中断，避免重放工具 | `server/execution_lifecycle.py` |
 | 平台侧 DB 不可用 | 请求 500（不重试）；**注意**：连接超时目前是操作系统默认值，隧道断掉时一次请求可能挂 130 秒 | `db/engine.py` |
-| 浏览器刷新 / 断网 | 运行照跑；带 `after` 游标重订阅即可接回（缓冲有帧数上限与 TTL） | `RunHub.subscribe` |
+| 浏览器刷新 / 断网 | Worker 继续执行。用原 `execution_id` 和 `after` 续读，超出事件保留范围时重新加载会话记录 | `api/routes/chat.py` / `server/stream_run_buffer.py` |
 | 用户点「终止」 | 取消本轮 task；已挂的订阅者干净收尾（**不产 error 帧**），库里记中断标记 | `RunHub.cancel` |
 
 ---

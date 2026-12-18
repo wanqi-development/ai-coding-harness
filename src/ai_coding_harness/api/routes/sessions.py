@@ -17,12 +17,11 @@ from pydantic import BaseModel, Field
 from sqlalchemy.exc import IntegrityError
 
 from ai_coding_harness.agent.middleware.repo_memory_pack import document_entries
+from ai_coding_harness.api.routes.repository_catalog import registered_urls
 from ai_coding_harness.api.schemas import (
     BindRepositoryRequest,
     ClarificationInfo,
     CreateSessionRequest,
-    GitApprovalInfo,
-    GitApprovalResolveRequest,
     MemoryDocumentRef,
     MemoryDocumentSnapshot,
     MemorySnapshot,
@@ -39,7 +38,6 @@ from ai_coding_harness.api.schemas import (
     UsageActor,
     UsageSnapshot,
 )
-from ai_coding_harness.api.routes.repository_catalog import registered_urls
 from ai_coding_harness.api.session_guard import guard_session_mutation, session_mutation
 from ai_coding_harness.api.session_lookup import (
     can_read_session,
@@ -54,35 +52,42 @@ from ai_coding_harness.backends.composite import (
 )
 from ai_coding_harness.db import dao
 from ai_coding_harness.db.dao.session_repositories import (
-    RepositoryBinding, add_binding, bindings_by_session, list_bindings,
+    RepositoryBinding,
+    add_binding,
+    bindings_by_session,
+    list_bindings,
 )
 from ai_coding_harness.db.dao.structured_plans import STRUCTURED_FORMAT
 from ai_coding_harness.db.models import AgentSession, SessionArchive
 from ai_coding_harness.infra.temporary_credentials import TemporaryCredentials
-from ai_coding_harness.tools.command_credentials import discard_task_credentials
 from ai_coding_harness.observability.run_log import account_key
+from ai_coding_harness.server import job_delivery
 from ai_coding_harness.server.archive_storage import (
     archive_store,
     discard_uncommitted_archive,
 )
-from ai_coding_harness.server.runs import RunInProgress
+from ai_coding_harness.server.distributed_runs import DistributedRunHub
+from ai_coding_harness.server.interrupts import service as interrupts
 from ai_coding_harness.server.service import WORKSPACE_ERROR_MESSAGE
 from ai_coding_harness.server.session_archive import (
     ArchiveConflict,
     archive_task_version,
     read_archive_page,
+    seal_session,
     store_archive,
     unfinished_session_tasks,
-    seal_session,
 )
 from ai_coding_harness.server.session_branch import (
-    archived_conversation, create_context_branch, live_conversation,
+    archived_conversation,
+    create_context_branch,
+    live_conversation,
 )
 from ai_coding_harness.server.turn.common import load_plan_payload
 from ai_coding_harness.server.workspace_handoff import transfer_workspace, validate_handoff
 from ai_coding_harness.session.context import repository_spec_for
 from ai_coding_harness.session.manager import WORKSPACE_READY, WorkspaceError
 from ai_coding_harness.session.session_cache import SessionSnapshot
+from ai_coding_harness.tools.command_credentials import discard_task_credentials
 from ai_coding_harness.tools.git import build_git_client
 from ai_coding_harness.tools.pr_client import PULL_OPEN, PrLookupError, pull_summary
 from ai_coding_harness.tools.repo_access import RepoAccessError, repository_spec, verify_repo_access
@@ -149,10 +154,6 @@ async def create_session(
     if cache is not None:
         session = created.session
         await cache.put(SessionSnapshot.from_session(session))
-    else:
-        legacy = getattr(request.app.state, "sessions", None)
-        if isinstance(legacy, dict):
-            legacy[created.session.public_id] = created.session
     manager.start_provisioning(created.session)
     return SessionResponse(
         session_id=created.session.public_id,
@@ -219,6 +220,10 @@ async def get_session_detail(session_id: str, request: Request) -> SessionDetail
     runs = request.app.state.runs
     latest = getattr(runs, "latest_run_id", None)
     canonical_id = str(row.public_id)
+    pending_delivery = None
+    if row.status == "active" and isinstance(runs, DistributedRunHub):
+        async with db.session() as connection:
+            pending_delivery = await job_delivery.pending_execution(connection, row.id)
     return SessionDetail(
         session_id=str(row.public_id),
         parent_session_id=parent_public_id,
@@ -227,8 +232,10 @@ async def get_session_detail(session_id: str, request: Request) -> SessionDetail
         repositories=_repository_items(bindings),
         status=row.status,
         workspace_status=row.workspace_status,
-        running=row.status == "active" and await runs.is_running(canonical_id),
-        run_id=await latest(canonical_id) if latest is not None and row.status == "active" else None,
+        running=row.status == "active" and (pending_delivery is not None or await runs.is_running(canonical_id)),
+        execution_id=pending_delivery or (
+            await latest(canonical_id) if latest is not None and row.status == "active" else None
+        ),
         read_only=user_id is not None and owner_id != user_id,
         created_at=row.created_at,
     )
@@ -441,8 +448,9 @@ async def archive_session(
         source = await db.get(AgentSession, source.id, with_for_update=True)
         if source is None or source.status != "active" or source.user_id != current_user_id(request):
             raise HTTPException(409, "只有自己的活跃会话可以归档。")
-        pending = await dao.resumable_approval(db, session_id=source.id)
-        if pending is not None or await state.runs.is_busy_for_archive(session_id):
+        pending = await interrupts.pending_request(db, session_id=source.id)
+        if (pending is not None or await job_delivery.pending_execution(db, source.id)
+                or await state.runs.is_busy_for_archive(session_id)):
             raise HTTPException(409, "请等当前轮次结束后再归档")
         tasks = await unfinished_session_tasks(
             db, session_id=source.id, user_id=source.user_id, lock=True,
@@ -496,9 +504,6 @@ async def archive_session(
         except Exception:
             logger.exception("清理归档任务临时凭证失败，等待过期：session=%s", session_id)
     state.manager.forget_archived_runtime(session_id)
-    legacy = getattr(state, "sessions", None)
-    if isinstance(legacy, dict):
-        legacy.pop(session_id, None)
     cache = getattr(state, "session_cache", None)
     if cache is not None:
         try:
@@ -616,43 +621,6 @@ async def get_pending_clarification(
     session = await resolve_session(request, session_id)
     data = await request.app.state.runs.pending_clarification(session)
     return None if data is None else ClarificationInfo(**data)
-
-
-@router.get(
-    "/{session_id}/git-approval",
-    response_model=GitApprovalInfo | None,
-)
-async def get_pending_git_approval(
-    session_id: str, request: Request
-) -> GitApprovalInfo | None:
-    session = await resolve_session(request, session_id)
-    data = await request.app.state.runs.pending_git_approval(session)
-    return None if data is None else GitApprovalInfo(**data)
-
-
-@router.post(
-    "/{session_id}/git-approval",
-    response_model=GitApprovalInfo,
-)
-async def resolve_git_approval(
-    session_id: str,
-    req: GitApprovalResolveRequest,
-    request: Request,
-) -> GitApprovalInfo:
-    session = await resolve_session(request, session_id)
-    try:
-        data = await request.app.state.runs.resolve_git_approval(
-            session,
-            approval_id=req.approval_id,
-            choice=req.choice,
-        )
-    except RunInProgress:
-        raise HTTPException(status_code=409, detail="本轮正在运行，请稍后重试") from None
-    except ValueError as exc:
-        raise HTTPException(status_code=422, detail=str(exc)) from None
-    if data is None:
-        raise HTTPException(status_code=404, detail="审批不存在或已失效")
-    return GitApprovalInfo(**data)
 
 
 def _pull_number(text: str) -> int:
@@ -930,9 +898,6 @@ async def destroy_session(session_id: str, request: Request) -> dict[str, bool]:
     cache = getattr(request.app.state, "session_cache", None)
     if cache is not None:
         await cache.invalidate(session_id)
-    legacy = getattr(request.app.state, "sessions", None)
-    if isinstance(legacy, dict):
-        legacy.pop(session_id, None)
     # 会话要拆了，正在跑的那一轮留着只会对着废掉的工作区写库
     await request.app.state.runs.cancel(session_id)
 

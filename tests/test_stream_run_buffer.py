@@ -5,18 +5,23 @@ from __future__ import annotations
 import asyncio
 import os
 import uuid
+from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
-from ai_coding_harness.config import Settings
-from ai_coding_harness.server.run_store import RedisRunLock, RunCursorExpired, run_buffer_key
-from ai_coding_harness.server.runs import RunHub
 from redis.asyncio import Redis
+from redis.exceptions import TimeoutError as RedisTimeoutError
 
+from ai_coding_harness.config import Settings
+from ai_coding_harness.db.models import AgentSession, ExecutionRun
+from ai_coding_harness.server import job_delivery
 from ai_coding_harness.server.agent_worker import AgentWorker
 from ai_coding_harness.server.distributed_runs import DistributedRunHub
-from ai_coding_harness.server.run_queue import RedisRunQueue
+from ai_coding_harness.server.run_queue import ChatJob, RedisRunQueue, ResumeJob
+from ai_coding_harness.server.run_store import RedisRunLock, RunCursorExpired, run_buffer_key
+from ai_coding_harness.server.runs import RunHub
 from ai_coding_harness.server.stream_run_buffer import RedisStreamRunBuffer
+from tests.postgres_database import PostgresTestDatabase, postgres_url
 
 
 @pytest.fixture
@@ -35,7 +40,17 @@ async def redis_namespace():
         await redis.aclose()
 
 
-async def test_distributed_output_can_resume_from_each_gateway(redis_namespace):
+@pytest.fixture
+async def execution_database():
+    database = PostgresTestDatabase(Settings(_env_file=None, database_url=postgres_url()))
+    await database.prepare()
+    try:
+        yield database
+    finally:
+        await database.dispose()
+
+
+async def test_distributed_output_can_resume_from_each_gateway(redis_namespace, execution_database):
     redis, prefix = redis_namespace
     queue = RedisRunQueue(redis, prefix=prefix)
 
@@ -51,12 +66,25 @@ async def test_distributed_output_can_resume_from_each_gateway(redis_namespace):
             yield {"type": "ai", "content": "second"}
             yield {"type": "done"}
 
-    session = SimpleNamespace(public_id="session-1")
+    async with execution_database.session() as db:
+        owner = AgentSession(public_id=uuid.uuid4())
+        db.add(owner)
+        await db.flush()
+    session = SimpleNamespace(public_id=str(owner.public_id), db_id=owner.id)
     lock = RedisRunLock(redis, prefix=prefix)
-    gateway = DistributedRunHub(Service(), queue=queue, buffer=new_buffer(), lock=lock)
-    other_gateway = DistributedRunHub(Service(), queue=queue, buffer=new_buffer(), lock=lock)
-    run_id = await gateway.start(session.public_id, session, "hello")
-    assert run_id and await other_gateway.latest_run_id(session.public_id) == run_id
+    gateway = DistributedRunHub(Service(), queue=queue, buffer=new_buffer(), lock=lock, database=execution_database)
+    other_gateway = DistributedRunHub(
+        Service(), queue=queue, buffer=new_buffer(), lock=lock, database=execution_database,
+    )
+    run_id, logical_id = uuid.uuid4().hex, uuid.uuid4().hex
+    async with execution_database.session() as db:
+        job_delivery.stage(
+            db, execution_id=run_id, session_id=session.db_id, thread_id=session.public_id,
+            run_id=logical_id, execution_type="chat", payload={"message": "hello"},
+        )
+    assert await job_delivery.deliver(execution_database, gateway, run_id)
+    assert await other_gateway.latest_run_id(session.public_id) == run_id
+    assert not await other_gateway.has_run(session.public_id, run_id)
 
     async def load_session(_):
         return session
@@ -67,17 +95,23 @@ async def test_distributed_output_can_resume_from_each_gateway(redis_namespace):
         runs=worker_hub,
         queue=queue,
         session_loader=load_session,
+        database=execution_database,
     )
     job = await queue.claim(consumer=worker.consumer, block_ms=1)
-    assert job is not None and job.run_id == run_id
+    assert job is not None and job.execution_id == run_id and job.run_id == logical_id
     task = asyncio.create_task(worker._execute(job, asyncio.Semaphore(0)))
 
     stream = other_gateway.subscribe(session.public_id, run_id=run_id)
     try:
         assert (await asyncio.wait_for(anext(stream), 3))[0] == 1
+        async with execution_database.session() as db:
+            assert (await db.get(ExecutionRun, run_id)).status == "running"
+        assert not await redis.exists(f"{prefix}output:{{{session.public_id}}}:{run_id}:state")
         release.set()
         assert [seq async for seq, _ in stream] == [2, 3]
         await asyncio.wait_for(task, 3)
+        async with execution_database.session() as db:
+            assert (await db.get(ExecutionRun, run_id)).status == "completed"
     finally:
         release.set()
         await stream.aclose()
@@ -91,11 +125,46 @@ async def test_distributed_output_can_resume_from_each_gateway(redis_namespace):
     assert not await other_gateway.has_run("other-session", run_id)
 
 
+@pytest.mark.parametrize(
+    "first",
+    [
+        ChatJob(session_id="session", run_id="turn", execution_id="first", message="hello"),
+        ResumeJob(
+            session_id="session", run_id="turn", execution_id="first",
+            interrupt_id="approval", decision="allow",
+        ),
+    ],
+    ids=["chat", "resume"],
+)
+async def test_real_redis_ambiguous_publish_and_stale_ack_keep_new_queue_marker(redis_namespace, first):
+    redis, prefix = redis_namespace
+
+    class LostReply:
+        async def eval(self, *args):
+            await redis.eval(*args)
+            raise RedisTimeoutError("publish response lost")
+
+    queue = RedisRunQueue(redis, prefix=prefix)
+    with pytest.raises(RedisTimeoutError):
+        await RedisRunQueue(LostReply(), prefix=prefix).publish(first)
+    assert await queue.publish(first)
+    assert await redis.xlen(f"{prefix}agent-jobs") == 1
+    claimed = await queue.claim(consumer="worker", block_ms=1)
+    assert claimed is not None
+    assert claimed == replace(first, message_id=claimed.message_id)
+    await queue.ack(session_id="session", message_id=claimed.message_id, execution_id="first")
+
+    second = replace(first, run_id="next", execution_id="second")
+    assert await queue.publish(second)
+    await queue.ack(session_id="session", message_id=claimed.message_id, execution_id="first")
+    assert await redis.get(f"{prefix}queued:session") == b"second"
+    assert not await queue.publish(replace(second, execution_id="third"))
+
+
 async def test_trimmed_cursor_reports_expiration(redis_namespace):
     redis, prefix = redis_namespace
     buffer = RedisStreamRunBuffer(redis, prefix=prefix, ttl_seconds=30, max_frames=2)
-    run = await buffer.open("session")
-    key = run_buffer_key("session", run)
+    key = run_buffer_key("session", "run")
     for _ in range(4):
         await buffer.append(key, {"type": "ai", "content": "text"})
     with pytest.raises(RunCursorExpired):
@@ -105,6 +174,7 @@ async def test_trimmed_cursor_reports_expiration(redis_namespace):
 
 async def test_retry_reuses_append_id_after_redis_commits_and_reply_is_lost(monkeypatch):
     from redis.exceptions import ConnectionError
+
     from ai_coding_harness.server import stream_run_buffer
 
     class LostReply:
@@ -113,8 +183,8 @@ async def test_retry_reuses_append_id_after_redis_commits_and_reply_is_lost(monk
             self.frames = []
             self.calls = []
 
-        async def eval(self, script, numkeys, state, frames, latest, operation, limit, payload, ttl, run, dedup_ttl):
-            assert numkeys == 4 and all("{session}" in key for key in (state, frames, latest, operation))
+        async def eval(self, script, numkeys, frames, latest, operation, limit, payload, ttl, run, dedup_ttl):
+            assert numkeys == 3 and all("{session}" in key for key in (frames, latest, operation))
             self.calls.append(operation)
             if operation in self.dedup:
                 return self.dedup[operation]
@@ -137,11 +207,12 @@ async def test_retry_reuses_append_id_after_redis_commits_and_reply_is_lost(monk
 
 async def test_actual_lua_deduplicates_after_reply_loss_even_if_run_closed(redis_namespace, monkeypatch):
     from redis.exceptions import TimeoutError
+
     from ai_coding_harness.server import stream_run_buffer
 
     redis, prefix = redis_namespace
     original = RedisStreamRunBuffer(redis, prefix=prefix, ttl_seconds=30, max_frames=10)
-    key = run_buffer_key("session", await original.open("session"))
+    key = run_buffer_key("session", "run")
 
     class LostReply:
         first = True
@@ -158,14 +229,16 @@ async def test_actual_lua_deduplicates_after_reply_loss_even_if_run_closed(redis
     wrapped = RedisStreamRunBuffer(LostReply(), prefix=prefix, ttl_seconds=30, max_frames=10)
     frame = {"type": "ai", "content": "once"}
     assert await wrapped.append(key, frame) == 1
-    assert await original.read(key, 0) == [(1, frame)]
+    assert await original.read(key, 0) == [(1, frame), (2, {"type": "done"})]
     with pytest.raises(RunCursorExpired):
         await wrapped.append(key, frame)
 
 
 async def test_append_retry_is_bounded_and_does_not_retry_authentication(monkeypatch):
     from unittest.mock import AsyncMock
+
     from redis.exceptions import AuthenticationError, TimeoutError
+
     from ai_coding_harness.server import stream_run_buffer
     from ai_coding_harness.server.run_store import RunOutputUnavailable
 

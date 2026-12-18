@@ -75,7 +75,6 @@ def _app(store: _FakeStore, *, repo: Any = "auto") -> FastAPI:
     app.state.database = _FakeDb()
     app.state.store = store
     app.state.settings = Settings(_env_file=None)
-    app.state.sessions = {}
     return app
 
 

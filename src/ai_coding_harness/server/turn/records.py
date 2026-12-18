@@ -7,16 +7,16 @@ from collections.abc import Mapping
 from datetime import UTC, datetime
 from typing import Any
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.dialects.postgresql import insert
 
 from ai_coding_harness.db import Database, dao
 from ai_coding_harness.db.dao import structured_plans as structured
-from ai_coding_harness.db.models import Plan, SessionRecord, SessionRecordDetail
+from ai_coding_harness.db.models import Plan, SessionRecord, SessionRecordDetail, TurnInterrupt
 from ai_coding_harness.safety.redact import (
     redact,
 )
-from ai_coding_harness.server.output_run_context import current_output_run
+from ai_coding_harness.server.output_run_context import current_execution_id, current_logical_run
 from ai_coding_harness.server.repo_memory_sync import (
     PrMemorySummary,
 )
@@ -86,7 +86,7 @@ class TurnRecords:
         content: str | None = None,
         extra: dict | list | None = None,
     ) -> int | None:
-        run_id = current_output_run.get()
+        run_id = current_logical_run.get() or current_execution_id.get()
         if type == "assistant" and run_id:
             return await self.save_output_snapshot(
                 session,
@@ -145,25 +145,48 @@ class TurnRecords:
                     detail = SessionRecordDetail(record_id=row.id)
                     db.add(detail)
                 previous = detail.extra if isinstance(detail.extra, dict) else {}
-                if status == "partial" and previous.get("output_snapshot_status") == "final":
+                execution_id = current_execution_id.get()
+                previous_execution = previous.get("execution_id")
+                if (
+                    status == "partial"
+                    and previous.get("output_snapshot_status") in ("final", "paused")
+                    and (execution_id is None or execution_id == previous_execution)
+                ):
                     return row.id
                 row.summary = content[:200]
                 detail.content = content
-                detail.extra = {**extra, "run_id": run_id, "output_snapshot_status": status}
+                detail.extra = {
+                    **extra, "run_id": run_id, "execution_id": execution_id,
+                    "output_snapshot_status": status,
+                }
                 return row.id
         except Exception:
             logger.exception("写入本轮累计快照失败：run_id=%s", run_id)
             return None
 
-    async def is_output_interrupted(self, session: Session, run_id: str) -> bool:
+    async def is_output_interrupted(self, session: Session, execution_id: str) -> bool:
         async with self._db.session() as db:
+            # Later executions can replace the assistant snapshot. A durable
+            # checkpoint still proves that the earlier execution reached a pause.
+            paused = await db.scalar(
+                select(TurnInterrupt.id).where(
+                    TurnInterrupt.session_id == session.db_id,
+                    TurnInterrupt.execution_id == execution_id,
+                    TurnInterrupt.graph_interrupt_id.is_not(None),
+                ).limit(1)
+            )
+            if paused is not None:
+                return True
             return (
                 await db.scalar(
                     select(SessionRecord.id)
                     .join(SessionRecordDetail, SessionRecordDetail.record_id == SessionRecord.id)
                     .where(
                         SessionRecord.session_id == session.db_id,
-                        SessionRecordDetail.extra["run_id"].as_string() == run_id,
+                        func.coalesce(
+                            SessionRecordDetail.extra["execution_id"].as_string(),
+                            SessionRecordDetail.extra["run_id"].as_string(),
+                        ) == execution_id,
                         (
                             (
                                 SessionRecordDetail.extra["reason"].as_string()
@@ -171,7 +194,7 @@ class TurnRecords:
                             )
                             | (
                                 SessionRecordDetail.extra["output_snapshot_status"].as_string()
-                                == "final"
+                                .in_(("final", "paused"))
                             )
                         ),
                     )

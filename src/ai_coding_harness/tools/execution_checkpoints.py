@@ -9,6 +9,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy import select
 
 from ai_coding_harness.db import Database
+from ai_coding_harness.db.dao.execution_runs import matching_executions
 from ai_coding_harness.db.models import ExecutionRun
 from ai_coding_harness.observability.execution_audit import (
     AUDIT_RUN_METADATA_KEY,
@@ -16,6 +17,7 @@ from ai_coding_harness.observability.execution_audit import (
     sanitize,
 )
 from ai_coding_harness.tools.context import get_redact_terms
+
 
 class CheckpointListArgs(BaseModel):
     run_id: UUID = Field(description="Execution run ID from list_execution_runs.")
@@ -53,6 +55,7 @@ def _snapshot(item: CheckpointTuple, terms: tuple[str, ...]) -> dict:
         messages.append(entry)
     return {
         "checkpoint_id": checkpoint["id"],
+        "execution_id": item.metadata.get(AUDIT_RUN_METADATA_KEY),
         "at": checkpoint["ts"],
         "step": item.metadata.get("step"),
         "pending_nodes": [
@@ -82,32 +85,36 @@ def build_execution_checkpoint_tool(
         """Inspect saved graph state when execution events leave a gap in the evidence."""
         key = str(run_id)
         recorder = current_recorder()
-        if recorder is not None and key == recorder.run_id:
-            return {"error": "请查询此前轮次的检查点。"}
         async with database.session() as db:
-            run = await db.scalar(select(ExecutionRun).where(
-                ExecutionRun.id == key,
+            runs = list(await db.scalars(select(ExecutionRun).where(
+                matching_executions(run_id),
                 ExecutionRun.session_id == session_id,
                 ExecutionRun.thread_id == thread_id,
-            ))
-            if run is None:
+            ).order_by(ExecutionRun.created_at, ExecutionRun.id)))
+            if not runs:
                 return {"error": "未找到当前会话可查看的执行记录。"}
-            status = run.status
+            if recorder is not None and any(run.run_id == recorder.logical_run_id for run in runs):
+                return {"error": "请查询此前轮次的检查点。"}
+            execution_ids = {run.id for run in runs}
+            status = runs[-1].status
 
         config = {"configurable": {"thread_id": thread_id, "checkpoint_ns": ""}}
         before = None
         if before_id is not None:
             before = {"configurable": {**config["configurable"], "checkpoint_id": before_id}}
             cursor = await checkpointer.aget_tuple(before)
-            if cursor is None or cursor.metadata.get(AUDIT_RUN_METADATA_KEY) != key:
+            if cursor is None or cursor.metadata.get(AUDIT_RUN_METADATA_KEY) not in execution_ids:
                 return {"error": "分页游标不属于该轮次。"}
         terms = get_redact_terms()
-        snapshots = [
-            _snapshot(item, terms)
-            async for item in checkpointer.alist(
-                config, filter={AUDIT_RUN_METADATA_KEY: key}, before=before, limit=limit + 1,
-            )
-        ]
+        checkpoints = []
+        for execution_id in execution_ids:
+            checkpoints.extend([
+                item async for item in checkpointer.alist(
+                    config, filter={AUDIT_RUN_METADATA_KEY: execution_id}, before=before, limit=limit + 1,
+                )
+            ])
+        checkpoints.sort(key=lambda item: item.checkpoint["id"], reverse=True)
+        snapshots = [_snapshot(item, terms) for item in checkpoints[:limit + 1]]
         return {
             "run_id": key,
             "run_status": status,

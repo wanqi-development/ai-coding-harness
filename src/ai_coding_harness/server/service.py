@@ -16,7 +16,7 @@ from .turn import changes as turn_changes
 from .turn import intent as turn_intent
 from .turn import records as turn_records
 from .turn import usage as turn_usage
-from .turn.approvals import ApprovalFlow, ApprovalStore
+from .turn.approvals import ApprovalStore
 from .turn.changes import TurnChanges
 from .turn.chat import ChatTurn
 from .turn.clarify import TurnClarifications
@@ -40,6 +40,7 @@ from .turn.common import (
 )
 from .turn.intent import TurnIntent
 from .turn.records import TurnRecords
+from .turn.resume import ResumeTurn
 from .turn.runner import TurnExecutor
 from .turn.usage import TurnUsage
 
@@ -72,13 +73,14 @@ class HarnessService:
         )
         self._chat_turn = ChatTurn(
             settings=settings,
+            database=database,
             manager=manager,
             intents=self._intents,
             clarifications=self._clarifications,
             records=records,
             executor=self._executor,
         )
-        self._approval_flow = ApprovalFlow(
+        self._resume_turn = ResumeTurn(
             settings=settings,
             database=database,
             manager=manager,
@@ -104,19 +106,22 @@ class HarnessService:
             answers=answers,
         )
 
-    def resume_git_approval(
+    def resume_interrupt(
         self,
         session: Session,
-        approval_id: str,
-        choice: str,
+        interrupt_id: str,
+        decision: str,
     ) -> AsyncIterator[dict[str, Any]]:
-        return self._approval_flow.resume(session, approval_id, choice)
+        return self._resume_turn.resume(session, interrupt_id, decision)
 
-    async def pending_git_approval(self, session: Session) -> dict[str, Any] | None:
+    async def fail_resume_execution(self, session_id: str, interrupt_id: str, execution_id: str) -> None:
+        await self._approval_store.fail_execution(session_id, interrupt_id, execution_id)
+
+    async def pending_interrupt(self, session: Session) -> dict[str, Any] | None:
         return await self._approval_store.pending(session)
 
-    async def is_output_interrupted(self, session: Session, run_id: str) -> bool:
-        return await self._records.is_output_interrupted(session, run_id)
+    async def is_output_interrupted(self, session: Session, execution_id: str) -> bool:
+        return await self._records.is_output_interrupted(session, execution_id)
 
     async def pending_clarification(self, session: Session) -> dict[str, Any] | None:
         return await self._clarifications.pending_clarification(session)

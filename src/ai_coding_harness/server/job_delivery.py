@@ -1,0 +1,103 @@
+"""Durable gateway outbox for chat and resume jobs."""
+
+import logging
+from datetime import UTC, datetime, timedelta
+from types import SimpleNamespace
+from typing import Any
+
+from redis.exceptions import RedisError
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from ai_coding_harness.db import Database
+from ai_coding_harness.db.dao.execution_runs import ExecutionStatus
+from ai_coding_harness.db.models import AgentSession, ExecutionRun
+from ai_coding_harness.server.distributed_runs import DistributedRunHub
+from ai_coding_harness.server.run_queue import ChatJob
+from ai_coding_harness.server.runs import RunAccess, RunInProgress
+
+logger = logging.getLogger(__name__)
+
+
+def stage(
+    db: AsyncSession, *, execution_id: str, session_id: int, thread_id: str,
+    run_id: str, execution_type: str, payload: dict[str, Any],
+) -> None:
+    now = datetime.now(UTC)
+    db.add(ExecutionRun(
+        id=execution_id, session_id=session_id, thread_id=thread_id, run_id=run_id,
+        execution_type=execution_type, status=ExecutionStatus.QUEUING, created_at=now,
+        job_payload=payload, next_attempt_at=now,
+    ))
+
+
+async def pending_execution(db: AsyncSession, session_id: int) -> str | None:
+    return await db.scalar(
+        select(ExecutionRun.id)
+        .where(ExecutionRun.session_id == session_id, ExecutionRun.status == ExecutionStatus.QUEUING)
+        .order_by(ExecutionRun.created_at, ExecutionRun.id)
+        .limit(1)
+    )
+
+
+async def deliver(database: Database, runs: RunAccess, execution_id: str, *, due_only: bool = False) -> bool:
+    async with database.session() as db:
+        item = await db.scalar(select(ExecutionRun).where(
+            ExecutionRun.id == execution_id,
+        ).with_for_update(skip_locked=True))
+        if item is None:
+            current = await db.get(ExecutionRun, execution_id)
+            return current is None or current.status != ExecutionStatus.QUEUING
+        if item.status != ExecutionStatus.QUEUING:
+            return True
+        if due_only and (item.next_attempt_at is None or item.next_attempt_at > datetime.now(UTC)):
+            return False
+        owner = await db.get(AgentSession, item.session_id)
+        if owner is None or owner.status != "active":
+            item.status = ExecutionStatus.CANCELLED
+            item.finished_at = datetime.now(UTC)
+            item.job_payload = None
+            item.next_attempt_at = None
+            return True
+        payload = dict(item.job_payload or {})
+        actor_id = payload.pop("actor_id", owner.user_id)
+        session = SimpleNamespace(public_id=str(owner.public_id), request_actor_id=actor_id)
+        try:
+            if item.execution_type == "chat":
+                if not isinstance(runs, DistributedRunHub):
+                    raise RuntimeError("Chat delivery requires the distributed gateway")
+                await runs.publish_job(ChatJob(
+                    session_id=session.public_id, actor_id=actor_id, run_id=item.run_id,
+                    execution_id=item.id, **payload,
+                ))
+            else:
+                await runs.start_resume(
+                    session, logical_run_id=item.run_id, execution_id=item.id, **payload,
+                )
+        except (RedisError, OSError, RunInProgress) as exc:
+            if not isinstance(exc, RunInProgress):
+                logger.warning("任务投递失败，将自动重试 execution_id=%s (%s)", item.id, type(exc).__name__)
+            item.delivery_attempts += 1
+            item.next_attempt_at = datetime.now(UTC) + timedelta(
+                seconds=min(2 ** min(item.delivery_attempts, 6), 60),
+            )
+            return False
+        item.status = ExecutionStatus.QUEUED
+        item.job_payload = None
+        item.next_attempt_at = None
+        return True
+
+
+async def retry_due(database: Database, runs: RunAccess) -> None:
+    async with database.session() as db:
+        ready = list(await db.scalars(
+            select(ExecutionRun.id)
+            .where(
+                ExecutionRun.status == ExecutionStatus.QUEUING,
+                ExecutionRun.next_attempt_at <= datetime.now(UTC),
+            )
+            .order_by(ExecutionRun.next_attempt_at, ExecutionRun.id)
+            .limit(100)
+        ))
+    for execution_id in ready:
+        await deliver(database, runs, execution_id, due_only=True)

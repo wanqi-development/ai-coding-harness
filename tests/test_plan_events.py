@@ -213,12 +213,8 @@ async def _run(
             context.pr.review_payload = review
             return await super().astream_events(*args, context=context, **kwargs)
 
-    class Manager(_FakeManager):
-        def get_agent(self, runtime, session, profile):
-            return Agent(self._events)
-
     svc = HarnessService(
-        settings=FAKE_SETTINGS, manager=Manager(events), database=_FakeDb()
+        settings=FAKE_SETTINGS, manager=_FakeManager([]), database=_FakeDb()
     )
     session = SimpleNamespace(public_id=uuid.uuid4(), db_id=42)
     runtime = SimpleNamespace(sandbox=None, backend=None, agents={})
@@ -226,6 +222,7 @@ async def _run(
         e
         async for e in svc._executor.execute(
             TurnContext(session, runtime, TurnRequest(message="做点事")), intent, terms,
+            agent=Agent(events), graph_input={"messages": [{"role": "user", "content": "做点事"}]},
         )
     ]
 
@@ -734,7 +731,9 @@ async def test_executor_leaves_skill_sync_to_main_middleware(monkeypatch, intent
     session = SimpleNamespace(public_id=uuid.uuid4(), db_id=42, request_actor_id=7)
     runtime = SimpleNamespace(sandbox=object(), backend=None, agents={})
     context = TurnContext(session, runtime, TurnRequest(message="开始"))
-    async for _ in svc._executor.execute(context, intent, ()):
+    async for _ in svc._executor.execute(
+        context, intent, (), agent=FakeAgent([]), graph_input={"messages": [{"role": "user", "content": "开始"}]},
+    ):
         pass
 
     query.assert_not_awaited()
@@ -746,27 +745,58 @@ async def test_removed_skill_does_not_block_resuming_graph(monkeypatch, caplog):
 
     from langgraph.types import Command
 
-    from ai_coding_harness.server.turn.continuation import TurnContinuation
+    from ai_coding_harness.db.models import TurnInterrupt
+    from ai_coding_harness.server.interrupts import service as interrupts
 
     query = AsyncMock(return_value=[])
     monkeypatch.setattr("ai_coding_harness.db.dao.skills.published_manifests", query)
 
-    manager = _FakeManager([text_delta("继续执行")])
-    svc = HarnessService(settings=FAKE_SETTINGS, manager=manager, database=_FakeDb())
-    session = SimpleNamespace(public_id=uuid.uuid4(), db_id=42, request_actor_id=None)
-    runtime = SimpleNamespace(sandbox=object(), backend=None, agents={})
-    continuation = TurnContinuation.from_details({
-        "state": {"runtime_state": {"skill_snapshot": {
-            "catalog": {}, "versions": [["coder", "compile", 7]],
-        }}},
-    })
-    context = continuation.restore_context(session, runtime, message="继续")
-    events = [event async for event in svc._executor.execute(
-        context, "coding", (), continuation=continuation, resume=Command(resume="approved"),
-    )]
+    class Agent(FakeAgent):
+        async def astream_events(self, graph_input, *, context, **kwargs):
+            assert isinstance(graph_input, Command)
+            assert graph_input.resume == {"graph-id": {"choice": "allow"}}
+            assert context.skills.initialized and not context.skills.versions
+            assert context.request.message == "继续"
+            assert context.request.previous_intent == "qa"
+            return await super().astream_events(graph_input, context=context, **kwargs)
 
-    query.assert_awaited_once_with(svc._executor._database, version_ids={7})
-    assert context.skills.initialized and not context.skills.versions
+    database = _FakeDb()
+    runtime = SimpleNamespace(sandbox=object(), backend=None)
+    agent = Agent([text_delta("继续执行")])
+    agent.aget_state = AsyncMock(return_value=SimpleNamespace(interrupts=[
+        SimpleNamespace(id="graph-id", value={"approval_id": "approval-id"}),
+    ]))
+    manager = _FakeManager([])
+    manager.ensure_runtime = AsyncMock(return_value=runtime)
+    manager.get_agent = lambda *_args: agent
+    svc = HarnessService(settings=FAKE_SETTINGS, manager=manager, database=database)
+    session = SimpleNamespace(public_id=uuid.uuid4(), db_id=42, request_actor_id=None, repo=None)
+    row = TurnInterrupt(
+        kind="git_approval", payload={"action": "git", "details": {}}, run_id="run-1",
+        thread_id="thread-1", graph_interrupt_id="graph-id",
+        status="submitted", response={"decision": "allow"}, resume_execution_id="resume-1",
+        continuation={
+            "intent": "coding", "message": "继续",
+            "state": {
+                "intent_context": {"previous_intent": "qa", "dialogue": []},
+                "runtime_state": {"skill_snapshot": {"catalog": {}, "versions": [["coder", "compile", 7]]}},
+            },
+        },
+    )
+    monkeypatch.setattr(interrupts, "get_request", AsyncMock(return_value=row))
+    monkeypatch.setattr(svc._approval_store, "begin_resume", AsyncMock(return_value={"choice": "allow"}))
+    monkeypatch.setattr(svc._approval_store, "finish_resume", AsyncMock())
+    monkeypatch.setattr(svc._intents, "detect", AsyncMock())
+    monkeypatch.setattr(svc._records, "record", AsyncMock())
+
+    events = [event async for event in svc.resume_interrupt(session, "approval-id", "allow")]
+
+    query.assert_awaited_once_with(database, version_ids={7})
+    agent.aget_state.assert_awaited_once_with({"configurable": {"thread_id": "thread-1"}})
+    svc._intents.detect.assert_not_awaited()
+    assert [call.kwargs["type"] for call in svc._records.record.await_args_list] == ["assistant"]
+    svc._approval_store.finish_resume.assert_awaited_once_with(session, "approval-id", failed=False)
     assert "version_ids=[7]" in caplog.text
     assert all(event["type"] != "error" for event in events)
     assert any(event.get("content") == "继续执行" for event in events)
+    assert events[-1] == {"type": "done"}

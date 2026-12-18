@@ -1215,97 +1215,88 @@ class Clarification(Base):
     )
 
 
-class GitApproval(Base):
-    """One interrupt-style approval for a Git command."""
+class TurnInterrupt(Base):
+    """Durable user interrupt associated with one logical turn."""
 
-    __tablename__ = "git_approvals"
+    __tablename__ = "interrupts"
     __table_args__ = (
-        UniqueConstraint(
-            "session_id",
-            "request_hash",
-            name="git_approvals_session_request_uq",
+        UniqueConstraint("session_id", "run_id", "kind", "request_hash", name="interrupts_request_uq"),
+        CheckConstraint(
+            "kind IN ('git_approval', 'plan_close', 'skill_publish', 'command_environment')",
+            name="interrupts_kind_ck",
         ),
-        Index("git_approvals_session_status_idx", "session_id", "status"),
-        {"comment": "Git 危险命令的一次性中断审批"},
+        CheckConstraint(
+            "status IN ('pending', 'submitted', 'resuming', 'completed', 'failed', 'expired', 'cancelled')",
+            name="interrupts_status_ck",
+        ),
+        CheckConstraint(
+            "resume_execution_id IS NULL OR resume_execution_id <> execution_id",
+            name="interrupts_distinct_execution_ck",
+        ),
+        Index("interrupts_session_status_idx", "session_id", "status", "created_at"),
+        Index("interrupts_status_expiry_idx", "status", "expires_at"),
+        Index("interrupts_session_execution_idx", "session_id", "execution_id"),
     )
 
-    id: Mapped[str] = mapped_column(
-        String(36), primary_key=True, comment="审批 ID（uuid 字符串）"
-    )
-    session_id: Mapped[int] = mapped_column(
-        BigInteger,
-        ForeignKey("sessions.id", ondelete="CASCADE"),
-        nullable=False,
-        comment="所属会话",
-    )
-    request_hash: Mapped[str] = mapped_column(
-        String(64), nullable=False, comment="命令、分支、HEAD 与工具调用的联合哈希"
-    )
-    tool_call_id: Mapped[str] = mapped_column(
-        String(128), nullable=False, server_default="", comment="LangGraph tool call id"
-    )
-    command: Mapped[str] = mapped_column(Text, nullable=False, comment="完整命令")
-    action: Mapped[str] = mapped_column(
-        String(64), nullable=False, server_default="", comment="Git 子命令"
-    )
-    risk: Mapped[str] = mapped_column(
-        String(64), nullable=False, server_default="", comment="风险分类"
-    )
-    status: Mapped[str] = mapped_column(
-        String(16),
-        nullable=False,
-        server_default="pending",
-        comment="pending / approved / denied / terminated / consumed / expired",
-    )
-    choice: Mapped[str | None] = mapped_column(
-        String(96), nullable=True, comment="用户选择及 Skill 发布角色"
-    )
-    options: Mapped[list] = mapped_column(
-        _JSON, nullable=False, comment="选择器选项"
-    )
-    details: Mapped[dict] = mapped_column(
-        _JSON, nullable=False, server_default="{}", comment="风险、targets、恢复快照"
-    )
-    created_at: Mapped[datetime] = mapped_column(
-        DateTime(timezone=True), nullable=False, server_default=func.now()
-    )
-    expires_at: Mapped[datetime] = mapped_column(
-        DateTime(timezone=True), nullable=False
-    )
-    resolved_at: Mapped[datetime | None] = mapped_column(
-        DateTime(timezone=True), nullable=True
-    )
+    id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    session_id: Mapped[int] = mapped_column(ForeignKey("sessions.id", ondelete="CASCADE"))
+    run_id: Mapped[str] = mapped_column(String(64))  # Shared by all executions of this turn.
+    execution_id: Mapped[str] = mapped_column(String(64))  # Execution that paused.
+    resume_execution_id: Mapped[str | None] = mapped_column(String(64))
+    kind: Mapped[str] = mapped_column(String(32))
+    status: Mapped[str] = mapped_column(String(16), server_default="pending")
+    thread_id: Mapped[str] = mapped_column(String(255))
+    graph_interrupt_id: Mapped[str | None] = mapped_column(String(128))
+    tool_call_id: Mapped[str | None] = mapped_column(String(128))
+    request_hash: Mapped[str] = mapped_column(String(64))
+    payload: Mapped[dict[str, Any]] = mapped_column(_JSON)
+    response: Mapped[dict[str, Any] | None] = mapped_column(JSONB(none_as_null=True))
+    continuation: Mapped[dict[str, Any] | None] = mapped_column(JSONB(none_as_null=True))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    submitted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    consumed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
 
 class ExecutionRun(Base):
     __tablename__ = "execution_runs"
     __table_args__ = (
         Index("ix_execution_runs_chat", "session_id", "thread_id", "started_at", "id"),
+        Index("ix_execution_runs_chat_run", "session_id", "thread_id", "run_id", "created_at", "id"),
+        Index("ix_execution_runs_delivery_due", "next_attempt_at", "id",
+              postgresql_where=text("status = 'queuing'")),
     )
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True)
     session_id: Mapped[int] = mapped_column(ForeignKey("sessions.id", ondelete="CASCADE"))
     thread_id: Mapped[str] = mapped_column(String(255))
-    project: Mapped[str] = mapped_column(String(255))
-    intent: Mapped[str] = mapped_column(String(64))
+    project: Mapped[str | None] = mapped_column(String(255))
+    intent: Mapped[str | None] = mapped_column(String(64))
+    run_id: Mapped[str] = mapped_column(String(64))
+    execution_type: Mapped[str] = mapped_column(String(24))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
     task_id: Mapped[int | None] = mapped_column(BigInteger)
     status: Mapped[str] = mapped_column(String(24))
-    started_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     stop_detail: Mapped[dict[str, Any] | None] = mapped_column(_JSON)
     dropped_events: Mapped[int] = mapped_column(Integer, default=0)
     summary: Mapped[dict[str, Any] | None] = mapped_column(_JSON)
+    job_payload: Mapped[dict[str, Any] | None] = mapped_column(_JSON)
+    delivery_attempts: Mapped[int] = mapped_column(Integer, server_default="0")
+    next_attempt_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
 
 class ExecutionEvent(Base):
     __tablename__ = "execution_events"
     __table_args__ = (
-        Index("ix_execution_events_run_id_order", "run_id", "id"),
-        Index("ix_execution_events_run_tool_order", "run_id", "name", "id"),
+        Index("ix_execution_events_run_id_order", "execution_id", "id"),
+        Index("ix_execution_events_run_tool_order", "execution_id", "name", "id"),
     )
 
     id: Mapped[int] = mapped_column(_AUTO_BIGINT, primary_key=True, autoincrement=True)
-    run_id: Mapped[str] = mapped_column(ForeignKey("execution_runs.id", ondelete="CASCADE"))
+    execution_id: Mapped[str] = mapped_column(ForeignKey("execution_runs.id", ondelete="CASCADE"))
     occurred_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
     parent_call_id: Mapped[str | None] = mapped_column(String(255))
     call_id: Mapped[str | None] = mapped_column(String(255))

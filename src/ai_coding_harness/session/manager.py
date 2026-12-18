@@ -19,9 +19,7 @@ from langchain.agents.middleware import AgentMiddleware
 from langchain_core.language_models.chat_models import BaseChatModel
 from langchain_core.tools import BaseTool
 from langgraph.checkpoint.base import BaseCheckpointSaver
-from langgraph.graph import END, START, MessagesState, StateGraph
 from langgraph.graph.state import CompiledStateGraph
-from langgraph.prebuilt import ToolNode
 from langgraph.store.base import BaseStore
 
 from ai_coding_harness.agent.graph import build_agent
@@ -68,7 +66,6 @@ from ai_coding_harness.tools.command_execute import (
 )
 from ai_coding_harness.tools.fetch_url import build_fetch_url_tool
 from ai_coding_harness.tools.handoff import HandoffContext
-from ai_coding_harness.tools.plan import build_plan_tools
 from ai_coding_harness.tools.register import build_main_tools, build_subagent_tools
 from ai_coding_harness.tools.repo_access import repository_spec, verify_repo_access
 from ai_coding_harness.tools.skills import SkillToolContext, build_assigned_script_tool
@@ -287,16 +284,6 @@ class SessionManager:
         if runtime is None:
             return None
         return await self.workspaces.capture_restart_recovery(session, runtime)
-
-    def plan_close_graph(self, session: Session) -> CompiledStateGraph:
-        """Run deletePlan independently of an execution suspended at a Git tool."""
-        tools = build_plan_tools(self._db, session, self.settings_for(session))
-        tool = next(tool for tool in tools if tool.name == "deletePlan")
-        graph = StateGraph(MessagesState)
-        graph.add_node("delete_plan", ToolNode([tool]))
-        graph.add_edge(START, "delete_plan")
-        graph.add_edge("delete_plan", END)
-        return graph.compile(checkpointer=self._checkpointer)
 
     def get_agent(
         self, runtime: SandboxRuntime | Workspace, session: Session, profile: AgentProfile

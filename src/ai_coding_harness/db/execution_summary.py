@@ -2,7 +2,7 @@
 
 from typing import Any
 
-from sqlalchemy import func, select
+from sqlalchemy import Select, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ai_coding_harness.db.models import ExecutionEvent
@@ -11,6 +11,7 @@ from ai_coding_harness.db.models import ExecutionEvent
 def event_header(row: ExecutionEvent, has_content: bool) -> dict[str, Any]:
     return {
         "event_id": row.id,
+        "execution_id": row.execution_id,
         "at": row.occurred_at.isoformat(),
         "actor": row.actor,
         "kind": row.kind,
@@ -24,13 +25,13 @@ def event_header(row: ExecutionEvent, has_content: bool) -> dict[str, Any]:
     }
 
 
-async def summarize_execution(db: AsyncSession, key: str) -> dict[str, Any]:
+async def summarize_execution(db: AsyncSession, executions: Select) -> dict[str, Any]:
     headers = select(ExecutionEvent, ExecutionEvent.full_content.is_not(None))
     event = ExecutionEvent
     keys = (event.actor, event.parent_call_id, event.kind, event.status)
     grouped = (
         select(*keys, func.count())
-        .where(event.run_id == key, event.status != "started")
+        .where(event.execution_id.in_(executions), event.status != "started")
         .group_by(*keys)
         .order_by(*keys)
     )
@@ -48,7 +49,7 @@ async def summarize_execution(db: AsyncSession, key: str) -> dict[str, Any]:
     ]
     failures = await db.execute(
         headers.where(
-            event.run_id == key,
+            event.execution_id.in_(executions),
             event.status.in_(("blocked", "rejected", "error", "failed")),
         )
         .order_by(event.id.desc())
@@ -57,7 +58,7 @@ async def summarize_execution(db: AsyncSession, key: str) -> dict[str, Any]:
     tools = await db.execute(
         select(event.name, func.count().label("calls"))
         .where(
-            event.run_id == key,
+            event.execution_id.in_(executions),
             event.kind == "tool",
             event.status != "started",
         )

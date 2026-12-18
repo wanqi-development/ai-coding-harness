@@ -36,7 +36,6 @@ from ai_coding_harness.agent.middleware import (
     StreamUsageMiddleware,
 )
 from ai_coding_harness.agent.middleware import fallback as fallback_module
-from ai_coding_harness.agent.middleware.execution_audit import ExecutionModelAuditMiddleware
 from ai_coding_harness.agent.middleware.fallback import (
     CIRCUIT_LOG_TAG,
     _circuit_key,
@@ -789,12 +788,11 @@ class TestWiring:
         )
 
         assert captured["middleware"] is stack
-        fallback, reasoning, usage, audit, execution_log, retry = stack[-6:]
+        fallback, reasoning, usage, execution_log, retry = stack[-5:]
         assert isinstance(fallback, FallbackMiddleware)
         assert (fallback._role, fallback._agent) == (ORCHESTRATE_FORM, MAIN_AGENT)
         assert isinstance(reasoning, ReasoningHistoryMiddleware)
         assert isinstance(usage, StreamUsageMiddleware)
-        assert isinstance(audit, ExecutionModelAuditMiddleware)
         assert isinstance(execution_log, LoggingMiddleware)
         assert isinstance(retry, ModelRetryMiddleware)
 
@@ -802,10 +800,9 @@ class TestWiring:
         model = _model("glm-5.3-flash")
         stack = graph_middleware(MAIN_AGENT, model)
 
-        assert isinstance(stack[-6], HistoryRepairMiddleware)
-        assert isinstance(stack[-5], ReasoningHistoryMiddleware)
-        assert isinstance(stack[-4], StreamUsageMiddleware)
-        assert isinstance(stack[-3], ExecutionModelAuditMiddleware)
+        assert isinstance(stack[-5], HistoryRepairMiddleware)
+        assert isinstance(stack[-4], ReasoningHistoryMiddleware)
+        assert isinstance(stack[-3], StreamUsageMiddleware)
         assert isinstance(stack[-2], LoggingMiddleware)
         assert isinstance(stack[-1], ModelRetryMiddleware)
 
@@ -820,12 +817,11 @@ class TestWiring:
         )
 
         by_name = {spec["name"]: spec for spec in specs}
-        fallback, reasoning, usage, audit, execution_log, retry = by_name["planner"]["middleware"][-6:]
+        fallback, reasoning, usage, execution_log, retry = by_name["planner"]["middleware"][-5:]
         assert isinstance(fallback, FallbackMiddleware)
         assert (fallback._role, fallback._agent) == ("planner", "planner")
         assert isinstance(reasoning, ReasoningHistoryMiddleware)
         assert isinstance(usage, StreamUsageMiddleware)
-        assert isinstance(audit, ExecutionModelAuditMiddleware)
         assert isinstance(execution_log, LoggingMiddleware)
         assert isinstance(retry, ModelRetryMiddleware)
         assert not any(

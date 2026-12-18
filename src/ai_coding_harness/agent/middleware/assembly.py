@@ -17,7 +17,6 @@ from ai_coding_harness.agent.middleware.context_inject import PromptContextMiddl
 from ai_coding_harness.agent.middleware.delegation_gate import DelegationGateMiddleware
 from ai_coding_harness.agent.middleware.execution_audit import (
     ExecutionAuditMiddleware,
-    ExecutionModelAuditMiddleware,
 )
 from ai_coding_harness.agent.middleware.fallback import FallbackMiddleware
 from ai_coding_harness.agent.middleware.guard import LoopGuardMiddleware, ToolBudgetMiddleware
@@ -68,7 +67,6 @@ _CALLS: MiddlewareStack = (
     FallbackMiddleware,
     ReasoningHistoryMiddleware,
     StreamUsageMiddleware,
-    ExecutionModelAuditMiddleware,
     # 工具日志只记录通过守卫的调用，模型日志覆盖整条重试链。
     LoggingMiddleware,
 )

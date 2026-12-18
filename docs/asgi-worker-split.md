@@ -26,22 +26,24 @@ Worker 不暴露 HTTP 端口，只消费 `RUN_JOB_STREAM`，执行 LangGraph / �
 ## Redis 数据
 
 - `harness:agent-jobs`：Redis Stream，consumer group 为 `harness:agent-workers`；
-- `harness:queued:<session>`：同一会话只允许一个待执行 job；
-- `harness:active-job:<session>`：worker 心跳，防止长任务被误判为失效后重复领取；
-- `harness:output:{<session>}:<run_id>:frames/state/cancel`：按轮次保存的输出和状态；
-- `harness:output:{<session>}::latest`：会话当前最新轮次；
-- `harness:run:<session>:lock`：执行权租约。
+- `harness:queued:<session>` 保存当前入队任务的执行 ID。确认任务时按执行 ID 清理，迟到的确认不会清除下一次执行的标记。
+- `harness:active-job:<session>` 保存 Worker 消费心跳，用于延迟重领仍活跃的任务。
+- `harness:chat:<execution_id>` 和 `harness:resume:<execution_id>` 用于投递去重。
+- `harness:output:{<session>}:<execution_id>:frames` 保存单次执行的输出事件，由第一条事件创建，末尾以 `done` 结束。`RUN_BUFFER_TTL_SECONDS` 和 `RUN_BUFFER_MAX_FRAMES` 限制可回放范围。
+- `harness:output:{<session>}::latest` 索引最近写出事件的执行，`harness:output:{<session>}:<execution_id>:cancel` 传递取消信号。
+- `harness:run:<session>:lock` 提供 Redis 会话运行租约。
 
 Worker 每 30 秒续一次 job heartbeat。进程崩溃后，pending message 在
 `RUN_JOB_CLAIM_IDLE_MS` 与 active TTL 都过期后由其他 worker 领取。
 
 ## 一致性
 
-- PostgreSQL 是会话、记录、work task、review、approval 和 checkpoint 的事实源；
-- Redis 只承担队列、唤醒、帧流和租约；
-- worker 每次执行 job 前重新加载模型配置和用户运行期设置；
-- Gateway 读取 SSE 时只依赖 RunBuffer，不关心 job 最终由哪个 worker 执行；
-- SSE 初始响应都带 `X-Run-ID`；前端使用 `run_id` 和 `after` 精确续读。
+1. Gateway 在 PostgreSQL 的 `execution_runs` 写入 `queuing` 和待投递参数。Redis 确认入队后转为 `queued`，并清理待投递参数。Redis 临时不可用时，Gateway 每 3 秒扫描到期记录，按退避时间用原执行 ID 重试。
+2. Worker 通过独立 PostgreSQL 连接持有会话级 advisory lock，再将目标执行从 `queuing` 或 `queued` 条件更新为 `running`。前一种情况覆盖 Redis 已接收任务、Gateway 尚未收到确认的窗口。Worker 在执行前重载运行配置。
+3. Worker 完成数据库收尾后发送 `done`，再确认 Redis 任务。重领终态记录时直接确认，失去执行者的 `running` 记录按 `interrupted` 收尾，避免重放可能已经执行的工具。
+4. SSE 订阅使用 `execution_id` 和 `after`。任务排队时，Gateway 可依据数据库状态等待首帧。输出超出 Redis 保留窗口后，前端重新加载已持久化的会话记录。
+
+新聊天响应通过 `X-Run-ID` 标识逻辑轮次，通过 `X-Execution-ID` 标识单次执行。执行审计按单次执行记录，QA 可按逻辑轮次聚合。
 
 ## 扩容
 
@@ -50,8 +52,45 @@ API gateway replicas: 按 SSE 连接数、文件描述符和网络扩容
 Agent workers:        按 Redis Stream lag、模型并发和沙箱容量扩容
 ```
 
-网关无状态，不需要 sticky session。一个会话仍由 Redis run lock 保证最多一个执行者。
+Gateway 实例共享 PostgreSQL 和 Redis，SSE 可以接到任一实例。扩容 Worker 时，为每个并发执行预留一条独立的 PostgreSQL 锁连接，并另行计入业务连接池。
 
 ## 与 Standalone 的边界
 
 同级 `ai-coding-harness-standalone` 项目固定采用 WSL + SQLite。它用进程内 RunHub 分配并按 `run_id + after` 回放，不启动 Redis 或单独的 Worker。进程重启后从已落库聊天记录恢复，而不是从内存帧恢复。
+
+
+## 统一中断和恢复
+
+Git 审批、方案关闭、Skill 发布、凭证补录统一使用以下接口。用户澄清继续通过聊天提交。
+
+- 查询待处理中断使用 `GET /sessions/{session_id}/interrupts/pending`。
+- 提交恢复使用 `POST /sessions/{session_id}/interrupts/{interrupt_id}/resume`。
+- 恢复响应返回 `run_id` 与 `execution_id`。中断前后保持同一个逻辑轮次，每次恢复分配独立执行编号。
+- 订阅使用 `GET /chat/{session_id}/stream?execution_id=...&after=...`。
+
+恢复决定和 `execution_runs` 的 `queuing` 记录在同一个 PostgreSQL 事务内提交，再与普通聊天一起向 Redis 任务队列投递。
+凭证响应只保存引用，凭证值加密保存在 Redis。
+Redis 暂不可用时接口返回 202，Gateway 每 3 秒扫描未完成投递并退避重试。
+同一中断重复提交相同决定返回相同执行编号，冲突决定返回 409。
+Redis 使用原子脚本按执行 ID 去重普通聊天和恢复任务。
+执行仍为 `queuing` 时，SSE 重连返回 425，前端等待后继续订阅同一个执行编号。已入队的执行可以直接建立 SSE 连接等待首帧。
+
+Gateway 同时扫描已到期的业务中断，无需用户刷新或打开页面，也无需启动沙箱。
+到期决定通过同一队列恢复原检查点，由业务处理器完成安全拒绝和收尾。
+Worker 准备失败时会更新执行和关联中断。扫描器根据数据库执行终态补偿未收尾的中断。
+
+## 部署与迁移
+
+1. 暂停接收新聊天，保留旧 Gateway 和 Worker 处理已接收任务及待决审批。迁移前处理完依赖 `git_approvals` 的旧 Git 审批。迁移 `e307c8a9156b` 会删除该表，旧审批只留有 LangGraph checkpoint 时也无法恢复。
+2. 停止接收恢复请求，并停止旧 Gateway 和 Worker。核对目标数据库与 Alembic 版本，备份现有数据，然后运行 `uv run alembic upgrade head`。
+3. 使用同一版本启动 Gateway 和 Worker，并发布配套前端。验证普通聊天、审批恢复、待投递重试、SSE 续读和取消。
+
+`a17f042b0c61` 保留历史审计记录及事件关联，并增加单次物理执行字段。`b26e05c1d742` 将旧 `interrupt_deliveries` 中待投递的恢复任务迁入 `execution_runs` 后删除旧投递表。回退前需排空处于 `queuing` 的普通聊天。旧 Git 审批表的降级仅重建表结构。
+
+Redis 任务队列使用消费者组提供至少一次投递。生产环境应持久化 Redis 任务队列，确保 Redis 重启后仍保留已确认入队的消息。工具存在外部副作用时，仍需具备业务幂等性。
+
+## 验证环境
+
+后端回归使用专用 PostgreSQL 测试库和隔离 Redis。将 `TEST_DATABASE_URL` 指向库名以 `_test` 结尾的 PostgreSQL 数据库，将 `HARNESS_TEST_REDIS_URL` 指向 Redis 测试实例，然后执行 `uv run --locked pytest`。只验证真实 Redis 的任务和输出流时，可指定 `tests/test_stream_run_buffer.py`。
+
+前端在 `frontend` 目录执行 `npm test` 和 `npm run build`。

@@ -1,4 +1,4 @@
-"""Own background Agent runs independently of HTTP and serve per-run replay.
+"""Own background Agent runs independently of HTTP and serve per-execution replay.
 
 Workers share Redis Streams and use a watcher for cross-process cancellation
 and lock renewal.
@@ -8,17 +8,23 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from collections.abc import AsyncIterator
-from contextlib import aclosing
-from dataclasses import dataclass
-from datetime import UTC, datetime
+from collections.abc import AsyncIterator, Awaitable, Callable
+from contextlib import aclosing, suppress
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any
+from uuid import uuid4
 
-from redis.exceptions import ConnectionError as RedisConnectionError
-from redis.exceptions import TimeoutError as RedisTimeoutError
+from redis.exceptions import RedisError
 
-from ai_coding_harness.server.output_run_context import current_output_run
+from ai_coding_harness.db.dao.execution_runs import ExecutionStatus
+from ai_coding_harness.server.output_run_context import (
+    ExecutionOutcome,
+    current_execution_id,
+    current_execution_outcome,
+    current_logical_run,
+)
 from ai_coding_harness.server.run_frame_writer import QueuedRunOutput, RunFrameWriter
+from ai_coding_harness.server.run_queue import AgentJob, ChatJob, ResumeJob
 from ai_coding_harness.server.run_store import (
     RunBuffer,
     RunCursorExpired,
@@ -31,6 +37,7 @@ if TYPE_CHECKING:
     from ai_coding_harness.session.manager import Session
 
 logger = logging.getLogger(__name__)
+FinalizeExecution = Callable[[ExecutionStatus, dict[str, Any] | None], Awaitable[None]]
 
 # 兜底错误的固定措辞：运行在 ``service.chat`` 接得住的地方炸了，原始异常文本可能夹带
 # 工具输出，不进帧、只进日志。
@@ -42,9 +49,9 @@ class RunInProgress(RuntimeError):
 
 @dataclass
 class _Local:
-    """本进程这一轮的句柄；帧由 RunBuffer 按 run_id 保存。"""
+    """Local handle for one execution and its output stream."""
 
-    run_id: str
+    execution_id: str
     task: asyncio.Task | None = None
     started: bool = False
     cancel_requested: bool = False
@@ -54,22 +61,34 @@ class _Local:
 
 
 class RunAccess:
-    """Subscribe to published frames and coordinate cancellation / Git approval.
+    """Subscribe to published frames and coordinate cancellation / interrupts.
 
     The gateway and local executor share this contract, not an execution task registry.
     """
 
     def __init__(
         self, service: HarnessService, *, buffer: RunBuffer, lock: RunLock,
-        approval_expiry_dispatch=None,
     ) -> None:
         self._service = service
         self._buffer = buffer
         self._lock = lock
-        self._approval_timers: dict[str, asyncio.Task] = {}
-        self._approval_expiry_dispatch = approval_expiry_dispatch or self.resolve_git_approval
 
     async def start(self, session_id: str, session: Session, message: str, **kwargs: Any) -> str:
+        raise NotImplementedError
+
+    async def start_resume(
+        self, session: Session, *, interrupt_id: str, decision: str, logical_run_id: str | None,
+        execution_id: str | None = None,
+    ) -> str:
+        """Schedule a continuation and return its SSE execution ID."""
+        return await self._dispatch(
+            session, ResumeJob(
+                session_id=str(session.public_id), run_id=logical_run_id or uuid4().hex, execution_id=execution_id,
+                interrupt_id=interrupt_id, decision=decision, actor_id=getattr(session, "request_actor_id", None),
+            ),
+        )
+
+    async def _dispatch(self, session: Session, job: AgentJob) -> str:
         raise NotImplementedError
 
     async def latest_run_id(self, session_id: str) -> str | None:
@@ -77,6 +96,9 @@ class RunAccess:
 
     async def has_run(self, session_id: str, run_id: str) -> bool:
         return await self._buffer.exists(run_buffer_key(session_id, run_id))
+
+    async def has_execution_lease(self, session_id: str) -> bool:
+        return await self._lock.held(session_id)
 
     async def is_run_finished(self, session_id: str, run_id: str) -> bool:
         return await self._buffer.is_done(run_buffer_key(session_id, run_id))
@@ -114,70 +136,13 @@ class RunAccess:
         """当前会话的待澄清项（刷新页面时前端恢复弹窗用）。"""
         return await self._service.pending_clarification(session)
 
-    async def _pending_approval(self, session: Session) -> dict[str, Any] | None:
-        lookup = getattr(self._service, "pending_git_approval", None)
+    async def fail_resume_execution(self, job: AgentJob) -> None:
+        if isinstance(job, ResumeJob) and job.execution_id:
+            await self._service.fail_resume_execution(job.session_id, job.interrupt_id, job.execution_id)
+
+    async def pending_interrupt(self, session: Session) -> dict[str, Any] | None:
+        lookup = getattr(self._service, "pending_interrupt", None)
         return await lookup(session) if lookup is not None else None
-
-    async def pending_git_approval(self, session: Session) -> dict[str, Any] | None:
-        pending = await self._pending_approval(session)
-        if pending is not None:
-            self._schedule_approval_expiry(session, pending)
-        return pending
-
-    def _schedule_approval_expiry(self, session: Session, pending: dict[str, Any]) -> None:
-        approval_id = pending["approval_id"]
-        credential = pending.get("kind") == "command_environment"
-        if approval_id in self._approval_timers or (credential and pending.get("run_id")):
-            return
-
-        async def expire() -> None:
-            try:
-                deadline = datetime.fromisoformat(pending["expires_at"])
-                await asyncio.sleep(max(0, (deadline - datetime.now(UTC)).total_seconds()))
-                attempts = 0
-                while True:
-                    try:
-                        await self._approval_expiry_dispatch(
-                            session, approval_id=approval_id, choice="deny"
-                        )
-                        return
-                    except (RunInProgress, RedisConnectionError, RedisTimeoutError) as exc:
-                        attempts += 1
-                        if not credential:
-                            if not isinstance(exc, RunInProgress):
-                                raise
-                            if attempts >= 5:
-                                return
-                        await asyncio.sleep(min(attempts, 30) if credential else 1)
-            except Exception:
-                logger.exception("Git approval expiry failed: %s", approval_id)
-            finally:
-                if self._approval_timers.get(approval_id) is asyncio.current_task():
-                    self._approval_timers.pop(approval_id, None)
-
-        self._approval_timers[approval_id] = asyncio.create_task(expire())
-
-    async def resolve_git_approval(
-        self,
-        session: Session,
-        *,
-        approval_id: str,
-        choice: str,
-    ) -> dict[str, Any] | None:
-        data = await self._pending_approval(session)
-        if data is None or data["approval_id"] != approval_id:
-            return None
-        from ai_coding_harness.db.dao.git_approvals import approval_choice_valid
-
-        if not approval_choice_valid(data.get("action", ""), choice, data["options"]):
-            raise ValueError("无效审批选项")
-        run_id = await self.start(
-            session.public_id, session, "", approval=(approval_id, choice)
-        )
-        timer = self._approval_timers.pop(approval_id, None)
-        if timer is not None and timer is not asyncio.current_task():
-            timer.cancel()
-        return {**data, "run_id": run_id}
 
     async def is_running(self, session_id: str) -> bool:
         """这个会话现在有没有一轮在跑（本进程的、或别的 worker 的）。"""
@@ -214,12 +179,7 @@ class RunAccess:
 
 
     async def shutdown(self) -> None:
-        timers = tuple(self._approval_timers.values())
-        for timer in timers:
-            timer.cancel()
-        if timers:
-            await asyncio.gather(*timers, return_exceptions=True)
-        self._approval_timers.clear()
+        pass
 
 
 class RunHub(RunAccess):
@@ -240,13 +200,11 @@ class RunHub(RunAccess):
         renew_interval: float = 30.0,
         text_batch_chars: int = 1,
         text_batch_flush_seconds: float = 0.0,
-        approval_expiry_dispatch=None,
     ) -> None:
         super().__init__(
             service,
             buffer=buffer,
             lock=lock,
-            approval_expiry_dispatch=approval_expiry_dispatch,
         )
         self._poll = poll_interval
         self._renew_interval = renew_interval
@@ -254,67 +212,67 @@ class RunHub(RunAccess):
         self._text_batch_flush_seconds = max(0.0, float(text_batch_flush_seconds))
         self._runs: dict[str, _Local] = {}
 
-    # -- 启动 ---------------------------------------------------------------
     async def start(
         self,
         session_id: str,
         session: Session,
         message: str,
         *,
+        logical_run_id: str | None = None,
         clarification_id: str | None = None,
         choice: int | str | None = None,
         answers: list[dict[str, Any]] | None = None,
-        open_buffer: bool = True,
-        run_id: str | None = None,
-        approval: tuple[str, str] | None = None,
     ) -> str:
-        """起一轮；同一会话已有在跑的轮次时抛 ``RunInProgress``。
+        return await self._dispatch(
+            session, ChatJob(
+                session_id=session_id, run_id=logical_run_id or uuid4().hex, execution_id=None, message=message,
+                clarification_id=clarification_id, choice=choice, answers=answers,
+                actor_id=getattr(session, "request_actor_id", None),
+            ),
+        )
 
-        两道判定：**本地注册表**（这一轮就在这个进程里，含 task 是否已经结束）与
-        **运行权**（本地锁保护启动窗口；Redis 锁也保护跨进程运行）。
-        新轮次只更新最新轮次索引，不覆盖仍可重放的旧轮次。
-        """
+    async def _dispatch(self, session: Session, job: AgentJob) -> str:
+        return await self._start_job(session, job, open_buffer=True)
+
+    async def execute_job(
+        self, session: Session, job: AgentJob, *, finalize: FinalizeExecution | None = None,
+    ) -> str:
+        """Start a claimed job. The first output frame creates the Redis stream."""
+        return await self._start_job(session, job, open_buffer=False, finalize=finalize)
+
+    async def _start_job(
+        self, session: Session, job: AgentJob, *, open_buffer: bool, finalize: FinalizeExecution | None = None,
+    ) -> str:
+        session_id = job.session_id
         current = self._runs.get(session_id)
         if current is not None and not current.done:
             raise RunInProgress(session_id)
         if not await self._lock.acquire(session_id):
             raise RunInProgress(session_id)
         try:
-            if approval is None and await self.pending_git_approval(session):
+            if isinstance(job, ChatJob) and await self.pending_interrupt(session):
                 raise RunInProgress(session_id)
+            execution_id = job.execution_id
             if open_buffer:
-                run_id = await self._buffer.open(session_id)
-            elif run_id is None:
-                run_id = await self.latest_run_id(session_id)
-            if run_id is None:
+                execution_id = execution_id or uuid4().hex
+                if initializer := getattr(self._buffer, "open", None):
+                    await initializer(session_id, execution_id=execution_id)
+            elif execution_id is None:
+                execution_id = await self.latest_run_id(session_id)
+            if execution_id is None:
                 raise RunCursorExpired(session_id)
-            if not open_buffer and await self.is_run_finished(session_id, run_id):
-                await self._lock.release(session_id)
-                return run_id
         except BaseException:
             await self._lock.release(session_id)
             raise
-        run = _Local(run_id=run_id, session=session)
+        job = replace(job, execution_id=execution_id, run_id=job.run_id or execution_id)
+        run = _Local(execution_id=execution_id, session=session)
         self._runs[session_id] = run
-        run.task = asyncio.create_task(
-            self._pump(
-                session_id,
-                session,
-                message,
-                run,
-                clarification_id=clarification_id,
-                choice=choice,
-                answers=answers,
-                approval=approval,
-            ),
-            name=f"run:{session_id}",
-        )
+        run.task = asyncio.create_task(self._pump(session, job, run, finalize), name=f"run:{session_id}")
         if self._lock.cross_process:
-            # 只有跨进程那份才需要盯：本进程的取消是直接 cancel，没有可盯的东西
             run.watcher = asyncio.create_task(
                 self._watch(session_id, run), name=f"watch:{session_id}"
             )
-        return run_id
+        return execution_id
 
     @staticmethod
     def _request_local_cancel(run: _Local) -> bool:
@@ -329,24 +287,10 @@ class RunHub(RunAccess):
 
 
     async def _pump(
-        self,
-        session_id: str,
-        session: Session,
-        message: str,
-        run: _Local,
-        *,
-        clarification_id: str | None = None,
-        choice: int | str | None = None,
-        answers: list[dict[str, Any]] | None = None,
-        approval: tuple[str, str] | None = None,
+        self, session: Session, job: AgentJob, run: _Local, finalize: FinalizeExecution | None,
     ) -> None:
-        """把 ``service.chat()`` 的帧搬进缓冲，直到它结束。
-
-        ``session_id`` 用 ``start`` 传进来的那一个（缓冲的键就是它），**不要**改从
-        ``session.public_id`` 现取 —— 两个来源在测试里就不相等，帧会写到没人读的键上
-        （现象是订阅者永远等下去）。
-        """
-        output_key = run_buffer_key(session_id, run.run_id)
+        session_id = job.session_id
+        output_key = run_buffer_key(session_id, run.execution_id)
         writer = RunFrameWriter(
             self._buffer, output_key,
             max_chars=self._text_batch_chars,
@@ -354,55 +298,75 @@ class RunHub(RunAccess):
         )
 
         output = QueuedRunOutput(writer)
-        token = current_output_run.set(run.run_id)
+        execution_token = current_execution_id.set(run.execution_id)
+        run_token = current_logical_run.set(job.run_id)
+        outcome = ExecutionOutcome()
+        outcome_token = current_execution_outcome.set(outcome if finalize else None)
+        final_frame = {"type": "done"}
         run.started = True
-        pending = None
         try:
+            if finalize:
+                with suppress(RedisError):
+                    run.cancel_requested |= await self._buffer.cancel_requested(output_key)
             if run.cancel_requested:
                 raise asyncio.CancelledError
-            extra = {
-                key: value
-                for key, value in (
-                    ("clarification_id", clarification_id),
-                    ("choice", choice),
-                    ("answers", answers),
-                )
-                if value is not None
-            }
-            frames = (
-                self._service.resume_git_approval(session, *approval)
-                if approval is not None
-                else self._service.chat(session, message, **extra)
-            )
+            if isinstance(job, ResumeJob):
+                frames = self._service.resume_interrupt(session, job.interrupt_id, job.decision)
+            else:
+                extra = {
+                    key: value
+                    for key, value in (
+                        ("clarification_id", job.clarification_id),
+                        ("choice", job.choice),
+                        ("answers", job.answers),
+                    )
+                    if value is not None
+                }
+                frames = self._service.chat(session, job.message, **extra)
             async with aclosing(frames):
                 async for frame in frames:
-                    if frame.get("type") == "approval":
-                        pending = frame["approval"]
-                    output.offer(frame)
+                    if finalize and frame["type"] == "done":
+                        final_frame = frame
+                        if frame.get("paused") and outcome.status == ExecutionStatus.COMPLETED:
+                            outcome.status = ExecutionStatus.PAUSED
+                    else:
+                        if frame["type"] == "error":
+                            outcome.status = ExecutionStatus.FAILED
+                        output.offer(frame)
         except asyncio.CancelledError:
             await output.abort()
-            try:
-                await self._buffer.append(output_key, {"type": "done", "cancelled": True})
-            except Exception:
-                logger.warning("发送取消标识失败：run_id=%s", run.run_id, exc_info=True)
-            raise
+            outcome.status = ExecutionStatus.CANCELLED
+            final_frame = {"type": "done", "cancelled": True}
+            if finalize is None:
+                await self._close_output(output_key, final_frame)
+                raise
         except Exception:
             logger.exception("本轮运行异常：public_id=%s", session_id)
+            outcome.status = ExecutionStatus.FAILED
             output.offer({"type": "error", "error": RUN_ERROR_MESSAGE})
         finally:
-            current_output_run.reset(token)
-            await output.finish()
-            # 收尾不能再抛：这里已经是无主的异步任务，抛出去只会变成一条
-            # 「Task exception was never retrieved」的噪音（缓冲/锁自己会降级，不会上抛）
+            current_logical_run.reset(run_token)
+            current_execution_id.reset(execution_token)
+            current_execution_outcome.reset(outcome_token)
             try:
-                await self._buffer.finish(output_key)
-            except Exception:  # pragma: no cover —— 两个实现都自己吞了，兜个底
-                logger.exception("收尾运行时状态时出错：public_id=%s", session_id)
+                await output.finish()
+                if finalize:
+                    await finalize(outcome.status, outcome.detail)
+                    await self._close_output(output_key, final_frame)
+                else:
+                    await self._buffer.finish(output_key)
             finally:
-                await self._lock.release(session_id)
-            run.done = True
-            if pending is not None:
-                self._schedule_approval_expiry(session, pending)
+                try:
+                    await self._lock.release(session_id)
+                finally:
+                    run.done = True
+
+    async def _close_output(self, key: str, frame: dict[str, Any]) -> None:
+        try:
+            await self._buffer.append(key, frame)
+            await self._buffer.finish(key)
+        except Exception:
+            logger.warning("输出流结束事件发送失败 execution=%s", key, exc_info=True)
 
     async def _watch(self, session_id: str, run: _Local) -> None:
         """盯两件事：别处发来的终止请求（跨 worker），以及运行权的续期。
@@ -417,7 +381,7 @@ class RunHub(RunAccess):
             if run.task is None or run.task.done():
                 return
             try:
-                if await self._buffer.cancel_requested(run_buffer_key(session_id, run.run_id)):
+                if await self._buffer.cancel_requested(run_buffer_key(session_id, run.execution_id)):
                     logger.info("收到别处的终止请求，取消本轮：public_id=%s", session_id)
                     self._request_local_cancel(run)
                     return
@@ -453,14 +417,14 @@ class RunHub(RunAccess):
             return True
         return await super().is_running(session_id)
 
-    async def is_output_interrupted(self, session: Session, run_id: str) -> bool:
+    async def is_output_interrupted(self, session: Session, execution_id: str) -> bool:
         check = getattr(self._service, "is_output_interrupted", None)
-        if check is None or not await check(session, run_id):
+        if check is None or not await check(session, execution_id):
             return False
         try:
-            await self._buffer.finish(run_buffer_key(str(session.public_id), run_id))
+            await self._buffer.finish(run_buffer_key(str(session.public_id), execution_id))
         except Exception:
-            logger.warning("无法收尾已中断的输出流：run_id=%s", run_id, exc_info=True)
+            logger.warning("无法收尾已中断的输出流：execution_id=%s", execution_id, exc_info=True)
         return True
 
     async def wait(self, session_id: str) -> None:
@@ -478,7 +442,7 @@ class RunHub(RunAccess):
         if selected is None:
             return
         key = run_buffer_key(session_id, selected)
-        if await self._buffer.is_done(key):
+        if await self._buffer.exists(key) and await self._buffer.is_done(key):
             return
         await self._buffer.append(key, {"type": "error", "error": error})
         await self._buffer.append(key, {"type": "done"})

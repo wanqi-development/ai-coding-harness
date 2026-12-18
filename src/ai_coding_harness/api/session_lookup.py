@@ -36,8 +36,7 @@ async def resolve_session(
 ) -> Session:
     """校验会话权限与状态，加载本次请求的仓库索引和用户配置。
 
-    内存注册表（``app.state.sessions``）只存本进程创建的会话，后端重启后会空；库里的
-    会话仍可用 —— 这里据库里的行组装描述，工作区到真正要用时再按需重连/重建。
+    优先读取会话快照，未命中时根据数据库记录组装会话描述。工作区到真正要用时再按需重连或重建。
 
     **这里也是「会话」这个日志维度的唯一设置点**：每个会话级请求都从这里过，所以它下面
     的所有日志（含 ``/workspace`` 触发的 provisioning）都带上会话 id；``RunHub`` 起的那一轮
@@ -53,9 +52,6 @@ async def resolve_session(
         snapshot = await cache.get(session_id)
         if snapshot is not None:
             cached = snapshot.to_session()
-    legacy = getattr(state, "sessions", None)
-    if cached is None and isinstance(legacy, dict):
-        cached = legacy.get(session_id)
     if cached is not None:
         owner_id = getattr(cached, "user_id", None)
         if not can_read_session(request, owner_id, allow_admin=allow_admin_read):
@@ -104,8 +100,6 @@ async def resolve_session(
         raise HTTPException(status_code=409, detail="会话缺少仓库信息，请新建会话。")
     if cache is not None:
         await cache.put_if_absent(SessionSnapshot.from_session(session))
-    elif isinstance(legacy, dict):
-        legacy[session_id] = session
     result = copy(session)
     result.request_actor_id = user_id
     return result

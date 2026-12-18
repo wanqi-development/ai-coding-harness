@@ -9,6 +9,7 @@ from ai_coding_harness.config import Settings
 from ai_coding_harness.observability.run_log import INTENT_ACTOR
 from ai_coding_harness.server.intent import SOURCE_LLM, IntentDecision
 from ai_coding_harness.server.service import HarnessService
+from ai_coding_harness.server.turn import chat as chat_module
 from ai_coding_harness.server.turn import intent as intent_module
 from ai_coding_harness.server.turn import usage as usage_module
 from ai_coding_harness.tools.git import GiteeRepo
@@ -75,3 +76,53 @@ async def test_overlapping_chats_do_not_share_intent_usage_or_live_throttle(monk
             assert [event["type"] for event in frames] == ["usage", "done"]
             assert frames[0]["usage"]["totals"]["input"] == tokens + 2
     assert accumulators["请求甲"] is not accumulators["请求乙"]
+
+
+async def test_chat_turn_adds_inherited_messages_only_before_child_has_a_checkpoint(monkeypatch):
+    @asynccontextmanager
+    async def db_session():
+        yield None
+
+    inputs = []
+
+    class Agent(FakeAgent):
+        async def astream_events(self, graph_input, **kwargs):
+            inputs.append(graph_input)
+            return await super().astream_events(graph_input, **kwargs)
+
+    parent_reply = {"role": "assistant", "content": "原会话的回复"}
+    agent = Agent([])
+    agent.aget_state = AsyncMock(side_effect=[
+        SimpleNamespace(values={}),
+        SimpleNamespace(values={"messages": [parent_reply]}),
+    ])
+    runtime = SimpleNamespace(backend=None)
+    manager = SimpleNamespace(
+        ensure_runtime=AsyncMock(return_value=runtime),
+        get_agent=lambda *_args: agent,
+        thread_id=lambda session: session.public_id,
+    )
+    database = SimpleNamespace(session=db_session)
+    service = HarnessService(settings=Settings(_env_file=None), manager=manager, database=database)
+    child = SimpleNamespace(db_id=2, public_id="child", repo=None)
+    inherited = AsyncMock(return_value=[parent_reply])
+    monkeypatch.setattr(chat_module, "inherited_checkpoint_messages", inherited)
+    monkeypatch.setattr(service._intents, "detect", AsyncMock(return_value=IntentDecision("qa", SOURCE_LLM, "")))
+    monkeypatch.setattr(service._clarifications, "clear", AsyncMock())
+    monkeypatch.setattr(service._records, "record", AsyncMock())
+    monkeypatch.setattr(service._records, "name_session", AsyncMock())
+
+    for message in ("第一次提问", "第二次提问"):
+        frames = [frame async for frame in service.chat(child, message)]
+        assert frames[-1] == {"type": "done"}
+        assert all(frame["type"] != "error" for frame in frames)
+
+    assert inputs == [
+        {"messages": [parent_reply, {"role": "user", "content": "第一次提问"}]},
+        {"messages": [{"role": "user", "content": "第二次提问"}]},
+    ]
+    assert all(awaited.args == (database, manager, child.db_id) for awaited in inherited.await_args_list)
+    assert [awaited.args[0] for awaited in agent.aget_state.await_args_list] == [
+        {"configurable": {"thread_id": "child"}},
+        {"configurable": {"thread_id": "child"}},
+    ]

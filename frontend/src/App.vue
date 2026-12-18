@@ -19,10 +19,10 @@ import {
   ensureWorkspace,
   getRecords,
   getClarification,
-  getGitApproval,
-  resolveGitApproval,
-  submitCommandCredentials,
-  CredentialRequestExpiredError,
+  getPendingInterrupt,
+  resumeInterrupt,
+  type InterruptResponse,
+  InterruptExpiredError,
   type CredentialMode,
   getSession,
   getAuthConfig,
@@ -33,11 +33,11 @@ import {
   setUnauthorizedHandler,
   listSessions,
   postChat,
-  resumeChat,
+  subscribeExecution,
   type ChatEvent,
   type ClarificationAnswer,
   type ClarificationInfo,
-  type GitApprovalInfo,
+  type InterruptInfo,
   type PlanInfo,
   type ReviewInfo,
   type PlanStep,
@@ -109,7 +109,7 @@ interface Message {
   /** 该条消息的时间，ISO 串（历史来自记录，实时取本地钟）；流没结束时是空串。 */
   at: string
   /** 用于重放同一轮时替换未确认完成的消息。 */
-  runId?: string
+  executionId?: string
   /**
    * 这一轮的 token 账（只有 AI 消息有）。历史来自记录里的 `usage` 字段，实时来自 SSE 的
    * `usage` 帧 —— **两者同一份形状**，所以一条渲染路径。
@@ -785,15 +785,15 @@ const nextBeforeId = ref<number | null>(null)
 /** 当前要展示的澄清弹窗；null = 没有（或用户已经关掉）。 */
 const clarification = ref<ClarificationInfo | null>(null)
 const clarificationBusy = ref(false)
-const gitApproval = ref<GitApprovalInfo | null>(null)
-const gitApprovalBusy = ref(false)
-const gitApprovalOpen = ref(false)
-const expiredCredential = ref<string | null>(null)
+const pendingInterrupt = ref<InterruptInfo | null>(null)
+const pendingInterruptBusy = ref(false)
+const pendingInterruptOpen = ref(false)
+const expiredInterrupt = ref<string | null>(null)
 
-watch([currentId, gitApproval, expiredCredential], ([id, approval, expiredId], _, onCleanup) => {
-  if (!id || approval?.kind !== 'command_environment') return
+watch([currentId, pendingInterrupt, expiredInterrupt], ([id, approval, expiredId], _, onCleanup) => {
+  if (!id || !approval) return
   const deadline = Date.parse(approval.expires_at)
-  const approvalId = approval.approval_id
+  const interruptId = approval.interrupt_id
   const remaining = deadline - Date.now()
   if (!Number.isFinite(remaining)) return
   let stopped = false
@@ -805,33 +805,33 @@ watch([currentId, gitApproval, expiredCredential], ([id, approval, expiredId], _
 
   async function sync() {
     const delay = deadline - Date.now()
-    if (expiredId !== approvalId && delay > 0) {
+    if (expiredId !== interruptId && delay > 0) {
       timer = setTimeout(sync, Math.min(delay, 2147483647))
       return
     }
-    // Do not interrupt a concurrent submit. Its response may already carry the run ID.
-    if (!gitApprovalBusy.value) {
-      gitApprovalOpen.value = false
-      if (expiredId !== approvalId) {
-        expiredCredential.value = approvalId
+    // Do not interrupt a concurrent submit. Its response may already carry the execution ID.
+    if (!pendingInterruptBusy.value) {
+      pendingInterruptOpen.value = false
+      if (expiredId !== interruptId) {
+        expiredInterrupt.value = interruptId
         return
       }
       try {
-        const [pending, detail] = await Promise.all([getGitApproval(id), getSession(id)])
-        if (stopped || currentId.value !== id || gitApproval.value !== approval) return
+        const pending = await getPendingInterrupt(id)
+        if (stopped || currentId.value !== id || pendingInterrupt.value !== approval) return
         if (!pending) {
           await openSession(id)
           return
         }
-        if (pending.approval_id !== approvalId) {
-          gitApproval.value = pending
-          gitApprovalOpen.value = true
+        if (pending.interrupt_id !== interruptId) {
+          pendingInterrupt.value = pending
+          pendingInterruptOpen.value = true
           return
         }
-        if (detail.running && pending.run_id && pending.run_id === detail.run_id) {
-          gitApproval.value = null
+        if (pending.resume_execution_id) {
+          pendingInterrupt.value = null
           abortCurrentStream()
-          await attachRunning(id, pending.run_id, true)
+          await attachRunning(id, pending.resume_execution_id, true)
           return
         }
       } catch {
@@ -841,7 +841,7 @@ watch([currentId, gitApproval, expiredCredential], ([id, approval, expiredId], _
     if (!stopped) timer = setTimeout(sync, 2000)
   }
 
-  timer = setTimeout(sync, expiredId === approvalId ? 0 : Math.max(0, Math.min(remaining, 2147483647)))
+  timer = setTimeout(sync, expiredId === interruptId ? 0 : Math.max(0, Math.min(remaining, 2147483647)))
 })
 
 // 输入框上方那条快捷动作：默认收起（见模板处的说明）
@@ -1397,6 +1397,7 @@ function recordToMessage(r: RecordItem): Message | null {
     at: r.created_at,
     usage: r.usage ?? undefined,
     changes: (r.extra?.changes as ChangesInfo | undefined) ?? undefined,
+    executionId: typeof r.extra?.execution_id === 'string' ? r.extra.execution_id : undefined,
     elapsedMs:
       typeof r.extra?.elapsed_ms === 'number' && r.extra.elapsed_ms >= 0
         ? r.extra.elapsed_ms
@@ -1443,8 +1444,8 @@ async function openSession(id: string) {
   // 换会话就把「显示更早」的展开量收回默认值
   visibleTail.value = VISIBLE_TAIL
   clarification.value = null
-  gitApproval.value = null
-  gitApprovalOpen.value = false
+  pendingInterrupt.value = null
+  pendingInterruptOpen.value = false
   resetPanels()
   resetWorkspace()
   // 上一个会话的流若还在收尾，它的 finally 不会再碰 loading（会话号对不上了）；这里复位，
@@ -1476,7 +1477,7 @@ async function openSession(id: string) {
   scrollToBottom()
   if (viewingArchive.value) return
   if (viewingOtherUser.value) {
-    if (detail?.running) void attachRunning(id, detail.run_id)
+    if (detail?.running && detail.execution_id) void attachRunning(id, detail.execution_id)
     return
   }
   try {
@@ -1484,19 +1485,23 @@ async function openSession(id: string) {
   } catch {
     clarification.value = null
   }
+  let executionId = detail?.running ? detail.execution_id : null
   try {
-    const pending = await getGitApproval(id)
+    const pending = await getPendingInterrupt(id)
     if (currentId.value !== id) return
-    gitApproval.value = pending
-    gitApprovalOpen.value = pending !== null
-  } catch {
-    gitApproval.value = null
-    gitApprovalOpen.value = false
+    if (pending?.resume_execution_id) {
+      executionId = pending.resume_execution_id
+    } else {
+      pendingInterrupt.value = pending
+      pendingInterruptOpen.value = pending !== null
+    }
+  } catch (error) {
+    if (currentId.value !== id) return
+    setNotice(error instanceof Error ? error.message : String(error))
   }
-  // 刷新时这一轮还在跑：库里的记录还没有它（收尾才落库），得接回直播流
-  if (detail?.running || (gitApproval.value && detail?.run_id)) {
-    void attachRunning(id, detail.run_id)
-  }
+  // 已暂停时只展示数据库中的中断，不能重放旧流覆盖新状态。
+  if (currentId.value !== id) return
+  if (executionId && !pendingInterrupt.value) void attachRunning(id, executionId)
   // 已就绪就别再碰工作区（免得白等一次重连）；异常态只显示重试，不自动重踢
   if (detail?.workspace_status === 'ready' || detail?.workspace_status === 'failed') {
     workspaceStatus.value = detail.workspace_status
@@ -1985,12 +1990,12 @@ function attachStream(msg: Message, isCurrent: () => boolean) {
     } else if (ev.type === 'clarification') {
       clarification.value = ev.clarification ?? null
       activity.value = '等待确认'
-    } else if (ev.type === 'approval' && ev.approval) {
-      gitApproval.value = ev.approval
-      gitApprovalOpen.value = true
-      activity.value = ev.approval.kind === 'plan_delete' ? '等待关闭方案确认'
-        : ev.approval.kind === 'skill_publish' ? '等待绑定并发布 Skill'
-        : ev.approval.kind === 'command_environment' ? '等待补充命令凭证' : '等待 Git 操作确认'
+    } else if (ev.type === 'interrupt' && ev.interrupt) {
+      pendingInterrupt.value = ev.interrupt
+      pendingInterruptOpen.value = true
+      activity.value = ev.interrupt.kind === 'plan_delete' ? '等待关闭方案确认'
+        : ev.interrupt.kind === 'skill_publish' ? '等待绑定并发布 Skill'
+        : ev.interrupt.kind === 'command_environment' ? '等待补充命令凭证' : '等待 Git 操作确认'
       flush()
     } else if (ev.type === 'error') {
       append(`\n[错误] ${ev.error}`)
@@ -2015,8 +2020,8 @@ async function runStream(
   const isCurrent = () =>
     generation === streamGeneration && currentId.value === id
   const { onEvent, flush, append, clearTemporary } = attachStream(msg, isCurrent)
-  const runId = resp.headers.get('X-Run-ID')
-  if (runId) msg.runId = runId
+  const executionId = resp.headers.get('X-Execution-ID')
+  if (executionId) msg.executionId = executionId
   const previousAssistantId =
     [...messages.value]
       .reverse()
@@ -2032,7 +2037,7 @@ async function runStream(
       resp,
       (ev) => {
         if (!isCurrent()) return
-        if (ev.type === 'approval' && ev.approval) paused = true
+        if (ev.type === 'interrupt' && ev.interrupt) paused = true
         if (ev.type === 'error') failed = true
         if (ev.type === 'done') cancelled = ev.cancelled === true
         onEvent(ev)
@@ -2052,13 +2057,19 @@ async function runStream(
     // 暂停仍属于同一轮。只有确认结束或已读到最终记录才清理临时内容。
     if (isCurrent() && !pausedForApproval) {
       try {
-        const latest = runId ? (await getSession(id)).run_id : null
-        if (!latest || latest === runId) {
+        const latest = executionId ? (await getSession(id)).execution_id : null
+        if (!latest || latest === executionId) {
           const page = await getRecords(id)
           persisted =
             [...page.items]
               .reverse()
-              .filter((item) => item.type === 'assistant' && item.id > previousAssistantId)
+              .filter((item) =>
+                item.type === 'assistant' && (
+                  executionId && typeof item.extra?.execution_id === 'string'
+                    ? item.extra.execution_id === executionId
+                    : item.id > previousAssistantId
+                )
+              )
               .map(recordToMessage)
               .find((item): item is Message => item !== null) ?? null
         }
@@ -2075,7 +2086,13 @@ async function runStream(
         }
       }
       const at = messages.value.indexOf(msg)
-      if (at >= 0) messages.value[at] = persisted
+      const existing = messages.value.findIndex((item) => item !== msg && item.recordId === persisted?.recordId)
+      if (existing >= 0) {
+        messages.value[existing] = persisted
+        if (at >= 0) messages.value.splice(at, 1)
+      } else if (at >= 0) {
+        messages.value[at] = persisted
+      }
     } else if (!ended && !pausedForApproval && isCurrent()) {
       append('\n\n[连接在完成帧前中断，本轮可能仍在后台运行。请刷新页面接回。]')
       flush()
@@ -2106,12 +2123,12 @@ async function runStream(
  * 只能报错）。两者状态码相同，唯一干净的判据是详情里那个 running 标志 ——
  * openSession 判断「刷新后要不要接回」用的也是它，这里不另立口径。
  */
-async function isRunInProgress(id: string): Promise<boolean> {
+async function runningExecutionId(id: string): Promise<string | null> {
   try {
-    return (await getSession(id)).running === true
+    const detail = await getSession(id)
+    return detail.running ? detail.execution_id ?? null : null
   } catch {
-    // 详情都拿不到（会话没了 / 网络断），那也不是「接回」能解决的事
-    return false
+    return null
   }
 }
 
@@ -2199,11 +2216,13 @@ async function sendTurn(choice?: { info: ClarificationInfo; answers: Clarificati
     if (choice) clarification.value = choice.info
     else setComposerDraft(id, text)
     loading.value = false
-    // 409 的两种成因状态码相同，靠 running 区分（见 isRunInProgress）：本轮真在跑就接回它，
+    // 409 的两种成因状态码相同，靠 running 区分（见 runningExecutionId）：本轮真在跑就接回它，
     // 用户那条后端没收到，所以内容留在输入框里，等这一轮完了他自己再发一次；
     // 会话已失效 / 缺仓库信息则接不回，只能把服务端那句报出来。
-    if (await isRunInProgress(id)) {
-      await attachRunning(id)
+    const executionId = await runningExecutionId(id)
+    if (currentId.value !== id) return
+    if (executionId) {
+      await attachRunning(id, executionId)
       return
     }
     alert(e.message ?? '发送失败')
@@ -2216,36 +2235,32 @@ async function send() {
   await sendTurn()
 }
 
-async function submitGitApproval(choice: string) {
-  await resolveCurrentApproval((id, approvalId) => resolveGitApproval(id, approvalId, choice))
-}
-
 async function submitCredentialRequest(mode: CredentialMode, values: Record<string, string>) {
-  await resolveCurrentApproval((id, approvalId) => submitCommandCredentials(id, approvalId, mode, values))
+  await submitInterrupt({ mode, values })
 }
 
-async function resolveCurrentApproval(submit: (id: string, approvalId: string) => Promise<GitApprovalInfo>) {
-  const info = gitApproval.value
-  if (!info || gitApprovalBusy.value || !currentId.value) return
-  gitApprovalBusy.value = true
+async function submitInterrupt(body: InterruptResponse) {
+  const info = pendingInterrupt.value
+  if (!info || pendingInterruptBusy.value || !currentId.value) return
+  pendingInterruptBusy.value = true
   try {
     const id = currentId.value
-    const resumed = await submit(id, info.approval_id)
+    const resumed = await resumeInterrupt(id, info.interrupt_id, body)
     if (currentId.value !== id) return
-    gitApproval.value = null
-    gitApprovalOpen.value = false
+    pendingInterrupt.value = null
+    pendingInterruptOpen.value = false
     abortCurrentStream()
-    await attachRunning(id, resumed.run_id, true)
+    await attachRunning(id, resumed.execution_id, true)
   } catch (e: any) {
-    if (e instanceof CredentialRequestExpiredError && gitApproval.value === info) {
-      expiredCredential.value = info.approval_id
-      gitApprovalOpen.value = false
+    if (e instanceof InterruptExpiredError && pendingInterrupt.value === info) {
+      expiredInterrupt.value = info.interrupt_id
+      pendingInterruptOpen.value = false
       setNotice(e.message)
     } else {
       setNotice(`提交确认失败：${e?.message ?? e}`)
     }
   } finally {
-    gitApprovalBusy.value = false
+    pendingInterruptBusy.value = false
   }
 }
 
@@ -2298,7 +2313,7 @@ async function stopRun() {
  * 刷新页面断掉的是**订阅**，后端那一轮还在跑（帧也攒着），所以这里能从头发起重放。
  * 用户那条已经在 `/records` 里了，只补一条 assistant 消息接住重放的帧。
  */
-async function attachRunning(id: string, runId?: string | null, continuation = false) {
+async function attachRunning(id: string, executionId: string, continuation = false) {
   if (streamAbort && streamSessionId === id && !streamAbort.signal.aborted) return
   if (streamAbort) abortCurrentStream()
   // 接回来的流同样可终止：刷新断的只是订阅，后端那一轮还在跑
@@ -2306,18 +2321,22 @@ async function attachRunning(id: string, runId?: string | null, continuation = f
   streamAbort = controller
   streamSessionId = id
   const generation = ++streamGeneration
+  loading.value = true
+  activity.value = '正在接续本轮'
   let resp: Response
   try {
-    resp = await resumeChat(id, 0, controller.signal, runId)
+    resp = await subscribeExecution(id, executionId, 0, controller.signal)
   } catch {
     if (streamAbort === controller) {
       streamAbort = null
       streamSessionId = ''
+      loading.value = false
+      activity.value = ''
     }
     // 接不上就当没有直播，读库那条路照样把历史显示出来，不打断「打开会话」
     return
   }
-  if (currentId.value !== id) {
+  if (currentId.value !== id || generation !== streamGeneration || streamAbort !== controller) {
     controller.abort()
     return
   }
@@ -2327,22 +2346,20 @@ async function attachRunning(id: string, runId?: string | null, continuation = f
   const startedAt = lastUser ? Date.parse(lastUser.at) : NaN
   const last = messages.value[messages.value.length - 1]
   if (!continuation || last?.role !== 'assistant') {
-    const resumedRunId = resp.headers.get('X-Run-ID') || runId
+    const resumedExecutionId = resp.headers.get('X-Execution-ID') || executionId
     const placeholder: Message = {
       role: 'assistant',
       parts: [],
       at: '',
       startedAt: Number.isFinite(startedAt) ? startedAt : Date.now(),
     }
-    if (resumedRunId && last?.role === 'assistant' && !last.at && last.runId === resumedRunId) {
+    if (resumedExecutionId && last?.role === 'assistant' && last.executionId === resumedExecutionId) {
       messages.value[messages.value.length - 1] = placeholder
     } else {
       messages.value.push(placeholder)
     }
   }
   const msg = messages.value[messages.value.length - 1]
-  loading.value = true
-  activity.value = '正在接续本轮'
   scrollToBottom()
   await runStream(id, resp, msg, generation, controller.signal)
 }
@@ -2962,16 +2979,16 @@ onUnmounted(() => {
         <button
           class="quick-toggle"
           :aria-expanded="quickOpen"
-          :disabled="loading || !!gitApproval || !workspaceReady"
+          :disabled="loading || !!pendingInterrupt || !workspaceReady"
           @click="quickOpen = !quickOpen"
         >
           快捷 {{ quickOpen ? '▾' : '▸' }}
         </button>
         <template v-if="quickOpen">
-          <button class="quick-act" :disabled="loading || !!gitApproval || !workspaceReady" @click="quickAct('刷新仓库记忆')">
+          <button class="quick-act" :disabled="loading || !!pendingInterrupt || !workspaceReady" @click="quickAct('刷新仓库记忆')">
             刷新仓库记忆
           </button>
-          <button class="quick-act" :disabled="loading || !!gitApproval || !workspaceReady" @click="quickAct('同步仓库')">
+          <button class="quick-act" :disabled="loading || !!pendingInterrupt || !workspaceReady" @click="quickAct('同步仓库')">
             同步代码
           </button>
         </template>
@@ -2979,16 +2996,17 @@ onUnmounted(() => {
       <!-- 输入区 -->
       <div v-if="!readOnlyChat && !pendingRepo" class="composer">
         <button
-          v-if="gitApproval && !gitApprovalOpen"
+          v-if="pendingInterrupt && !pendingInterruptOpen"
           class="git-approval-reopen"
           type="button"
-          :disabled="gitApproval.kind === 'command_environment' && expiredCredential === gitApproval.approval_id"
-          @click="gitApprovalOpen = true"
+          :disabled="expiredInterrupt === pendingInterrupt.interrupt_id"
+          @click="pendingInterruptOpen = true"
         >
-          {{ gitApproval.kind === 'plan_delete' ? '方案待关闭 · 打开确认'
-            : gitApproval.kind === 'skill_publish' ? 'Skill 待发布 · 选择角色'
-            : gitApproval.kind === 'command_environment'
-              ? (expiredCredential === gitApproval.approval_id ? '凭证申请已过期，正在同步本轮状态…' : '命令凭证待填写 · 打开表单')
+          {{ expiredInterrupt === pendingInterrupt.interrupt_id ? '中断已过期，正在同步本轮状态…'
+            : pendingInterrupt.kind === 'plan_delete' ? '方案待关闭 · 打开确认'
+            : pendingInterrupt.kind === 'skill_publish' ? 'Skill 待发布 · 选择角色'
+            : pendingInterrupt.kind === 'command_environment'
+              ? '命令凭证待填写 · 打开表单'
               : '有待确认的 Git 操作 · 打开审批' }}
         </button>
         <textarea
@@ -2997,7 +3015,7 @@ onUnmounted(() => {
           class="composer-input"
           rows="1"
           placeholder="给 ai-coding-harness 发送消息…"
-          :disabled="!currentId || loading || !!gitApproval || !workspaceReady"
+          :disabled="!currentId || loading || !!pendingInterrupt || !workspaceReady"
           @compositionstart="composerComposing = true"
           @compositionend="composerComposing = false"
           @keydown.enter.exact="onComposerEnter"
@@ -3211,16 +3229,16 @@ onUnmounted(() => {
     />
 
     <CredentialRequestDialog
-      v-if="gitApproval?.kind === 'command_environment' && gitApprovalOpen && !readOnlyChat"
-      :key="gitApproval.approval_id" :info="gitApproval" :busy="gitApprovalBusy"
-      @submit="submitCredentialRequest" @cancel="submitGitApproval('deny')" @close="gitApprovalOpen = false"
+      v-if="pendingInterrupt?.kind === 'command_environment' && pendingInterruptOpen && !readOnlyChat"
+      :key="pendingInterrupt.interrupt_id" :info="pendingInterrupt" :busy="pendingInterruptBusy"
+      @submit="submitCredentialRequest" @cancel="submitInterrupt({ choice: 'deny' })" @close="pendingInterruptOpen = false"
     />
     <GitApprovalDialog
-      v-else-if="gitApproval && gitApprovalOpen && !readOnlyChat"
-      :info="gitApproval"
-      :busy="gitApprovalBusy"
-      @resolve="submitGitApproval"
-      @close="gitApprovalOpen = false"
+      v-else-if="pendingInterrupt && pendingInterruptOpen && !readOnlyChat"
+      :info="pendingInterrupt"
+      :busy="pendingInterruptBusy"
+      @resolve="submitInterrupt({ choice: $event })"
+      @close="pendingInterruptOpen = false"
     />
 
     <div v-if="archiveDialog" class="modal-mask" @click.self="!archivingId && (archiveDialog = null)"

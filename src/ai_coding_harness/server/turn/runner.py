@@ -6,9 +6,11 @@ import logging
 import time
 from collections.abc import AsyncIterator
 from contextlib import aclosing
+from datetime import UTC, datetime
 from typing import Any
 
 from langchain_core.runnables import RunnableConfig
+from langgraph.graph.state import CompiledStateGraph
 from langgraph.types import Command
 
 from ai_coding_harness.agent.clarification import (
@@ -17,7 +19,6 @@ from ai_coding_harness.agent.clarification import (
 )
 from ai_coding_harness.agent.guard_state import TurnStop
 from ai_coding_harness.agent.middleware.logging import log_turn_calls
-from ai_coding_harness.agent.middleware.skill_sync import SkillSyncMiddleware
 from ai_coding_harness.agent.profiles import (
     PLAN_FORM,
     QA_FORM,
@@ -26,13 +27,20 @@ from ai_coding_harness.agent.profiles import (
 from ai_coding_harness.agent.turn_context import TurnContext
 from ai_coding_harness.config import Settings
 from ai_coding_harness.db import Database
+from ai_coding_harness.db.dao.execution_runs import ExecutionStatus, transition
+from ai_coding_harness.db.models import ExecutionRun
 from ai_coding_harness.observability.execution_audit import (
     AUDIT_RUN_METADATA_KEY,
     ExecutionRecorder,
+    sanitize,
 )
 from ai_coding_harness.observability.logging import MAIN_AGENT
 from ai_coding_harness.safety.redact import redact
-from ai_coding_harness.server.output_run_context import current_output_run
+from ai_coding_harness.server.output_run_context import (
+    current_execution_id,
+    current_execution_outcome,
+    current_logical_run,
+)
 from ai_coding_harness.session.manager import SessionManager
 from ai_coding_harness.tools.review import SAVE_REVIEW_TOOL, cleanup_pr_review_snapshots
 from ai_coding_harness.tools.work_task import WORK_TARGET_INTERRUPT
@@ -86,48 +94,74 @@ class TurnExecutor:
         intent: str,
         terms: tuple[str, ...],
         *,
+        agent: CompiledStateGraph,
+        graph_input: dict[str, Any] | Command,
         clarification: dict[str, Any] | None = None,
         started_at: float | None = None,
-        resume: Command | None = None,
         continuation: TurnContinuation | None = None,
-        agent: Any = None,
     ) -> AsyncIterator[dict[str, Any]]:
         session = context.session
         audit = None
-        if self._database is not None:
-            audit = ExecutionRecorder(
-                self._database, session=session, intent=intent, terms=terms,
-                task_id=context.task.task_id if context.task else None,
-                run_id=continuation.audit_run_id if continuation is not None else None,
-            )
-            await audit.start()
+        execution_id = current_execution_id.get()
+        outcome = current_execution_outcome.get()
+        if self._database is not None and execution_id is not None:
+            logical_run_id = current_logical_run.get() or execution_id
+            now = datetime.now(UTC)
+            project = getattr(getattr(session, "repo", None), "full_name", "")
+            task_id = context.task.task_id if context.task else None
+            try:
+                async with self._database.session() as db:
+                    if outcome is not None:
+                        started = await transition(
+                            db, execution_id=execution_id, session_id=session.db_id,
+                            expected=(ExecutionStatus.RUNNING,), status=ExecutionStatus.RUNNING,
+                            project=project, intent=intent, task_id=task_id,
+                        )
+                    else:
+                        started = await transition(
+                            db, execution_id=execution_id, session_id=session.db_id,
+                            expected=(ExecutionStatus.QUEUING, ExecutionStatus.QUEUED),
+                            status=ExecutionStatus.RUNNING, started_at=now,
+                            project=project, intent=intent, task_id=task_id,
+                            job_payload=None, next_attempt_at=None,
+                        )
+                    if outcome is None and not started and await db.get(ExecutionRun, execution_id) is None:
+                        # Local runs and jobs already in Redis before the migration.
+                        db.add(ExecutionRun(
+                            id=execution_id, run_id=logical_run_id,
+                            execution_type="resume" if continuation is not None else "chat",
+                            session_id=session.db_id, thread_id=str(session.public_id),
+                            project=project, intent=intent, task_id=task_id,
+                            status=ExecutionStatus.RUNNING, created_at=now, started_at=now,
+                        ))
+                        started = True
+            except Exception:
+                logger.warning("Could not create execution record %s", execution_id, exc_info=True)
+            else:
+                if started:
+                    audit = ExecutionRecorder(
+                        self._database, execution_id=execution_id, logical_run_id=logical_run_id, terms=terms,
+                    )
         context.execution_audit = audit
         paused = False
-        status = "completed"
+        status = ExecutionStatus.COMPLETED
         detail: dict[str, Any] = {}
         try:
-            # Command(resume=...) 从中断节点继续，可能跳过主图的 abefore_agent。
-            if resume is not None and self._database is not None:
-                settings_for = getattr(self._manager, "settings_for", None)
-                settings = settings_for(session) if settings_for is not None else self._settings
-                await SkillSyncMiddleware(self._database, settings.sandbox_skills_dir).ensure_synced(
-                    context, resume=True,
-                )
             async with aclosing(self._execute(
                 context, intent, terms,
                 clarification=clarification, started_at=started_at,
-                resume=resume, continuation=continuation, agent=agent,
+                agent=agent, graph_input=graph_input, continuation=continuation,
             )) as stream:
                 async for frame in stream:
                     if frame["type"] == "approval" or (frame["type"] == "done" and frame.get("paused")):
                         paused = True
-                        status = "paused"
+                        status = ExecutionStatus.PAUSED
                     yield frame
         except (asyncio.CancelledError, GeneratorExit):
-            status = "cancelled"
+            status = ExecutionStatus.CANCELLED
             raise
         except Exception as exc:
-            status = "failed"
+            status = ExecutionStatus.FAILED
             detail = {"error_type": type(exc).__name__, "message": redact(str(exc), terms)[:800]}
             raise
         finally:
@@ -137,12 +171,28 @@ class TurnExecutor:
                 except Exception:
                     logger.exception("回收 PR 审查快照失败")
             context.execution_audit = None
+            if context.guard.aborted is not None:
+                status = ExecutionStatus.INTERRUPTED
+                detail = {"message": context.guard.aborted.marker, **context.guard.aborted.extra}
+            if outcome is not None and status != ExecutionStatus.COMPLETED:
+                outcome.status = status
+                outcome.detail = sanitize(detail, terms)
             if audit is not None:
-                if context.guard.aborted is not None:
-                    status = "interrupted"
-                    detail = {"message": context.guard.aborted.marker, **context.guard.aborted.extra}
                 task = context.task
-                await audit.finish(status, detail, task_id=task.task_id if task else None)
+                try:
+                    async with self._database.session() as db:
+                        await transition(
+                            db, execution_id=audit.execution_id, session_id=session.db_id,
+                            expected=(ExecutionStatus.RUNNING,),
+                            status=status if outcome is None else ExecutionStatus.RUNNING,
+                            **({"finished_at": datetime.now(UTC), "stop_detail": sanitize(detail, terms)}
+                               if outcome is None else {}),
+                            **({"task_id": task.task_id} if task else {}),
+                        )
+                except Exception:
+                    logger.warning("Could not finalize execution %s", audit.execution_id, exc_info=True)
+                finally:
+                    await audit.finish()
 
     async def _execute(
         self,
@@ -150,24 +200,20 @@ class TurnExecutor:
         intent: str,
         terms: tuple[str, ...],
         *,
+        agent: CompiledStateGraph,
+        graph_input: dict[str, Any] | Command,
         clarification: dict[str, Any] | None = None,
         started_at: float | None = None,
-        resume: Command | None = None,
         continuation: TurnContinuation | None = None,
-        agent: Any = None,
     ) -> AsyncIterator[dict[str, Any]]:
-        session, runtime, message = context.session, context.runtime, context.request.message
-        # 装配形态按本轮意图定：qa / plan 单智能体，coding 挂三个子智能体
-        # （表见 agent/profiles.py）。同一会话换形态不影响历史 —— thread 是共享的。
+        session, message = context.session, context.request.message
         profile = profile_for(intent)
-        if agent is None:
-            agent = self._manager.get_agent(runtime, session, profile)
         if started_at is None:
             started_at = time.perf_counter()
         approval_turn = {"message": message, "intent": intent, "clarification": clarification}
         audit = context.execution_audit
         config = RunnableConfig(
-            metadata={AUDIT_RUN_METADATA_KEY: audit.run_id} if audit is not None else {},
+            metadata={AUDIT_RUN_METADATA_KEY: audit.execution_id} if audit is not None else {},
             configurable={
                 "thread_id": self._manager.thread_id(session),
                 "session_id": session.public_id,
@@ -180,7 +226,6 @@ class TurnExecutor:
                 "log_outer_turn_calls": True,
                 # RunHub grants one turn at a time. A planning turn has no active coder.
                 "allow_stopped_plan_close": profile.form == PLAN_FORM,
-                "git_approval_turn": approval_turn,
             },
             recursion_limit=self._settings.agent_recursion_limit,
         )
@@ -248,12 +293,12 @@ class TurnExecutor:
             )
             return changes
 
-        output_run_id = current_output_run.get()
+        logical_run_id = current_logical_run.get() or current_execution_id.get()
         last_checkpoint: str | None = None
 
-        async def save_partial() -> None:
+        async def save_partial(*, status: str = "partial") -> None:
             nonlocal last_checkpoint
-            if output_run_id is None:
+            if logical_run_id is None:
                 return
             result = collector.snapshot(include_draft=True)
             usage = self._usage.snapshot(
@@ -265,9 +310,9 @@ class TurnExecutor:
                 "parts": result.record_parts(result.text, terms),
             }
             fingerprint = json.dumps([result.text, extra], ensure_ascii=False, sort_keys=True)
-            if fingerprint != last_checkpoint:
+            if status == "paused" or fingerprint != last_checkpoint:
                 saved = await self._records.save_output_snapshot(
-                    session, output_run_id, result.text, extra, status="partial",
+                    session, logical_run_id, result.text, extra, status=status,
                 )
                 if saved is not None:
                     last_checkpoint = fingerprint
@@ -278,20 +323,12 @@ class TurnExecutor:
                 try:
                     await save_partial()
                 except Exception:
-                    logger.exception("输出快照任务失败：run_id=%s", output_run_id)
+                    logger.exception("输出快照任务失败：run_id=%s", logical_run_id)
 
-        checkpoint = asyncio.create_task(checkpoint_loop()) if output_run_id else None
+        checkpoint = asyncio.create_task(checkpoint_loop()) if logical_run_id else None
 
         # v3 的 astream_events 返回的是协程，得先 await 出流（v2 直接就是流）
         try:
-            inherited = []
-            if resume is None and self._database is not None:
-                from ai_coding_harness.server.session_branch import inherited_checkpoint_messages
-
-                inherited = await inherited_checkpoint_messages(self._database, self._manager, session.db_id)
-                if inherited and (await agent.aget_state(config)).values.get("messages"):
-                    inherited = []
-            graph_input = resume if resume is not None else {"messages": [*inherited, {"role": "user", "content": message}]}
             while True:
                 stream = await agent.astream_events(
                     graph_input,
@@ -383,7 +420,7 @@ class TurnExecutor:
                 if checkpoint is not None:
                     checkpoint.cancel()
                     await asyncio.gather(checkpoint, return_exceptions=True)
-                    await save_partial()
+                    await save_partial(status="paused")
                 yield {"type": "done", "paused": True}
                 return
         except asyncio.CancelledError:

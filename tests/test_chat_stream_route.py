@@ -14,22 +14,27 @@ from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock
 
+import httpx
+import pytest
 from fastapi import FastAPI
 
 from ai_coding_harness.api.routes import chat as chat_route
-from tests.run_fakes import build_test_run_hub, GatedService, ScriptedService, StubSession, settle
+from ai_coding_harness.api.routes import interrupts
+from ai_coding_harness.server.output_run_context import current_execution_id, current_logical_run
+from tests.run_fakes import GatedService, ScriptedService, StubSession, build_test_run_hub, settle
+from tests.session_cache_fake import StubSessionCache
 
 
 def _app(service: Any) -> FastAPI:
     """只装 chat 路由的最小应用；会话放进内存注册表，免得 resolve_session 去连库。"""
     app = FastAPI()
     app.include_router(chat_route.router)
-    app.state.sessions = {"s-1": StubSession()}
+    app.state.session_cache = StubSessionCache({"s-1": StubSession()})
     app.state.runs = build_test_run_hub(service)
 
     @asynccontextmanager
     async def database_session():
-        yield SimpleNamespace(scalar=AsyncMock(return_value=True))
+        yield SimpleNamespace(scalar=AsyncMock(return_value=True), get=AsyncMock(return_value=None))
 
     app.state.database = SimpleNamespace(session=database_session)
     return app
@@ -82,9 +87,9 @@ class _Client:
         return next(m["status"] for m in self.sent if m["type"] == "http.response.start")
 
     @property
-    def run_id(self) -> str:
+    def execution_id(self) -> str:
         headers = next(m["headers"] for m in self.sent if m["type"] == "http.response.start")
-        return dict(headers)[b"x-run-id"].decode()
+        return dict(headers)[b"x-execution-id"].decode()
 
     @property
     def events(self) -> list[dict[str, Any]]:
@@ -114,7 +119,8 @@ async def test_post_streams_numbered_frames() -> None:
     client = _Client("POST", "/chat/s-1", body=b'{"message":"hi"}')
     await client.run(app)
     assert client.status == 200
-    assert re.fullmatch(r"[0-9a-f]{32}", client.run_id)
+    assert re.fullmatch(r"[0-9a-f]{32}", client.execution_id)
+    assert dict(client.sent[0]["headers"])[b"x-run-id"].decode() != client.execution_id
     assert [e["id"] for e in client.events] == ["1", "2"]
     assert [e["data"]["type"] for e in client.events] == ["ai", "done"]
 
@@ -163,28 +169,28 @@ async def test_a_client_disconnect_does_not_kill_the_round() -> None:
 
     assert await app.state.runs.is_running("s-1")
     await svc.advance(1)
-    resumed = _Client("GET", "/chat/s-1/stream", query=f"run_id={client.run_id}&after=0")
+    resumed = _Client("GET", "/chat/s-1/stream", query=f"execution_id={client.execution_id}&after=0")
     reconnect = asyncio.create_task(resumed.run(app))
     await settle()
     assert not reconnect.done(), "正在运行的 B 轮要接上继续等剩余帧"
     await svc.advance(2)
     await reconnect
     assert not await app.state.runs.is_running("s-1")
-    assert resumed.run_id == client.run_id
+    assert resumed.execution_id == client.execution_id
     assert [event["id"] for event in resumed.events] == ["1", "2", "3"]
 
 
 async def test_get_stream_replays_from_the_cursor() -> None:
     svc = ScriptedService([{"type": "ai", "content": str(i)} for i in range(3)])
     app = _app(svc)
-    run_id = await app.state.runs.start("s-1", StubSession(), "hi")
+    execution_id = await app.state.runs.start("s-1", StubSession(), "hi")
     await settle()
 
     missing_id = _Client("GET", "/chat/s-1/stream", query="after=2")
     await missing_id.run(app)
     assert missing_id.status == 409
 
-    client = _Client("GET", "/chat/s-1/stream", query=f"run_id={run_id}&after=2")
+    client = _Client("GET", "/chat/s-1/stream", query=f"execution_id={execution_id}&after=2")
     await client.run(app)
     assert [(e["id"], e["data"]["content"]) for e in client.events] == [("3", "2")]
 
@@ -207,3 +213,218 @@ async def test_a_second_post_while_running_is_rejected_with_409() -> None:
     await client.run(app)
     assert client.status == 409
     await svc.advance(2)
+
+
+@pytest.fixture
+async def route_database():
+    from ai_coding_harness.config import Settings
+    from tests.postgres_database import PostgresTestDatabase, postgres_url
+
+    database = PostgresTestDatabase(Settings(_env_file=None, database_url=postgres_url()))
+    await database.prepare()
+    try:
+        yield database
+    finally:
+        await database.dispose()
+
+
+@pytest.mark.parametrize(("kind", "choice"), [
+    ("git_approval", "allow"), ("plan_delete", "deny"), ("skill_publish", "allow:coder"),
+    ("command_environment", "deny"),
+])
+@pytest.mark.parametrize("queued", [False, True])
+async def test_interrupt_routes_resume_same_turn_on_new_stream(kind, choice, route_database, queued, monkeypatch):
+    from datetime import UTC, datetime, timedelta
+    from uuid import uuid4
+
+    from ai_coding_harness.core.interrupts import InterruptKind
+    from ai_coding_harness.db.dao import interrupts as dao
+    from ai_coding_harness.db.models import AgentSession
+    from ai_coding_harness.server.interrupts import service
+
+    database = route_database
+    async with database.session() as db:
+        owner = AgentSession(public_id=uuid4())
+        db.add(owner)
+        await db.flush()
+    sid = str(owner.public_id)
+    session = SimpleNamespace(public_id=sid, db_id=owner.id, user_id=1)
+    class Service:
+        async def pending_interrupt(self, session):
+            async with database.session() as db:
+                row = await service.pending_request(db, session_id=session.db_id)
+                return service.public_payload(row) if row else None
+
+        async def chat(self, session, message):
+            async with database.session() as db:
+                row = await dao.create_or_get_interrupt(
+                    db, session_id=session.db_id, run_id=current_logical_run.get(),
+                    execution_id=current_execution_id.get(),
+                    kind=InterruptKind.PLAN_CLOSE if kind == "plan_delete" else InterruptKind(kind),
+                    thread_id=sid, request_hash="hash",
+                    payload={"command": "test", "action": "", "risk": "", "details": {"_user_id": 1},
+                             "options": [{"id": "allow", "label": "继续"}, {"id": "deny", "label": "拒绝"}]},
+                    expires_at=datetime.now(UTC) + timedelta(hours=24),
+                )
+                await dao.bind_checkpoint(db, session_id=session.db_id, interrupt_id=row.id,
+                                          graph_interrupt_id="graph-pause", continuation={})
+            self.interrupt_id = row.id
+            yield {"type": "approval", "approval": service.public_payload(row)}
+            yield {"type": "done", "paused": True}
+
+        async def resume_interrupt(self, session, interrupt_id, decision):
+            assert (interrupt_id, decision) == (self.interrupt_id, choice)
+            async with database.session() as db:
+                row = await service.get_request(db, session_id=owner.id, interrupt_id=interrupt_id, lock=True)
+                await service.begin_resume(db, row=row, choice=decision)
+                await service.finish_request(db, row=row)
+            yield {"type": "ai", "content": current_logical_run.get()}
+            yield {"type": "done"}
+
+    app = _app(Service())
+    monkeypatch.setattr(interrupts, "current_user_id", lambda request: 1)
+    app.state.database = database
+    app.state.session_cache = StubSessionCache({sid: session})
+    app.include_router(interrupts.router)
+    initial = _Client("POST", f"/chat/{sid}", body=b'{"message":"hi"}')
+    await initial.run(app)
+    event = initial.events[0]["data"]
+    assert event["type"] == "interrupt"
+    info = event["interrupt"]
+    assert info["execution_id"] == initial.execution_id
+    assert info["run_id"] == dict(initial.sent[0]["headers"])[b"x-run-id"].decode()
+    root = f"/sessions/{sid}/interrupts"
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+        assert (await client.get(root + "/pending")).json() == info
+        assert (await client.post(root + "/other/resume", json={"choice": choice})).status_code == 404
+        resume_url = root + "/" + info["interrupt_id"] + "/resume"
+        assert (await client.post(resume_url, json={"choice": "invalid"})).status_code == 422
+        original_start = app.state.runs.start_resume
+        if queued:
+            from redis.exceptions import ConnectionError as RedisConnectionError
+            monkeypatch.setattr(app.state.runs, "start_resume", AsyncMock(side_effect=RedisConnectionError("offline")))
+        response = await client.post(resume_url, json={"choice": choice})
+        assert response.status_code == (202 if queued else 200)
+        result = response.json()
+        if queued:
+            pending = (await client.get(root + "/pending")).json()
+            assert pending["resume_execution_id"] == result["execution_id"]
+            repeat = await client.post(resume_url, json={"choice": choice})
+            assert repeat.status_code == 202 and repeat.json() == result
+            waiting = await client.get(f"/chat/{sid}/stream", params={"execution_id": result["execution_id"]})
+            assert waiting.status_code == 425
+            from ai_coding_harness.server import job_delivery
+            monkeypatch.setattr(app.state.runs, "start_resume", original_start)
+            assert await job_delivery.deliver(database, app.state.runs, result["execution_id"])
+        assert result["run_id"] == info["run_id"]
+        assert result["execution_id"] != initial.execution_id
+        path = f"/chat/{sid}/stream"
+        stream = _Client("GET", path, query="execution_id=" + result["execution_id"])
+        await stream.run(app)
+        assert stream.execution_id == result["execution_id"]
+        assert stream.events[0]["data"]["content"] == info["run_id"]
+        assert (await client.get(root + "/pending")).json() is None
+        repeated = await client.post(resume_url, json={"choice": choice})
+        assert repeated.status_code == 200 and repeated.json() == result
+        assert (await client.get(path, params={"run_id": info["run_id"]})).status_code == 400
+        assert (await client.get(path, params={"execution_id": info["run_id"]})).status_code == 410
+    await app.state.runs.shutdown()
+
+
+async def test_queued_resume_stream_waits_even_when_redis_is_offline():
+    from redis.exceptions import ConnectionError as RedisConnectionError
+
+    app = _app(ScriptedService([]))
+    app.state.session_cache.sessions["s-1"].db_id = 1
+    execution_id = "a" * 32
+    queued = SimpleNamespace(session_id=1, status="queuing")
+    @asynccontextmanager
+    async def database_session():
+        yield SimpleNamespace(get=AsyncMock(return_value=queued))
+    app.state.database = SimpleNamespace(session=database_session)
+    app.state.runs.has_run = AsyncMock(side_effect=RedisConnectionError("offline"))
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+        response = await client.get("/chat/s-1/stream", params={"execution_id": execution_id})
+        assert response.status_code == 425
+        assert response.headers["retry-after"] == "2"
+
+
+async def test_chat_delivery_survives_redis_failure_and_gateway_restart(route_database):
+    from datetime import UTC, datetime, timedelta
+    from uuid import uuid4
+
+    from redis.exceptions import ConnectionError as RedisConnectionError
+
+    from ai_coding_harness.config import Settings
+    from ai_coding_harness.db.models import AgentSession, ExecutionRun
+    from ai_coding_harness.server import job_delivery
+    from ai_coding_harness.server.distributed_runs import DistributedRunHub
+    from ai_coding_harness.server.run_queue import ChatJob, RedisRunQueue
+    from tests.memory_run_store import MemoryRunBuffer, MemoryRunLock
+    from tests.test_distributed_runs import _Redis
+
+    class UnreliableRedis(_Redis):
+        failure = "offline"
+
+        async def eval(self, *args):
+            if self.failure == "offline":
+                raise RedisConnectionError("offline")
+            result = await super().eval(*args)
+            if self.failure == "lost reply":
+                raise RedisConnectionError("lost reply")
+            return result
+
+    database = route_database
+    async with database.session() as db:
+        owner = AgentSession(public_id=uuid4())
+        db.add(owner)
+        await db.flush()
+    sid = str(owner.public_id)
+    redis = UnreliableRedis()
+    queue = RedisRunQueue(redis, prefix="test:")
+    buffer = MemoryRunBuffer()
+    service = SimpleNamespace()
+    app = _app(service)
+    app.state.database = database
+    app.state.settings = Settings(_env_file=None)
+    app.state.session_cache = StubSessionCache({
+        sid: SimpleNamespace(public_id=sid, db_id=owner.id, user_id=None, repo=None),
+    })
+    app.state.runs = DistributedRunHub(service, queue=queue, buffer=buffer, lock=MemoryRunLock())
+
+    client = _Client("POST", f"/chat/{sid}", body=b'{"message":"hello"}', disconnect=True)
+    await client.run(app)
+    assert client.status == 200
+    execution_id = client.execution_id
+    duplicate = _Client("POST", f"/chat/{sid}", body=b'{"message":"duplicate"}', disconnect=True)
+    await duplicate.run(app)
+    assert duplicate.status == 409
+    async with database.session() as db:
+        row = await db.get(ExecutionRun, execution_id)
+        assert (row.status, row.delivery_attempts, row.job_payload["message"]) == ("queuing", 1, "hello")
+        row.next_attempt_at = datetime.now(UTC) - timedelta(seconds=1)
+
+    app.state.runs = DistributedRunHub(service, queue=queue, buffer=buffer, lock=MemoryRunLock())
+    redis.failure = "lost reply"
+    await job_delivery.retry_due(database, app.state.runs)
+    redis.failure = None
+    assert await job_delivery.deliver(database, app.state.runs, execution_id)
+    job = await queue.claim(consumer="worker")
+    assert isinstance(job, ChatJob) and job.execution_id == execution_id and job.message == "hello"
+    assert not redis.stream
+    async with database.session() as db:
+        row = await db.get(ExecutionRun, execution_id)
+        assert (row.status, row.delivery_attempts, row.job_payload) == ("queued", 2, None)
+
+
+async def test_obsolete_interrupt_http_routes_are_removed():
+    from ai_coding_harness.api.routes import command_environment, sessions
+
+    app = _app(ScriptedService([]))
+    app.include_router(sessions.router)
+    app.include_router(command_environment.router)
+    app.include_router(interrupts.router)
+    paths = app.openapi()["paths"]
+    assert "/sessions/{session_id}/interrupts/pending" in paths
+    assert "/sessions/{session_id}/interrupts/{interrupt_id}/resume" in paths
+    assert not any("git-approval" in path or "environment-requests" in path for path in paths)

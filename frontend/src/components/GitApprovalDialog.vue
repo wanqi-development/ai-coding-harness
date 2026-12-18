@@ -1,9 +1,9 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
-import type { GitApprovalInfo } from '../lib/api'
+import type { InterruptInfo } from '../lib/api'
 
 const props = defineProps<{
-  info: GitApprovalInfo
+  info: InterruptInfo
   busy?: boolean
 }>()
 
@@ -17,7 +17,7 @@ const roles = ref<string[]>([])
 const showDetails = ref(false)
 
 watch(
-  () => props.info.approval_id,
+  () => props.info.interrupt_id,
   () => {
     selected.value = props.info.options.find((item) => item.id === 'deny')?.id
       ?? props.info.options[0]?.id

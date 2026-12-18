@@ -33,14 +33,12 @@ class TurnContinuation:
     state: dict[str, Any]
     pr_refs: dict[str, str] | None
     stream: dict[str, Any]
-    audit_run_id: str | None = None
 
     @classmethod
     def from_details(cls, details: Mapping[str, Any]) -> TurnContinuation:
         return cls(
             state=dict(details.get("state") or {}),
             pr_refs=details.get("pr_refs"),
-            audit_run_id=details.get("audit_run_id"),
             stream={
                 name: details[name]
                 for name in ("text", "parts", "run_events", "usage")
@@ -85,7 +83,6 @@ class TurnContinuation:
                 },
             },
             pr_refs=pr.refs,
-            audit_run_id=context.execution_audit.run_id if context.execution_audit is not None else None,
             stream={
                 "text": result.text,
                 "parts": _redacted_parts(result.parts, terms),
@@ -99,7 +96,6 @@ class TurnContinuation:
             "state": self.state,
             "pr_refs": self.pr_refs,
             **self.stream,
-            **({"audit_run_id": self.audit_run_id} if self.audit_run_id is not None else {}),
         }
 
     @property

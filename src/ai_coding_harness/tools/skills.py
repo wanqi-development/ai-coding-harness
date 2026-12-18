@@ -22,6 +22,7 @@ from ai_coding_harness.constants.paths import (
     draft_root,
     import_root,
 )
+from ai_coding_harness.core.interrupts import InterruptKind, InterruptStatus
 from ai_coding_harness.core.skill_spec import (
     SkillCase,
     SkillPackage,
@@ -30,7 +31,6 @@ from ai_coding_harness.core.skill_spec import (
     valid_package_path,
 )
 from ai_coding_harness.db import Database, dao
-from ai_coding_harness.db.dao import git_approvals
 from ai_coding_harness.db.dao import skill_drafts as drafts
 from ai_coding_harness.db.dao import skills as library
 from ai_coding_harness.observability.execution_audit import current_recorder
@@ -41,11 +41,14 @@ from ai_coding_harness.sandbox.skill_packages import (
 )
 from ai_coding_harness.sandbox.skill_scripts import ScriptRunner
 from ai_coding_harness.sandbox.skill_sync import SkillManifest, SkillSynchronizer
+from ai_coding_harness.server.interrupts import service as interrupts
+from ai_coding_harness.server.interrupts.handlers import skill_roles
 from ai_coding_harness.server.skill_trials import ModelFor, run_trials
 from ai_coding_harness.session.skill_drafts import (
     draft_ready_path,
     draft_ready_value,
 )
+from ai_coding_harness.tools.context import get_thread_id
 from ai_coding_harness.tools.github_import import build_github_download_tool
 from ai_coding_harness.tools.skill_args import (
     AssignSkillRolesArgs,
@@ -338,15 +341,21 @@ def build_skill_management(
         request_id = str(
             uuid5(NAMESPACE_URL, json.dumps([namespace, draft_id, revision, tool_call_id]))
         )
+        thread_id = get_thread_id() or session_id
         stored = await drafts.load_draft(database, session_db_id, user_id, name)
         if stored is None or stored[0].id != draft_id:
             async with database.session() as db:
-                prior = await git_approvals.get_approval_by_hash(
+                prior = await interrupts.find_request(
                     db, session_id=session_db_id, request_hash=request_id,
+                    kind=InterruptKind.SKILL_PUBLISH, thread_id=thread_id,
                 )
-            if prior is not None and prior.status == "approved" and request_actor_id == user_id:
+            if (
+                prior is not None
+                and prior.status in (InterruptStatus.RESUMING, InterruptStatus.COMPLETED)
+                and request_actor_id == user_id
+            ):
                 item = await library.published_by_run(database, prior.id)
-                roles = git_approvals.skill_publish_roles(prior.choice)
+                roles = skill_roles(interrupts.decision_for(prior))
                 if item is not None and roles is not None:
                     return await refresh_published_skill(item, roles)
             return {"error": "当前草稿尚未通过试跑"}
@@ -359,13 +368,13 @@ def build_skill_management(
         }:
             return {"error": "当前草稿尚未通过试跑"}
         async with database.session() as db:
-            approval = await git_approvals.create_or_get_approval(
-                db,
+            approval = await interrupts.create_request(
+                db, kind=InterruptKind.SKILL_PUBLISH, thread_id=thread_id,
                 session_id=session_db_id,
                 request_hash=request_id,
                 tool_call_id=tool_call_id,
                 command=name,
-                action=git_approvals.SKILL_PUBLISH_ACTION,
+                action=InterruptKind.SKILL_PUBLISH,
                 risk="normal",
                 options=[{"id": "allow", "label": "绑定并发布"}, {"id": "deny", "label": "取消"}],
                 details={
@@ -376,7 +385,7 @@ def build_skill_management(
                 },
                 expires_at=datetime.now(UTC) + timedelta(minutes=30),
             )
-        decision = interrupt({"kind": "skill_publish", "approval_id": approval.id})
+        decision = interrupt(interrupts.graph_payload(approval))
         if not isinstance(decision, dict) or decision.get("approval_id") != approval.id:
             return {"error": "发布确认无效"}
         choice = decision.get("choice")
@@ -384,11 +393,12 @@ def build_skill_management(
             return {"cancelled": True}
         if (
             request_actor_id != user_id
-            or approval.choice != choice
-            or approval.status != "approved"
+            or interrupts.decision_for(approval) != choice
+            or choice == "expired"
+            or approval.status != InterruptStatus.RESUMING
         ):
             return {"error": "发布确认无效或已过期"}
-        roles = git_approvals.skill_publish_roles(choice)
+        roles = skill_roles(choice)
         if roles is None:
             return {"error": "请选择目标角色"}
         try:

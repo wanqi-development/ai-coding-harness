@@ -97,6 +97,7 @@ async def _drive(agent, terms: tuple[str, ...] = ()) -> list[dict]:
         event
         async for event in svc._executor.execute(
             TurnContext(session, runtime, TurnRequest(message="做点事")), "coding", terms,
+            agent=agent, graph_input={"messages": [{"role": "user", "content": "做点事"}]},
         )
     ]
 
@@ -410,7 +411,7 @@ async def test_resume_injects_rebuilt_context_with_restored_request(records):
     context = continuation.restore_context(session, runtime, message="继续")
     async for _ in svc._executor.execute(
         context, "coding", (),
-        resume=Command(resume="approved"), continuation=continuation,
+        agent=agent, graph_input=Command(resume="approved"), continuation=continuation,
     ):
         pass
     assert isinstance(agent.context, TurnContext)

@@ -12,6 +12,8 @@ from langchain_core.language_models.chat_models import BaseChatModel
 from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, ToolMessage
 from langchain_core.outputs import ChatGeneration, ChatResult
 from langgraph.checkpoint.memory import InMemorySaver
+from langgraph.graph import END, START, MessagesState, StateGraph
+from langgraph.prebuilt import ToolNode
 from langgraph.types import Command
 from pydantic import Field
 
@@ -23,18 +25,20 @@ from ai_coding_harness.api.routes import sessions as session_routes
 from ai_coding_harness.config import Settings
 from ai_coding_harness.core.codeplatform import RepoSpec
 from ai_coding_harness.db import dao
-from ai_coding_harness.db.dao.git_approvals import REQUEST_PLAN_CLOSE
 from ai_coding_harness.db.dao.session_repositories import add_binding
 from ai_coding_harness.db.dao.structured_plans import validate_dependencies
 from ai_coding_harness.db.models import AgentSession, PlanStep, User
+from ai_coding_harness.safety.git_approval import APPROVAL_OPTIONS
+from ai_coding_harness.server.interrupts import service as interrupts
 from ai_coding_harness.server.service import HarnessService
 from ai_coding_harness.server.turn.common import load_plan_payload
 from ai_coding_harness.server.turn.records import TurnRecords
-from ai_coding_harness.session.manager import Session, SessionManager
+from ai_coding_harness.session.manager import Session
 from ai_coding_harness.session.sandbox_runtime import SandboxRuntime
 from ai_coding_harness.session.workspace import WorkspaceManager
 from ai_coding_harness.tools.plan import build_plan_tools
 from tests.agent_middleware import graph_middleware
+from tests.interrupt_helpers import submit_choice
 from tests.postgres_database import PostgresTestDatabase, postgres_url
 from tests.session_factory import single_repo_session
 from tests.test_plan_events import FAKE_SETTINGS
@@ -95,7 +99,6 @@ def _call(name: str, call_id: str, **args) -> AIMessage:
 def _close_test_manager(database):
     manager = SimpleNamespace(_db=database, _checkpointer=InMemorySaver(), settings_for=lambda _: Settings(_env_file=None))
     manager.thread_id = lambda _: "plan-session"
-    manager.plan_close_graph = lambda session: SessionManager.plan_close_graph(manager, session)
     return manager
 
 
@@ -122,8 +125,11 @@ async def _create_close_test_plan(database, session_id, status):
 async def test_delete_plan_requires_confirmed_interrupt(plans, status, admitted, choice, final_status):
     database, session_id, _ = plans
     await _create_close_test_plan(database, session_id, status)
-    session = SimpleNamespace(db_id=session_id, repo=SimpleNamespace(owner="team", repo="project"))
-    graph = _close_test_manager(database).plan_close_graph(session)
+    builder = StateGraph(MessagesState)
+    builder.add_node("delete_plan", ToolNode([_tools(database, session_id)["deletePlan"]]))
+    builder.add_edge(START, "delete_plan")
+    builder.add_edge("delete_plan", END)
+    graph = builder.compile(checkpointer=InMemorySaver())
     events = TurnEvents()
     config = {"configurable": {
         "thread_id": "plan-session", "allow_stopped_plan_close": admitted, "turn_events": events,
@@ -136,7 +142,6 @@ async def test_delete_plan_requires_confirmed_interrupt(plans, status, admitted,
     else:
         [pending] = snapshot.interrupts
         assert pending.value["kind"] == "plan_delete"
-        assert pending.value["details"]["plan_title"] == "可关闭的方案"
         approval_id = pending.value["approval_id"]
         async with database.session() as db:
             plan = await dao.get_plan(db, session_id=session_id, plan_id=1)
@@ -144,10 +149,13 @@ async def test_delete_plan_requires_confirmed_interrupt(plans, status, admitted,
             if choice == "changed":
                 await dao.set_plan_status(db, 1, "done", session_id=session_id)
             if choice != "forged":
-                await dao.resolve_approval(
-                    db, session_id=session_id, approval_id=approval_id,
-                    choice="allow" if choice == "changed" else choice,
+                row = await interrupts.get_request(db, session_id=session_id, interrupt_id=approval_id, lock=True)
+                assert interrupts.details_for(row)["plan_title"] == "可关闭的方案"
+                await interrupts.dao.bind_checkpoint(
+                    db, session_id=session_id, interrupt_id=row.id, graph_interrupt_id=pending.id, continuation={},
                 )
+                await submit_choice(db, row, "allow" if choice == "changed" else choice)
+                await interrupts.begin_resume(db, row=row, choice="allow" if choice == "changed" else choice)
         result = await graph.ainvoke(Command(resume={pending.id: {
             "approval_id": approval_id, "choice": "deny" if choice == "deny" else "allow",
         }}), config)
@@ -163,7 +171,7 @@ async def test_delete_plan_requires_confirmed_interrupt(plans, status, admitted,
         assert "已删除" in result["messages"][-1].text
 
 
-async def test_closing_git_paused_plan_requires_separate_confirmation(plans):
+async def test_git_approval_for_executing_plan_only_offers_allow_and_deny(plans):
     database, session_id, _ = plans
     await _create_close_test_plan(database, session_id, "executing")
     session = SimpleNamespace(
@@ -176,39 +184,21 @@ async def test_closing_git_paused_plan_requires_separate_confirmation(plans):
         database=database,
     )
     async with database.session() as db:
-        row = await dao.create_or_get_approval(
-            db, session_id=session_id, request_hash="git-request", tool_call_id="git-tool",
-            command="git reset --hard", action="reset", risk="discard_worktree",
-            options=[{"id": "deny", "label": "拒绝"}], details={},
-            expires_at=datetime.now(UTC) + timedelta(minutes=10),
+        request = {
+            "session_id": session_id, "request_hash": "git-request", "tool_call_id": "git-tool",
+            "command": "git reset --hard", "action": "reset", "risk": "discard_worktree",
+            "options": APPROVAL_OPTIONS, "details": {},
+            "expires_at": datetime.now(UTC) + timedelta(minutes=10),
+        }
+        from ai_coding_harness.core.interrupts import InterruptKind
+        row = await interrupts.create_request(
+            db, kind=InterruptKind.GIT_APPROVAL, thread_id=service._manager.thread_id(session), **request,
         )
         git_id = row.id
     pending_git = await service._approval_store.bind_interrupt(session, git_id, "git-interrupt", state={"plan_id": 1})
-    assert any(option["id"] == REQUEST_PLAN_CLOSE for option in pending_git["options"])
-
-    for choice in ("deny", "allow"):
-        request_events = [event async for event in service.resume_git_approval(session, git_id, REQUEST_PLAN_CLOSE)]
-        plan_approval = request_events[0]["approval"]
-        assert plan_approval["kind"] == "plan_delete"
-        assert plan_approval["approval_id"] != git_id
-        assert (await service.pending_git_approval(session))["approval_id"] == plan_approval["approval_id"]
-        async with database.session() as db:
-            assert await dao.plan_status(db, session_id=session_id, plan_id=1) == "executing"
-        answer_events = [event async for event in service.resume_git_approval(
-            session, plan_approval["approval_id"], choice,
-        )]
-        if choice == "deny":
-            assert any(event.get("approval", {}).get("approval_id") == git_id for event in answer_events)
-        else:
-            assert {"type": "plan_closed", "plan_id": 1} in answer_events
-            assert await service.pending_git_approval(session) is None
-
-    async with database.session() as db:
-        row = await dao.get_approval(db, session_id=session_id, approval_id=git_id)
-        assert row.status == "terminated"
-        assert await dao.plan_status(db, session_id=session_id, plan_id=1) == "closed"
-    sideload = [event async for event in service.resume_git_approval(session, git_id, "allow")]
-    assert sideload[0]["type"] == "error"
+    for payload in (pending_git, await service.pending_interrupt(session)):
+        assert payload["approval_id"] == git_id
+        assert [option["id"] for option in payload["options"]] == ["deny", "allow"]
 
 
 async def test_plan_delete_resumes_through_turn_approval(plans):
@@ -248,21 +238,23 @@ async def test_plan_delete_resumes_through_turn_approval(plans):
     )
     before = [event async for event in service._executor.execute(
         TurnContext(session, runtime, TurnRequest(message="关闭方案 #1")), "plan", (),
+        agent=graph, graph_input={"messages": [{"role": "user", "content": "关闭方案 #1"}]},
     )]
     [approval] = [event["approval"] for event in before if event["type"] == "approval"]
     assert approval["kind"] == "plan_delete"
     assert before[-1] == {"type": "done", "paused": True}
     async with database.session() as db:
         assert await dao.plan_status(db, session_id=session_id, plan_id=1) == "executing"
-        row = await dao.get_approval(db, session_id=session_id, approval_id=approval["approval_id"])
-        assert row.details["_turn"]["intent"] == "plan"
+        row = await interrupts.get_request(db, session_id=session_id, interrupt_id=approval["approval_id"])
+        assert row.continuation["intent"] == "plan"
+        await submit_choice(db, row, "allow")
 
-    after = [event async for event in service.resume_git_approval(session, approval["approval_id"], "allow")]
+    after = [event async for event in service.resume_interrupt(session, approval["approval_id"], "allow")]
     assert {"type": "plan_closed", "plan_id": 1} in after
     usage = [event["usage"] for event in after if event["type"] == "usage"][-1]
     assert usage["model"] == "plan-model"
     assert usage["tool_calls"] == 1 and usage["calls_by_role"] == {"main": (2, 1)}
-    assert await service.pending_git_approval(session) is None
+    assert await service.pending_interrupt(session) is None
     async with database.session() as db:
         assert await dao.plan_status(db, session_id=session_id, plan_id=1) == "closed"
 

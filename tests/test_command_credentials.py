@@ -15,11 +15,11 @@ from langgraph.graph import START, MessagesState, StateGraph
 from langgraph.prebuilt import ToolNode
 
 from ai_coding_harness.api.routes import command_environment, repository_catalog, sessions
+from ai_coding_harness.api.routes import interrupts as interrupt_routes
 from ai_coding_harness.backends.composite import build_composite_backend
 from ai_coding_harness.backends.opensandbox_backend import OpenSandboxBackend
 from ai_coding_harness.config import Settings
 from ai_coding_harness.db import dao
-from ai_coding_harness.db.dao import git_approvals
 from ai_coding_harness.db.dao.session_repositories import list_bindings
 from ai_coding_harness.db.models import User
 from ai_coding_harness.infra.temporary_credentials import TemporaryCredentials
@@ -27,10 +27,13 @@ from ai_coding_harness.observability.logging import _TraceIdFilter
 from ai_coding_harness.sandbox.types import CommandResult
 from ai_coding_harness.server.agent_worker import AgentWorker
 from ai_coding_harness.server.distributed_runs import DistributedRunHub
+from ai_coding_harness.server.interrupts import delivery
+from ai_coding_harness.server.interrupts import service as interrupts
 from ai_coding_harness.server.run_queue import RedisRunQueue
 from ai_coding_harness.server.runs import RunHub
 from ai_coding_harness.server.session_loader import load_worker_session
-from ai_coding_harness.server.turn.approvals import ApprovalFlow, ApprovalStore
+from ai_coding_harness.server.turn.approvals import ApprovalStore
+from ai_coding_harness.server.turn.resume import ResumeTurn
 from ai_coding_harness.session.manager import SessionManager
 from ai_coding_harness.session.sandbox_runtime import SandboxRuntime
 from ai_coding_harness.session.task_context import TaskContext
@@ -48,6 +51,16 @@ class SharedRedis(FakeRedis):
         super().__init__()
         self.streams = StreamRedis()
         self.reclaim = []
+
+    async def eval(self, script, count, stream, marker, dedup, payload, ttl):
+        if await self.exists(dedup):
+            return 1
+        if await self.exists(marker):
+            return 0
+        await self.xadd(stream, {"job": payload})
+        await self.set(marker, "1", ex=ttl)
+        await self.set(dedup, "1", ex=ttl)
+        return 1
 
     async def xadd(self, stream, fields):
         return await self.streams.xadd(stream, fields)
@@ -118,6 +131,7 @@ async def test_credentials_are_submitted_once_and_restored_by_replacement_worker
     app.include_router(repository_catalog.router)
     app.include_router(sessions.router)
     app.include_router(command_environment.router)
+    app.include_router(interrupt_routes.router)
 
     @app.middleware("http")
     async def authenticate(request, call_next):
@@ -270,18 +284,25 @@ async def test_credentials_are_submitted_once_and_restored_by_replacement_worker
         checkpointer = await checkpoints.enter_async_context(AsyncPostgresSaver.from_conn_string(checkpoint_path))
         await checkpointer.setup()
 
-        url = f"/sessions/{session.public_id}/environment-requests/{approval_id}"
+        url = f"/sessions/{session.public_id}/interrupts/{approval_id}/resume"
         submission_mode = "task" if mode == "task" else "command"
         timed_out = mode == "request-timeout"
         temp = TemporaryCredentials(redis, settings)
         input_key = temp.submission_key(approval_id)
+        gateway._service.pending_interrupt = approvals.pending
         if timed_out:
             async with database.session() as db:
-                row = await git_approvals.get_approval(db, session_id=session.db_id, approval_id=approval_id)
+                row = await interrupts.get_request(db, session_id=session.db_id, interrupt_id=approval_id)
                 row.expires_at = datetime.now(UTC) - timedelta(seconds=1)
-            gateway._service.pending_git_approval = approvals.pending
 
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+            pending_url = f"/sessions/{session.public_id}/interrupts/pending"
+            assert (await client.get(pending_url, headers={"x-test-user": "2"})).status_code == 404
+            info = (await client.get(pending_url)).json()
+            assert info["interrupt_id"] == approval_id and info["kind"] == "command_environment"
+            assert "approval_id" not in info and "continuation" not in info
+            invalid = await client.post(url, json={"choice": "deny", "mode": "command", "values": {"X": secret}})
+            assert invalid.status_code == 422 and secret not in invalid.text
             rejected = await client.post(url, headers={"x-test-user": "2"},
                                          json={"mode": submission_mode, "values": {"TEST_TOKEN": secret}})
             assert rejected.status_code == 404 and secret not in rejected.text
@@ -295,24 +316,36 @@ async def test_credentials_are_submitted_once_and_restored_by_replacement_worker
             if not timed_out:
                 duplicate = await client.post(url, json={"mode": submission_mode, "values": {"TEST_TOKEN": replacement_secret}})
                 assert initial.status_code == duplicate.status_code == 200
-                assert initial.json()["run_id"] == duplicate.json()["run_id"]
+                assert initial.json() == duplicate.json()
+                assert initial.json()["run_id"] == info["run_id"]
+                assert initial.json()["execution_id"] != info["execution_id"]
+                assert secret not in initial.text
+                submitted_info = (await client.get(pending_url)).json()
+                assert submitted_info["resume_execution_id"] == initial.json()["execution_id"]
         if timed_out:
             assert initial.status_code == 410
             assert await redis.get(input_key) is None
-            await gateway.pending_git_approval(session)
-            await asyncio.wait_for(gateway._approval_timers[approval_id], timeout=5)
+            assert redis.streams.stream == []
+            await delivery.sweep(database, gateway)
         else:
             assert secret not in await redis.get(input_key)
         assert len(redis.streams.stream) == 1
         stream_payload = redis.streams.stream[0][1]["job"]
         assert all(value not in stream_payload for value in credentials)
-        assert json.loads(stream_payload)["approval"] == [approval_id, "deny" if timed_out else f"provide:{approval_id}"]
+        queued = json.loads(stream_payload)
+        assert (queued["kind"], queued["interrupt_id"], queued["decision"]) == (
+            "resume", approval_id, "expired" if timed_out else f"provide:{approval_id}",
+        )
+        assert "message" not in queued and queued["run_id"] != queued["execution_id"]
+        if not timed_out:
+            assert initial.json()["execution_id"] == queued["execution_id"]
+            assert initial.json()["run_id"] == queued["run_id"]
         if mode == "expired":
             redis.advance(settings.command_credential_ttl_seconds)
 
         restored_tasks = []
 
-        async def execute(context, *_args, resume, **_kwargs):
+        async def execute(context, *_args, graph_input, agent, **_kwargs):
             loaded, runtime = context.session, context.runtime
             assert loaded.db_id == session.db_id and runtime.task.session_repo_id == binding.id
             assert runtime.task.task_id == task_id
@@ -320,14 +353,13 @@ async def test_credentials_are_submitted_once_and_restored_by_replacement_worker
             if mode != "consumed-before-restart":
                 assert runtime.task.operation == "execute"
             restored_tasks.append(runtime.task)
-            resume_payload = resume.resume[pending.id]
+            resume_payload = graph_input.resume[pending.id]
             assert resume_payload == (
                 {"approval_id": approval_id, "choice": "expired"} if timed_out else
                 {"approval_id": approval_id, "choice": "provide", "credential_ref": approval_id}
             )
             config = {"configurable": {"thread_id": session.public_id}}
-            agent = _kwargs["agent"]
-            result = await agent.ainvoke(resume, config, context=context)
+            result = await agent.ainvoke(graph_input, config, context=context)
             interrupts = (await agent.aget_state(config)).interrupts
             if interrupts:
                 item, = interrupts
@@ -348,11 +380,11 @@ async def test_credentials_are_submitted_once_and_restored_by_replacement_worker
                 yield {"type": "ai", "content": result["messages"][-1].content}
 
         resumed_approvals = ApprovalStore(settings=settings, database=database, manager=manager)
-        flow = ApprovalFlow(
+        flow = ResumeTurn(
             settings=settings, database=database, manager=manager, approvals=resumed_approvals,
             records=None, executor=SimpleNamespace(execute=execute),
         )
-        service = SimpleNamespace(resume_git_approval=flow.resume)
+        service = SimpleNamespace(resume_interrupt=flow.resume)
         hub = RunHub(service, buffer=buffer, lock=lock)
         # The old worker claimed the job but died before resuming the graph.
         old_job = await gateway_queue.claim(consumer="old-worker")
@@ -360,32 +392,32 @@ async def test_credentials_are_submitted_once_and_restored_by_replacement_worker
         redis.reclaim = [(old_job.message_id, {"job": stream_payload})]
         if mode == "consumed-before-restart":
             async with database.session() as db:
-                await git_approvals.resolve_approval(
-                    db, session_id=session.db_id, approval_id=approval_id, choice=f"provide:{approval_id}",
-                )
-                assert await git_approvals.consume_approval(db, session_id=session.db_id, approval_id=approval_id)
+                row = await interrupts.get_request(db, session_id=session.db_id, interrupt_id=approval_id, lock=True)
+                await interrupts.begin_resume(db, row=row, choice=f"provide:{approval_id}")
+                assert await interrupts.consume_decision(db, row=row, decision="provide")
         redis.advance(91)
         replacement_queue = RedisRunQueue(redis, prefix=settings.redis_prefix)
         worker = AgentWorker(settings=settings, runs=hub, queue=replacement_queue,
                              session_loader=load_session)
         job = await replacement_queue.claim(consumer=worker.consumer)
         assert job is not None and job.reclaimed
+        assert (job.run_id, job.execution_id) == (queued["run_id"], queued["execution_id"])
         await worker._execute(job, asyncio.Semaphore(0))
 
         if timed_out:
             sandbox.run.assert_not_awaited()
-            frames = [frame async for _, frame in hub.subscribe(session.public_id, run_id=job.run_id)]
+            frames = [frame async for _, frame in hub.subscribe(session.public_id, run_id=job.execution_id)]
             assert any("等待凭证 TEST_TOKEN 超时" in str(frame) for frame in frames)
             assert frames[-1]["type"] == "done" and not frames[-1].get("paused")
             assert await resumed_approvals.pending(session) is None
             async with database.session() as db:
-                row = await git_approvals.get_approval(db, session_id=session.db_id, approval_id=approval_id)
-                assert row.details["_credential_run_id"] == job.run_id
+                row = await interrupts.get_request(db, session_id=session.db_id, interrupt_id=approval_id)
+                assert row.resume_execution_id == job.execution_id
             await hub.shutdown()
             return
         if mode == "consumed-before-restart":
             sandbox.run.assert_not_awaited()
-            frames = [frame async for _, frame in hub.subscribe(session.public_id, run_id=job.run_id)]
+            frames = [frame async for _, frame in hub.subscribe(session.public_id, run_id=job.execution_id)]
             assert any("请核对结果" in str(frame) for frame in frames)
             assert await redis.get(input_key) is None
             await hub.shutdown()
@@ -394,6 +426,14 @@ async def test_credentials_are_submitted_once_and_restored_by_replacement_worker
             sandbox.run.assert_not_awaited()
             fresh = await resumed_approvals.pending(session)
             assert fresh["approval_id"] != approval_id
+            async with database.session() as db:
+                first = await interrupts.get_request(db, session_id=session.db_id, interrupt_id=approval_id)
+                next_request = await interrupts.get_request(
+                    db, session_id=session.db_id, interrupt_id=fresh["approval_id"],
+                )
+                assert first.run_id == next_request.run_id
+                assert first.resume_execution_id == next_request.execution_id == job.execution_id
+                assert first.execution_id != next_request.execution_id
             assert await redis.get(input_key) is None
             expected = ["TEST_TOKEN", "AUX_TOKEN"] if mode == "task-expired-while-paused" else ["TEST_TOKEN"]
             assert fresh["details"]["missing_env"] == expected
@@ -407,15 +447,15 @@ async def test_credentials_are_submitted_once_and_restored_by_replacement_worker
         assert await redis.get(input_key) is None
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
             after_run = await client.post(url, json={"mode": submission_mode, "values": {"TEST_TOKEN": replacement_secret}})
-        assert after_run.status_code == 200 and after_run.json()["run_id"] == job.run_id
+        assert after_run.status_code == 200 and after_run.json()["execution_id"] == job.execution_id
         assert redis.streams.stream == [] and await redis.get(input_key) is None
         checkpoint = repr(await checkpointer.aget_tuple(restore_config))
-        frames = repr([frame async for _, frame in hub.subscribe(session.public_id, run_id=job.run_id)])
+        frames = repr([frame async for _, frame in hub.subscribe(session.public_id, run_id=job.execution_id)])
         assert "sandbox diagnostic" in caplog.text and "[已脱敏]" in caplog.text and "[已脱敏]" in frames
         assert all(value not in artifact for artifact in (checkpoint, frames, caplog.text) for value in credentials)
         async with database.session() as db:
-            approval = await git_approvals.get_approval(db, session_id=session.db_id, approval_id=approval_id)
-            assert approval.status == "consumed" and approval.details["_resume_finished"] == "yes"
+            approval = await interrupts.get_request(db, session_id=session.db_id, interrupt_id=approval_id)
+            assert approval.status == "completed" and approval.consumed_at and approval.completed_at
         task_key = temp.task_key(1, session.db_id, binding.repository_id, task_id)
         if mode == "task":
             assert await temp.read(task_key) == {"TEST_TOKEN": secret}
@@ -436,11 +476,11 @@ async def test_credentials_are_submitted_once_and_restored_by_replacement_worker
             other_interrupt, = (await other_graph.aget_state(restore_config)).interrupts
             other_payload = other_interrupt.value
             async with database.session() as db:
-                other_request = await git_approvals.get_approval(
-                    db, session_id=session.db_id, approval_id=other_payload["approval_id"],
+                other_request = await interrupts.get_request(
+                    db, session_id=session.db_id, interrupt_id=other_payload["approval_id"],
                 )
-                assert other_request.details["missing_env"] == ["TEST_TOKEN"]
-                assert not other_request.details["task_available"]
+                assert interrupts.details_for(other_request)["missing_env"] == ["TEST_TOKEN"]
+                assert not interrupts.details_for(other_request)["task_available"]
             redis.advance(settings.task_credential_ttl_seconds)
             assert await redis.get(task_key) is None
             await temp.update_task(task_key, {"TEST_TOKEN": secret})

@@ -368,7 +368,6 @@ async def test_approved_request_executes_after_parallel_tool_results(monkeypatch
                             "name": "request_context_compaction",
                             "args": {
                                 "candidate_message_ids": refs,
-                                "estimated_redundancy_ratio": 0.8,
                                 "confidence": "high",
                             },
                         },

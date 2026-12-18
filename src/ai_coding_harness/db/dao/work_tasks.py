@@ -5,18 +5,37 @@ from __future__ import annotations
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 
-from sqlalchemy import select
+from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ai_coding_harness.db.models import (
-    AgentSession, Plan, PlanRepository, PullRequest, RepositoryIdentity, SessionRepository,
-    TaskSubmission, WorkTask,
+    AgentSession,
+    Plan,
+    PlanRepository,
+    PullRequest,
+    RepositoryIdentity,
+    SessionRepository,
+    TaskSubmission,
+    WorkTask,
 )
 
 if TYPE_CHECKING:
     from ai_coding_harness.session.context import Session
 
 ACTIVE_TASK_STATUSES = frozenset({"active", "pr_open"})
+
+
+async def active_credential_task(db: AsyncSession, *, user_id: int, session_id: int, repository_id: int, task_id: int) -> bool:
+    task = WorkTask
+    found = await db.scalar(select(task.id).join(
+        SessionRepository, SessionRepository.id == task.session_repo_id,
+    ).outerjoin(PullRequest, PullRequest.id == task.pull_request_id).where(
+        SessionRepository.repository_id == repository_id, SessionRepository.session_id == session_id,
+        task.id == task_id, task.user_id == user_id,
+        task.session_id == session_id, task.status.in_(ACTIVE_TASK_STATUSES),
+        or_(PullRequest.state.is_(None), PullRequest.state.not_in(("closed", "merged"))),
+    ))
+    return found is not None
 
 
 def work_task_payload(
