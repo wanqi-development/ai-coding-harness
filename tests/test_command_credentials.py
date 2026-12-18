@@ -52,13 +52,18 @@ class SharedRedis(FakeRedis):
         self.streams = StreamRedis()
         self.reclaim = []
 
-    async def eval(self, script, count, stream, marker, dedup, payload, ttl):
+    async def eval(self, script, count, stream, marker, dedup, payload, ttl, *args):
+        if "XACK" in script:
+            await self.xack(stream, payload, ttl)
+            if await self.get(marker) == args[0]:
+                await self.delete(marker, dedup)
+            return
         if await self.exists(dedup):
             return 1
         if await self.exists(marker):
             return 0
         await self.xadd(stream, {"job": payload})
-        await self.set(marker, "1", ex=ttl)
+        await self.set(marker, json.loads(payload)["execution_id"], ex=ttl)
         await self.set(dedup, "1", ex=ttl)
         return 1
 
@@ -397,7 +402,7 @@ async def test_credentials_are_submitted_once_and_restored_by_replacement_worker
                 assert await interrupts.consume_decision(db, row=row, decision="provide")
         redis.advance(91)
         replacement_queue = RedisRunQueue(redis, prefix=settings.redis_prefix)
-        worker = AgentWorker(settings=settings, runs=hub, queue=replacement_queue,
+        worker = AgentWorker(settings=settings, runs=hub, queue=replacement_queue, database=database,
                              session_loader=load_session)
         job = await replacement_queue.claim(consumer=worker.consumer)
         assert job is not None and job.reclaimed

@@ -106,17 +106,17 @@ async def test_worker_lease_covers_preparation_execution_and_recovery(redis_name
         )
 
     worker, contender = worker_for(lock), worker_for(other)
-    task = asyncio.create_task(worker._execute_durable(database, job))
+    task = asyncio.create_task(worker._execute_durable(job))
     try:
         await asyncio.wait_for(preparing.wait(), 5)
         assert await other.held(job.session_id)
         assert database._engine.pool.checkedout() == 0
-        assert not await contender._execute_durable(database, job)
+        assert not await contender._execute_durable(job)
         await execution_lifecycle.reconcile_abandoned(database, other)
         start.set()
         await asyncio.wait_for(running.wait(), 5)
         assert database._engine.pool.checkedout() == 0
-        assert await asyncio.wait_for(contender._execute_durable(database, parallel), 3)
+        assert await asyncio.wait_for(contender._execute_durable(parallel), 3)
         async with database.session() as db:
             assert (await db.get(ExecutionRun, parallel.execution_id)).status == "completed"
         assert not task.done()
@@ -140,13 +140,13 @@ async def test_worker_lease_covers_preparation_execution_and_recovery(redis_name
             await execution_lifecycle.reconcile_abandoned(database, other)
         else:
             await asyncio.sleep(ttl + 0.2)
-            assert not await contender._execute_durable(database, job)
+            assert not await contender._execute_durable(job)
             finish.set()
             assert await asyncio.wait_for(task, 3)
         assert not await other.held(job.session_id)
         async with database.session() as db:
             assert (await db.get(ExecutionRun, job.execution_id)).status == ("interrupted" if loss else "completed")
-        assert await contender._execute_durable(database, job)
+        assert await contender._execute_durable(job)
     finally:
         start.set()
         finish.set()

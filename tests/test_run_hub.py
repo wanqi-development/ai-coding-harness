@@ -420,7 +420,6 @@ async def test_persistent_redis_write_failure_does_not_stop_or_replay_tool(tmp_p
     records.save_output_snapshot = observe_snapshot
 
     class Service:
-        is_output_interrupted = harness.is_output_interrupted
 
         async def chat(self, session, message):
             runtime = SimpleNamespace(sandbox=None, backend=None, agents={})
@@ -446,7 +445,6 @@ async def test_persistent_redis_write_failure_does_not_stop_or_replay_tool(tmp_p
         fail_write.set()
         await asyncio.wait_for(saved_final.wait(), 5)
         await asyncio.wait_for(hub.wait(session.public_id), 5)
-        assert await hub.is_output_interrupted(session, run_id)
         assert tool_calls == 1
         assert snapshot_ids["partial"] == snapshot_ids["final"]
         async with database.session() as db:
@@ -488,7 +486,6 @@ async def test_resume_updates_the_original_assistant_record():
     partial_ids = []
 
     class Service:
-        is_output_interrupted = records.is_output_interrupted
 
         async def chat(self, session, message):
             from datetime import UTC, datetime, timedelta
@@ -525,7 +522,6 @@ async def test_resume_updates_the_original_assistant_record():
             session = SimpleNamespace(db_id=row.id, public_id=str(row.public_id))
         first = await execute_test_chat(hub, session.public_id, session, "request")
         await hub.wait(session.public_id)
-        assert await hub.is_output_interrupted(session, first)
         async with database.session() as db:
             original = (await db.scalars(select(SessionRecord))).one()
         execution_id = await hub.execute_job(session, ResumeJob(
@@ -535,8 +531,6 @@ async def test_resume_updates_the_original_assistant_record():
         await hub.wait(session.public_id)
         assert first != execution_id and original.run_id not in (first, execution_id)
         assert partial_ids == [original.id, original.id]
-        assert await hub.is_output_interrupted(session, execution_id)
-        assert await hub.is_output_interrupted(session, first)
         async with database.session() as db:
             row = (await db.scalars(select(SessionRecord))).one()
             detail = await db.get(SessionRecordDetail, row.id)

@@ -65,7 +65,6 @@ class ChatTurn:
             message: str,
             *,
             clarification_id: str | None = None,
-            legacy_choice: int | str | None = None,
             answers: list[dict[str, Any]] | None = None,
     ) -> AsyncIterator[dict[str, Any]]:
         """处理用户消息。
@@ -88,11 +87,10 @@ class ChatTurn:
         message = redact_credentials(message, detector)
         # 结构化选择：先消费 pending；普通消息则立刻让旧澄清失效（用户口径 2026-10-19）。
         chosen: tuple[str, str | None, str] | None = None
-        if clarification_id and (answers or legacy_choice is not None) and legacy_choice != "other":
+        if clarification_id and answers:
             chosen = await self._clarifications.consume(
                 session,
                 clarification_id=clarification_id,
-                legacy_choice=legacy_choice,
                 answers=answers,
             )
             if chosen is None:

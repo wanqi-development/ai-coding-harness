@@ -6,7 +6,6 @@ import logging
 import time
 from collections.abc import AsyncIterator
 from contextlib import aclosing
-from datetime import UTC, datetime
 from typing import Any
 
 from langchain_core.runnables import RunnableConfig
@@ -28,7 +27,6 @@ from ai_coding_harness.agent.turn_context import TurnContext
 from ai_coding_harness.config import Settings
 from ai_coding_harness.db import Database
 from ai_coding_harness.db.dao.execution_runs import ExecutionStatus, transition
-from ai_coding_harness.db.models import ExecutionRun
 from ai_coding_harness.observability.execution_audit import (
     AUDIT_RUN_METADATA_KEY,
     ExecutionRecorder,
@@ -104,39 +102,19 @@ class TurnExecutor:
         audit = None
         execution_id = current_execution_id.get()
         outcome = current_execution_outcome.get()
-        if self._database is not None and execution_id is not None:
-            logical_run_id = current_logical_run.get() or execution_id
-            now = datetime.now(UTC)
+        logical_run_id = current_logical_run.get()
+        if self._database is not None and execution_id and logical_run_id:
             project = getattr(getattr(session, "repo", None), "full_name", "")
             task_id = context.task.task_id if context.task else None
             try:
                 async with self._database.session() as db:
-                    if outcome is not None:
-                        started = await transition(
-                            db, execution_id=execution_id, session_id=session.db_id,
-                            expected=(ExecutionStatus.RUNNING,), status=ExecutionStatus.RUNNING,
-                            project=project, intent=intent, task_id=task_id,
-                        )
-                    else:
-                        started = await transition(
-                            db, execution_id=execution_id, session_id=session.db_id,
-                            expected=(ExecutionStatus.QUEUING, ExecutionStatus.QUEUED),
-                            status=ExecutionStatus.RUNNING, started_at=now,
-                            project=project, intent=intent, task_id=task_id,
-                            job_payload=None, next_attempt_at=None,
-                        )
-                    if outcome is None and not started and await db.get(ExecutionRun, execution_id) is None:
-                        # Local runs and jobs already in Redis before the migration.
-                        db.add(ExecutionRun(
-                            id=execution_id, run_id=logical_run_id,
-                            execution_type="resume" if continuation is not None else "chat",
-                            session_id=session.db_id, thread_id=str(session.public_id),
-                            project=project, intent=intent, task_id=task_id,
-                            status=ExecutionStatus.RUNNING, created_at=now, started_at=now,
-                        ))
-                        started = True
+                    started = await transition(
+                        db, execution_id=execution_id, session_id=session.db_id,
+                        expected=(ExecutionStatus.RUNNING,), status=ExecutionStatus.RUNNING,
+                        project=project, intent=intent, task_id=task_id,
+                    )
             except Exception:
-                logger.warning("Could not create execution record %s", execution_id, exc_info=True)
+                logger.warning("Could not update execution record %s", execution_id, exc_info=True)
             else:
                 if started:
                     audit = ExecutionRecorder(
@@ -180,15 +158,13 @@ class TurnExecutor:
             if audit is not None:
                 task = context.task
                 try:
-                    async with self._database.session() as db:
-                        await transition(
-                            db, execution_id=audit.execution_id, session_id=session.db_id,
-                            expected=(ExecutionStatus.RUNNING,),
-                            status=status if outcome is None else ExecutionStatus.RUNNING,
-                            **({"finished_at": datetime.now(UTC), "stop_detail": sanitize(detail, terms)}
-                               if outcome is None else {}),
-                            **({"task_id": task.task_id} if task else {}),
-                        )
+                    if task is not None:
+                        async with self._database.session() as db:
+                            await transition(
+                                db, execution_id=audit.execution_id, session_id=session.db_id,
+                                expected=(ExecutionStatus.RUNNING,), status=ExecutionStatus.RUNNING,
+                                task_id=task.task_id,
+                            )
                 except Exception:
                     logger.warning("Could not finalize execution %s", audit.execution_id, exc_info=True)
                 finally:
@@ -293,7 +269,7 @@ class TurnExecutor:
             )
             return changes
 
-        logical_run_id = current_logical_run.get() or current_execution_id.get()
+        logical_run_id = current_logical_run.get()
         last_checkpoint: str | None = None
 
         async def save_partial(*, status: str = "partial") -> None:

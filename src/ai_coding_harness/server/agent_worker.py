@@ -25,8 +25,7 @@ from ai_coding_harness.db.dao.execution_runs import (
 from ai_coding_harness.db.models import AgentSession, ExecutionRun
 from ai_coding_harness.observability.context import reset_session_id, set_session_id
 from ai_coding_harness.server import execution_lifecycle
-from ai_coding_harness.server.interrupts import service as interrupts
-from ai_coding_harness.server.run_queue import AgentJob, RedisRunQueue, ResumeJob
+from ai_coding_harness.server.run_queue import AgentJob, ChatJob, RedisRunQueue
 from ai_coding_harness.server.run_store import LeaseLost, RunInProgress, RunLease
 from ai_coding_harness.server.worker_runs import WorkerRunHub
 
@@ -44,7 +43,7 @@ class AgentWorker:
         queue: RedisRunQueue,
         session_loader,
         refresh_settings=None,
-        database: Database | None = None,
+        database: Database,
     ) -> None:
         self._settings = settings
         self._runs = runs
@@ -113,59 +112,16 @@ class AgentWorker:
             self._heartbeat(job.session_id),
             name=f"agent-job-heartbeat:{job.session_id}",
         )
-        stream_args = {"run_id": job.execution_id} if job.execution_id else {}
         try:
-            if self._database is not None:
-                if await self._execute_durable(self._database, job):
-                    heartbeat.cancel()
-                    await asyncio.gather(heartbeat, return_exceptions=True)
-                    await self._queue.ack(
-                        session_id=job.session_id, message_id=job.message_id, execution_id=job.execution_id,
-                    )
-                return
-            if self._refresh_settings is not None:
-                async with self._refresh_lock:
-                    await self._refresh_settings()
-            session = await self._load_session(job.session_id)
-            if session is None:
-                if isinstance(job, ResumeJob):
-                    await self._runs.fail_resume_execution(job)
-                await self._runs.fail_external_run(job.session_id, WORKER_ERROR, **stream_args)
+            try:
+                acknowledge = await self._execute_durable(job)
+            finally:
+                heartbeat.cancel()
+                await asyncio.gather(heartbeat, return_exceptions=True)
+            if acknowledge:
                 await self._queue.ack(
-                    session_id=job.session_id,
-                    message_id=job.message_id,
+                    session_id=job.session_id, message_id=job.message_id, execution_id=job.execution_id,
                 )
-                return
-            if job.reclaimed and job.execution_id and await self._runs.is_output_interrupted(session, job.execution_id):
-                await self._queue.ack(session_id=job.session_id, message_id=job.message_id)
-                return
-            try:
-                if getattr(job, "actor_id", None) is not None:
-                    session = copy(session)
-                    session.request_actor_id = job.actor_id
-                await self._runs.execute_job(session, job)
-            except RunInProgress:
-                logger.warning(
-                    "重复 Agent job 遇到运行权占用，稍后重投：session=%s msg=%s",
-                    job.session_id,
-                    job.message_id,
-                )
-                return
-            try:
-                await self._runs.wait(job.session_id)
-            except asyncio.CancelledError:
-                current = asyncio.current_task()
-                if current is not None and current.cancelling():
-                    raise
-                # The run itself was cancelled by the user. The WorkerRunHub already
-                # persisted the interrupted record; acknowledge the job so it
-                # is not replayed.
-            await self._queue.ack(
-                session_id=job.session_id,
-                message_id=job.message_id,
-            )
-        except asyncio.CancelledError:
-            raise
         except (RedisConnectionError, RedisTimeoutError):
             # Leave the job pending. Redis recovery and stream reclaim retry
             # the same execution rather than losing its submitted decision.
@@ -176,29 +132,12 @@ class AgentWorker:
                 job.session_id,
                 job.message_id,
             )
-            if self._database is not None:
-                # A database error or missing terminal commit leaves the entry
-                # pending. Reclaim consults PostgreSQL again.
-                return
-            if isinstance(job, ResumeJob):
-                await self._runs.fail_resume_execution(job)
-            await self._runs.fail_external_run(job.session_id, WORKER_ERROR, **stream_args)
-            await self._queue.ack(
-                session_id=job.session_id,
-                message_id=job.message_id,
-            )
         finally:
-            try:
-                heartbeat.cancel()
-                await asyncio.gather(heartbeat, return_exceptions=True)
-            finally:
-                reset_session_id(session_token)
-                slots.release()
+            reset_session_id(session_token)
+            slots.release()
 
-    async def _execute_durable(self, database: Database, job: AgentJob) -> bool:
+    async def _execute_durable(self, job: AgentJob) -> bool:
         """Hold the lease through finalization. Lost ownership leaves the message pending."""
-        if job.execution_id is None:
-            return True
         task: asyncio.Task[bool] | None = None
 
         def on_lost() -> None:
@@ -209,7 +148,7 @@ class AgentWorker:
         if lease is None:
             return False
         try:
-            task = asyncio.create_task(self._execute_owned(database, job, lease))
+            task = asyncio.create_task(self._execute_owned(job, lease))
             return await task
         except LeaseLost:
             return False
@@ -221,29 +160,14 @@ class AgentWorker:
         finally:
             await lease.release()
 
-    async def _execute_owned(self, database: Database, job: AgentJob, lease: RunLease) -> bool:
+    async def _execute_owned(self, job: AgentJob, lease: RunLease) -> bool:
         execution_id = job.execution_id
-        async with database.session() as db:
+        async with self._database.session() as db:
             owner = await db.scalar(select(AgentSession).where(AgentSession.public_id == job.session_id))
             row = await db.get(ExecutionRun, execution_id)
-            if row is None and owner is not None and owner.status == "active" and isinstance(job, ResumeJob):
-                interrupt = await interrupts.get_request(
-                    db, session_id=owner.id, interrupt_id=job.interrupt_id, lock=True,
-                )
-                if (interrupt is not None and interrupt.resume_execution_id == execution_id
-                        and interrupt.run_id == job.run_id and interrupts.matches_resume(interrupt, job.decision)):
-                    if interrupt.status == "resuming":
-                        await interrupts.finish_request(db, row=interrupt, failed=True)
-                        await lease.check()
-                        return True
-                    # Pre-upgrade resume jobs can prove they never started using
-                    # the persisted interrupt that owns this execution ID.
-                    row = ExecutionRun(
-                        id=execution_id, session_id=owner.id, thread_id=job.session_id, run_id=interrupt.run_id,
-                        execution_type="resume", status=ExecutionStatus.QUEUED, created_at=datetime.now(UTC),
-                    )
-                    db.add(row)
-            if owner is None or row is None or row.session_id != owner.id or row.run_id != job.run_id:
+            kind = "chat" if isinstance(job, ChatJob) else "resume"
+            if (owner is None or row is None or row.session_id != owner.id
+                    or row.run_id != job.run_id or row.execution_type != kind):
                 logger.warning("忽略缺少匹配执行记录的任务 execution_id=%s", execution_id)
                 return True
             session_id = owner.id
@@ -265,7 +189,7 @@ class AgentWorker:
             await lease.check()
 
         async def finalize(status, detail=None):
-            async with database.session() as db:
+            async with self._database.session() as db:
                 if not await execution_lifecycle.finish(db, session_id, execution_id, status, detail):
                     raise LeaseLost(execution_id)
                 await lease.check()
@@ -277,7 +201,7 @@ class AgentWorker:
             session = await self._load_session(job.session_id)
             if session is None:
                 await finalize(ExecutionStatus.FAILED)
-                await self._runs.fail_external_run(job.session_id, WORKER_ERROR, run_id=execution_id)
+                await self._runs.fail_external_run(job.session_id, WORKER_ERROR, execution_id=execution_id)
                 return True
             if job.actor_id is not None:
                 session = copy(session)
@@ -287,13 +211,13 @@ class AgentWorker:
         except Exception as exc:
             logger.exception("Agent job 准备失败 execution_id=%s", execution_id)
             await finalize(ExecutionStatus.FAILED, {"error_type": type(exc).__name__})
-            await self._runs.fail_external_run(job.session_id, WORKER_ERROR, run_id=execution_id)
+            await self._runs.fail_external_run(job.session_id, WORKER_ERROR, execution_id=execution_id)
             return True
         try:
             await lease.check()
             await self._runs.execute_job(session, job, finalize=finalize)
         except RunInProgress:
-            async with database.session() as db:
+            async with self._database.session() as db:
                 await transition(
                     db, execution_id=execution_id, session_id=session_id,
                     expected=(ExecutionStatus.RUNNING,), status=ExecutionStatus.QUEUED, started_at=None,

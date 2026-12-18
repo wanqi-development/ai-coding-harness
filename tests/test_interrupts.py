@@ -232,12 +232,12 @@ async def test_delivery_retries_across_gateways_without_changing_execution(inter
 async def test_expiry_without_an_http_request_and_worker_preparation_failure(interrupt_db):
     from unittest.mock import AsyncMock
 
+    from ai_coding_harness.db.dao.execution_runs import ExecutionStatus
+    from ai_coding_harness.server import execution_lifecycle
     from ai_coding_harness.server.interrupts import delivery
-    from ai_coding_harness.server.turn.approvals import ApprovalStore
 
     database, session_id = interrupt_db
     async with database.session() as db:
-        owner = await db.get(AgentSession, session_id)
         row = await _create(db, session_id, expires_at=datetime.now(UTC) - timedelta(seconds=1))
         row.payload = {"action": "", "details": {}, "options": []}
         await db.flush()
@@ -252,12 +252,13 @@ async def test_expiry_without_an_http_request_and_worker_preparation_failure(int
     job = gateway.publish_job.await_args.args[0]
     assert isinstance(job, ResumeJob)
     execution_id = job.execution_id
-    store = ApprovalStore(database=database, manager=None, settings=Settings(_env_file=None))
-    await store.fail_execution(str(owner.public_id), row.id, "different-execution")
     async with database.session() as db:
+        assert not await execution_lifecycle.finish(db, session_id, "different-execution", ExecutionStatus.FAILED)
         saved = await db.get(TurnInterrupt, row.id)
         assert saved.status == "submitted" and saved.response == {"decision": "expired"}
-    await store.fail_execution(str(owner.public_id), row.id, execution_id)
+        (await db.get(ExecutionRun, execution_id)).status = "running"
+    async with database.session() as db:
+        assert await execution_lifecycle.finish(db, session_id, execution_id, ExecutionStatus.FAILED)
     async with database.session() as db:
         assert (await db.get(TurnInterrupt, row.id)).status == "failed"
         assert await interrupts.list_open_interrupts(db, session_id=session_id) == []

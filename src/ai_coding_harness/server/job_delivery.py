@@ -68,16 +68,22 @@ async def deliver(database: Database, runs: GatewayRunHub, execution_id: str, *,
         job: AgentJob
         try:
             if item.execution_type == "chat":
-                legacy_choice = payload.pop("choice", None)
                 job = ChatJob(
                     session_id=session_id, actor_id=actor_id, run_id=item.run_id,
-                    execution_id=item.id, legacy_choice=legacy_choice, **payload,
+                    execution_id=item.id, **payload,
                 )
             else:
                 job = ResumeJob(
                     session_id=session_id, actor_id=actor_id, run_id=item.run_id,
                     execution_id=item.id, **payload,
                 )
+        except TypeError:
+            logger.error("任务参数无效，停止投递 execution_id=%s", item.id)
+            item.status = ExecutionStatus.FAILED
+            item.finished_at = datetime.now(UTC)
+            item.job_payload = item.next_attempt_at = None
+            return True
+        try:
             await runs.publish_job(job)
         except (RedisError, OSError, RunInProgress) as exc:
             if not isinstance(exc, RunInProgress):

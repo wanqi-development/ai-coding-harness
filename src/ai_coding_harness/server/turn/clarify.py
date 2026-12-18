@@ -68,7 +68,6 @@ class TurnClarifications:
         session: Session,
         *,
         clarification_id: str,
-        legacy_choice: int | str | None = None,
         answers: Sequence[Mapping[str, Any]] | None = None,
     ) -> tuple[str, str | None, str] | None:
         """返回补充后原话、绑定意图（首步自填时为空）和回答摘要。"""
@@ -80,9 +79,7 @@ class TurnClarifications:
                         await dao.delete_clarification(db, session_id=session.db_id)
                     return None
                 steps = self._clarification_steps(row)
-                picked = self._pick_clarification_answers(
-                    steps, legacy_choice=legacy_choice, answers=answers
-                )
+                picked = self._pick_clarification_answers(steps, answers=answers)
                 await dao.delete_clarification(db, session_id=session.db_id)
                 if not picked:
                     return None
@@ -94,37 +91,24 @@ class TurnClarifications:
                     other if option is None else str(option.get("label") or "未命名选项")
                     for other, option in picked
                 ]
-                message = row.original_message
-                if answers:
-                    lines = [message, "", "用户在澄清弹窗中的选择："]
-                    for step, label in zip(steps, labels, strict=True):
-                        question = step.get("question") or step.get("id") or ""
-                        lines.append(f"- {question}：{label}")
-                    message = "\n".join(lines)
-                return message, intent, " / ".join(labels)
+                lines = [row.original_message, "", "用户在澄清弹窗中的选择："]
+                for step, label in zip(steps, labels, strict=True):
+                    question = step.get("question") or step.get("id") or ""
+                    lines.append(f"- {question}：{label}")
+                return "\n".join(lines), intent, " / ".join(labels)
         except Exception:
             logger.exception("消费待澄清状态失败")
             return None
 
+    @staticmethod
     def _pick_clarification_answers(
-        self,
         steps: list[dict[str, Any]],
         *,
-        legacy_choice: int | str | None,
         answers: Sequence[Mapping[str, Any]] | None,
     ) -> list[tuple[str, dict[str, Any] | None]] | None:
         """按步骤顺序返回自填文本或绑定选项。"""
         if not answers:
-            if legacy_choice is None or len(steps) != 1:
-                return None
-            options = steps[0].get("options")
-            if not isinstance(options, list):
-                return None
-            index = self._choice_index(options, legacy_choice)
-            if index is None:
-                return None
-            return [("", options[index])]
-
+            return None
         by_step = {
             str(answer.get("step_id") or ""): answer
             for answer in answers
@@ -153,25 +137,6 @@ class TurnClarifications:
                 return None
             picked.append(("", options[choice]))
         return picked
-
-    @staticmethod
-    def _choice_index(options: list[Any], choice: Any) -> int | None:
-        try:
-            index = int(choice)
-        except (TypeError, ValueError):
-            index = -1
-        if 0 <= index < len(options) and isinstance(options[index], dict):
-            return index
-        wanted = str(choice or "").strip().lower()
-        for index, item in enumerate(options):
-            if not isinstance(item, dict):
-                continue
-            if wanted and wanted in {
-                str(item.get("intent") or "").strip().lower(),
-                str(item.get("value") or "").strip().lower(),
-            }:
-                return index
-        return None
 
     async def save(
         self,

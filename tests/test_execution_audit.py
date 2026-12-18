@@ -40,7 +40,12 @@ from ai_coding_harness.observability.execution_audit import (
 )
 from ai_coding_harness.observability.tool_audit_policy import tool_evidence
 from ai_coding_harness.server import job_delivery
-from ai_coding_harness.server.output_run_context import current_execution_id, current_logical_run
+from ai_coding_harness.server.output_run_context import (
+    ExecutionOutcome,
+    current_execution_id,
+    current_execution_outcome,
+    current_logical_run,
+)
 from ai_coding_harness.server.turn.continuation import TurnContinuation
 from ai_coding_harness.server.turn.runner import TurnExecutor
 from ai_coding_harness.tools.execution_audit import build_execution_audit_tools
@@ -94,11 +99,13 @@ async def test_pause_and_resume_keep_distinct_executions_under_one_logical_run(m
                     run_id=logical_id, execution_type="resume" if saved else "chat",
                     payload={"decision": "allow"} if saved else {"message": "hello"},
                 )
-                if saved is None:
-                    assert await transition(
-                        db, execution_id=execution_id, session_id=session_id,
-                        expected=(ExecutionStatus.QUEUING,), status=ExecutionStatus.QUEUED, job_payload=None,
-                    )
+                assert await transition(
+                    db, execution_id=execution_id, session_id=session_id,
+                    expected=(ExecutionStatus.QUEUING,), status=ExecutionStatus.RUNNING,
+                    started_at=datetime.now(UTC), job_payload=None, next_attempt_at=None,
+                )
+            outcome = ExecutionOutcome()
+            outcome_token = current_execution_outcome.set(outcome)
             token = current_execution_id.set(execution_id)
             try:
                 assert [frame async for frame in executor.execute(
@@ -106,6 +113,12 @@ async def test_pause_and_resume_keep_distinct_executions_under_one_logical_run(m
                 )] == [{"type": "done", "paused": saved is None}]
             finally:
                 current_execution_id.reset(token)
+                current_execution_outcome.reset(outcome_token)
+            async with database.session() as db:
+                assert await transition(
+                    db, execution_id=execution_id, session_id=session_id,
+                    expected=(ExecutionStatus.RUNNING,), status=outcome.status, finished_at=datetime.now(UTC),
+                )
 
         tools = {item.name: item for item in build_execution_audit_tools(
             database, session_id=session_id, thread_id=str(thread),

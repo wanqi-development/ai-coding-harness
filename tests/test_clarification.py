@@ -194,40 +194,6 @@ def _session() -> Any:
     return SimpleNamespace(db_id=1)
 
 
-@pytest.mark.parametrize("legacy_choice", [1, "coding"])
-async def test_consume_accepts_legacy_choice_and_deletes_the_pending(
-    monkeypatch: pytest.MonkeyPatch,
-    legacy_choice: int | str,
-) -> None:
-    row = SimpleNamespace(
-        id="clr-1",
-        original_message="帮我补一下退款",
-        options=[
-            {"intent": "qa", "label": "查已有信息"},
-            {"intent": "coding", "label": "改代码"},
-        ],
-    )
-    deleted: list[int] = []
-
-    async def fake_get(db: Any, *, session_id: int) -> Any:
-        assert session_id == 1
-        return row
-
-    async def fake_delete(db: Any, *, session_id: int) -> bool:
-        deleted.append(session_id)
-        return True
-
-    monkeypatch.setattr(dao, "get_clarification", fake_get)
-    monkeypatch.setattr(dao, "delete_clarification", fake_delete)
-
-    got = await _service()._clarifications.consume(
-        _session(), clarification_id="clr-1", legacy_choice=legacy_choice,
-    )
-
-    assert got == ("帮我补一下退款", "coding", "改代码")
-    assert deleted == [1]
-
-
 @pytest.mark.parametrize(("intent_answer", "refund_answer", "expected_intent", "expected_labels"), [
     ({"choice": 0}, {"choice": 1}, "coding", "直接实施 / 消息队列"),
     ({"choice": 0}, {"other": "手动退款"}, "coding", "直接实施 / 手动退款"),

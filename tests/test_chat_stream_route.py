@@ -493,7 +493,7 @@ async def test_chat_delivery_survives_redis_failure_and_gateway_restart(route_da
     assert isinstance(job, ChatJob) and job.execution_id == execution_id
     assert job.message == expected_message
     assert job.answers == expected_answers
-    assert job.legacy_choice is None
+    assert job.clarification_id == "clr-1"
     assert not redis.stream
     async with database.session() as db:
         row = await db.get(ExecutionRun, execution_id)

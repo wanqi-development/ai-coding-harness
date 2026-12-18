@@ -10,7 +10,7 @@ import asyncio
 import logging
 from collections.abc import Awaitable, Callable
 from contextlib import aclosing, suppress
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
 from redis.exceptions import RedisError
@@ -26,7 +26,6 @@ from ai_coding_harness.server.run_frame_writer import QueuedRunOutput, RunFrameW
 from ai_coding_harness.server.run_queue import AgentJob, ChatJob, ResumeJob
 from ai_coding_harness.server.run_store import (
     RunBuffer,
-    RunCursorExpired,
     RunInProgress,
     RunLock,
     has_running_output,
@@ -100,14 +99,9 @@ class WorkerRunHub:
             if isinstance(job, ChatJob) and await self._has_pending_interrupt(session):
                 raise RunInProgress(session_id)
             execution_id = job.execution_id
-            if execution_id is None:
-                execution_id = await self._buffer.latest_run_id(session_id)
-            if execution_id is None:
-                raise RunCursorExpired(session_id)
         finally:
             self._starting.discard(session_id)
         run = _Local(execution_id=execution_id, session=session)
-        job = replace(job, execution_id=execution_id, run_id=job.run_id or execution_id)
         self._runs[session_id] = run
         run.task = asyncio.create_task(self._pump(session, job, run, finalize), name=f"run:{session_id}")
         if self.execution_lock.cross_process:
@@ -159,7 +153,6 @@ class WorkerRunHub:
                     key: value
                     for key, value in (
                         ("clarification_id", job.clarification_id),
-                        ("legacy_choice", job.legacy_choice),
                         ("answers", job.answers),
                     )
                     if value is not None
@@ -231,16 +224,6 @@ class WorkerRunHub:
             return True
         return await has_running_output(self._buffer, self.execution_lock, session_id)
 
-    async def is_output_interrupted(self, session: Session, execution_id: str) -> bool:
-        check = getattr(self._service, "is_output_interrupted", None)
-        if check is None or not await check(session, execution_id):
-            return False
-        try:
-            await self._buffer.finish(run_buffer_key(str(session.public_id), execution_id))
-        except Exception:
-            logger.warning("无法收尾已中断的输出流：execution_id=%s", execution_id, exc_info=True)
-        return True
-
     async def wait(self, session_id: str) -> None:
         """Wait for a locally started worker run to finish."""
         local = self._runs.get(session_id)
@@ -251,18 +234,11 @@ class WorkerRunHub:
         await asyncio.wait({local.task})
         local.task.result()
 
-    async def fail_resume_execution(self, job: AgentJob) -> None:
-        if isinstance(job, ResumeJob) and job.execution_id:
-            await self._service.fail_resume_execution(job.session_id, job.interrupt_id, job.execution_id)
-
     async def fail_external_run(
-        self, session_id: str, error: str, *, run_id: str | None = None
+        self, session_id: str, error: str, *, execution_id: str
     ) -> None:
         """Terminate a gateway-created run that failed before a local task started."""
-        selected = run_id or await self._buffer.latest_run_id(session_id)
-        if selected is None:
-            return
-        key = run_buffer_key(session_id, selected)
+        key = run_buffer_key(session_id, execution_id)
         if await self._buffer.exists(key) and await self._buffer.is_done(key):
             return
         await self._buffer.append(key, {"type": "error", "error": error})
