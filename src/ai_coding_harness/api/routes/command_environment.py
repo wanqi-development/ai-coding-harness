@@ -37,6 +37,8 @@ logger = logging.getLogger(__name__)
 class CredentialInputRoute(APIRoute):
     """FastAPI's default validation response can echo the submitted value."""
 
+    validation_error_detail = "配置格式无效，请检查变量名称、值和说明。"
+
     def get_route_handler(self) -> Callable:
         handler = super().get_route_handler()
 
@@ -44,7 +46,7 @@ class CredentialInputRoute(APIRoute):
             try:
                 return await handler(request)
             except RequestValidationError:
-                raise HTTPException(422, "配置格式无效，请检查变量名称、值和说明。") from None
+                raise HTTPException(422, self.validation_error_detail) from None
 
         return safe_handler
 

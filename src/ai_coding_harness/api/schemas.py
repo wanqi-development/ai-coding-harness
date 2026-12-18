@@ -5,7 +5,7 @@ from __future__ import annotations
 from datetime import UTC, datetime
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 
 class LoginRequest(BaseModel):
@@ -575,8 +575,17 @@ class ChatRequest(BaseModel):
     clarification_id: str | None = None
     #: 旧版单题候选下标（0 开始）或 ``"other"``；新前端使用 ``answers``。
     choice: int | str | None = None
-    #: 多步澄清的全部答案；每一步都必须给一个 choice。
+    #: 多步澄清的全部答案。
     answers: list[ClarificationAnswer] | None = None
+
+    @field_validator("answers")
+    @classmethod
+    def unique_answer_steps(
+        cls, answers: list[ClarificationAnswer] | None,
+    ) -> list[ClarificationAnswer] | None:
+        if answers and len({answer.step_id for answer in answers}) != len(answers):
+            raise ValueError("澄清步骤不能重复回答")
+        return answers
 
 
 class ClarificationOption(BaseModel):
@@ -594,7 +603,19 @@ class ClarificationStep(BaseModel):
 
 class ClarificationAnswer(BaseModel):
     step_id: str
-    choice: int
+    choice: int | None = Field(default=None, strict=True, ge=0)
+    other: str | None = Field(default=None, min_length=1, max_length=2000)
+
+    @field_validator("other", mode="before")
+    @classmethod
+    def strip_other(cls, value: Any) -> Any:
+        return value.strip() if isinstance(value, str) else value
+
+    @model_validator(mode="after")
+    def require_one_answer(self) -> ClarificationAnswer:
+        if (self.choice is None) == (self.other is None):
+            raise ValueError("请选择一个候选项或填写自定义回答")
+        return self
 
 
 class ClarificationInfo(BaseModel):

@@ -187,6 +187,31 @@ async def test_post_forwards_multi_step_answers() -> None:
     ]
 
 
+@pytest.mark.parametrize("answers", [
+    [{"step_id": "intent", "choice": 0, "other": "synthetic-private-value"}],
+    [{"step_id": "intent", "choice": "synthetic-private-value"}],
+    [{"step_id": "intent", "other": "synthetic-private-value" * 100}],
+    [{"step_id": "intent", "other": "   "}],
+    [{"step_id": "intent", "choice": -1}],
+    [{"step_id": "intent"}],
+    [{"step_id": "intent", "choice": 0}, {"step_id": "intent", "other": "synthetic-private-value"}],
+])
+async def test_invalid_chat_answers_do_not_echo_input(answers):
+    service = ScriptedService([])
+    app = _app(service)
+    client = _Client("POST", "/chat/s-1", body=json.dumps({
+        "message": "synthetic-private-value",
+        "clarification_id": "clr-1",
+        "answers": answers,
+    }).encode())
+    await client.run(app)
+
+    assert client.status == 422
+    body = b"".join(frame.get("body", b"") for frame in client.sent)
+    assert json.loads(body) == {"detail": "聊天请求格式无效，请检查消息和澄清回答。"}
+    assert service.calls == []
+
+
 async def test_error_frames_also_carry_an_id() -> None:
     app = _app(ScriptedService([{"type": "error", "error": "炸了"}]))
     client = _Client("POST", "/chat/s-1", body=b'{"message":"hi"}')
@@ -418,21 +443,41 @@ async def test_chat_delivery_survives_redis_failure_and_gateway_restart(route_da
     app = _app(service)
     app.state.database = database
     app.state.settings = Settings(_env_file=None)
+    repo_secret = "synthetic-repository-secret"
+    token = "sk-" + "TestOnly" * 4
     app.state.session_cache = StubSessionCache({
-        sid: SimpleNamespace(public_id=sid, db_id=owner.id, user_id=None, repo=None),
+        sid: SimpleNamespace(
+            public_id=sid, db_id=owner.id, user_id=None, repo=SimpleNamespace(token=repo_secret),
+        ),
     })
     app.state.runs = DistributedRunHub(service, queue=queue, buffer=buffer, lock=MemoryRunLock())
 
-    client = _Client("POST", f"/chat/{sid}", body=b'{"message":"hello"}', disconnect=True)
+    client = _Client("POST", f"/chat/{sid}", body=json.dumps({
+        "message": f"hello {repo_secret} {token}",
+        "clarification_id": "clr-1",
+        "answers": [
+            {"step_id": "intent", "choice": 0},
+            {"step_id": "scope", "other": f"  scope {token}  "},
+            {"step_id": "details", "other": f"details {repo_secret}"},
+        ],
+    }).encode(), disconnect=True)
     await client.run(app)
     assert client.status == 200
     execution_id = client.execution_id
+    expected_message = "hello [REDACTED_CREDENTIAL] [REDACTED_CREDENTIAL]"
+    expected_answers = [
+        {"step_id": "intent", "choice": 0},
+        {"step_id": "scope", "other": "scope [REDACTED_CREDENTIAL]"},
+        {"step_id": "details", "other": "details [REDACTED_CREDENTIAL]"},
+    ]
     duplicate = _Client("POST", f"/chat/{sid}", body=b'{"message":"duplicate"}', disconnect=True)
     await duplicate.run(app)
     assert duplicate.status == 409
     async with database.session() as db:
         row = await db.get(ExecutionRun, execution_id)
-        assert (row.status, row.delivery_attempts, row.job_payload["message"]) == ("queuing", 1, "hello")
+        assert (row.status, row.delivery_attempts) == ("queuing", 1)
+        assert row.job_payload["message"] == expected_message
+        assert row.job_payload["answers"] == expected_answers
         row.next_attempt_at = datetime.now(UTC) - timedelta(seconds=1)
 
     app.state.runs = DistributedRunHub(service, queue=queue, buffer=buffer, lock=MemoryRunLock())
@@ -441,7 +486,9 @@ async def test_chat_delivery_survives_redis_failure_and_gateway_restart(route_da
     redis.failure = None
     assert await job_delivery.deliver(database, app.state.runs, execution_id)
     job = await queue.claim(consumer="worker")
-    assert isinstance(job, ChatJob) and job.execution_id == execution_id and job.message == "hello"
+    assert isinstance(job, ChatJob) and job.execution_id == execution_id
+    assert job.message == expected_message
+    assert job.answers == expected_answers
     assert not redis.stream
     async with database.session() as db:
         row = await db.get(ExecutionRun, execution_id)

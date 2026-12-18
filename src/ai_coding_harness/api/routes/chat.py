@@ -17,22 +17,24 @@ from redis.exceptions import ConnectionError as RedisConnectionError
 from redis.exceptions import TimeoutError as RedisTimeoutError
 from sse_starlette.sse import EventSourceResponse
 
+from ai_coding_harness.api.routes.command_environment import CredentialInputRoute
 from ai_coding_harness.api.schemas import ChatRequest, InterruptInfo
 from ai_coding_harness.api.session_guard import session_mutation
 from ai_coding_harness.api.session_lookup import resolve_session
 from ai_coding_harness.db.dao.execution_runs import ACTIVE, ExecutionStatus
 from ai_coding_harness.db.models import ExecutionRun
-from ai_coding_harness.safety.credential_pii import (
-    credential_detector,
-    credential_terms,
-    redact_credentials,
-)
 from ai_coding_harness.server import job_delivery
+from ai_coding_harness.server.chat_submission import build_chat_payload
 from ai_coding_harness.server.distributed_runs import DistributedRunHub
 from ai_coding_harness.server.run_store import RunCursorExpired
 from ai_coding_harness.server.runs import RunAccess, RunInProgress
 
-router = APIRouter(prefix="/chat", tags=["chat"])
+
+class ChatInputRoute(CredentialInputRoute):
+    validation_error_detail = "聊天请求格式无效，请检查消息和澄清回答。"
+
+
+router = APIRouter(prefix="/chat", tags=["chat"], route_class=ChatInputRoute)
 
 
 def _sse(seq: int, event: dict[str, Any]) -> dict[str, str]:
@@ -85,8 +87,7 @@ async def chat(
 ) -> EventSourceResponse:
     """向会话发送消息，SSE 流式返回。
 
-    这里只解析出会话描述（不建工作区）；工作区在该用的时候由 server 层按需准备，
-    这样「消息含凭据被拒收」这类请求不会白建一个容器。
+    此处解析会话描述并在落库前脱敏；工作区由 Worker 按需准备。
 
     本轮已在跑时返回 409 —— 运行不再挂在请求上，同一个会话并发两轮会互相踩
     （同一个 thread_id、同一个工作区）。
@@ -108,18 +109,7 @@ async def chat(
 
             run_id = uuid4().hex
             execution_id = uuid4().hex
-            detector = credential_detector(credential_terms(state.settings, session.repo))
-            payload = {
-                "message": redact_credentials(req.message, detector),
-                "actor_id": session.request_actor_id,
-                "clarification_id": req.clarification_id,
-                "choice": req.choice,
-                "answers": (
-                    [answer.model_dump() for answer in req.answers]
-                    if req.answers
-                    else None
-                ),
-            }
+            payload = build_chat_payload(req, session, state.settings)
             job_delivery.stage(
                 db, execution_id=execution_id, session_id=session.db_id, thread_id=session_id,
                 run_id=run_id, execution_type="chat", payload=payload,
