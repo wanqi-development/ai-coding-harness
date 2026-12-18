@@ -41,13 +41,17 @@ async def pending_execution(db: AsyncSession, session_id: int) -> str | None:
 
 
 async def deliver(database: Database, runs: RunAccess, execution_id: str, *, due_only: bool = False) -> bool:
+    """Return whether delivery no longer needs to wait or retry.
+
+    Background retries skip locked rows and treat them as still pending.
+    """
     async with database.session() as db:
-        item = await db.scalar(select(ExecutionRun).where(
-            ExecutionRun.id == execution_id,
-        ).with_for_update(skip_locked=True))
+        item = await db.get(
+            ExecutionRun, execution_id, with_for_update={"skip_locked": due_only},
+        )
         if item is None:
-            current = await db.get(ExecutionRun, execution_id)
-            return current is None or current.status != ExecutionStatus.QUEUING
+            # With SKIP LOCKED a missing result may still be under delivery.
+            return not due_only
         if item.status != ExecutionStatus.QUEUING:
             return True
         if due_only and (item.next_attempt_at is None or item.next_attempt_at > datetime.now(UTC)):

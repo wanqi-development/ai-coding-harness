@@ -58,11 +58,9 @@ def _app(service: Any) -> FastAPI:
             column = statement.column_descriptions[0]
             if column.get("entity") is None:
                 return True  # 会话锁
-            if column["expr"] is ExecutionRun:
-                return records.get(statement.whereclause.right.value)
             return next((row.id for row in records.values() if row.status == "queuing"), None)
 
-        async def get(model, key):
+        async def get(model, key, *, with_for_update=None):
             return owner if model is AgentSession else records.get(key)
 
         yield SimpleNamespace(scalar=scalar, get=get, add=staged.append)
