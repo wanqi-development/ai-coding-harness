@@ -613,7 +613,8 @@ class TestEntryRedaction:
         assert len(spy.titles) == 1 and spy.titles[0].startswith(f"参考 {example}")
         assert secret not in spy.titles[0]
 
-    async def test_clarification_text_and_label_are_redacted(self, spy, monkeypatch):
+    @pytest.mark.parametrize("bound_intent", ["coding", None])
+    async def test_clarification_text_and_label_are_redacted(self, spy, monkeypatch, bound_intent):
         service = _service(_TrackingManager([text_delta("好")]))
         graph = AsyncMock()
         # Wrap execution to inspect the exact message passed into the graph.
@@ -624,14 +625,23 @@ class TestEntryRedaction:
                 yield frame
 
         monkeypatch.setattr(service._executor, "execute", execute)
-        monkeypatch.setattr(service._clarifications, "consume", AsyncMock(
-            return_value=(f"执行 {FAKE}", "coding", f"选项 {FAKE_PREFIXED}"),
-        ))
+        merged = f"原始问题\n- 本次目标：执行 {FAKE}\n- 范围：仅后端"
+        safe = merged.replace(FAKE, CREDENTIAL_REDACTION)
+        consume = AsyncMock(return_value=(merged, bound_intent, f"选项 {FAKE_PREFIXED}"))
+        classify = AsyncMock(return_value=IntentDecision("coding", "keyword"))
+        monkeypatch.setattr(service._clarifications, "consume", consume)
+        monkeypatch.setattr(service._intents, "detect", classify)
         frames = [event async for event in service.chat(
-            _session_with_token(FAKE), "", clarification_id="test", choice=0,
+            _session_with_token(FAKE), "", clarification_id="test",
+            answers=[{"step_id": "intent", **({"choice": 0} if bound_intent else {"other": "执行"})}],
         )]
         assert frames[-1]["type"] == "done"
-        graph.assert_awaited_once_with(f"执行 {CREDENTIAL_REDACTION}")
+        graph.assert_awaited_once_with(safe)
+        if bound_intent is None:
+            classify.assert_awaited_once()
+            assert classify.await_args.args[0] == safe
+        else:
+            classify.assert_not_awaited()
         assert spy.records[0]["content"] == f"选择：选项 {CREDENTIAL_REDACTION}"
 
     async def test_clean_message_still_runs(self, spy, monkeypatch):

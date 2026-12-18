@@ -220,13 +220,12 @@ class RunHub(RunAccess):
         *,
         logical_run_id: str | None = None,
         clarification_id: str | None = None,
-        choice: int | str | None = None,
         answers: list[dict[str, Any]] | None = None,
     ) -> str:
         return await self._dispatch(
             session, ChatJob(
                 session_id=session_id, run_id=logical_run_id or uuid4().hex, execution_id=None, message=message,
-                clarification_id=clarification_id, choice=choice, answers=answers,
+                clarification_id=clarification_id, answers=answers,
                 actor_id=getattr(session, "request_actor_id", None),
             ),
         )
@@ -317,7 +316,7 @@ class RunHub(RunAccess):
                     key: value
                     for key, value in (
                         ("clarification_id", job.clarification_id),
-                        ("choice", job.choice),
+                        ("legacy_choice", job.legacy_choice),
                         ("answers", job.answers),
                     )
                     if value is not None

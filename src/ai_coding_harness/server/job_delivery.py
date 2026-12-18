@@ -70,9 +70,10 @@ async def deliver(database: Database, runs: RunAccess, execution_id: str, *, due
             if item.execution_type == "chat":
                 if not isinstance(runs, DistributedRunHub):
                     raise RuntimeError("Chat delivery requires the distributed gateway")
+                legacy_choice = payload.pop("choice", None)
                 await runs.publish_job(ChatJob(
                     session_id=session.public_id, actor_id=actor_id, run_id=item.run_id,
-                    execution_id=item.id, **payload,
+                    execution_id=item.id, legacy_choice=legacy_choice, **payload,
                 ))
             else:
                 await runs.start_resume(

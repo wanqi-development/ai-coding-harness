@@ -65,7 +65,7 @@ class ChatTurn:
             message: str,
             *,
             clarification_id: str | None = None,
-            choice: int | str | None = None,
+            legacy_choice: int | str | None = None,
             answers: list[dict[str, Any]] | None = None,
     ) -> AsyncIterator[dict[str, Any]]:
         """处理用户消息。
@@ -87,12 +87,12 @@ class ChatTurn:
         detector = credential_detector(terms)
         message = redact_credentials(message, detector)
         # 结构化选择：先消费 pending；普通消息则立刻让旧澄清失效（用户口径 2026-10-19）。
-        chosen: tuple[str, str, str] | None = None
-        if clarification_id and (answers or choice is not None) and str(choice) != "other":
+        chosen: tuple[str, str | None, str] | None = None
+        if clarification_id and (answers or legacy_choice is not None) and legacy_choice != "other":
             chosen = await self._clarifications.consume(
                 session,
                 clarification_id=clarification_id,
-                choice=choice,
+                legacy_choice=legacy_choice,
                 answers=answers,
             )
             if chosen is None:
@@ -109,20 +109,18 @@ class ChatTurn:
             {**item, "content": redact_credentials(item["content"], detector)} for item in request.dialogue
         ]
         accounting = TurnAccounting()
+        chosen_intent = None
+        record_content = message
         if chosen is not None:
             message, chosen_intent, chosen_label = chosen
             message = redact_credentials(message, detector)
-            chosen_label = redact_credentials(chosen_label, detector)
+            record_content = f"选择：{redact_credentials(chosen_label, detector)}"
+        if chosen_intent is not None:
             decision = IntentDecision(
                 chosen_intent,
                 SOURCE_CLARIFY_CHOICE,
                 "用户选择了澄清候选",
             )
-            record_content = f"选择：{chosen_label}"
-            record_extra = {
-                "intent": chosen_intent,
-                "intent_source": SOURCE_CLARIFY_CHOICE,
-            }
         else:
             decision = await self._intents.detect(
                 message,
@@ -130,11 +128,10 @@ class ChatTurn:
                 user_id=user_id,
                 accounting=accounting,
             )
-            record_content = message
-            record_extra = {
-                "intent": decision.intent,
-                "intent_source": decision.source,
-            }
+        record_extra = {
+            "intent": decision.intent,
+            "intent_source": decision.source,
+        }
         reason = decision.reason
         clarification = {"reason": reason} if decision.needs_clarification else None
         intent = decision.intent

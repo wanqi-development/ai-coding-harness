@@ -14,8 +14,10 @@ from ai_coding_harness.db.dao.execution_runs import ExecutionStatus
 from ai_coding_harness.db.models import AgentSession, ExecutionRun
 from ai_coding_harness.server import job_delivery
 from ai_coding_harness.server.distributed_runs import DistributedRunHub
+from ai_coding_harness.server.run_queue import ChatJob, RedisRunQueue
 from tests.memory_run_store import MemoryRunBuffer, MemoryRunLock
 from tests.postgres_database import PostgresTestDatabase, postgres_url
+from tests.test_distributed_runs import _Redis
 
 
 @pytest.fixture
@@ -28,7 +30,7 @@ async def database():
         await db.dispose()
 
 
-async def _stage_chat(database, *, owner_status="active"):
+async def _stage_chat(database, *, owner_status="active", payload=None):
     execution_id = uuid4().hex
     async with database.session() as db:
         owner = AgentSession(public_id=uuid4(), status=owner_status)
@@ -37,7 +39,7 @@ async def _stage_chat(database, *, owner_status="active"):
         job_delivery.stage(
             db, execution_id=execution_id, session_id=owner.id,
             thread_id=str(owner.public_id), run_id=uuid4().hex,
-            execution_type="chat", payload={"message": "hello"},
+            execution_type="chat", payload=payload if payload is not None else {"message": "hello"},
         )
     return execution_id
 
@@ -119,3 +121,20 @@ async def test_inactive_session_cancels_delivery(database):
         assert item.status == ExecutionStatus.CANCELLED
         assert item.finished_at is not None
         assert item.job_payload is item.next_attempt_at is None
+
+
+@pytest.mark.parametrize("legacy_choice", [0, "plan", "other"])
+async def test_old_outbox_payload_keeps_its_choice_through_redis(database, legacy_choice):
+    execution_id = await _stage_chat(database, payload={
+        "message": "旧请求", "clarification_id": "old-clarification", "choice": legacy_choice,
+    })
+    queue = RedisRunQueue(_Redis(), prefix="legacy-test:")
+    gateway = DistributedRunHub(
+        SimpleNamespace(), queue=queue, buffer=MemoryRunBuffer(), lock=MemoryRunLock(),
+    )
+    assert await job_delivery.deliver(database, gateway, execution_id)
+    job = await queue.claim(consumer="worker")
+    assert isinstance(job, ChatJob)
+    assert (job.execution_id, job.clarification_id, job.legacy_choice) == (
+        execution_id, "old-clarification", legacy_choice,
+    )

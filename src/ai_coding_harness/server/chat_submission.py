@@ -29,6 +29,5 @@ def build_chat_payload(req: "ChatRequest", session: "Session", settings: "Settin
         "message": redact_credentials(req.message, detector),
         "actor_id": session.request_actor_id,
         "clarification_id": req.clarification_id,
-        "choice": req.choice,
         "answers": answers or None,
     }

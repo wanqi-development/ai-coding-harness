@@ -194,8 +194,10 @@ def _session() -> Any:
     return SimpleNamespace(db_id=1)
 
 
-async def test_consume_accepts_an_index_and_deletes_the_pending(
+@pytest.mark.parametrize("legacy_choice", [1, "coding"])
+async def test_consume_accepts_legacy_choice_and_deletes_the_pending(
     monkeypatch: pytest.MonkeyPatch,
+    legacy_choice: int | str,
 ) -> None:
     row = SimpleNamespace(
         id="clr-1",
@@ -219,15 +221,22 @@ async def test_consume_accepts_an_index_and_deletes_the_pending(
     monkeypatch.setattr(dao, "delete_clarification", fake_delete)
 
     got = await _service()._clarifications.consume(
-        _session(), clarification_id="clr-1", choice=1
+        _session(), clarification_id="clr-1", legacy_choice=legacy_choice,
     )
 
     assert got == ("帮我补一下退款", "coding", "改代码")
     assert deleted == [1]
 
 
+@pytest.mark.parametrize(("intent_answer", "refund_answer", "expected_intent", "expected_labels"), [
+    ({"choice": 0}, {"choice": 1}, "coding", "直接实施 / 消息队列"),
+    ({"choice": 0}, {"other": "手动退款"}, "coding", "直接实施 / 手动退款"),
+    ({"other": "先排查"}, {"choice": 1}, None, "先排查 / 消息队列"),
+    ({"other": "先排查"}, {"other": " 手动退款 "}, None, "先排查 / 手动退款"),
+])
 async def test_consume_accepts_all_steps_and_composes_the_request(
     monkeypatch: pytest.MonkeyPatch,
+    intent_answer, refund_answer, expected_intent, expected_labels,
 ) -> None:
     row = SimpleNamespace(
         id="clr-2",
@@ -267,17 +276,17 @@ async def test_consume_accepts_all_steps_and_composes_the_request(
         _session(),
         clarification_id="clr-2",
         answers=[
-            {"step_id": "intent", "choice": 0},
-            {"step_id": "refund", "choice": 1},
+            {"step_id": "refund", **refund_answer},
+            {"step_id": "intent", **intent_answer},
         ],
     )
 
     assert got is not None
     message, intent, labels = got
-    assert intent == "coding"
-    assert labels == "直接实施 / 消息队列"
+    assert intent == expected_intent
+    assert labels == expected_labels
     assert "补全售后状态机" in message
-    assert "退款怎么触发？：消息队列" in message
+    assert f"退款怎么触发？：{labels.split(' / ')[-1]}" in message
 
 
 async def test_consume_rejects_an_unknown_id_and_clears_it(
@@ -302,11 +311,36 @@ async def test_consume_rejects_an_unknown_id_and_clears_it(
 
     assert (
         await _service()._clarifications.consume(
-            _session(), clarification_id="wrong", choice=0
+            _session(), clarification_id="wrong", answers=[{"step_id": "intent", "choice": 0}],
         )
         is None
     )
     assert deleted == [1]
+
+
+@pytest.mark.parametrize("answers", [
+    [{"step_id": "intent", "choice": 0}],
+    [{"step_id": "intent", "choice": 0}, {"step_id": "intent", "other": "重复"}],
+    [{"step_id": "intent", "choice": 0}, {"step_id": "unknown", "other": "未知"}],
+    [{"step_id": "intent", "choice": 1}, {"step_id": "scope", "other": "范围"}],
+    [{"step_id": "intent", "choice": 0}, {"step_id": "scope", "other": "  "}],
+    [{"step_id": "intent", "choice": 0, "other": "两者都填"}, {"step_id": "scope", "other": "范围"}],
+])
+async def test_consume_rejects_invalid_queued_answers(monkeypatch, answers):
+    from unittest.mock import AsyncMock
+
+    row = SimpleNamespace(id="clr-1", steps=[
+        {"id": "intent", "options": [{"intent": "qa", "label": "查"}]},
+        {"id": "scope", "options": [{"label": "后端"}]},
+    ])
+    monkeypatch.setattr(dao, "get_clarification", AsyncMock(return_value=row))
+    delete = AsyncMock(return_value=True)
+    monkeypatch.setattr(dao, "delete_clarification", delete)
+
+    assert await _service()._clarifications.consume(
+        _session(), clarification_id="clr-1", answers=answers,
+    ) is None
+    delete.assert_awaited_once()
 
 
 async def test_pending_clarification_returns_the_frame_shape(

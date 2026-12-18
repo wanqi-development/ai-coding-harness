@@ -25,8 +25,8 @@ class _Job:
 class ChatJob(_Job):
     message: str
     clarification_id: str | None = None
-    choice: int | str | None = None
     answers: list[dict[str, Any]] | None = None
+    legacy_choice: int | str | None = None
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -114,7 +114,6 @@ class RedisRunQueue:
         session_id: str,
         message: str,
         clarification_id: str | None = None,
-        choice: int | str | None = None,
         answers: list[dict[str, Any]] | None = None,
     ) -> bool:
         if not await self.reserve(session_id):
@@ -122,7 +121,7 @@ class RedisRunQueue:
         try:
             await self.publish_reserved(ChatJob(
                 session_id=session_id, run_id=uuid4().hex, execution_id=uuid4().hex,
-                message=message, clarification_id=clarification_id, choice=choice, answers=answers,
+                message=message, clarification_id=clarification_id, answers=answers,
             ))
         except Exception:
             await self.release_marker(session_id)
@@ -147,8 +146,10 @@ class RedisRunQueue:
         if isinstance(job, ChatJob):
             payload.update(
                 kind="chat", message=job.message, clarification_id=job.clarification_id,
-                choice=job.choice, answers=job.answers,
+                answers=job.answers,
             )
+            if job.legacy_choice is not None:
+                payload["choice"] = job.legacy_choice
         else:
             payload.update(kind="resume", interrupt_id=job.interrupt_id, decision=job.decision)
         return json.dumps(payload, ensure_ascii=False)
@@ -232,8 +233,8 @@ class RedisRunQueue:
                 raise ValueError("Unknown agent job kind")
             return ChatJob(
                 **fields, message=str(payload.get("message") or ""),
-                clarification_id=payload.get("clarification_id"), choice=payload.get("choice"),
-                answers=payload.get("answers"),
+                clarification_id=payload.get("clarification_id"), answers=payload.get("answers"),
+                legacy_choice=payload.get("choice"),
             )
         except (TypeError, ValueError, KeyError):
             logger.exception("无法解析 Agent job，直接确认丢弃：%s", entry_id)

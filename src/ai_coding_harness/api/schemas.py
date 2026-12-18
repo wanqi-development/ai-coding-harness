@@ -573,8 +573,6 @@ class ChatRequest(BaseModel):
     message: str = ""
     #: 前端点候选时回传；为空表示普通消息（普通消息会立刻让旧澄清失效）。
     clarification_id: str | None = None
-    #: 旧版单题候选下标（0 开始）或 ``"other"``；新前端使用 ``answers``。
-    choice: int | str | None = None
     #: 多步澄清的全部答案。
     answers: list[ClarificationAnswer] | None = None
 

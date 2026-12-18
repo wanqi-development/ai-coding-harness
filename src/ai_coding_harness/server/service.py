@@ -95,14 +95,14 @@ class HarnessService:
         message: str,
         *,
         clarification_id: str | None = None,
-        choice: int | str | None = None,
+        legacy_choice: int | str | None = None,
         answers: list[dict[str, Any]] | None = None,
     ) -> AsyncIterator[dict[str, Any]]:
         return self._chat_turn.chat(
             session,
             message,
             clarification_id=clarification_id,
-            choice=choice,
+            legacy_choice=legacy_choice,
             answers=answers,
         )
 
