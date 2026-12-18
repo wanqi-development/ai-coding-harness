@@ -26,19 +26,18 @@ _APPEND_DEDUP_TTL = 15
 # Allocate the sequence and publish within one atomic broker operation. Explicit
 # IDs keep the application cursor contiguous, including after stream trimming.
 _APPEND = """
-local recorded = redis.call('GET', KEYS[4])
+local recorded = redis.call('GET', KEYS[3])
 if recorded then return tonumber(recorded) end
-if redis.call('GET', KEYS[1]) ~= 'open' then return false end
-local tail = redis.call('XREVRANGE', KEYS[2], '+', '-', 'COUNT', 1)
+local tail = redis.call('XREVRANGE', KEYS[1], '+', '-', 'COUNT', 1)
 local seq = 1
-if #tail > 0 then seq = tonumber(string.match(tail[1][1], '^%d+')) + 1 end
-redis.call('XADD', KEYS[2], 'MAXLEN', ARGV[1], seq .. '-0', 'frame', ARGV[2])
-redis.call('SET', KEYS[4], seq, 'EX', ARGV[5])
-redis.call('EXPIRE', KEYS[1], ARGV[3])
-redis.call('EXPIRE', KEYS[2], ARGV[3])
-if redis.call('GET', KEYS[3]) == ARGV[4] then
-    redis.call('EXPIRE', KEYS[3], ARGV[3])
+if #tail > 0 then
+    if cjson.decode(tail[1][2][2]).type == 'done' then return false end
+    seq = tonumber(string.match(tail[1][1], '^%d+')) + 1
 end
+redis.call('XADD', KEYS[1], 'MAXLEN', ARGV[1], seq .. '-0', 'frame', ARGV[2])
+redis.call('SET', KEYS[3], seq, 'EX', ARGV[5])
+redis.call('EXPIRE', KEYS[1], ARGV[3])
+redis.call('SET', KEYS[2], ARGV[4], 'EX', ARGV[3])
 return seq
 """
 
@@ -66,15 +65,6 @@ class RedisStreamRunBuffer:
         run_id = await self.latest_run_id(key)
         return run_buffer_key(key, run_id) if run_id else None
 
-    async def open(self, session_id: str, *, execution_id: str | None = None) -> str:
-        run_id = execution_id or uuid.uuid4().hex
-        key = run_buffer_key(session_id, run_id)
-        pipe = self._redis.pipeline(transaction=True)
-        pipe.set(self._key(key, "state"), "open", ex=self._ttl)
-        pipe.set(self._key(session_id, "latest"), run_id, ex=self._ttl)
-        await pipe.execute()
-        return run_id
-
     async def append(self, key: str, frame: dict[str, Any]) -> int:
         resolved = await self._resolve(key)
         if resolved is None:
@@ -82,7 +72,7 @@ class RedisStreamRunBuffer:
         session_id, run_id = resolved.split(":", 1)
         # A lost reply is ambiguous: repeat the exact same operation ID.
         args = (
-            _APPEND, 4, self._key(resolved, "state"), self._key(resolved, "frames"),
+            _APPEND, 3, self._key(resolved, "frames"),
             self._key(session_id, "latest"), self._key(resolved, f"append:{uuid.uuid4().hex}"),
             self._max, json.dumps(frame, ensure_ascii=False), self._ttl, run_id, _APPEND_DEDUP_TTL,
         )
@@ -109,11 +99,16 @@ class RedisStreamRunBuffer:
         self, key: str, after: int, *, wait_ms: int | None = None
     ) -> list[tuple[int, dict[str, Any]]]:
         resolved = await self._resolve(key)
-        if resolved is None or not await self.exists(resolved):
+        if resolved is None:
             raise RunCursorExpired(key)
-        rows = await self._redis.xread(
-            {self._key(resolved, "frames"): f"{after}-0"}, count=256, block=wait_ms
-        )
+        stream = self._key(resolved, "frames")
+        if after > 0:
+            tail = await self._redis.xrevrange(stream, count=1)
+            if not tail or after > int(tail[0][0].split(b"-" if isinstance(tail[0][0], bytes) else "-")[0]):
+                raise RunCursorExpired(key)
+        elif wait_ms is None and not await self._redis.exists(stream):
+            raise RunCursorExpired(key)
+        rows = await self._redis.xread({stream: f"{after}-0"}, count=256, block=wait_ms)
         events = []
         for _, messages in rows:
             for msg_id, fields in messages:
@@ -133,18 +128,22 @@ class RedisStreamRunBuffer:
 
     async def exists(self, key: str) -> bool:
         resolved = await self._resolve(key)
-        return bool(resolved and await self._redis.exists(self._key(resolved, "state")))
+        return bool(resolved and await self._redis.exists(self._key(resolved, "frames")))
 
     async def is_done(self, key: str) -> bool:
         resolved = await self._resolve(key)
         if resolved is None:
             return True
-        return await self._redis.get(self._key(resolved, "state")) not in ("open", b"open")
+        tail = await self._redis.xrevrange(self._key(resolved, "frames"), count=1)
+        if not tail:
+            return False
+        fields = tail[0][1]
+        return json.loads(fields.get("frame") or fields[b"frame"]).get("type") == "done"
 
     async def finish(self, key: str) -> None:
         resolved = await self._resolve(key)
-        if resolved:
-            await self._redis.set(self._key(resolved, "state"), "done", keepttl=True, xx=True)
+        if resolved and not await self.is_done(resolved):
+            await self.append(resolved, {"type": "done"})
 
     async def request_cancel(self, key: str) -> None:
         resolved = await self._resolve(key)

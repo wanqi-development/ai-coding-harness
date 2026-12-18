@@ -127,7 +127,6 @@ class HarnessSummarizationMiddleware(SummarizationMiddleware):
         @tool(args_schema=CompactionRequest, response_format="content_and_artifact")
         async def request_context_compaction(
             runtime: ToolRuntime,
-            estimated_redundancy_ratio: float,
             confidence: str,
             candidate_message_ids: list[str] | None = None,
             reason: list[str] | None = None,
@@ -140,7 +139,6 @@ class HarnessSummarizationMiddleware(SummarizationMiddleware):
             self._audit(
                 "request",
                 **decision,
-                estimated_redundancy_ratio=estimated_redundancy_ratio,
                 confidence=confidence,
                 phase_boundary=phase_boundary,
                 request_reason=[redact(item, get_redact_terms()) for item in reason or []],
@@ -154,11 +152,6 @@ class HarnessSummarizationMiddleware(SummarizationMiddleware):
         return request_context_compaction
 
     def _audit(self, stage: str, **fields: Any) -> None:
-        if audit := current_recorder():
-            audit.record(
-                actor=self._agent, kind="decision", name="context_compaction",
-                status=stage, detail=fields,
-            )
         task = current_task()
         logger.info(
             "CONTEXT_COMPACTION %s %s",

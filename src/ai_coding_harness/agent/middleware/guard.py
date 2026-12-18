@@ -122,14 +122,6 @@ class ToolBudgetMiddleware(AgentMiddleware, MiddlewareProvider):
                 "工具总量守卫中止本轮：第 %d 次请求 `%s` 未执行（上限 %d）",
                 state.tool_attempts, name, self._limit, extra={"agent": self._agent},
             )
-            if audit := current_recorder():
-                audit.record(
-                    actor=self._agent, kind="decision", name=name, status="blocked",
-                    call_id=call_id, detail={
-                        "guard": "tool_budget", "count": state.tool_attempts,
-                        "threshold": self._limit,
-                    },
-                )
             raise state.abort_tool_budget(name, self._limit)
         return await handler(request)
 
@@ -217,15 +209,6 @@ class LoopGuardMiddleware(AgentMiddleware, MiddlewareProvider):
             if isinstance(command, str)
             else ""
         )
-        if audit := current_recorder():
-            detail, _ = tool_failure_evidence(name, args, audit.terms)
-            audit.record(
-                actor=self._agent, kind="decision", name=name, status="blocked",
-                call_id=call_id, detail={
-                    **detail, "guard": "repeat_call", "count": count,
-                    "threshold": self._repeats, "interrupted": count > self._repeats,
-                },
-            )
         if count == self._repeats:
             logger.warning(
                 "循环守卫拦下 `%s`：第 %d 次相同输入请求，前 %d 次已放行，本次未执行%s",

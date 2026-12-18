@@ -59,11 +59,56 @@ class ExecutionAuditMiddleware(AgentMiddleware, MiddlewareProvider):
 
     async def abefore_agent(self, state: dict, runtime: Runtime[Any]) -> None:
         if audit := current_recorder():
-            audit.record(actor=self.actor, kind="agent", name=self.actor, status="started")
+            await audit.start_record(actor=self.actor, name=self.actor, kind="agent", call_id=str(uuid4()), status="started")
 
     async def aafter_agent(self, state: dict, runtime: Runtime[Any]) -> None:
         if audit := current_recorder():
-            audit.record(actor=self.actor, kind="agent", name=self.actor, status="completed")
+            await audit.start_record(actor=self.actor, name=self.actor, kind="agent", call_id=str(uuid4()), status="completed")
+
+    async def awrap_model_call(
+            self,
+            request: ModelRequest,
+            handler: Callable[[ModelRequest], Awaitable[ModelResponse]],
+    ) -> ModelResponse:
+        audit = current_recorder()
+        if audit is None:
+            return await handler(request)
+        started = time.monotonic()
+        name = model_name(request.model)
+        call_id = str(uuid4())
+        event_id = await audit.start_record(actor=self.actor, kind="model", call_id=call_id, name=name, status="running")
+        detail = {
+            "route": current_model_route(),
+            "messages": len(request.messages),
+            "tools_available": len(request.tools),
+            "recent_message_types": [message.type for message in request.messages[-4:]]
+        }
+        try:
+            response = await handler(request)
+        except (Exception, asyncio.CancelledError) as exc:
+            duration_ms = round((time.monotonic() - started) * 1000)
+            detail.update(error_detail(exc, audit.terms))
+            await audit.finish_record(event_id, status=_error_status(exc), detail=detail, duration_ms=duration_ms)
+            raise
+        observed = (
+            response.model_response if isinstance(response, ExtendedModelResponse) else response
+        )
+        result = next(
+            (item for item in reversed(observed.result) if isinstance(item, AIMessage)), None
+        )
+        if result is not None:
+            usage = usage_numbers(result.usage_metadata)
+            detail.update(
+                input_tokens=usage[0] if usage else None,
+                output_tokens=usage[1] if usage else None,
+                tool_calls=[
+                    {"name": call["name"], "id": call.get("id")} for call in result.tool_calls
+                ],
+                finish_reason=result.response_metadata.get("finish_reason")
+                              or result.response_metadata.get("stop_reason"),
+            )
+        await audit.finish_record(event_id, status="success", detail=detail, duration_ms=round((time.monotonic() - started) * 1000))
+        return response
 
     async def awrap_tool_call(
         self,
@@ -77,10 +122,12 @@ class ExecutionAuditMiddleware(AgentMiddleware, MiddlewareProvider):
         args = request.tool_call.get("args")
         call_id = request.tool_call.get("id")
         input_detail, full_input = tool_failure_evidence(name, args, audit.terms)
-        event_id = await audit.start_tool(
+        event_id = await audit.start_record(
             actor=self.actor,
             name=name,
             call_id=call_id,
+            kind="tool",
+            status="running",
             detail=input_detail,
             full=full_input,
         )
@@ -89,7 +136,7 @@ class ExecutionAuditMiddleware(AgentMiddleware, MiddlewareProvider):
         try:
             result = await handler(request)
         except (Exception, asyncio.CancelledError) as exc:
-            await audit.finish_tool(
+            await audit.finish_record(
                 event_id,
                 status=_error_status(exc),
                 duration_ms=round((time.monotonic() - started) * 1000),
@@ -112,7 +159,7 @@ class ExecutionAuditMiddleware(AgentMiddleware, MiddlewareProvider):
                 {**input_detail, **error_detail(exc, audit.terms)},
                 None,
             )
-        await audit.finish_tool(
+        await audit.finish_record(
             event_id,
             status=status,
             detail=detail,
@@ -120,72 +167,3 @@ class ExecutionAuditMiddleware(AgentMiddleware, MiddlewareProvider):
             duration_ms=round((time.monotonic() - started) * 1000),
         )
         return result
-
-
-class ExecutionModelAuditMiddleware(AgentMiddleware, MiddlewareProvider):
-    """Record individual provider attempts inside the fallback wrapper."""
-
-    @classmethod
-    def build(cls, context: MiddlewareContext) -> ExecutionModelAuditMiddleware:
-        return cls(actor=context.role)
-
-    def __init__(self, actor: str) -> None:
-        self.actor = actor
-
-    async def awrap_model_call(
-        self,
-        request: ModelRequest,
-        handler: Callable[[ModelRequest], Awaitable[ModelResponse]],
-    ) -> ModelResponse:
-        audit = current_recorder()
-        if audit is None:
-            return await handler(request)
-        started = time.monotonic()
-        name = model_name(request.model)
-        call_id = str(uuid4())
-        detail = {
-            "route": current_model_route(),
-            "messages": len(request.messages),
-            "tools_available": len(request.tools),
-            "recent_message_types": [message.type for message in request.messages[-4:]],
-        }
-        try:
-            response = await handler(request)
-        except (Exception, asyncio.CancelledError) as exc:
-            audit.record(
-                actor=self.actor,
-                kind="model",
-                call_id=call_id,
-                name=name,
-                status=_error_status(exc),
-                duration_ms=round((time.monotonic() - started) * 1000),
-                detail={**detail, **error_detail(exc, audit.terms)},
-            )
-            raise
-        observed = (
-            response.model_response if isinstance(response, ExtendedModelResponse) else response
-        )
-        result = next(
-            (item for item in reversed(observed.result) if isinstance(item, AIMessage)), None
-        )
-        if result is not None:
-            usage = usage_numbers(result.usage_metadata)
-            detail.update(
-                input_tokens=usage[0] if usage else None,
-                output_tokens=usage[1] if usage else None,
-                tool_calls=[
-                    {"name": call["name"], "id": call.get("id")} for call in result.tool_calls
-                ],
-                finish_reason=result.response_metadata.get("finish_reason")
-                or result.response_metadata.get("stop_reason"),
-            )
-        audit.record(
-            actor=self.actor,
-            kind="model",
-            call_id=call_id,
-            name=name,
-            status="success",
-            detail=detail,
-            duration_ms=round((time.monotonic() - started) * 1000),
-        )
-        return response

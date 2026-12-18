@@ -2321,6 +2321,8 @@ async function attachRunning(id: string, executionId: string, continuation = fal
   streamAbort = controller
   streamSessionId = id
   const generation = ++streamGeneration
+  loading.value = true
+  activity.value = '正在接续本轮'
   let resp: Response
   try {
     resp = await subscribeExecution(id, executionId, 0, controller.signal)
@@ -2328,11 +2330,13 @@ async function attachRunning(id: string, executionId: string, continuation = fal
     if (streamAbort === controller) {
       streamAbort = null
       streamSessionId = ''
+      loading.value = false
+      activity.value = ''
     }
     // 接不上就当没有直播，读库那条路照样把历史显示出来，不打断「打开会话」
     return
   }
-  if (currentId.value !== id) {
+  if (currentId.value !== id || generation !== streamGeneration || streamAbort !== controller) {
     controller.abort()
     return
   }
@@ -2356,8 +2360,6 @@ async function attachRunning(id: string, executionId: string, continuation = fal
     }
   }
   const msg = messages.value[messages.value.length - 1]
-  loading.value = true
-  activity.value = '正在接续本轮'
   scrollToBottom()
   await runStream(id, resp, msg, generation, controller.signal)
 }

@@ -13,6 +13,7 @@ from ai_coding_harness.core.interrupts import (
     InterruptNotFound,
 )
 from ai_coding_harness.infra.temporary_credentials import TemporaryCredentials
+from ai_coding_harness.server import job_delivery
 from ai_coding_harness.server.interrupts import delivery, service
 from ai_coding_harness.server.interrupts.handlers import HANDLERS
 from ai_coding_harness.server.interrupts.schema import InterruptSubmission, SubmissionContext
@@ -74,6 +75,6 @@ async def resume_interrupt(
         raise HTTPException(422, str(exc)) from None
 
     # Never publish before the decision and outbox transaction have committed.
-    if not await delivery.deliver(state.database, state.runs, execution_id):
+    if not await job_delivery.deliver(state.database, state.runs, execution_id):
         response.status_code = 202
     return ResumeResult(interrupt_id=interrupt_id, run_id=run_id, execution_id=execution_id)

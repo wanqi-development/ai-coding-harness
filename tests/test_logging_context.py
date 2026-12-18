@@ -7,10 +7,12 @@ from types import SimpleNamespace
 from typing import Any
 
 import pytest
+
 from ai_coding_harness.config import Settings
 from ai_coding_harness.core.codeplatform import Platform, RepoSpec
 from ai_coding_harness.observability.context import reset_session_id, set_session_id
 from ai_coding_harness.observability.logging import setup_logging
+from tests.session_cache_fake import StubSessionCache
 
 SESSION = "78780d7a-91f4-498c-bdcf-5f55a8190f11"
 TOKEN = "glpat-abcdefghijklmnopqrst"
@@ -34,7 +36,7 @@ async def test_resolve_session_marks_the_log_context() -> None:
     from ai_coding_harness.api.session_lookup import resolve_session
     from ai_coding_harness.observability.context import get_session_id
 
-    app = SimpleNamespace(state=SimpleNamespace(sessions={SESSION: _session()}))
+    app = SimpleNamespace(state=SimpleNamespace(session_cache=StubSessionCache({SESSION: _session()})))
 
     assert get_session_id() == "-", "没有上下文时是占位符，不是空串"
     await resolve_session(SimpleNamespace(app=app), SESSION)

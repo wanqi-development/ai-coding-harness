@@ -217,7 +217,7 @@ def test_handoff_checkpoint_preserves_nested_interrupt_identity_without_live_cal
     assert handoff.reserve(2) == 2
 
 
-def test_context_restore_keeps_audit_identity_but_rebuilds_runtime_resources():
+def test_context_restore_rebuilds_runtime_resources_and_audit():
     from types import SimpleNamespace
 
     from langchain_core.runnables.config import var_child_runnable_config
@@ -237,7 +237,7 @@ def test_context_restore_keeps_audit_identity_but_rebuilds_runtime_resources():
     saved = TurnContinuation.from_details(json.loads(json.dumps(saved.to_details())))
     replacement = turn_context()
     restored = saved.restore_context(replacement.session, replacement.runtime, message="继续")
-    assert saved.audit_run_id == "audit-1"
+    assert "audit_run_id" not in saved.to_details()
     assert restored.execution_audit is None
     assert restored.runtime is replacement.runtime
     assert restored.expired_credential_names == {"7": ["API_KEY"]}

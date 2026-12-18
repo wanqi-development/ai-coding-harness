@@ -40,6 +40,7 @@ async def serve_worker() -> None:
             queue=runtime.run_jobs,
             session_loader=load_session,
             refresh_settings=partial(refresh_models, settings, runtime.database),
+            database=runtime.database,
         )
         await runtime.run_jobs.prepare()
         ready_file = os.environ.get("HARNESS_WORKER_READY_FILE")

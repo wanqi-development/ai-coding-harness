@@ -9,11 +9,6 @@ from pydantic import BaseModel, Field
 
 
 class CompactionRequest(BaseModel):
-    estimated_redundancy_ratio: float = Field(
-        ge=0,
-        le=1,
-        description="Estimated fraction of the current history that can be summarized, from 0 to 1.",
-    )
     candidate_message_ids: list[str] = Field(
         default_factory=list,
         max_length=2,

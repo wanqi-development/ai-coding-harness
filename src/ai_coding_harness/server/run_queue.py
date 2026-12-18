@@ -38,13 +38,20 @@ class ResumeJob(_Job):
 AgentJob: TypeAlias = ChatJob | ResumeJob
 
 
-_PUBLISH_RESUME = """
+_PUBLISH_JOB = """
 if redis.call('EXISTS', KEYS[3]) == 1 then return 1 end
 if redis.call('EXISTS', KEYS[2]) == 1 then return 0 end
 redis.call('XADD', KEYS[1], '*', 'job', ARGV[1])
-redis.call('SET', KEYS[2], '1', 'EX', ARGV[2])
+redis.call('SET', KEYS[2], cjson.decode(ARGV[1]).execution_id, 'EX', ARGV[2])
 redis.call('SET', KEYS[3], '1', 'EX', ARGV[2])
 return 1
+"""
+
+_ACK_JOB = """
+redis.call('XACK', KEYS[1], ARGV[1], ARGV[2])
+if redis.call('GET', KEYS[2]) == ARGV[3] then
+    redis.call('DEL', KEYS[2], KEYS[3])
+end
 """
 
 
@@ -149,11 +156,12 @@ class RedisRunQueue:
     async def publish_reserved(self, job: AgentJob) -> None:
         await self._redis.xadd(self._stream, {"job": self._encode(job)})
 
-    async def publish_resume(self, job: ResumeJob) -> bool:
+    async def publish(self, job: AgentJob) -> bool:
         """One atomic reservation + enqueue, including retries after a lost reply."""
+        kind = "resume" if isinstance(job, ResumeJob) else "chat"
         return bool(await self._redis.eval(
-            _PUBLISH_RESUME, 3, self._stream, self._queued_key(job.session_id),
-            f"{self._prefix}resume:{job.execution_id}", self._encode(job), self._marker_ttl,
+            _PUBLISH_JOB, 3, self._stream, self._queued_key(job.session_id),
+            f"{self._prefix}{kind}:{job.execution_id}", self._encode(job), self._marker_ttl,
         ))
 
     async def has_job(self, session_id: str) -> bool:
@@ -245,7 +253,13 @@ class RedisRunQueue:
     async def _active(self, session_id: str) -> bool:
         return bool(await self._redis.exists(self._active_key(session_id)))
 
-    async def ack(self, *, session_id: str, message_id: str) -> None:
+    async def ack(self, *, session_id: str, message_id: str, execution_id: str | None = None) -> None:
+        if execution_id is not None:
+            await self._redis.eval(
+                _ACK_JOB, 3, self._stream, self._queued_key(session_id), self._active_key(session_id),
+                self._group, message_id, execution_id,
+            )
+            return
         await self._redis.xack(self._stream, self._group, message_id)
         if session_id:
             await self._redis.delete(

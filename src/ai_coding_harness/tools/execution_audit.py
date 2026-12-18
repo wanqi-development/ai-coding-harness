@@ -12,6 +12,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy import func, or_, select
 
 from ai_coding_harness.db import Database
+from ai_coding_harness.db.dao.execution_runs import matching_executions
 from ai_coding_harness.db.execution_summary import event_header, summarize_execution
 from ai_coding_harness.db.models import ExecutionEvent, ExecutionRun
 from ai_coding_harness.observability.execution_audit import current_recorder
@@ -71,7 +72,9 @@ def _date(value: datetime | None) -> str | None:
 
 def _run(row: ExecutionRun) -> dict[str, Any]:
     return {
-        "run_id": row.id,
+        "run_id": row.run_id,
+        "execution_id": row.id,
+        "execution_type": row.execution_type,
         "project": row.project,
         "task_id": row.task_id,
         "intent": row.intent,
@@ -97,10 +100,21 @@ def build_execution_audit_tools(
     @tool(args_schema=RunListArgs)
     async def list_execution_runs(limit: int = 10, offset: int = 0) -> dict[str, Any]:
         """Find a previous run in this chat before diagnosing its errors or tool calls."""
-        statement = select(ExecutionRun).where(*scope)
+        ranked = select(
+            ExecutionRun.id,
+            func.row_number().over(
+                partition_by=ExecutionRun.run_id,
+                order_by=(ExecutionRun.created_at.desc(), ExecutionRun.id.desc()),
+            ).label("rank"),
+        ).where(*scope)
         if audit := current_recorder():
-            statement = statement.where(ExecutionRun.id != audit.run_id)
-        statement = statement.order_by(ExecutionRun.started_at.desc(), ExecutionRun.id.desc())
+            ranked = ranked.where(ExecutionRun.run_id != audit.logical_run_id)
+        latest = ranked.subquery()
+        statement = (
+            select(ExecutionRun).join(latest, latest.c.id == ExecutionRun.id)
+            .where(latest.c.rank == 1)
+            .order_by(ExecutionRun.created_at.desc(), ExecutionRun.id.desc())
+        )
         async with database.session() as db:
             rows = list(await db.scalars(statement.offset(offset).limit(limit + 1)))
             return {
@@ -111,16 +125,25 @@ def build_execution_audit_tools(
     @tool(args_schema=RunSummaryArgs)
     async def get_execution_summary(run_id: UUID) -> dict[str, Any]:
         """Summarize one execution by Agent, delegation, operation and outcome."""
-        key = str(run_id)
+        matches = (*scope, matching_executions(run_id))
         async with database.session() as db:
-            run = await db.scalar(select(ExecutionRun).where(*scope, ExecutionRun.id == key))
-            if run is None:
+            runs = list(await db.scalars(
+                select(ExecutionRun).where(*matches).order_by(ExecutionRun.created_at, ExecutionRun.id)
+            ))
+            if not runs:
                 return unavailable
-            if run.finished_at is None:
-                return {"run": _run(run), "summary_status": "pending"}
-            if run.summary is None:
-                run.summary = await summarize_execution(db, key)
-            return {"run": _run(run), "summary_status": "ready", **run.summary}
+            run = runs[-1]
+            result = {"run": _run(run), "executions": [_run(item) for item in runs]}
+            if any(item.finished_at is None for item in runs):
+                return {**result, "summary_status": "pending"}
+            executions = select(ExecutionRun.id).where(*matches)
+            if len(runs) == 1:
+                if run.summary is None:
+                    run.summary = await summarize_execution(db, executions)
+                summary = run.summary
+            else:
+                summary = await summarize_execution(db, executions)
+            return {**result, "summary_status": "ready", **summary}
 
     @tool(args_schema=EventListArgs)
     async def list_execution_events(
@@ -135,17 +158,14 @@ def build_execution_audit_tools(
         content_offset: int = 0,
     ) -> dict[str, Any]:
         """Find execution evidence or page through the retained content of a specific event."""
-        key = str(run_id)
         event = ExecutionEvent
+        executions = select(ExecutionRun.id).where(*scope, matching_executions(run_id))
         async with database.session() as db:
-            if (
-                await db.scalar(select(ExecutionRun.id).where(*scope, ExecutionRun.id == key))
-                is None
-            ):
+            if await db.scalar(executions.limit(1)) is None:
                 return unavailable
             if event_id is not None:
                 row = (
-                    await db.execute(headers.where(event.run_id == key, event.id == event_id))
+                    await db.execute(headers.where(event.execution_id.in_(executions), event.id == event_id))
                 ).one_or_none()
                 if row is None:
                     return unavailable
@@ -153,7 +173,7 @@ def build_execution_audit_tools(
                 content = (
                     await db.scalar(
                         select(func.substr(event.full_content, content_offset + 1, 4_001)).where(
-                            event.run_id == key, event.id == event_id
+                            event.execution_id.in_(executions), event.id == event_id
                         )
                     )
                     if has_content
@@ -167,7 +187,7 @@ def build_execution_audit_tools(
                     if content is not None and len(content) > 4_000
                     else None,
                 }
-            statement = headers.where(event.run_id == key, event.id > after_id)
+            statement = headers.where(event.execution_id.in_(executions), event.id > after_id)
             for column, value in (
                 (event.kind, kind),
                 (event.name, name),

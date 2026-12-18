@@ -313,9 +313,9 @@ async def test_interrupt_routes_resume_same_turn_on_new_stream(kind, choice, rou
             assert repeat.status_code == 202 and repeat.json() == result
             waiting = await client.get(f"/chat/{sid}/stream", params={"execution_id": result["execution_id"]})
             assert waiting.status_code == 425
-            from ai_coding_harness.server.interrupts import delivery
+            from ai_coding_harness.server import job_delivery
             monkeypatch.setattr(app.state.runs, "start_resume", original_start)
-            assert await delivery.deliver(database, app.state.runs, result["execution_id"])
+            assert await job_delivery.deliver(database, app.state.runs, result["execution_id"])
         assert result["run_id"] == info["run_id"]
         assert result["execution_id"] != initial.execution_id
         path = f"/chat/{sid}/stream"
@@ -337,7 +337,7 @@ async def test_queued_resume_stream_waits_even_when_redis_is_offline():
     app = _app(ScriptedService([]))
     app.state.session_cache.sessions["s-1"].db_id = 1
     execution_id = "a" * 32
-    queued = SimpleNamespace(session_id=1)
+    queued = SimpleNamespace(session_id=1, status="queuing")
     @asynccontextmanager
     async def database_session():
         yield SimpleNamespace(get=AsyncMock(return_value=queued))
@@ -347,6 +347,74 @@ async def test_queued_resume_stream_waits_even_when_redis_is_offline():
         response = await client.get("/chat/s-1/stream", params={"execution_id": execution_id})
         assert response.status_code == 425
         assert response.headers["retry-after"] == "2"
+
+
+async def test_chat_delivery_survives_redis_failure_and_gateway_restart(route_database):
+    from datetime import UTC, datetime, timedelta
+    from uuid import uuid4
+
+    from redis.exceptions import ConnectionError as RedisConnectionError
+
+    from ai_coding_harness.config import Settings
+    from ai_coding_harness.db.models import AgentSession, ExecutionRun
+    from ai_coding_harness.server import job_delivery
+    from ai_coding_harness.server.distributed_runs import DistributedRunHub
+    from ai_coding_harness.server.run_queue import ChatJob, RedisRunQueue
+    from tests.memory_run_store import MemoryRunBuffer, MemoryRunLock
+    from tests.test_distributed_runs import _Redis
+
+    class UnreliableRedis(_Redis):
+        failure = "offline"
+
+        async def eval(self, *args):
+            if self.failure == "offline":
+                raise RedisConnectionError("offline")
+            result = await super().eval(*args)
+            if self.failure == "lost reply":
+                raise RedisConnectionError("lost reply")
+            return result
+
+    database = route_database
+    async with database.session() as db:
+        owner = AgentSession(public_id=uuid4())
+        db.add(owner)
+        await db.flush()
+    sid = str(owner.public_id)
+    redis = UnreliableRedis()
+    queue = RedisRunQueue(redis, prefix="test:")
+    buffer = MemoryRunBuffer()
+    service = SimpleNamespace()
+    app = _app(service)
+    app.state.database = database
+    app.state.settings = Settings(_env_file=None)
+    app.state.session_cache = StubSessionCache({
+        sid: SimpleNamespace(public_id=sid, db_id=owner.id, user_id=None, repo=None),
+    })
+    app.state.runs = DistributedRunHub(service, queue=queue, buffer=buffer, lock=MemoryRunLock())
+
+    client = _Client("POST", f"/chat/{sid}", body=b'{"message":"hello"}', disconnect=True)
+    await client.run(app)
+    assert client.status == 200
+    execution_id = client.execution_id
+    duplicate = _Client("POST", f"/chat/{sid}", body=b'{"message":"duplicate"}', disconnect=True)
+    await duplicate.run(app)
+    assert duplicate.status == 409
+    async with database.session() as db:
+        row = await db.get(ExecutionRun, execution_id)
+        assert (row.status, row.delivery_attempts, row.job_payload["message"]) == ("queuing", 1, "hello")
+        row.next_attempt_at = datetime.now(UTC) - timedelta(seconds=1)
+
+    app.state.runs = DistributedRunHub(service, queue=queue, buffer=buffer, lock=MemoryRunLock())
+    redis.failure = "lost reply"
+    await job_delivery.retry_due(database, app.state.runs)
+    redis.failure = None
+    assert await job_delivery.deliver(database, app.state.runs, execution_id)
+    job = await queue.claim(consumer="worker")
+    assert isinstance(job, ChatJob) and job.execution_id == execution_id and job.message == "hello"
+    assert not redis.stream
+    async with database.session() as db:
+        row = await db.get(ExecutionRun, execution_id)
+        assert (row.status, row.delivery_attempts, row.job_payload) == ("queued", 2, None)
 
 
 async def test_obsolete_interrupt_http_routes_are_removed():

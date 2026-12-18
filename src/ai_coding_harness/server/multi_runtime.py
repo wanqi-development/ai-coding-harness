@@ -60,7 +60,7 @@ async def _open_multi_runtime(settings: Settings, *, worker: bool):
             guard_seconds=command_guard_seconds(settings),
         )
 
-        def make_runs(service):
+        def make_runs(service, database):
             options = {
                 "buffer": buffer, "lock": lock, "poll_interval": settings.run_poll_interval_seconds,
                 "renew_interval": max(settings.run_lock_ttl_seconds / 4, 1.0),
@@ -69,7 +69,7 @@ async def _open_multi_runtime(settings: Settings, *, worker: bool):
             }
             if worker:
                 return RunHub(service, **options)
-            return DistributedRunHub(service, queue=queue, **options)
+            return DistributedRunHub(service, queue=queue, database=database, **options)
 
         worker_log_id = f"{socket.gethostname()}-{os.getpid()}" if worker else None
         async with open_runtime(

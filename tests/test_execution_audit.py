@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import json
+from datetime import UTC, datetime
 from hashlib import sha256
+from itertools import count
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 from uuid import uuid4
 
@@ -20,25 +23,25 @@ from langgraph.types import Command
 from sqlalchemy import select
 
 from ai_coding_harness.agent.guard_state import TurnStop
-from ai_coding_harness.agent.middleware.execution_audit import (
-    ExecutionAuditMiddleware,
-    ExecutionModelAuditMiddleware,
-)
+from ai_coding_harness.agent.middleware.execution_audit import ExecutionAuditMiddleware
 from ai_coding_harness.agent.middleware.fallback import FallbackMiddleware
 from ai_coding_harness.agent.middleware.guard import LoopGuardMiddleware
 from ai_coding_harness.agent.prompts import QA_AGENT_PROMPT
 from ai_coding_harness.config import Settings
-from ai_coding_harness.core.codeplatform import Platform, RepoSpec
 from ai_coding_harness.db import AgentSession
+from ai_coding_harness.db.dao.execution_runs import ExecutionStatus, transition
 from ai_coding_harness.db.models import ExecutionEvent, ExecutionRun
 from ai_coding_harness.observability.execution_audit import (
     AUDIT_RUN_METADATA_KEY,
     ExecutionRecorder,
 )
 from ai_coding_harness.observability.tool_audit_policy import tool_evidence
+from ai_coding_harness.server import job_delivery
+from ai_coding_harness.server.output_run_context import current_execution_id, current_logical_run
+from ai_coding_harness.server.turn.continuation import TurnContinuation
+from ai_coding_harness.server.turn.runner import TurnExecutor
 from ai_coding_harness.tools.execution_audit import build_execution_audit_tools
 from tests.postgres_database import PostgresTestDatabase, postgres_url
-from tests.session_factory import single_repo_session
 from tests.turn_context import turn_context
 
 
@@ -52,8 +55,83 @@ class _DisconnectedModel(_FakeModel):
         raise ConnectionError("primary unavailable")
 
 
+async def test_pause_and_resume_keep_distinct_executions_under_one_logical_run(monkeypatch):
+    database = PostgresTestDatabase(Settings(_env_file=None, database_url=postgres_url()))
+    await database.prepare()
+    logical_id, first_id, resume_id = (uuid4().hex for _ in range(3))
+    thread = uuid4()
+    logical_token = current_logical_run.set(logical_id)
+    try:
+        async with database.session() as db:
+            session = AgentSession(public_id=thread)
+            db.add(session)
+            await db.flush()
+            session_id = session.id
+
+        context = turn_context(session=SimpleNamespace(db_id=session_id, public_id=thread))
+        executor = TurnExecutor(
+            settings=Mock(), manager=Mock(), approvals=Mock(), changes=Mock(),
+            clarifications=Mock(), records=Mock(), usage=Mock(), database=database,
+        )
+
+        async def execute(context, intent, terms, *, continuation, **kwargs):
+            audit = context.execution_audit
+            await audit.start_record(
+                kind="decision", actor="main", name="resume" if continuation else "pause",
+                status="success",
+            )
+            yield {"type": "done", "paused": continuation is None}
+
+        monkeypatch.setattr(executor, "_execute", execute)
+        continuation = TurnContinuation.from_details({"audit_run_id": str(uuid4())})
+        for execution_id, saved in ((first_id, None), (resume_id, continuation)):
+            async with database.session() as db:
+                job_delivery.stage(
+                    db, execution_id=execution_id, session_id=session_id, thread_id=str(thread),
+                    run_id=logical_id, execution_type="resume" if saved else "chat",
+                    payload={"decision": "allow"} if saved else {"message": "hello"},
+                )
+                if saved is None:
+                    assert await transition(
+                        db, execution_id=execution_id, session_id=session_id,
+                        expected=(ExecutionStatus.QUEUING,), status=ExecutionStatus.QUEUED, job_payload=None,
+                    )
+            token = current_execution_id.set(execution_id)
+            try:
+                assert [frame async for frame in executor.execute(
+                    context, "coding", (), agent=Mock(), graph_input={}, continuation=saved,
+                )] == [{"type": "done", "paused": saved is None}]
+            finally:
+                current_execution_id.reset(token)
+
+        tools = {item.name: item for item in build_execution_audit_tools(
+            database, session_id=session_id, thread_id=str(thread),
+        )}
+        listing = await tools["list_execution_runs"].ainvoke({})
+        assert [item["run_id"] for item in listing["runs"]] == [logical_id]
+        summary = await tools["get_execution_summary"].ainvoke({"run_id": logical_id})
+        assert [
+            (item["execution_id"], item["execution_type"], item["status"])
+            for item in summary["executions"]
+        ] == [(first_id, "chat", "paused"), (resume_id, "resume", "completed")]
+        events = await tools["list_execution_events"].ainvoke({"run_id": logical_id})
+        assert [item["name"] for item in events["events"]] == ["pause", "resume"]
+        assert all(item["status"] == "success" for item in events["events"])
+        physical = await tools["list_execution_events"].ainvoke({"run_id": first_id})
+        assert [item["name"] for item in physical["events"]] == ["pause"]
+        async with database.session() as db:
+            resumed = await db.get(ExecutionRun, resume_id)
+            assert (resumed.status, resumed.job_payload, resumed.next_attempt_at) == ("completed", None, None)
+    finally:
+        current_logical_run.reset(logical_token)
+        await database.dispose()
+
+
 async def test_repeat_guard_records_blocked_arguments_before_tool_body():
-    audit = Mock(terms=(), start_tool=AsyncMock(side_effect=[1, 2, 3]), finish_tool=AsyncMock())
+    audit = Mock(
+        spec=ExecutionRecorder, terms=(),
+        start_record=AsyncMock(side_effect=count(1)), finish_record=AsyncMock(),
+    )
 
     context = turn_context()
     context.execution_audit = audit
@@ -85,15 +163,22 @@ async def test_repeat_guard_records_blocked_arguments_before_tool_body():
             {"messages": [("user", "Check the plan")]},
             context=context,
         )
-    decisions = [
-        call.kwargs for call in audit.record.call_args_list if call.kwargs["kind"] == "decision"
+    starts = audit.start_record.await_args_list
+    tools = {
+        event_id: call.kwargs
+        for event_id, call in enumerate(starts, start=1)
+        if call.kwargs["kind"] == "tool"
+    }
+    finishes = [
+        call for call in audit.finish_record.await_args_list if call.args[0] in tools
     ]
     assert executed == [(77, "workflow")]
-    assert [item["detail"]["count"] for item in decisions] == [2, 3]
-    assert all(item["detail"]["input"] == args for item in decisions)
-    assert decisions[-1]["detail"]["interrupted"] is True
-    assert [item.args[0] for item in audit.finish_tool.await_args_list] == [1, 2, 3]
-    assert audit.finish_tool.await_args_list[-1].kwargs["status"] == "blocked"
+    assert all(call.kwargs["kind"] != "decision" for call in starts)
+    assert [item["call_id"] for item in tools.values()] == ["1", "2", "3"]
+    assert all(item["detail"]["input"] == args for item in tools.values())
+    assert [call.args[0] for call in finishes] == list(tools)
+    assert [call.kwargs["status"] for call in finishes] == ["success", "error", "blocked"]
+    assert finishes[-1].kwargs["detail"]["repeats"] == 3
 
 
 def test_tool_policies_keep_full_content_only_where_configured():
@@ -147,16 +232,15 @@ async def test_native_task_collects_delegated_events_and_scopes_qa_reads(tmp_pat
             thread = str(session.public_id)
 
         marker = "test-sensitive-value-54321"
-        record = ExecutionRecorder(
-            database,
-            session=single_repo_session(
-                thread, session_id, RepoSpec(platform=Platform.GITHUB, owner="owner", repo="project"),
-            ),
-            intent="coding",
-            terms=(marker,),
-            task_id=None,
-        )
-        await record.start()
+        execution_id = uuid4().hex
+        now = datetime.now(UTC)
+        async with database.session() as db:
+            db.add(ExecutionRun(
+                id=execution_id, run_id=execution_id, execution_type="chat", session_id=session_id,
+                thread_id=thread, project="owner/project", intent="coding", status=ExecutionStatus.RUNNING,
+                created_at=now, started_at=now,
+            ))
+        record = ExecutionRecorder(database, execution_id=execution_id, logical_run_id=execution_id, terms=(marker,))
         checkpointer = InMemorySaver()
 
         running_event_ids = {}
@@ -167,7 +251,7 @@ async def test_native_task_collects_delegated_events_and_scopes_qa_reads(tmp_pat
             async with database.session() as db:
                 running = await db.scalars(
                     select(ExecutionEvent).where(
-                        ExecutionEvent.run_id == record.run_id,
+                        ExecutionEvent.execution_id == record.execution_id,
                         ExecutionEvent.kind == "tool",
                         ExecutionEvent.status == "running",
                     )
@@ -194,7 +278,7 @@ async def test_native_task_collects_delegated_events_and_scopes_qa_reads(tmp_pat
                 )
             ),
             tools=[readPlanStep],
-            middleware=[ExecutionAuditMiddleware("coder"), ExecutionModelAuditMiddleware("coder")],
+            middleware=[ExecutionAuditMiddleware("coder")],
         )
         supervisor = create_agent(
             _FakeModel(
@@ -220,7 +304,6 @@ async def test_native_task_collects_delegated_events_and_scopes_qa_reads(tmp_pat
             checkpointer=checkpointer,
             middleware=[
                 ExecutionAuditMiddleware("main"),
-                ExecutionModelAuditMiddleware("main"),
                 SubAgentMiddleware(
                     backend=StateBackend,
                     subagents=[
@@ -242,18 +325,33 @@ async def test_native_task_collects_delegated_events_and_scopes_qa_reads(tmp_pat
                     "configurable": {
                         "thread_id": thread,
                     },
-                    "metadata": {AUDIT_RUN_METADATA_KEY: record.run_id},
+                    "metadata": {AUDIT_RUN_METADATA_KEY: record.execution_id},
                 }, context=context,
             )
         finally:
-            await record.finish("completed", {}, task_id=8)
+            async with database.session() as db:
+                assert await transition(
+                    db, execution_id=execution_id, session_id=session_id, expected=(ExecutionStatus.RUNNING,),
+                    status=ExecutionStatus.COMPLETED, finished_at=datetime.now(UTC), task_id=8, stop_detail={},
+                )
+            await record.finish()
 
         async with database.session() as db:
-            run = await db.get(ExecutionRun, record.run_id)
+            run = await db.get(ExecutionRun, record.execution_id)
             assert (run.session_id, run.thread_id, run.project) == (session_id, thread, "owner/project")
+            agent_events = await db.scalars(
+                select(ExecutionEvent).where(
+                    ExecutionEvent.execution_id == record.execution_id,
+                    ExecutionEvent.kind == "agent",
+                    ExecutionEvent.actor == "main",
+                ).order_by(ExecutionEvent.id)
+            )
+            assert [(event.status, event.detail) for event in agent_events] == [
+                ("started", {}), ("completed", {}),
+            ]
             finished = await db.scalars(
                 select(ExecutionEvent).where(
-                    ExecutionEvent.run_id == record.run_id,
+                    ExecutionEvent.execution_id == record.execution_id,
                     ExecutionEvent.kind == "tool",
                 )
             )
@@ -274,23 +372,23 @@ async def test_native_task_collects_delegated_events_and_scopes_qa_reads(tmp_pat
         }
         listing = await tools["list_execution_runs"].ainvoke({})
         assert listing["runs"][0]["task_id"] == 8
-        summary = await tools["get_execution_summary"].ainvoke({"run_id": record.run_id})
+        summary = await tools["get_execution_summary"].ainvoke({"run_id": record.execution_id})
         assert summary["summary_status"] == "ready"
         async with database.session() as db:
-            saved = await db.get(ExecutionRun, record.run_id)
+            saved = await db.get(ExecutionRun, record.execution_id)
             assert saved.summary["counts"] == summary["counts"]
             saved.summary = None
-        assert await tools["get_execution_summary"].ainvoke({"run_id": record.run_id}) == summary
+        assert await tools["get_execution_summary"].ainvoke({"run_id": record.execution_id}) == summary
         async with database.session() as db:
-            saved = await db.get(ExecutionRun, record.run_id)
+            saved = await db.get(ExecutionRun, record.execution_id)
             assert saved.summary["counts"] == summary["counts"]
 
         checkpoint_reader = tools["list_execution_checkpoints"]
-        page = await checkpoint_reader.ainvoke({"run_id": record.run_id, "limit": 1})
+        page = await checkpoint_reader.ainvoke({"run_id": record.execution_id, "limit": 1})
         assert page["checkpoints"][0]["messages"][-1]["text"] == "Done"
         assert page["next_before_id"]
         older = await checkpoint_reader.ainvoke(
-            {"run_id": record.run_id, "before_id": page["next_before_id"], "limit": 1}
+            {"run_id": record.execution_id, "before_id": page["next_before_id"], "limit": 1}
         )
         assert older["checkpoints"][0]["checkpoint_id"] != page["next_before_id"]
 
@@ -301,7 +399,7 @@ async def test_native_task_collects_delegated_events_and_scopes_qa_reads(tmp_pat
             {"messages": [("user", "Different run")]},
             {"configurable": {"thread_id": thread}, "metadata": {AUDIT_RUN_METADATA_KEY: str(uuid4())}},
         )
-        assert await checkpoint_reader.ainvoke({"run_id": record.run_id, "limit": 1}) == page
+        assert await checkpoint_reader.ainvoke({"run_id": record.execution_id, "limit": 1}) == page
 
         for use_fallback in (False, True):
             diagnostic_model = _FakeModel(messages=iter([
@@ -310,12 +408,12 @@ async def test_native_task_collects_delegated_events_and_scopes_qa_reads(tmp_pat
                 ]),
                 AIMessage(content="", tool_calls=[
                     {"name": "get_execution_summary", "id": "summary", "args": {
-                        "run_id": record.run_id,
+                        "run_id": record.execution_id,
                     }},
                 ]),
                 AIMessage(content="", tool_calls=[
                     {"name": "list_execution_events", "id": "events", "args": {
-                        "run_id": record.run_id,
+                        "run_id": record.execution_id,
                     }},
                 ]),
                 AIMessage(content="Diagnosis based on the audited run."),
@@ -333,7 +431,7 @@ async def test_native_task_collects_delegated_events_and_scopes_qa_reads(tmp_pat
             assert [message.name for message in evidence] == [
                 "list_execution_runs", "get_execution_summary", "list_execution_events",
             ]
-            assert record.run_id in evidence[0].content
+            assert record.execution_id in evidence[0].content
         assert {
             "actor": "coder",
             "parent_call_id": "delegated-1",
@@ -343,7 +441,7 @@ async def test_native_task_collects_delegated_events_and_scopes_qa_reads(tmp_pat
         } in summary["counts"]
         result = await tools["list_execution_events"].ainvoke(
             {
-                "run_id": record.run_id,
+                "run_id": record.execution_id,
                 "name": "task",
                 "status": "success",
             }
@@ -353,7 +451,7 @@ async def test_native_task_collects_delegated_events_and_scopes_qa_reads(tmp_pat
         assert item["parent_call_id"] is None
         children = await tools["list_execution_events"].ainvoke(
             {
-                "run_id": record.run_id,
+                "run_id": record.execution_id,
                 "parent_call_id": "delegated-1",
             }
         )
@@ -363,14 +461,14 @@ async def test_native_task_collects_delegated_events_and_scopes_qa_reads(tmp_pat
         )
         payload = await tools["list_execution_events"].ainvoke(
             {
-                "run_id": record.run_id,
+                "run_id": record.execution_id,
                 "event_id": item["event_id"],
             }
         )
         assert payload["next_content_offset"] == 4_000
         tail = await tools["list_execution_events"].ainvoke(
             {
-                "run_id": record.run_id,
+                "run_id": record.execution_id,
                 "event_id": item["event_id"],
                 "content_offset": 4_000,
             }
@@ -389,7 +487,7 @@ async def test_native_task_collects_delegated_events_and_scopes_qa_reads(tmp_pat
             )
         }
         assert "error" in await restricted["get_execution_summary"].ainvoke(
-            {"run_id": record.run_id}
+            {"run_id": record.execution_id}
         )
     finally:
         await database.dispose()

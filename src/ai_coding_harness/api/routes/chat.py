@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import re
 from collections.abc import AsyncIterator
@@ -19,7 +20,15 @@ from sse_starlette.sse import EventSourceResponse
 from ai_coding_harness.api.schemas import ChatRequest, InterruptInfo
 from ai_coding_harness.api.session_guard import session_mutation
 from ai_coding_harness.api.session_lookup import resolve_session
-from ai_coding_harness.db.models import InterruptDelivery
+from ai_coding_harness.db.dao.execution_runs import ACTIVE, ExecutionStatus
+from ai_coding_harness.db.models import ExecutionRun
+from ai_coding_harness.safety.credential_pii import (
+    credential_detector,
+    credential_terms,
+    redact_credentials,
+)
+from ai_coding_harness.server import job_delivery
+from ai_coding_harness.server.distributed_runs import DistributedRunHub
 from ai_coding_harness.server.run_store import RunCursorExpired
 from ai_coding_harness.server.runs import RunAccess, RunInProgress
 
@@ -51,8 +60,23 @@ async def _stream(
         kwargs = {"run_id": execution_id} if execution_id else {}
         async for seq, event in runs.subscribe(session_id, after, **kwargs):
             yield _sse(seq, event)
-    except RunCursorExpired:
+    except (RunCursorExpired, RedisConnectionError, RedisTimeoutError):
         yield {"event": "stream_expired", "data": "{}"}
+
+
+async def _wait_for_delivery(database, runs, session_id: str, execution_id: str):
+    while True:
+        async with database.session() as db:
+            execution = await db.get(ExecutionRun, execution_id)
+        if execution is None or execution.status != ExecutionStatus.QUEUING:
+            try:
+                async for event in _stream(runs, session_id, 0, execution_id):
+                    yield event
+                return
+            except (RedisConnectionError, RedisTimeoutError):
+                yield {"event": "stream_expired", "data": "{}"}
+                return
+        await asyncio.sleep(0.5)
 
 
 @router.post("/{session_id}")
@@ -67,31 +91,50 @@ async def chat(
     本轮已在跑时返回 409 —— 运行不再挂在请求上，同一个会话并发两轮会互相踩
     （同一个 thread_id、同一个工作区）。
     """
-    runs: RunAccess = request.app.state.runs
+    state = request.app.state
+    runs: RunAccess = state.runs
+    distributed = isinstance(runs, DistributedRunHub)
     try:
-        async with session_mutation(request, session_id):
+        async with session_mutation(request, session_id) as db:
             session = await resolve_session(request, session_id)
             session_id = session.public_id
             run_id = uuid4().hex
-            execution_id = await runs.start(
-                session_id,
-                session,
-                req.message,
-                logical_run_id=run_id,
-                clarification_id=req.clarification_id,
-                choice=req.choice,
-                answers=(
+            payload = {
+                "clarification_id": req.clarification_id,
+                "choice": req.choice,
+                "answers": (
                     [answer.model_dump() for answer in req.answers]
                     if req.answers
                     else None
                 ),
-            )
+            }
+            if distributed:
+                if await job_delivery.pending_execution(db, session.db_id) or await runs.pending_interrupt(session):
+                    raise RunInProgress(session_id)
+                try:
+                    if await runs.is_running(session_id):
+                        raise RunInProgress(session_id)
+                except (RedisConnectionError, RedisTimeoutError):
+                    # PostgreSQL can accept the request while the queue is unavailable.
+                    pass
+                execution_id = uuid4().hex
+                detector = credential_detector(credential_terms(state.settings, session.repo))
+                payload["message"] = redact_credentials(req.message, detector)
+                payload["actor_id"] = session.request_actor_id
+                job_delivery.stage(
+                    db, execution_id=execution_id, session_id=session.db_id, thread_id=session_id,
+                    run_id=run_id, execution_type="chat", payload=payload,
+                )
+            else:
+                execution_id = await runs.start(session_id, session, req.message, logical_run_id=run_id, **payload)
     except RunInProgress:
         raise HTTPException(
             status_code=409, detail="本轮仍在进行中，等它结束或刷新页面接回。"
         ) from None
+    queued = not distributed or await job_delivery.deliver(state.database, runs, execution_id)
     return EventSourceResponse(
-        _stream(runs, session_id, 0, execution_id),
+        _stream(runs, session_id, 0, execution_id)
+        if queued else _wait_for_delivery(state.database, runs, session_id, execution_id),
         headers={"X-Run-ID": run_id, "X-Execution-ID": execution_id},
     )
 
@@ -111,19 +154,17 @@ async def stream(
     if execution_id is not None:
         if not re.fullmatch(r"[0-9a-f]{32}", execution_id):
             raise HTTPException(status_code=400, detail="invalid execution_id")
-        try:
-            available = await runs.has_run(session.public_id, execution_id)
-        except (RedisConnectionError, RedisTimeoutError):
-            available = None
-        if not available:
-            async with request.app.state.database.session() as db:
-                delivery = await db.get(InterruptDelivery, execution_id)
-                if delivery is not None and delivery.session_id == session.db_id:
-                    raise HTTPException(425, "恢复请求已保存，等待投递", headers={"Retry-After": "2"})
-            if available is None:
-                raise HTTPException(503, "输出流暂不可用，请稍后重试")
-            # Delivery can commit between the Redis lookup and the outbox read.
-            if not await runs.has_run(session.public_id, execution_id):
+        async with request.app.state.database.session() as db:
+            execution = await db.get(ExecutionRun, execution_id)
+        if (execution is not None and execution.session_id == session.db_id
+                and execution.status == ExecutionStatus.QUEUING):
+            raise HTTPException(425, "请求已保存，等待投递", headers={"Retry-After": "2"})
+        if execution is None or execution.session_id != session.db_id or execution.status not in ACTIVE:
+            try:
+                available = await runs.has_run(session.public_id, execution_id)
+            except (RedisConnectionError, RedisTimeoutError):
+                raise HTTPException(503, "输出流暂不可用，请稍后重试") from None
+            if not available:
                 raise HTTPException(status_code=410, detail="输出流已过期，请重新加载聊天记录")
     else:
         latest = getattr(runs, "latest_run_id", None)

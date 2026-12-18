@@ -6,13 +6,27 @@ import asyncio
 import logging
 import os
 import socket
+from copy import copy
+from datetime import UTC, datetime
 
 from redis.exceptions import AuthenticationError, AuthorizationError
 from redis.exceptions import ConnectionError as RedisConnectionError
 from redis.exceptions import TimeoutError as RedisTimeoutError
+from sqlalchemy import select
 
 from ai_coding_harness.config import Settings
+from ai_coding_harness.db import Database
+from ai_coding_harness.db.dao.execution_runs import (
+    ACTIVE,
+    WAITING,
+    ExecutionStatus,
+    transition,
+    try_session_execution_lock,
+)
+from ai_coding_harness.db.models import AgentSession, ExecutionRun
 from ai_coding_harness.observability.context import reset_session_id, set_session_id
+from ai_coding_harness.server import execution_lifecycle
+from ai_coding_harness.server.interrupts import service as interrupts
 from ai_coding_harness.server.run_queue import AgentJob, RedisRunQueue, ResumeJob
 from ai_coding_harness.server.runs import RunHub, RunInProgress
 
@@ -30,12 +44,14 @@ class AgentWorker:
         queue: RedisRunQueue,
         session_loader,
         refresh_settings=None,
+        database: Database | None = None,
     ) -> None:
         self._settings = settings
         self._runs = runs
         self._queue = queue
         self._load_session = session_loader
         self._refresh_settings = refresh_settings
+        self._database = database
         self._refresh_lock = asyncio.Lock()
         self.consumer = (
             f"{socket.gethostname()}-{os.getpid()}-{id(self):x}"
@@ -99,8 +115,13 @@ class AgentWorker:
         )
         stream_args = {"run_id": job.execution_id} if job.execution_id else {}
         try:
-            if job.execution_id and await self._runs.is_run_finished(job.session_id, job.execution_id):
-                await self._queue.ack(session_id=job.session_id, message_id=job.message_id)
+            if self._database is not None:
+                if await self._execute_durable(self._database, job):
+                    heartbeat.cancel()
+                    await asyncio.gather(heartbeat, return_exceptions=True)
+                    await self._queue.ack(
+                        session_id=job.session_id, message_id=job.message_id, execution_id=job.execution_id,
+                    )
                 return
             if self._refresh_settings is not None:
                 async with self._refresh_lock:
@@ -120,8 +141,6 @@ class AgentWorker:
                 return
             try:
                 if getattr(job, "actor_id", None) is not None:
-                    from copy import copy
-
                     session = copy(session)
                     session.request_actor_id = job.actor_id
                 await self._runs.execute_job(session, job)
@@ -157,6 +176,10 @@ class AgentWorker:
                 job.session_id,
                 job.message_id,
             )
+            if self._database is not None:
+                # A database error or missing terminal commit leaves the entry
+                # pending. Reclaim consults PostgreSQL again.
+                return
             if isinstance(job, ResumeJob):
                 await self._runs.fail_resume_execution(job)
             await self._runs.fail_external_run(job.session_id, WORKER_ERROR, **stream_args)
@@ -171,6 +194,92 @@ class AgentWorker:
             finally:
                 reset_session_id(session_token)
                 slots.release()
+
+    async def _execute_durable(self, database: Database, job: AgentJob) -> bool:
+        if job.execution_id is None:
+            return True
+        execution_id = job.execution_id
+        # Use a separate transaction for the lifetime of the session lock.
+        # Claim and terminal updates must commit independently of this lock.
+        async with database.execution_lease() as lease:
+            if not await try_session_execution_lock(lease, job.session_id):
+                return False
+            async with database.session() as db:
+                owner = await db.scalar(select(AgentSession).where(AgentSession.public_id == job.session_id))
+                row = await db.get(ExecutionRun, execution_id)
+                if row is None and owner is not None and owner.status == "active" and isinstance(job, ResumeJob):
+                    interrupt = await interrupts.get_request(
+                        db, session_id=owner.id, interrupt_id=job.interrupt_id, lock=True,
+                    )
+                    if (interrupt is not None and interrupt.resume_execution_id == execution_id
+                            and interrupt.run_id == job.run_id and interrupts.matches_resume(interrupt, job.decision)):
+                        if interrupt.status == "resuming":
+                            await interrupts.finish_request(db, row=interrupt, failed=True)
+                            return True
+                        # Pre-upgrade resume jobs can prove they never started using
+                        # the persisted interrupt that owns this execution ID.
+                        row = ExecutionRun(
+                            id=execution_id, session_id=owner.id, thread_id=job.session_id, run_id=interrupt.run_id,
+                            execution_type="resume", status=ExecutionStatus.QUEUED, created_at=datetime.now(UTC),
+                        )
+                        db.add(row)
+                if owner is None or row is None or row.session_id != owner.id or row.run_id != job.run_id:
+                    logger.warning("忽略缺少匹配执行记录的任务 execution_id=%s", execution_id)
+                    return True
+                session_id = owner.id
+                if row.status not in ACTIVE:
+                    return True
+                if row.status == ExecutionStatus.RUNNING and await self._runs.has_execution_lease(job.session_id):
+                    return False
+                if row.status == ExecutionStatus.RUNNING or owner.status != "active":
+                    await execution_lifecycle.finish(db, session_id, execution_id, ExecutionStatus.INTERRUPTED)
+                    return True
+                claimed = await transition(
+                    db, execution_id=execution_id, session_id=session_id, expected=WAITING,
+                    status=ExecutionStatus.RUNNING, started_at=datetime.now(UTC),
+                    job_payload=None, next_attempt_at=None,
+                )
+                if not claimed:
+                    return False
+
+            async def finalize(status, detail=None):
+                async with database.session() as db:
+                    await execution_lifecycle.finish(db, session_id, execution_id, status, detail)
+
+            try:
+                if self._refresh_settings is not None:
+                    async with self._refresh_lock:
+                        await self._refresh_settings()
+                session = await self._load_session(job.session_id)
+                if session is None:
+                    await finalize(ExecutionStatus.FAILED)
+                    await self._runs.fail_external_run(job.session_id, WORKER_ERROR, run_id=execution_id)
+                    return True
+                if job.actor_id is not None:
+                    session = copy(session)
+                    session.request_actor_id = job.actor_id
+            except Exception as exc:
+                logger.exception("Agent job 准备失败 execution_id=%s", execution_id)
+                await finalize(ExecutionStatus.FAILED, {"error_type": type(exc).__name__})
+                await self._runs.fail_external_run(job.session_id, WORKER_ERROR, run_id=execution_id)
+                return True
+            try:
+                await lease.execute(select(1))
+                await self._runs.execute_job(session, job, finalize=finalize)
+            except RunInProgress:
+                async with database.session() as db:
+                    await transition(
+                        db, execution_id=execution_id, session_id=session_id,
+                        expected=(ExecutionStatus.RUNNING,), status=ExecutionStatus.QUEUED, started_at=None,
+                    )
+                return False
+            try:
+                await self._runs.wait(job.session_id)
+            except asyncio.CancelledError:
+                await self._runs.cancel(job.session_id)
+                await self._runs.wait(job.session_id)
+                raise
+            return True
 
     async def _heartbeat(self, session_id: str) -> None:
         while True:

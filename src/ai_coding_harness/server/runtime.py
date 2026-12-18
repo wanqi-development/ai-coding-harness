@@ -58,7 +58,7 @@ async def refresh_models(settings: Settings, database: Database) -> None:
 async def open_runtime(
     settings: Settings,
     *,
-    make_runs: Callable[[HarnessService], RunAccess],
+    make_runs: Callable[[HarnessService, Database], RunAccess],
     session_cache: SessionSnapshotCache,
     circuit_store: CircuitStore | None = None,
     redis: Any = None,
@@ -97,7 +97,7 @@ async def open_runtime(
         service = HarnessService(
             settings=settings, manager=manager, database=database,
         )
-        runs = make_runs(service)
+        runs = make_runs(service, database)
         stack.push_async_callback(runs.shutdown)
         runtime = Runtime(
             settings=settings, database=database, store=store, checkpointer=checkpointer,

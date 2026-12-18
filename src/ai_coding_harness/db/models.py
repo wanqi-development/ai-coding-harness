@@ -1259,53 +1259,44 @@ class TurnInterrupt(Base):
     completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
 
-class InterruptDelivery(Base):
-    """Transactional outbox. Decisions contain references, never credential values."""
-
-    __tablename__ = "interrupt_deliveries"
-    __table_args__ = (
-        UniqueConstraint("session_id", "interrupt_id", name="interrupt_deliveries_request_uq"),
-        Index("interrupt_deliveries_due_idx", "next_attempt_at"),
-    )
-
-    execution_id: Mapped[str] = mapped_column(String(32), primary_key=True)
-    session_id: Mapped[int] = mapped_column(ForeignKey("sessions.id", ondelete="CASCADE"))
-    interrupt_id: Mapped[str] = mapped_column(String(36))
-    run_id: Mapped[str] = mapped_column(String(64))
-    decision: Mapped[str] = mapped_column(String(128))
-    attempts: Mapped[int] = mapped_column(Integer, server_default="0")
-    next_attempt_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
-
-
 class ExecutionRun(Base):
     __tablename__ = "execution_runs"
     __table_args__ = (
         Index("ix_execution_runs_chat", "session_id", "thread_id", "started_at", "id"),
+        Index("ix_execution_runs_chat_run", "session_id", "thread_id", "run_id", "created_at", "id"),
+        Index("ix_execution_runs_delivery_due", "next_attempt_at", "id",
+              postgresql_where=text("status = 'queuing'")),
     )
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True)
     session_id: Mapped[int] = mapped_column(ForeignKey("sessions.id", ondelete="CASCADE"))
     thread_id: Mapped[str] = mapped_column(String(255))
-    project: Mapped[str] = mapped_column(String(255))
-    intent: Mapped[str] = mapped_column(String(64))
+    project: Mapped[str | None] = mapped_column(String(255))
+    intent: Mapped[str | None] = mapped_column(String(64))
+    run_id: Mapped[str] = mapped_column(String(64))
+    execution_type: Mapped[str] = mapped_column(String(24))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
     task_id: Mapped[int | None] = mapped_column(BigInteger)
     status: Mapped[str] = mapped_column(String(24))
-    started_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     stop_detail: Mapped[dict[str, Any] | None] = mapped_column(_JSON)
     dropped_events: Mapped[int] = mapped_column(Integer, default=0)
     summary: Mapped[dict[str, Any] | None] = mapped_column(_JSON)
+    job_payload: Mapped[dict[str, Any] | None] = mapped_column(_JSON)
+    delivery_attempts: Mapped[int] = mapped_column(Integer, server_default="0")
+    next_attempt_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
 
 class ExecutionEvent(Base):
     __tablename__ = "execution_events"
     __table_args__ = (
-        Index("ix_execution_events_run_id_order", "run_id", "id"),
-        Index("ix_execution_events_run_tool_order", "run_id", "name", "id"),
+        Index("ix_execution_events_run_id_order", "execution_id", "id"),
+        Index("ix_execution_events_run_tool_order", "execution_id", "name", "id"),
     )
 
     id: Mapped[int] = mapped_column(_AUTO_BIGINT, primary_key=True, autoincrement=True)
-    run_id: Mapped[str] = mapped_column(ForeignKey("execution_runs.id", ondelete="CASCADE"))
+    execution_id: Mapped[str] = mapped_column(ForeignKey("execution_runs.id", ondelete="CASCADE"))
     occurred_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
     parent_call_id: Mapped[str | None] = mapped_column(String(255))
     call_id: Mapped[str | None] = mapped_column(String(255))

@@ -54,6 +54,9 @@ class MemoryRunBuffer:
         return run
 
     async def append(self, key: str, frame: dict[str, Any]) -> int:
+        if ":" in key and key not in self._runs:
+            session_id, execution_id = key.split(":", 1)
+            await self.open(session_id, execution_id=execution_id)
         run = self._require_run(key)
         if run.done:
             raise RunCursorExpired(key)
@@ -77,6 +80,10 @@ class MemoryRunBuffer:
     async def read_wait(self, key: str, after: int) -> list[tuple[int, dict[str, Any]]]:
         # Pin the run before waiting even when the caller uses a bare session key.
         key = self._resolve(key)
+        if key not in self._runs and after == 0:
+            await asyncio.sleep(0.01)
+            if key not in self._runs:
+                return []
         while True:
             run = self._require_run(key)
             frames = self._read(run, key, after)

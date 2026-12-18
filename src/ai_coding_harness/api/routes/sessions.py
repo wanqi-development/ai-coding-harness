@@ -61,10 +61,12 @@ from ai_coding_harness.db.dao.structured_plans import STRUCTURED_FORMAT
 from ai_coding_harness.db.models import AgentSession, SessionArchive
 from ai_coding_harness.infra.temporary_credentials import TemporaryCredentials
 from ai_coding_harness.observability.run_log import account_key
+from ai_coding_harness.server import job_delivery
 from ai_coding_harness.server.archive_storage import (
     archive_store,
     discard_uncommitted_archive,
 )
+from ai_coding_harness.server.distributed_runs import DistributedRunHub
 from ai_coding_harness.server.interrupts import service as interrupts
 from ai_coding_harness.server.service import WORKSPACE_ERROR_MESSAGE
 from ai_coding_harness.server.session_archive import (
@@ -218,6 +220,10 @@ async def get_session_detail(session_id: str, request: Request) -> SessionDetail
     runs = request.app.state.runs
     latest = getattr(runs, "latest_run_id", None)
     canonical_id = str(row.public_id)
+    pending_delivery = None
+    if row.status == "active" and isinstance(runs, DistributedRunHub):
+        async with db.session() as connection:
+            pending_delivery = await job_delivery.pending_execution(connection, row.id)
     return SessionDetail(
         session_id=str(row.public_id),
         parent_session_id=parent_public_id,
@@ -226,8 +232,10 @@ async def get_session_detail(session_id: str, request: Request) -> SessionDetail
         repositories=_repository_items(bindings),
         status=row.status,
         workspace_status=row.workspace_status,
-        running=row.status == "active" and await runs.is_running(canonical_id),
-        execution_id=await latest(canonical_id) if latest is not None and row.status == "active" else None,
+        running=row.status == "active" and (pending_delivery is not None or await runs.is_running(canonical_id)),
+        execution_id=pending_delivery or (
+            await latest(canonical_id) if latest is not None and row.status == "active" else None
+        ),
         read_only=user_id is not None and owner_id != user_id,
         created_at=row.created_at,
     )
@@ -441,7 +449,8 @@ async def archive_session(
         if source is None or source.status != "active" or source.user_id != current_user_id(request):
             raise HTTPException(409, "只有自己的活跃会话可以归档。")
         pending = await interrupts.pending_request(db, session_id=source.id)
-        if pending is not None or await state.runs.is_busy_for_archive(session_id):
+        if (pending is not None or await job_delivery.pending_execution(db, source.id)
+                or await state.runs.is_busy_for_archive(session_id)):
             raise HTTPException(409, "请等当前轮次结束后再归档")
         tasks = await unfinished_session_tasks(
             db, session_id=source.id, user_id=source.user_id, lock=True,

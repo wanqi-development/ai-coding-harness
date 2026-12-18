@@ -8,13 +8,21 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from collections.abc import AsyncIterator
-from contextlib import aclosing
+from collections.abc import AsyncIterator, Awaitable, Callable
+from contextlib import aclosing, suppress
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
-from ai_coding_harness.server.output_run_context import current_execution_id, current_logical_run
+from redis.exceptions import RedisError
+
+from ai_coding_harness.db.dao.execution_runs import ExecutionStatus
+from ai_coding_harness.server.output_run_context import (
+    ExecutionOutcome,
+    current_execution_id,
+    current_execution_outcome,
+    current_logical_run,
+)
 from ai_coding_harness.server.run_frame_writer import QueuedRunOutput, RunFrameWriter
 from ai_coding_harness.server.run_queue import AgentJob, ChatJob, ResumeJob
 from ai_coding_harness.server.run_store import (
@@ -29,6 +37,7 @@ if TYPE_CHECKING:
     from ai_coding_harness.session.manager import Session
 
 logger = logging.getLogger(__name__)
+FinalizeExecution = Callable[[ExecutionStatus, dict[str, Any] | None], Awaitable[None]]
 
 # 兜底错误的固定措辞：运行在 ``service.chat`` 接得住的地方炸了，原始异常文本可能夹带
 # 工具输出，不进帧、只进日志。
@@ -87,6 +96,9 @@ class RunAccess:
 
     async def has_run(self, session_id: str, run_id: str) -> bool:
         return await self._buffer.exists(run_buffer_key(session_id, run_id))
+
+    async def has_execution_lease(self, session_id: str) -> bool:
+        return await self._lock.held(session_id)
 
     async def is_run_finished(self, session_id: str, run_id: str) -> bool:
         return await self._buffer.is_done(run_buffer_key(session_id, run_id))
@@ -222,11 +234,15 @@ class RunHub(RunAccess):
     async def _dispatch(self, session: Session, job: AgentJob) -> str:
         return await self._start_job(session, job, open_buffer=True)
 
-    async def execute_job(self, session: Session, job: AgentJob) -> str:
-        """Start the worker job using the execution stream opened by the gateway."""
-        return await self._start_job(session, job, open_buffer=False)
+    async def execute_job(
+        self, session: Session, job: AgentJob, *, finalize: FinalizeExecution | None = None,
+    ) -> str:
+        """Start a claimed job. The first output frame creates the Redis stream."""
+        return await self._start_job(session, job, open_buffer=False, finalize=finalize)
 
-    async def _start_job(self, session: Session, job: AgentJob, *, open_buffer: bool) -> str:
+    async def _start_job(
+        self, session: Session, job: AgentJob, *, open_buffer: bool, finalize: FinalizeExecution | None = None,
+    ) -> str:
         session_id = job.session_id
         current = self._runs.get(session_id)
         if current is not None and not current.done:
@@ -238,21 +254,20 @@ class RunHub(RunAccess):
                 raise RunInProgress(session_id)
             execution_id = job.execution_id
             if open_buffer:
-                execution_id = await self._buffer.open(session_id, execution_id=execution_id)
+                execution_id = execution_id or uuid4().hex
+                if initializer := getattr(self._buffer, "open", None):
+                    await initializer(session_id, execution_id=execution_id)
             elif execution_id is None:
                 execution_id = await self.latest_run_id(session_id)
             if execution_id is None:
                 raise RunCursorExpired(session_id)
-            if not open_buffer and await self.is_run_finished(session_id, execution_id):
-                await self._lock.release(session_id)
-                return execution_id
         except BaseException:
             await self._lock.release(session_id)
             raise
         job = replace(job, execution_id=execution_id, run_id=job.run_id or execution_id)
         run = _Local(execution_id=execution_id, session=session)
         self._runs[session_id] = run
-        run.task = asyncio.create_task(self._pump(session, job, run), name=f"run:{session_id}")
+        run.task = asyncio.create_task(self._pump(session, job, run, finalize), name=f"run:{session_id}")
         if self._lock.cross_process:
             run.watcher = asyncio.create_task(
                 self._watch(session_id, run), name=f"watch:{session_id}"
@@ -271,7 +286,9 @@ class RunHub(RunAccess):
         return True
 
 
-    async def _pump(self, session: Session, job: AgentJob, run: _Local) -> None:
+    async def _pump(
+        self, session: Session, job: AgentJob, run: _Local, finalize: FinalizeExecution | None,
+    ) -> None:
         session_id = job.session_id
         output_key = run_buffer_key(session_id, run.execution_id)
         writer = RunFrameWriter(
@@ -283,8 +300,14 @@ class RunHub(RunAccess):
         output = QueuedRunOutput(writer)
         execution_token = current_execution_id.set(run.execution_id)
         run_token = current_logical_run.set(job.run_id)
+        outcome = ExecutionOutcome()
+        outcome_token = current_execution_outcome.set(outcome if finalize else None)
+        final_frame = {"type": "done"}
         run.started = True
         try:
+            if finalize:
+                with suppress(RedisError):
+                    run.cancel_requested |= await self._buffer.cancel_requested(output_key)
             if run.cancel_requested:
                 raise asyncio.CancelledError
             if isinstance(job, ResumeJob):
@@ -302,30 +325,48 @@ class RunHub(RunAccess):
                 frames = self._service.chat(session, job.message, **extra)
             async with aclosing(frames):
                 async for frame in frames:
-                    output.offer(frame)
+                    if finalize and frame["type"] == "done":
+                        final_frame = frame
+                        if frame.get("paused") and outcome.status == ExecutionStatus.COMPLETED:
+                            outcome.status = ExecutionStatus.PAUSED
+                    else:
+                        if frame["type"] == "error":
+                            outcome.status = ExecutionStatus.FAILED
+                        output.offer(frame)
         except asyncio.CancelledError:
             await output.abort()
-            try:
-                await self._buffer.append(output_key, {"type": "done", "cancelled": True})
-            except Exception:
-                logger.warning("发送取消标识失败：run_id=%s", run.execution_id, exc_info=True)
-            raise
+            outcome.status = ExecutionStatus.CANCELLED
+            final_frame = {"type": "done", "cancelled": True}
+            if finalize is None:
+                await self._close_output(output_key, final_frame)
+                raise
         except Exception:
             logger.exception("本轮运行异常：public_id=%s", session_id)
+            outcome.status = ExecutionStatus.FAILED
             output.offer({"type": "error", "error": RUN_ERROR_MESSAGE})
         finally:
             current_logical_run.reset(run_token)
             current_execution_id.reset(execution_token)
-            await output.finish()
-            # 收尾不能再抛：这里已经是无主的异步任务，抛出去只会变成一条
-            # 「Task exception was never retrieved」的噪音（缓冲/锁自己会降级，不会上抛）
+            current_execution_outcome.reset(outcome_token)
             try:
-                await self._buffer.finish(output_key)
-            except Exception:  # pragma: no cover —— 两个实现都自己吞了，兜个底
-                logger.exception("收尾运行时状态时出错：public_id=%s", session_id)
+                await output.finish()
+                if finalize:
+                    await finalize(outcome.status, outcome.detail)
+                    await self._close_output(output_key, final_frame)
+                else:
+                    await self._buffer.finish(output_key)
             finally:
-                await self._lock.release(session_id)
-            run.done = True
+                try:
+                    await self._lock.release(session_id)
+                finally:
+                    run.done = True
+
+    async def _close_output(self, key: str, frame: dict[str, Any]) -> None:
+        try:
+            await self._buffer.append(key, frame)
+            await self._buffer.finish(key)
+        except Exception:
+            logger.warning("输出流结束事件发送失败 execution=%s", key, exc_info=True)
 
     async def _watch(self, session_id: str, run: _Local) -> None:
         """盯两件事：别处发来的终止请求（跨 worker），以及运行权的续期。
@@ -401,7 +442,7 @@ class RunHub(RunAccess):
         if selected is None:
             return
         key = run_buffer_key(session_id, selected)
-        if await self._buffer.is_done(key):
+        if await self._buffer.exists(key) and await self._buffer.is_done(key):
             return
         await self._buffer.append(key, {"type": "error", "error": error})
         await self._buffer.append(key, {"type": "done"})
