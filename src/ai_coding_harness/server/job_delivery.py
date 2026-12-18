@@ -9,7 +9,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ai_coding_harness.db import Database
-from ai_coding_harness.db.dao.execution_runs import ExecutionStatus
+from ai_coding_harness.db.dao.execution_runs import ACTIVE, ExecutionStatus
 from ai_coding_harness.db.models import AgentSession, ExecutionRun
 from ai_coding_harness.server.gateway_runs import GatewayRunHub
 from ai_coding_harness.server.run_queue import AgentJob, ChatJob, ResumeJob
@@ -28,6 +28,14 @@ def stage(
         execution_type=execution_type, status=ExecutionStatus.QUEUING, created_at=now,
         job_payload=payload, next_attempt_at=now,
     ))
+
+
+async def has_active_execution(db: AsyncSession, session_id: int) -> bool:
+    return await db.scalar(
+        select(ExecutionRun.id)
+        .where(ExecutionRun.session_id == session_id, ExecutionRun.status.in_(ACTIVE))
+        .limit(1)
+    ) is not None
 
 
 async def pending_execution(db: AsyncSession, session_id: int) -> str | None:

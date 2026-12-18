@@ -67,7 +67,7 @@ def _app(service: Any) -> FastAPI:
         async def get(model, key, *, with_for_update=None):
             return owner if model is AgentSession else records.get(key)
 
-        yield SimpleNamespace(scalar=scalar, get=get, add=staged.append)
+        yield SimpleNamespace(scalar=scalar, scalars=AsyncMock(return_value=[]), get=get, add=staged.append)
         records.update((row.id, row) for row in staged)
 
     app.state.database = SimpleNamespace(session=database_session)
@@ -291,6 +291,38 @@ async def route_database():
         yield database
     finally:
         await database.dispose()
+
+
+@pytest.mark.parametrize("status", ["archived", "destroyed"])
+async def test_chat_rechecks_session_after_unlocked_redis_lookup(route_database, status):
+    from uuid import uuid4
+
+    from sqlalchemy import select
+
+    async with route_database.session() as db:
+        row = AgentSession(public_id=uuid4())
+        db.add(row)
+        await db.flush()
+    sid = str(row.public_id)
+    app = _app(ScriptedService([]))
+    app.state.database = route_database
+    app.state.session_cache = StubSessionCache({
+        sid: SimpleNamespace(public_id=sid, db_id=row.id, user_id=None, repo=None),
+    })
+
+    async def change_session(session_id):
+        # A competing Gateway must be able to acquire the same lock during Redis I/O.
+        async with chat_route.session_mutation(SimpleNamespace(app=app), session_id) as db:
+            (await db.get(AgentSession, row.id)).status = status
+        return False
+
+    app.state.runs.has_pending_work = change_session
+    client = _Client("POST", f"/chat/{sid}", body=b'{"message":"hello"}')
+    await client.run(app)
+    assert client.status == 409
+    async with route_database.session() as db:
+        assert (await db.get(AgentSession, row.id)).status == status
+        assert await db.scalar(select(ExecutionRun.id)) is None
 
 
 @pytest.mark.parametrize(("kind", "choice"), [

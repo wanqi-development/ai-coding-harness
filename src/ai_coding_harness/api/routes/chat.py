@@ -9,6 +9,7 @@ import asyncio
 import json
 import re
 from collections.abc import AsyncIterator
+from contextlib import suppress
 from typing import Any
 from uuid import uuid4
 
@@ -26,6 +27,7 @@ from ai_coding_harness.db.models import ExecutionRun
 from ai_coding_harness.server import job_delivery
 from ai_coding_harness.server.chat_submission import build_chat_payload
 from ai_coding_harness.server.gateway_runs import GatewayRunHub
+from ai_coding_harness.server.interrupts import service as interrupts
 from ai_coding_harness.server.run_store import RunCursorExpired, RunInProgress
 
 
@@ -93,22 +95,20 @@ async def chat(
     """
     state = request.app.state
     runs: GatewayRunHub = state.runs
+    session = await resolve_session(request, session_id)
+    session_id = session.public_id
+    payload = build_chat_payload(req, session, state.settings)
+    run_id = uuid4().hex
+    execution_id = uuid4().hex
     try:
-        async with session_mutation(request, session_id) as db:
-            session = await resolve_session(request, session_id)
-            session_id = session.public_id
-            if await job_delivery.pending_execution(db, session.db_id) or await state.service.pending_interrupt(session):
+        # Redis 暂时不可用时仍可持久化请求，等待后台重试。
+        with suppress(RedisConnectionError, RedisTimeoutError):
+            if await runs.has_pending_work(session_id):
                 raise RunInProgress(session_id)
-            try:
-                if await runs.is_running(session_id):
-                    raise RunInProgress(session_id)
-            except (RedisConnectionError, RedisTimeoutError):
-                # Redis 暂时不可用时仍可持久化请求，等待后台重试。
-                pass
-
-            run_id = uuid4().hex
-            execution_id = uuid4().hex
-            payload = build_chat_payload(req, session, state.settings)
+        async with session_mutation(request, session_id, active_id=session.db_id) as db:
+            if (await job_delivery.has_active_execution(db, session.db_id)
+                    or await interrupts.pending_request(db, session_id=session.db_id)):
+                raise RunInProgress(session_id)
             job_delivery.stage(
                 db, execution_id=execution_id, session_id=session.db_id, thread_id=session_id,
                 run_id=run_id, execution_type="chat", payload=payload,

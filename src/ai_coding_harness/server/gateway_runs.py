@@ -45,6 +45,10 @@ class GatewayRunHub:
     async def is_running(self, session_id: str) -> bool:
         if await self._active_execution(session_id) is not None:
             return True
+        return await self.has_pending_work(session_id)
+
+    async def has_pending_work(self, session_id: str) -> bool:
+        """Check Redis queue and output before opening a session transaction."""
         if await self._queue.has_job(session_id):
             return True
         return await has_running_output(self._buffer, self.execution_lock, session_id)

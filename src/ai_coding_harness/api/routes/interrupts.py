@@ -43,7 +43,7 @@ async def resume_interrupt(
     state = request.app.state
     session = await resolve_session(request, session_id)
     try:
-        async with session_mutation(request, session_id) as db:
+        async with session_mutation(request, session_id, active_id=session.db_id) as db:
             row = await service.get_request(
                 db,
                 session_id=session.db_id,
