@@ -23,7 +23,10 @@ from langgraph.types import Command
 from sqlalchemy import select
 
 from ai_coding_harness.agent.guard_state import TurnStop
-from ai_coding_harness.agent.middleware.execution_audit import ExecutionAuditMiddleware
+from ai_coding_harness.agent.middleware.execution_audit import (
+    ExecutionAuditMiddleware,
+    ExecutionModelAuditMiddleware,
+)
 from ai_coding_harness.agent.middleware.fallback import FallbackMiddleware
 from ai_coding_harness.agent.middleware.guard import LoopGuardMiddleware
 from ai_coding_harness.agent.prompts import QA_AGENT_PROMPT
@@ -156,6 +159,7 @@ async def test_repeat_guard_records_blocked_arguments_before_tool_body():
         middleware=[
             ExecutionAuditMiddleware("coder"),
             LoopGuardMiddleware(agent="coder", repeats=2),
+            ExecutionModelAuditMiddleware("coder"),
         ],
     )
     with pytest.raises(TurnStop):
@@ -278,7 +282,7 @@ async def test_native_task_collects_delegated_events_and_scopes_qa_reads(tmp_pat
                 )
             ),
             tools=[readPlanStep],
-            middleware=[ExecutionAuditMiddleware("coder")],
+            middleware=[ExecutionAuditMiddleware("coder"), ExecutionModelAuditMiddleware("coder")],
         )
         supervisor = create_agent(
             _FakeModel(
@@ -304,6 +308,7 @@ async def test_native_task_collects_delegated_events_and_scopes_qa_reads(tmp_pat
             checkpointer=checkpointer,
             middleware=[
                 ExecutionAuditMiddleware("main"),
+                ExecutionModelAuditMiddleware("main"),
                 SubAgentMiddleware(
                     backend=StateBackend,
                     subagents=[

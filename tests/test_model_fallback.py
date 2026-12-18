@@ -14,6 +14,7 @@ import asyncio
 import json
 import logging
 from typing import Any
+from unittest.mock import AsyncMock, Mock
 
 import httpx
 import openai
@@ -36,6 +37,7 @@ from ai_coding_harness.agent.middleware import (
     StreamUsageMiddleware,
 )
 from ai_coding_harness.agent.middleware import fallback as fallback_module
+from ai_coding_harness.agent.middleware.execution_audit import ExecutionModelAuditMiddleware
 from ai_coding_harness.agent.middleware.fallback import (
     CIRCUIT_LOG_TAG,
     _circuit_key,
@@ -238,6 +240,43 @@ class TestFallbackMiddleware:
         assert "error=RateLimitError/429" in record.getMessage()
         # 主控那一行要落进 %(agent)s 列（与其它运行日志同口径），不是「-」
         assert record.agent == MAIN_AGENT
+
+    async def test_fallback_audits_failure_and_usage_on_separate_routes(self, monkeypatch):
+        recorder = Mock(
+            terms=(), start_record=AsyncMock(side_effect=[11, 12]), finish_record=AsyncMock(),
+        )
+        monkeypatch.setattr(
+            "ai_coding_harness.agent.middleware.execution_audit.current_recorder", lambda: recorder,
+        )
+        primary, fallback = _model("primary"), _model("fallback")
+        routing = FallbackMiddleware(role="plan", agent=MAIN_AGENT, fallback=fallback)
+        audit = ExecutionModelAuditMiddleware(MAIN_AGENT)
+
+        async def provider(request: ModelRequest) -> ModelResponse:
+            if request.model is primary:
+                raise _rate_limited("rate limited")
+            return ModelResponse(result=[AIMessage(
+                content="ok",
+                usage_metadata={"input_tokens": 120, "output_tokens": 8, "total_tokens": 128},
+            )])
+
+        async def audited(request: ModelRequest) -> ModelResponse:
+            return await audit.awrap_model_call(request, provider)
+
+        await routing.awrap_model_call(_request(primary), audited)
+        first, second = recorder.start_record.await_args_list
+        assert [first.kwargs["name"], second.kwargs["name"]] == ["primary", "fallback"]
+        assert first.kwargs["call_id"] != second.kwargs["call_id"]
+        failed, succeeded = recorder.finish_record.await_args_list
+        assert (failed.args[0], failed.kwargs["status"]) == (11, "error")
+        assert (succeeded.args[0], succeeded.kwargs["status"]) == (12, "success")
+        failure = failed.kwargs["detail"]
+        assert failure["route"] == "主模型"
+        assert failure["status_code"] == 429
+        assert "input_tokens" not in failure and "output_tokens" not in failure
+        usage = succeeded.kwargs["detail"]
+        assert usage["route"] == "备用模型"
+        assert (usage["input_tokens"], usage["output_tokens"]) == (120, 8)
 
     async def test_without_fallback_logs_returned_usage(self, caplog):
         middleware = LoggingMiddleware(agent="planner", arg_limit=200, result_limit=200)
@@ -788,11 +827,12 @@ class TestWiring:
         )
 
         assert captured["middleware"] is stack
-        fallback, reasoning, usage, execution_log, retry = stack[-5:]
+        fallback, reasoning, usage, audit, execution_log, retry = stack[-6:]
         assert isinstance(fallback, FallbackMiddleware)
         assert (fallback._role, fallback._agent) == (ORCHESTRATE_FORM, MAIN_AGENT)
         assert isinstance(reasoning, ReasoningHistoryMiddleware)
         assert isinstance(usage, StreamUsageMiddleware)
+        assert isinstance(audit, ExecutionModelAuditMiddleware)
         assert isinstance(execution_log, LoggingMiddleware)
         assert isinstance(retry, ModelRetryMiddleware)
 
@@ -800,9 +840,10 @@ class TestWiring:
         model = _model("glm-5.3-flash")
         stack = graph_middleware(MAIN_AGENT, model)
 
-        assert isinstance(stack[-5], HistoryRepairMiddleware)
-        assert isinstance(stack[-4], ReasoningHistoryMiddleware)
-        assert isinstance(stack[-3], StreamUsageMiddleware)
+        assert isinstance(stack[-6], HistoryRepairMiddleware)
+        assert isinstance(stack[-5], ReasoningHistoryMiddleware)
+        assert isinstance(stack[-4], StreamUsageMiddleware)
+        assert isinstance(stack[-3], ExecutionModelAuditMiddleware)
         assert isinstance(stack[-2], LoggingMiddleware)
         assert isinstance(stack[-1], ModelRetryMiddleware)
 
@@ -817,11 +858,12 @@ class TestWiring:
         )
 
         by_name = {spec["name"]: spec for spec in specs}
-        fallback, reasoning, usage, execution_log, retry = by_name["planner"]["middleware"][-5:]
+        fallback, reasoning, usage, audit, execution_log, retry = by_name["planner"]["middleware"][-6:]
         assert isinstance(fallback, FallbackMiddleware)
         assert (fallback._role, fallback._agent) == ("planner", "planner")
         assert isinstance(reasoning, ReasoningHistoryMiddleware)
         assert isinstance(usage, StreamUsageMiddleware)
+        assert isinstance(audit, ExecutionModelAuditMiddleware)
         assert isinstance(execution_log, LoggingMiddleware)
         assert isinstance(retry, ModelRetryMiddleware)
         assert not any(
