@@ -1,10 +1,15 @@
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue'
+import { computed, nextTick, ref, watch } from 'vue'
 import type {
   ClarificationAnswer,
   ClarificationInfo,
 } from '../lib/api'
-import { clarificationSteps } from '../lib/clarification'
+import {
+  CLARIFICATION_OTHER_MAX_LENGTH,
+  CREDENTIAL_INPUT_NOTICE,
+  clarificationAnswers,
+  clarificationSteps,
+} from '../lib/clarification'
 
 const props = defineProps<{
   info: ClarificationInfo
@@ -13,19 +18,21 @@ const props = defineProps<{
 
 const emit = defineEmits<{
   (e: 'submit', answers: ClarificationAnswer[]): void
-  (e: 'other'): void
   (e: 'close'): void
 }>()
 
 const steps = computed(() => clarificationSteps(props.info))
 const current = ref(0)
 const confirming = ref(false)
-const selected = ref<Record<string, number>>({})
+const selected = ref<Partial<Record<string, number | 'other'>>>({})
+const drafts = ref<Partial<Record<string, string>>>({})
+const otherInput = ref<HTMLTextAreaElement | null>(null)
 
 function reset() {
   current.value = 0
   confirming.value = false
   selected.value = {}
+  drafts.value = {}
 }
 
 watch(() => props.info.id, reset, { immediate: true })
@@ -35,6 +42,14 @@ const currentChoice = computed(() => {
   const id = step.value?.id
   return id ? selected.value[id] : undefined
 })
+const otherText = computed({
+  get: () => (step.value && drafts.value[step.value.id]) || '',
+  set: (text: string) => {
+    if (step.value) drafts.value = { ...drafts.value, [step.value.id]: text }
+  },
+})
+const otherLength = computed(() => Array.from(otherText.value.trim()).length)
+const answers = computed(() => clarificationAnswers(steps.value, selected.value, drafts.value))
 
 const summary = computed(() =>
   steps.value.map((item) => {
@@ -43,18 +58,34 @@ const summary = computed(() =>
     return {
       id: item.id,
       question: item.question,
-      label: option?.label ?? '未选择',
+      label: choice === 'other' ? drafts.value[item.id]?.trim() : option?.label,
       description: option?.description ?? '',
     }
   }),
 )
 
+function advance() {
+  if (current.value < steps.value.length - 1) current.value += 1
+  else confirming.value = true
+}
+
 function choose(index: number) {
   const item = step.value
   if (!item || props.busy) return
   selected.value = { ...selected.value, [item.id]: index }
-  if (current.value < steps.value.length - 1) current.value += 1
-  else confirming.value = true
+  advance()
+}
+
+async function chooseOther() {
+  if (!step.value || props.busy) return
+  selected.value = { ...selected.value, [step.value.id]: 'other' }
+  await nextTick()
+  otherInput.value?.focus()
+}
+
+function confirmOther() {
+  if (props.busy || currentChoice.value !== 'other') return
+  if (otherLength.value > 0 && otherLength.value <= CLARIFICATION_OTHER_MAX_LENGTH) advance()
 }
 
 function back() {
@@ -69,14 +100,8 @@ function back() {
 
 function submit() {
   if (props.busy) return
-  const answers = steps.value.flatMap((item): ClarificationAnswer[] => {
-    const choice = selected.value[item.id]
-    return typeof choice === 'number'
-      ? [{ step_id: item.id, choice }]
-      : []
-  })
-  if (answers.length !== steps.value.length) return
-  emit('submit', answers)
+  if (!steps.value.length || answers.value.length !== steps.value.length) return
+  emit('submit', answers.value)
 }
 </script>
 
@@ -133,16 +158,49 @@ function submit() {
             <span v-if="option.description" class="clarify-option-desc">{{ option.description }}</span>
           </button>
         </div>
-        <div v-if="current > 0" class="clarify-actions">
-          <button class="clarify-secondary" type="button" :disabled="busy" @click="back">上一步</button>
+        <button
+          class="clarify-option clarify-other"
+          type="button"
+          :class="{ selected: currentChoice === 'other' }"
+          :aria-expanded="currentChoice === 'other'"
+          :disabled="busy"
+          @click="chooseOther"
+        >
+          <span class="clarify-option-label">其他</span>
+        </button>
+        <div v-if="currentChoice === 'other'" class="clarify-custom">
+          <label for="clarification-other-input">自定义回答</label>
+          <textarea
+            id="clarification-other-input"
+            ref="otherInput"
+            v-model="otherText"
+            rows="3"
+            :disabled="busy"
+            aria-describedby="clarification-other-hint clarification-other-count"
+          />
+          <p id="clarification-other-hint" class="clarify-foot">{{ CREDENTIAL_INPUT_NOTICE }}</p>
+          <p id="clarification-other-count" class="clarify-foot">
+            {{ otherLength }} / {{ CLARIFICATION_OTHER_MAX_LENGTH }}
+          </p>
+        </div>
+        <div v-if="current > 0 || currentChoice === 'other'" class="clarify-actions">
+          <button v-if="current > 0" class="clarify-secondary" type="button" :disabled="busy" @click="back">
+            上一步
+          </button>
+          <button
+            v-if="currentChoice === 'other'"
+            class="clarify-primary"
+            type="button"
+            :disabled="busy || !otherLength || otherLength > CLARIFICATION_OTHER_MAX_LENGTH"
+            @click="confirmOther"
+          >
+            {{ current === steps.length - 1 ? '查看确认' : '下一步' }}
+          </button>
         </div>
       </template>
 
       <div v-else class="clarify-empty">这次澄清没有可用的结构化选项，请直接在输入框里说明。</div>
 
-      <button class="clarify-other" type="button" :disabled="busy" @click="emit('other')">
-        其他 · 我在输入框里自己说
-      </button>
       <p class="clarify-foot">
         选项会分步收集，最后统一提交；关掉弹窗或自由输入会放弃本次全部选择。
       </p>
@@ -304,6 +362,8 @@ function submit() {
 
 .clarify-summary-a {
   font-size: 14px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
 }
 
 .clarify-actions {
@@ -327,10 +387,29 @@ function submit() {
 }
 
 .clarify-other {
+  margin-top: 8px;
+}
+
+.clarify-custom {
+  display: grid;
+  gap: 6px;
   margin-top: 12px;
-  padding: 10px 13px;
-  color: var(--text-muted);
   font-size: 13px;
+}
+
+.clarify-custom textarea {
+  width: 100%;
+  resize: vertical;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 8px 10px;
+  background: var(--surface);
+  color: var(--text);
+  font: inherit;
+}
+
+.clarify-custom .clarify-foot {
+  margin: 0;
 }
 
 .clarify-empty {

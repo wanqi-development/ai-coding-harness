@@ -503,10 +503,10 @@ export interface ClarificationStep {
   options: ClarificationOption[]
 }
 
-export interface ClarificationAnswer {
-  step_id: string
-  choice: number
-}
+export type ClarificationAnswer = { step_id: string } & (
+  | { choice: number; other?: never }
+  | { other: string; choice?: never }
+)
 
 /** SSE `clarification` 帧 / GET 待澄清接口的同一份载荷。 */
 export interface ClarificationInfo {
@@ -1184,13 +1184,11 @@ export async function postChat(
   signal?: AbortSignal,
   options?: {
     clarificationId?: string
-    choice?: number | string
     answers?: ClarificationAnswer[]
   },
 ): Promise<Response> {
   const body: Record<string, unknown> = { message }
   if (options?.clarificationId) body.clarification_id = options.clarificationId
-  if (options?.choice !== undefined) body.choice = options.choice
   if (options?.answers?.length) body.answers = options.answers
   const resp = await fetch(`/chat/${id}`, {
     method: 'POST',

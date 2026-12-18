@@ -22,7 +22,7 @@ flowchart TD
 
     B0["② 前端 POST /chat/{session_id}（SSE 流式返回）"] --> B1{"会话正在排队、执行或等待中断决定？"}
     B1 -->|"是"| B2["409：等当前轮次结束或接回执行"]
-    B1 -->|"否"| B3["消息脱敏，创建 PostgreSQL 执行记录 queuing"]
+    B1 -->|"否"| B3["消息与自填回答脱敏，创建 PostgreSQL 执行记录 queuing"]
     B3 --> B4{"Redis 确认入队？"}
     B4 -->|"未确认"| B5["Gateway 按退避时间用原执行 ID 重试"]
     B5 --> B4
@@ -66,6 +66,8 @@ flowchart TD
 
 SSE 订阅可在任务排队时建立，第一条输出事件创建 Redis Stream。浏览器断线后，Worker 继续执行。Redis 事件过期或已被裁剪时，前端重新读取数据库中的聊天记录。同一逻辑轮次内的恢复执行继续更新原助手记录。
 
+Gateway 在事务提交后投递，同一任务的直接投递通过行锁串行处理。后台补投用 `SKIP LOCKED` 跳过正在投递的记录，并继续处理其他到期任务。
+
 ---
 
 ## 二、分叉：意图怎么定
@@ -79,6 +81,13 @@ SSE 订阅可在任务排队时建立，第一条输出事件创建 Redis Stream
 | 失败 | 未配置 / 超时 / 报错 / 非法标签 / 低置信度 | 直接进入 `qa` 意图澄清，不使用弱关键字兜底，没有默认意图 |
 
 意图分类使用消息和会话历史。PR 事实在操作指定 PR 时按需获取。
+
+### 多步澄清
+
+1. 澄清弹窗逐步收集回答。点击预设选项会自动前进，点击「其他」会展开输入框。去除首尾空白后的自填内容须为 1 至 2000 个字符。返回上一步可继续编辑，确认页展示当前选定的全部回答。
+2. 前端随 `clarification_id` 一次提交全部 `answers`。每项包含 `step_id` 以及预设下标 `choice` 或自填文本 `other`。
+3. Gateway 在写入 `queuing` 记录前静默脱敏 `message` 和 `answers[].other`。正常受理响应不携带匹配提示，聊天输入区和自填区域始终显示固定凭据提示。任务重试只使用脱敏后的载荷。
+4. Worker 核对步骤、消费待澄清记录，并按步骤顺序把回答合并进原始消息。首步选预设时沿用绑定意图，首步自填时用合并后的消息重新识别意图。普通聊天和业务中断恢复仍沿用各自的入口。
 
 `qa` 对仓库工作区只读、不改变 PR，但可把经过代码验证的分析结论、缺口和风险写入仓库记忆，
 其中缺口与风险必须带代码路径或验证提交。
@@ -313,7 +322,7 @@ PR 没建成就不写这条。
 
 | 情况 | 行为 | 在哪 |
 | --- | --- | --- |
-| 消息里含凭据 | 分布式 Gateway 在写入待投递记录前脱敏，Worker 继续处理脱敏后的消息 | `api/routes/chat.py` / `server/turn/chat.py` |
+| 消息或澄清自填含凭据 | Gateway 在写入待投递记录前静默脱敏，Worker 在分类与记录前继续检查 | `server/chat_submission.py` / `server/turn/chat.py` |
 | 同一会话已有排队、执行或未处理的中断 | 409，已有执行仍可继续订阅 | `api/routes/chat.py` / `AgentWorker` |
 | 工作区建不出来 / 重连失败 | error 帧「代码工作区不可用」+ done（可点重试） | `ensure_runtime` |
 | 目标 PR 查询失败 | 回报所请求的 PR 无法核对，活跃代码任务保留原状态 | `pull_tracking` / `openWorkTask` |
@@ -336,7 +345,7 @@ PR 没建成就不写这条。
 | --- | --- |
 | 建会话 / 会话列表 / 删会话 | `api/routes/sessions.py`、`session/manager.py` |
 | 消息入口、SSE 订阅 | `api/routes/chat.py`、`server/runs.py` |
-| 凭据拒收、意图分类、分发、收尾 | `server/turn/*.py`（`HarnessService` 组合）、`server/intent.py` |
+| 凭据脱敏、意图分类、分发、收尾 | `server/chat_submission.py`、`server/turn/*.py`（`HarnessService` 组合）、`server/intent.py` |
 | 运行宿主（断线不影响运行、跨 worker） | `server/runs.py`、`server/run_store.py` |
 | 中间件（记忆 / 边界 / 委派闸门 / 循环守卫 / 兜底 / 脱敏） | `agent/middleware/*.py`、`infra/circuit.py` |
 | 形态 → 提示词 / 工具 / 子智能体 | `agent/profiles.py`、`agent/prompts.py`、`tools/register.py` |

@@ -72,7 +72,7 @@ import LoginPage from './components/LoginPage.vue'
 import PasswordChangeGate from './components/PasswordChangeGate.vue'
 import { usePanelWidth } from './lib/splitter'
 import { splitLongText } from './lib/streamblocks'
-import { clarificationAnswerLabels, clarificationSteps } from './lib/clarification'
+import { CREDENTIAL_INPUT_NOTICE, clarificationAnswerLabels, clarificationSteps } from './lib/clarification'
 import { applyRunTrace, createRunTree, handoffNarration, type RunTree } from './lib/runs'
 import { shouldShowTodos } from './lib/todos'
 import { readView, watchView, writeView, type AppView, type SettingsPanel } from './lib/viewState'
@@ -2145,11 +2145,13 @@ function quickAct(text: string) {
 async function sendTurn(choice?: { info: ClarificationInfo; answers: ClarificationAnswer[] }) {
   if (readOnlyChat.value) return
   const pickedLabels = choice
-    ? clarificationAnswerLabels(choice.info, choice.answers)
+    ? clarificationAnswerLabels(choice.info, choice.answers.filter((answer) => answer.other === undefined))
     : []
   const text = choice ? '' : input.value.trim()
   const displayText = choice
-    ? `选择：${pickedLabels.join('；') || '澄清选项'}`
+    ? choice.answers.some((answer) => answer.other !== undefined)
+      ? '已提交澄清回答'
+      : `选择：${pickedLabels.join('；') || '澄清选项'}`
     : text
   if ((!choice && !text) || !currentId.value || loading.value) return
   // 工作区没好就不发（输入框此时也是禁用的，这里兜住其它触发路径）
@@ -2273,15 +2275,6 @@ function submitClarification(answers: ClarificationAnswer[]) {
   clarificationBusy.value = true
   void sendTurn({ info, answers }).finally(() => {
     clarificationBusy.value = false
-  })
-}
-
-function otherClarification() {
-  clarification.value = null
-  setNotice('已关闭澄清弹窗，直接在输入框里说你想做什么即可。')
-  nextTick(() => {
-    const box = document.querySelector<HTMLTextAreaElement>('.composer-input')
-    box?.focus()
   })
 }
 
@@ -3015,6 +3008,7 @@ onUnmounted(() => {
           class="composer-input"
           rows="1"
           placeholder="给 ai-coding-harness 发送消息…"
+          aria-describedby="composer-credential-hint"
           :disabled="!currentId || loading || !!pendingInterrupt || !workspaceReady"
           @compositionstart="composerComposing = true"
           @compositionend="composerComposing = false"
@@ -3075,6 +3069,7 @@ onUnmounted(() => {
             </p>
           </div>
         </div>
+        <p id="composer-credential-hint" class="composer-credential-hint">{{ CREDENTIAL_INPUT_NOTICE }}</p>
       </div>
     </main>
 
@@ -3224,7 +3219,6 @@ onUnmounted(() => {
       :info="clarification"
       :busy="clarificationBusy"
       @submit="submitClarification"
-      @other="otherClarification"
       @close="clarification = null"
     />
 
