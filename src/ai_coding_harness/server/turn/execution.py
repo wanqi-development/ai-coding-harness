@@ -16,7 +16,6 @@ class TurnExecution:
     status: ExecutionStatus = ExecutionStatus.COMPLETED
     detail: dict[str, Any] = field(default_factory=dict)
 
-    def observe_frame(self, frame: dict[str, Any]) -> None:
-        if frame["type"] == "approval" or (frame["type"] == "done" and frame.get("paused")):
-            self.paused = True
-            self.status = ExecutionStatus.PAUSED
+    def mark_paused(self) -> None:
+        self.paused = True
+        self.status = ExecutionStatus.PAUSED

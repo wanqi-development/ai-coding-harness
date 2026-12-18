@@ -19,7 +19,7 @@ from langchain_core.language_models.fake_chat_models import GenericFakeChatModel
 from langchain_core.messages import AIMessage, ToolMessage
 from langchain_core.tools import tool
 from langgraph.checkpoint.memory import InMemorySaver
-from langgraph.types import Command
+from langgraph.types import Command, Interrupt
 from sqlalchemy import select
 
 from ai_coding_harness.agent.guard_state import TurnStop
@@ -52,6 +52,7 @@ from ai_coding_harness.server.turn.runner import TurnExecutor
 from ai_coding_harness.tools.execution_audit import build_execution_audit_tools
 from tests.postgres_database import PostgresTestDatabase, postgres_url
 from tests.turn_context import turn_context
+from tests.v3_events import aiter, text
 
 
 class _FakeModel(GenericFakeChatModel):
@@ -74,8 +75,10 @@ async def test_closing_executor_preserves_snapshots_only_after_approval(monkeypa
     )
     calls = []
 
-    async def execute(*args, **kwargs):
+    async def execute(execution, **kwargs):
         try:
+            if paused:
+                execution.mark_paused()
             yield {"type": "approval"} if paused else {"type": "ai"}
         finally:
             calls.append("close")
@@ -99,6 +102,46 @@ async def test_closing_executor_preserves_snapshots_only_after_approval(monkeypa
     assert context.execution_audit is None
 
 
+async def test_graph_approval_saves_paused_output_before_done():
+    class PausingStream:
+        def __aiter__(self):
+            return aiter([text("draft")])
+
+        async def interrupts(self):
+            return (Interrupt({"kind": "git_approval", "approval_id": "approval-1"}, id="graph-1"),)
+
+    context = turn_context(session=SimpleNamespace(public_id="thread-1"))
+    context.request.message = "request"
+    approvals = Mock(bind_interrupt=AsyncMock(return_value={"id": "approval-1"}))
+    records = Mock(save_output_snapshot=AsyncMock(return_value=1))
+    executor = TurnExecutor(
+        settings=Settings(_env_file=None), manager=Mock(), approvals=approvals, changes=Mock(),
+        clarifications=Mock(), records=records, usage=Mock(snapshot=Mock(return_value={})),
+    )
+    agent = Mock(astream_events=AsyncMock(return_value=PausingStream()))
+    outcome = ExecutionOutcome()
+    outcome_token = current_execution_outcome.set(outcome)
+    run_token = current_logical_run.set("run-1")
+    try:
+        stream = executor.execute(context, "coding", (), agent=agent, graph_input={})
+        assert (await anext(stream))["type"] == "progress_text"
+        assert await anext(stream) == {"type": "approval", "approval": {"id": "approval-1"}}
+        approvals.bind_interrupt.assert_awaited_once()
+        assert approvals.bind_interrupt.await_args.args == (context.session, "approval-1", "graph-1")
+        assert approvals.bind_interrupt.await_args.kwargs["text"] == "draft"
+        records.save_output_snapshot.assert_not_awaited()
+
+        assert await anext(stream) == {"type": "done", "paused": True}
+        assert records.save_output_snapshot.await_args.args[:3] == (context.session, "run-1", "draft")
+        assert records.save_output_snapshot.await_args.kwargs == {"status": "paused"}
+        assert [frame async for frame in stream] == []
+    finally:
+        await stream.aclose()
+        current_logical_run.reset(run_token)
+        current_execution_outcome.reset(outcome_token)
+    assert outcome.status == ExecutionStatus.PAUSED
+
+
 async def test_pause_and_resume_keep_distinct_executions_under_one_logical_run(monkeypatch):
     database = PostgresTestDatabase(Settings(_env_file=None, database_url=postgres_url()))
     await database.prepare()
@@ -118,12 +161,14 @@ async def test_pause_and_resume_keep_distinct_executions_under_one_logical_run(m
             clarifications=Mock(), records=Mock(), usage=Mock(), database=database,
         )
 
-        async def execute(context, intent, terms, *, continuation, **kwargs):
-            audit = context.execution_audit
+        async def execute(execution, *, continuation, **kwargs):
+            audit = execution.context.execution_audit
             await audit.start_record(
                 kind="decision", actor="main", name="resume" if continuation else "pause",
                 status="success",
             )
+            if continuation is None:
+                execution.mark_paused()
             yield {"type": "done", "paused": continuation is None}
 
         monkeypatch.setattr(executor, "_execute", execute)

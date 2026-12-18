@@ -27,24 +27,18 @@ from ai_coding_harness.config import Settings
 from ai_coding_harness.db import Database
 from ai_coding_harness.observability.execution_audit import AUDIT_RUN_METADATA_KEY
 from ai_coding_harness.observability.logging import MAIN_AGENT
-from ai_coding_harness.safety.redact import redact
 from ai_coding_harness.session.manager import SessionManager
-from ai_coding_harness.tools.review import SAVE_REVIEW_TOOL
-from ai_coding_harness.tools.work_task import WORK_TARGET_INTERRUPT
 
 from .approvals import ApprovalStore
 from .changes import TurnChanges
 from .clarify import TurnClarifications
-from .collector import StreamSignal, ToolFinished, TurnStreamCollector, redact_run_payload
-from .common import (
-    _PLAN_TOOLS,
-)
+from .collector import TurnStreamCollector
 from .continuation import TurnContinuation
 from .execution import TurnExecution
 from .execution_scope import TurnExecutionScope
+from .graph_runner import TurnGraphRunner, TurnGraphState
 from .output_checkpoint import TurnOutputCheckpoint
 from .records import TurnRecords
-from .task_target import WorkTarget, bind_work_target
 from .usage import TurnUsage
 
 logger = logging.getLogger(__name__)
@@ -71,13 +65,14 @@ class TurnExecutor:
     ) -> None:
         self._settings = settings
         self._manager = manager
-        self._approvals = approvals
         self._changes = changes
         self._clarifications = clarifications
         self._records = records
         self._usage = usage
-        self._database = database
         self._execution_scope = TurnExecutionScope(database)
+        self._graph_runner = TurnGraphRunner(
+            manager=manager, approvals=approvals, records=records, usage=usage, database=database,
+        )
 
     async def execute(
         self,
@@ -95,20 +90,17 @@ class TurnExecutor:
         async with (
             self._execution_scope.open(execution),
             aclosing(self._execute(
-                context, intent, terms,
+                execution,
                 clarification=clarification, started_at=started_at,
                 agent=agent, graph_input=graph_input, continuation=continuation,
             )) as stream,
         ):
             async for frame in stream:
-                execution.observe_frame(frame)
                 yield frame
 
     async def _execute(
         self,
-        context: TurnContext,
-        intent: str,
-        terms: tuple[str, ...],
+        execution: TurnExecution,
         *,
         agent: CompiledStateGraph,
         graph_input: dict[str, Any] | Command,
@@ -116,11 +108,11 @@ class TurnExecutor:
         started_at: float | None = None,
         continuation: TurnContinuation | None = None,
     ) -> AsyncIterator[dict[str, Any]]:
+        context, intent, terms = execution.context, execution.intent, execution.terms
         session, message = context.session, context.request.message
         profile = profile_for(intent)
         if started_at is None:
             started_at = time.perf_counter()
-        approval_turn = {"message": message, "intent": intent, "clarification": clarification}
         audit = context.execution_audit
         config = RunnableConfig(
             metadata={AUDIT_RUN_METADATA_KEY: audit.execution_id} if audit is not None else {},
@@ -155,7 +147,6 @@ class TurnExecutor:
         run_log = collector.run_log
         # Handoff's isolated stream contributes usage to the same turn.
         context.handoff.usage_sink = run_log.merge_usage
-        last_plan: dict[str, Any] | None = None
         # 恢复时沿用审批快照里的参照；本轮新绑定或创建的目标由工具登记。
 
         async def record_interrupted(
@@ -164,6 +155,7 @@ class TurnExecutor:
             stop: TurnStop | None = None,
             include_changes: bool = False,
         ) -> dict[str, Any] | None:
+            session = context.session
             log_turn_calls(context.accounting, interrupted=True)
             result = collector.snapshot()
             progress = result.progress
@@ -203,6 +195,7 @@ class TurnExecutor:
             )
             return changes
 
+        graph = TurnGraphState(agent, graph_input, config, profile, collector)
         checkpoint = TurnOutputCheckpoint(
             context=context, collector=collector, records=self._records, usage=self._usage,
             intent=intent, terms=terms, model_role=profile.form,
@@ -210,96 +203,11 @@ class TurnExecutor:
         )
         checkpoint.start()
 
-        # v3 的 astream_events 返回的是协程，得先 await 出流（v2 直接就是流）
         try:
-            while True:
-                stream = await agent.astream_events(
-                    graph_input,
-                    config=config,
-                    context=context,
-                    version="v3",
-                )
-                async for event in stream:
-                    for item in collector.feed(event):
-                        if item is StreamSignal.USAGE_CHANGED:
-                            live = self._usage.live(
-                                session,
-                                intent,
-                                run_log,
-                                accounting=context.accounting,
-                                model_role=profile.form,
-                            )
-                            if live is not None:
-                                yield {"type": "usage", "usage": live}
-                        elif isinstance(item, ToolFinished):
-                            if item.name == SAVE_REVIEW_TOOL and context.pr.review_payload:
-                                yield {"type": "review", "review": context.pr.review_payload}
-                            if item.name in _PLAN_TOOLS:
-                                latest = await self._records.plan_snapshot(session)
-                                if latest != last_plan:
-                                    last_plan = latest
-                                    if latest is not None:
-                                        await self._records.record_plan_once(session, latest)
-                                    yield {"type": "plan", "plan": latest}
-                            for event in context.events.drain():
-                                yield event
-                        else:
-                            yield item
-                for event in context.events.drain():
-                    yield event
-                interrupts = await stream.interrupts() if callable(getattr(stream, "interrupts", None)) else ()
-                internal = [item for item in interrupts if isinstance(item.value, dict)
-                            and item.value.get("kind") == WORK_TARGET_INTERRUPT]
-                if not internal:
-                    break
-                if len(interrupts) != 1:
-                    raise RuntimeError("A workspace binding must be the only interrupt in its tool batch")
-                item = internal[0]
-                try:
-                    target = WorkTarget.model_validate(item.value)
-                    session, runtime = await bind_work_target(
-                        self._manager, self._database, self._records, session, context.runtime, target,
-                    )
-                except ValueError as exc:
-                    result = "绑定工作区失败：" + redact(str(exc), terms)
-                except Exception:
-                    logger.exception("绑定任务工作区失败")
-                    result = "无法安全准备目标工作区。"
-                else:
-                    context.bind_workspace(session, runtime)
-                    if runtime.task.pull_request_id is not None:
-                        context.pr.refs = {"head": runtime.task.branch, "base": runtime.task.base_ref}
-                    if runtime.task.plan_id is not None:
-                        context.plan.bind(runtime.task.plan_id, delivery_only=runtime.task.delivery_only)
-                    config["configurable"]["project_id"] = session.repo.full_name
-                    agent = self._manager.get_agent(runtime, session, profile)
-                    result = {**(runtime.task_payload() or {}), "worktree": runtime.task.repo_dir,
-                              "session_repo_id": runtime.task.session_repo_id}
-                context.binding_failed = isinstance(result, str)
-                graph_input = Command(resume={item.id: result})
-            get_output = getattr(stream, "output", None)
-            if callable(get_output):
-                collector.finish(await get_output())
-            else:
-                collector.finish(None, events_only=True)
-            if interrupts:
-                for item in interrupts:
-                    payload = item.value
-                    if not isinstance(payload, dict) or payload.get("kind") not in {
-                        "git_approval",
-                        "plan_delete",
-                        "skill_publish",
-                        "command_environment",
-                    }:
-                        raise RuntimeError("Unsupported graph interrupt")
-                    approval = await self._approvals.bind_interrupt(
-                        session,
-                        payload["approval_id"],
-                        item.id,
-                        **approval_turn,
-                        **TurnContinuation.capture(context, collector, terms).to_details(),
-                    )
-                    yield {"type": "approval", "approval": redact_run_payload(approval, terms)}
+            async with aclosing(self._graph_runner.run(execution, graph, clarification=clarification)) as stream:
+                async for frame in stream:
+                    yield frame
+            if execution.paused:
                 await checkpoint.save_paused()
                 yield {"type": "done", "paused": True}
                 return
@@ -318,6 +226,7 @@ class TurnExecutor:
         finally:
             await checkpoint.stop()
 
+        session = context.session
         result = collector.snapshot()
         if context.guard.aborted is not None:
             stop = context.guard.aborted
@@ -377,9 +286,9 @@ class TurnExecutor:
         changes = await self._changes.for_round(session, refs) if refs else None
         if changes is not None:
             extra["changes"] = changes
-        if getattr(self._manager, "_checkpointer", None) is not None and hasattr(agent, "aget_state"):
+        if getattr(self._manager, "_checkpointer", None) is not None and hasattr(graph.agent, "aget_state"):
             try:
-                snapshot = await agent.aget_state(config)
+                snapshot = await graph.agent.aget_state(graph.config)
                 checkpoint_id = (snapshot.config.get("configurable") or {}).get("checkpoint_id")
                 if not snapshot.next and isinstance(checkpoint_id, str):
                     extra["completed_checkpoint_id"] = checkpoint_id
