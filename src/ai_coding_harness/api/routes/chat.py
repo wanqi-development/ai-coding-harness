@@ -92,14 +92,26 @@ async def chat(
     （同一个 thread_id、同一个工作区）。
     """
     state = request.app.state
-    runs: RunAccess = state.runs
-    distributed = isinstance(runs, DistributedRunHub)
+    runs: DistributedRunHub = state.runs
     try:
         async with session_mutation(request, session_id) as db:
             session = await resolve_session(request, session_id)
             session_id = session.public_id
+            if await job_delivery.pending_execution(db, session.db_id) or await runs.pending_interrupt(session):
+                raise RunInProgress(session_id)
+            try:
+                if await runs.is_running(session_id):
+                    raise RunInProgress(session_id)
+            except (RedisConnectionError, RedisTimeoutError):
+                # Redis 暂时不可用时仍可持久化请求，等待后台重试。
+                pass
+
             run_id = uuid4().hex
+            execution_id = uuid4().hex
+            detector = credential_detector(credential_terms(state.settings, session.repo))
             payload = {
+                "message": redact_credentials(req.message, detector),
+                "actor_id": session.request_actor_id,
                 "clarification_id": req.clarification_id,
                 "choice": req.choice,
                 "answers": (
@@ -108,30 +120,16 @@ async def chat(
                     else None
                 ),
             }
-            if distributed:
-                if await job_delivery.pending_execution(db, session.db_id) or await runs.pending_interrupt(session):
-                    raise RunInProgress(session_id)
-                try:
-                    if await runs.is_running(session_id):
-                        raise RunInProgress(session_id)
-                except (RedisConnectionError, RedisTimeoutError):
-                    # PostgreSQL can accept the request while the queue is unavailable.
-                    pass
-                execution_id = uuid4().hex
-                detector = credential_detector(credential_terms(state.settings, session.repo))
-                payload["message"] = redact_credentials(req.message, detector)
-                payload["actor_id"] = session.request_actor_id
-                job_delivery.stage(
-                    db, execution_id=execution_id, session_id=session.db_id, thread_id=session_id,
-                    run_id=run_id, execution_type="chat", payload=payload,
-                )
-            else:
-                execution_id = await runs.start(session_id, session, req.message, logical_run_id=run_id, **payload)
+            job_delivery.stage(
+                db, execution_id=execution_id, session_id=session.db_id, thread_id=session_id,
+                run_id=run_id, execution_type="chat", payload=payload,
+            )
     except RunInProgress:
         raise HTTPException(
             status_code=409, detail="本轮仍在进行中，等它结束或刷新页面接回。"
         ) from None
-    queued = not distributed or await job_delivery.deliver(state.database, runs, execution_id)
+    # 等会话事务提交后再投递，确保 Worker 能读取执行记录。
+    queued = await job_delivery.deliver(state.database, runs, execution_id)
     return EventSourceResponse(
         _stream(runs, session_id, 0, execution_id)
         if queued else _wait_for_delivery(state.database, runs, session_id, execution_id),

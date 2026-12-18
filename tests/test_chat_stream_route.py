@@ -20,21 +20,53 @@ from fastapi import FastAPI
 
 from ai_coding_harness.api.routes import chat as chat_route
 from ai_coding_harness.api.routes import interrupts
+from ai_coding_harness.config import Settings
+from ai_coding_harness.db.models import AgentSession, ExecutionRun
+from ai_coding_harness.server.distributed_runs import DistributedRunHub
 from ai_coding_harness.server.output_run_context import current_execution_id, current_logical_run
-from tests.run_fakes import GatedService, ScriptedService, StubSession, build_test_run_hub, settle
+from tests.memory_run_store import MemoryRunBuffer, MemoryRunLock
+from tests.run_fakes import GatedService, ScriptedService, build_test_run_hub, settle
 from tests.session_cache_fake import StubSessionCache
 
 
 def _app(service: Any) -> FastAPI:
-    """只装 chat 路由的最小应用；会话放进内存注册表，免得 resolve_session 去连库。"""
+    """Gateway 经队列交给独立的测试 Worker，两端共享输出缓冲区。"""
     app = FastAPI()
     app.include_router(chat_route.router)
-    app.state.session_cache = StubSessionCache({"s-1": StubSession()})
-    app.state.runs = build_test_run_hub(service)
+    app.state.settings = Settings(_env_file=None)
+    owner = SimpleNamespace(public_id="s-1", db_id=1, repo=None, user_id=None, status="active")
+    app.state.session_cache = StubSessionCache({"s-1": owner})
+    buffer, lock = MemoryRunBuffer(), MemoryRunLock()
+    worker = build_test_run_hub(service, buffer=buffer, lock=lock)
+
+    async def publish(job):
+        session = app.state.session_cache.sessions[job.session_id]
+        await worker.execute_job(session, job)
+        return True
+
+    queue = SimpleNamespace(publish=publish, has_job=worker.is_running)
+    app.state.runs = DistributedRunHub(service, queue=queue, buffer=buffer, lock=lock)
+
+    # 仅在事务退出后让投递方看见新记录。数据库集成用例会替换此夹具。
+    records = {}
 
     @asynccontextmanager
     async def database_session():
-        yield SimpleNamespace(scalar=AsyncMock(return_value=True), get=AsyncMock(return_value=None))
+        staged = []
+
+        async def scalar(statement):
+            column = statement.column_descriptions[0]
+            if column.get("entity") is None:
+                return True  # 会话锁
+            if column["expr"] is ExecutionRun:
+                return records.get(statement.whereclause.right.value)
+            return next((row.id for row in records.values() if row.status == "queuing"), None)
+
+        async def get(model, key):
+            return owner if model is AgentSession else records.get(key)
+
+        yield SimpleNamespace(scalar=scalar, get=get, add=staged.append)
+        records.update((row.id, row) for row in staged)
 
     app.state.database = SimpleNamespace(session=database_session)
     return app
@@ -121,6 +153,10 @@ async def test_post_streams_numbered_frames() -> None:
     assert client.status == 200
     assert re.fullmatch(r"[0-9a-f]{32}", client.execution_id)
     assert dict(client.sent[0]["headers"])[b"x-run-id"].decode() != client.execution_id
+    async with app.state.database.session() as db:
+        row = await db.get(ExecutionRun, client.execution_id)
+        assert row.run_id == dict(client.sent[0]["headers"])[b"x-run-id"].decode()
+        assert (row.status, row.job_payload) == ("queued", None)
     assert [e["id"] for e in client.events] == ["1", "2"]
     assert [e["data"]["type"] for e in client.events] == ["ai", "done"]
 
@@ -183,8 +219,9 @@ async def test_a_client_disconnect_does_not_kill_the_round() -> None:
 async def test_get_stream_replays_from_the_cursor() -> None:
     svc = ScriptedService([{"type": "ai", "content": str(i)} for i in range(3)])
     app = _app(svc)
-    execution_id = await app.state.runs.start("s-1", StubSession(), "hi")
-    await settle()
+    initial = _Client("POST", "/chat/s-1", body=b'{"message":"hi"}')
+    await initial.run(app)
+    execution_id = initial.execution_id
 
     missing_id = _Client("GET", "/chat/s-1/stream", query="after=2")
     await missing_id.run(app)
@@ -207,7 +244,9 @@ async def test_a_second_post_while_running_is_rejected_with_409() -> None:
     """前端刷新后绕过禁用态再发一条：后端必须硬拒，否则两轮会踩同一个 thread_id。"""
     svc = GatedService([{"type": "done"}, {"type": "done"}])
     app = _app(svc)
-    await app.state.runs.start("s-1", StubSession(), "hi")
+    initial = _Client("POST", "/chat/s-1", body=b'{"message":"hi"}', disconnect=True)
+    await initial.run(app)
+    assert initial.status == 200
 
     client = _Client("POST", "/chat/s-1", body=b'{"message":"again"}')
     await client.run(app)
@@ -217,7 +256,6 @@ async def test_a_second_post_while_running_is_rejected_with_409() -> None:
 
 @pytest.fixture
 async def route_database():
-    from ai_coding_harness.config import Settings
     from tests.postgres_database import PostgresTestDatabase, postgres_url
 
     database = PostgresTestDatabase(Settings(_env_file=None, database_url=postgres_url()))
@@ -239,7 +277,6 @@ async def test_interrupt_routes_resume_same_turn_on_new_stream(kind, choice, rou
 
     from ai_coding_harness.core.interrupts import InterruptKind
     from ai_coding_harness.db.dao import interrupts as dao
-    from ai_coding_harness.db.models import AgentSession
     from ai_coding_harness.server.interrupts import service
 
     database = route_database
@@ -248,7 +285,7 @@ async def test_interrupt_routes_resume_same_turn_on_new_stream(kind, choice, rou
         db.add(owner)
         await db.flush()
     sid = str(owner.public_id)
-    session = SimpleNamespace(public_id=sid, db_id=owner.id, user_id=1)
+    session = SimpleNamespace(public_id=sid, db_id=owner.id, user_id=1, repo=None)
     class Service:
         async def pending_interrupt(self, session):
             async with database.session() as db:
@@ -355,12 +392,8 @@ async def test_chat_delivery_survives_redis_failure_and_gateway_restart(route_da
 
     from redis.exceptions import ConnectionError as RedisConnectionError
 
-    from ai_coding_harness.config import Settings
-    from ai_coding_harness.db.models import AgentSession, ExecutionRun
     from ai_coding_harness.server import job_delivery
-    from ai_coding_harness.server.distributed_runs import DistributedRunHub
     from ai_coding_harness.server.run_queue import ChatJob, RedisRunQueue
-    from tests.memory_run_store import MemoryRunBuffer, MemoryRunLock
     from tests.test_distributed_runs import _Redis
 
     class UnreliableRedis(_Redis):
