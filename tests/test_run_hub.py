@@ -21,6 +21,7 @@ from fastapi import FastAPI
 
 from ai_coding_harness.agent.turn_context import TurnContext, TurnRequest
 from ai_coding_harness.api.routes import sessions as sessions_route
+from ai_coding_harness.server.run_queue import ResumeJob
 from ai_coding_harness.server.runs import RUN_ERROR_MESSAGE, RunHub, RunInProgress
 from tests.run_fakes import (
     BoomService,
@@ -591,9 +592,10 @@ async def test_resume_updates_the_original_assistant_record():
         assert await hub.is_output_interrupted(session, first)
         async with database.session() as db:
             original = (await db.scalars(select(SessionRecord))).one()
-        execution_id = await hub.start_resume(
-            session, interrupt_id="approval-1", decision="allow", logical_run_id=original.run_id,
-        )
+        execution_id = await hub.execute_job(session, ResumeJob(
+            session_id=session.public_id, run_id=original.run_id, execution_id=uuid4().hex,
+            interrupt_id="approval-1", decision="allow",
+        ))
         await hub.wait(session.public_id)
         assert first != execution_id and original.run_id not in (first, execution_id)
         assert partial_ids == [original.id, original.id]

@@ -16,7 +16,6 @@ from ai_coding_harness.db.dao.execution_runs import ACTIVE
 from ai_coding_harness.db.models import AgentSession, ExecutionRun, TurnInterrupt
 from ai_coding_harness.server import execution_lifecycle, job_delivery
 from ai_coding_harness.server.distributed_runs import DistributedRunHub
-from ai_coding_harness.server.runs import RunAccess
 
 from . import service
 from .schema import InterruptDecision
@@ -87,7 +86,7 @@ async def resolve_submission_conflict(
     raise InterruptConflict("当前中断状态不允许恢复")
 
 
-async def sweep(database: Database, runs: RunAccess) -> None:
+async def sweep(database: Database, runs: DistributedRunHub) -> None:
     """Index scans only. No workspace or model initialization during expiry."""
     now = datetime.now(UTC)
     async with database.session() as db:
@@ -132,7 +131,7 @@ async def sweep(database: Database, runs: RunAccess) -> None:
 
 
 @asynccontextmanager
-async def delivery_loop(database: Database, runs: RunAccess):
+async def delivery_loop(database: Database, runs: DistributedRunHub):
     async def run():
         while True:
             try:

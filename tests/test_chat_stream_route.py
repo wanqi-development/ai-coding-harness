@@ -359,10 +359,10 @@ async def test_interrupt_routes_resume_same_turn_on_new_stream(kind, choice, rou
         assert (await client.post(root + "/other/resume", json={"choice": choice})).status_code == 404
         resume_url = root + "/" + info["interrupt_id"] + "/resume"
         assert (await client.post(resume_url, json={"choice": "invalid"})).status_code == 422
-        original_start = app.state.runs.start_resume
+        original_publish = app.state.runs.publish_job
         if queued:
             from redis.exceptions import ConnectionError as RedisConnectionError
-            monkeypatch.setattr(app.state.runs, "start_resume", AsyncMock(side_effect=RedisConnectionError("offline")))
+            monkeypatch.setattr(app.state.runs, "publish_job", AsyncMock(side_effect=RedisConnectionError("offline")))
         response = await client.post(resume_url, json={"choice": choice})
         assert response.status_code == (202 if queued else 200)
         result = response.json()
@@ -374,7 +374,7 @@ async def test_interrupt_routes_resume_same_turn_on_new_stream(kind, choice, rou
             waiting = await client.get(f"/chat/{sid}/stream", params={"execution_id": result["execution_id"]})
             assert waiting.status_code == 425
             from ai_coding_harness.server import job_delivery
-            monkeypatch.setattr(app.state.runs, "start_resume", original_start)
+            monkeypatch.setattr(app.state.runs, "publish_job", original_publish)
             assert await job_delivery.deliver(database, app.state.runs, result["execution_id"])
         assert result["run_id"] == info["run_id"]
         assert result["execution_id"] != initial.execution_id

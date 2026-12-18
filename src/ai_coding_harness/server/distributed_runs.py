@@ -2,22 +2,19 @@
 
 from __future__ import annotations
 
-from dataclasses import replace
 from typing import TYPE_CHECKING
-from uuid import uuid4
 
 from sqlalchemy import select
 
 from ai_coding_harness.db import Database
 from ai_coding_harness.db.dao.execution_runs import ACTIVE
 from ai_coding_harness.db.models import AgentSession, ExecutionRun
-from ai_coding_harness.server.run_queue import AgentJob, ChatJob, RedisRunQueue
+from ai_coding_harness.server.run_queue import AgentJob, RedisRunQueue
 from ai_coding_harness.server.run_store import RunBuffer, RunCursorExpired, RunLock, run_buffer_key
 from ai_coding_harness.server.runs import RunAccess, RunInProgress
 
 if TYPE_CHECKING:
     from ai_coding_harness.server.service import HarnessService
-    from ai_coding_harness.session.context import Session
 
 
 class DistributedRunHub(RunAccess):
@@ -30,11 +27,6 @@ class DistributedRunHub(RunAccess):
         super().__init__(service, buffer=buffer, lock=lock)
         self._queue = queue
         self._database = database
-
-    async def _dispatch(self, session: Session, job: AgentJob) -> str:
-        if isinstance(job, ChatJob) and await self.pending_interrupt(session):
-            raise RunInProgress(job.session_id)
-        return await self.publish_job(replace(job, execution_id=job.execution_id or uuid4().hex))
 
     async def publish_job(self, job: AgentJob) -> str:
         session_id = job.session_id

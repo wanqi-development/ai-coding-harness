@@ -12,7 +12,6 @@ from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import aclosing, suppress
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any
-from uuid import uuid4
 
 from redis.exceptions import RedisError
 
@@ -72,21 +71,6 @@ class RunAccess:
         self._service = service
         self._buffer = buffer
         self._lock = lock
-
-    async def start_resume(
-        self, session: Session, *, interrupt_id: str, decision: str, logical_run_id: str | None,
-        execution_id: str | None = None,
-    ) -> str:
-        """Schedule a continuation and return its SSE execution ID."""
-        return await self._dispatch(
-            session, ResumeJob(
-                session_id=str(session.public_id), run_id=logical_run_id or uuid4().hex, execution_id=execution_id,
-                interrupt_id=interrupt_id, decision=decision, actor_id=getattr(session, "request_actor_id", None),
-            ),
-        )
-
-    async def _dispatch(self, session: Session, job: AgentJob) -> str:
-        raise NotImplementedError
 
     async def latest_run_id(self, session_id: str) -> str | None:
         return await self._buffer.latest_run_id(session_id)
@@ -205,18 +189,10 @@ class RunHub(RunAccess):
         self._text_batch_flush_seconds = max(0.0, float(text_batch_flush_seconds))
         self._runs: dict[str, _Local] = {}
 
-    async def _dispatch(self, session: Session, job: AgentJob) -> str:
-        return await self._start_job(session, job, open_buffer=True)
-
     async def execute_job(
         self, session: Session, job: AgentJob, *, finalize: FinalizeExecution | None = None,
     ) -> str:
         """Start a claimed job. The first output frame creates the Redis stream."""
-        return await self._start_job(session, job, open_buffer=False, finalize=finalize)
-
-    async def _start_job(
-        self, session: Session, job: AgentJob, *, open_buffer: bool, finalize: FinalizeExecution | None = None,
-    ) -> str:
         session_id = job.session_id
         current = self._runs.get(session_id)
         if current is not None and not current.done:
@@ -227,11 +203,7 @@ class RunHub(RunAccess):
             if isinstance(job, ChatJob) and await self.pending_interrupt(session):
                 raise RunInProgress(session_id)
             execution_id = job.execution_id
-            if open_buffer:
-                execution_id = execution_id or uuid4().hex
-                if initializer := getattr(self._buffer, "open", None):
-                    await initializer(session_id, execution_id=execution_id)
-            elif execution_id is None:
+            if execution_id is None:
                 execution_id = await self.latest_run_id(session_id)
             if execution_id is None:
                 raise RunCursorExpired(session_id)

@@ -2,7 +2,6 @@
 
 import logging
 from datetime import UTC, datetime, timedelta
-from types import SimpleNamespace
 from typing import Any
 
 from redis.exceptions import RedisError
@@ -13,8 +12,8 @@ from ai_coding_harness.db import Database
 from ai_coding_harness.db.dao.execution_runs import ExecutionStatus
 from ai_coding_harness.db.models import AgentSession, ExecutionRun
 from ai_coding_harness.server.distributed_runs import DistributedRunHub
-from ai_coding_harness.server.run_queue import ChatJob
-from ai_coding_harness.server.runs import RunAccess, RunInProgress
+from ai_coding_harness.server.run_queue import AgentJob, ChatJob, ResumeJob
+from ai_coding_harness.server.runs import RunInProgress
 
 logger = logging.getLogger(__name__)
 
@@ -40,7 +39,7 @@ async def pending_execution(db: AsyncSession, session_id: int) -> str | None:
     )
 
 
-async def deliver(database: Database, runs: RunAccess, execution_id: str, *, due_only: bool = False) -> bool:
+async def deliver(database: Database, runs: DistributedRunHub, execution_id: str, *, due_only: bool = False) -> bool:
     """Return whether delivery no longer needs to wait or retry.
 
     Background retries skip locked rows and treat them as still pending.
@@ -65,20 +64,21 @@ async def deliver(database: Database, runs: RunAccess, execution_id: str, *, due
             return True
         payload = dict(item.job_payload or {})
         actor_id = payload.pop("actor_id", owner.user_id)
-        session = SimpleNamespace(public_id=str(owner.public_id), request_actor_id=actor_id)
+        session_id = str(owner.public_id)
+        job: AgentJob
         try:
             if item.execution_type == "chat":
-                if not isinstance(runs, DistributedRunHub):
-                    raise RuntimeError("Chat delivery requires the distributed gateway")
                 legacy_choice = payload.pop("choice", None)
-                await runs.publish_job(ChatJob(
-                    session_id=session.public_id, actor_id=actor_id, run_id=item.run_id,
+                job = ChatJob(
+                    session_id=session_id, actor_id=actor_id, run_id=item.run_id,
                     execution_id=item.id, legacy_choice=legacy_choice, **payload,
-                ))
-            else:
-                await runs.start_resume(
-                    session, logical_run_id=item.run_id, execution_id=item.id, **payload,
                 )
+            else:
+                job = ResumeJob(
+                    session_id=session_id, actor_id=actor_id, run_id=item.run_id,
+                    execution_id=item.id, **payload,
+                )
+            await runs.publish_job(job)
         except (RedisError, OSError, RunInProgress) as exc:
             if not isinstance(exc, RunInProgress):
                 logger.warning("任务投递失败，将自动重试 execution_id=%s (%s)", item.id, type(exc).__name__)
@@ -93,7 +93,7 @@ async def deliver(database: Database, runs: RunAccess, execution_id: str, *, due
         return True
 
 
-async def retry_due(database: Database, runs: RunAccess) -> None:
+async def retry_due(database: Database, runs: DistributedRunHub) -> None:
     async with database.session() as db:
         ready = list(await db.scalars(
             select(ExecutionRun.id)

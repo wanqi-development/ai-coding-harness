@@ -202,9 +202,10 @@ async def test_resume_dispatch_keeps_the_original_run_and_opens_a_new_stream():
     await buffer.append(f"{session.public_id}:{first}", {"type": "done"})
     await buffer.finish(f"{session.public_id}:{first}")
 
-    resumed = await hub.start_resume(
-        session, interrupt_id="interrupt", decision="allow", logical_run_id=chat.run_id,
-    )
+    resumed = await hub.publish_job(ResumeJob(
+        session_id=session.public_id, actor_id=session.request_actor_id, run_id=chat.run_id,
+        execution_id=uuid4().hex, interrupt_id="interrupt", decision="allow",
+    ))
     resume = await queue.claim(consumer="w1")
     assert isinstance(resume, ResumeJob)
     assert resume.run_id == chat.run_id
@@ -444,12 +445,13 @@ async def test_redis_lost_resume_ack_reuses_the_output_and_job():
     buffer = MemoryRunBuffer()
     hub = DistributedRunHub(SimpleNamespace(), queue=RedisRunQueue(redis, prefix="h:"),
                             buffer=buffer, lock=MemoryRunLock())
-    session = SimpleNamespace(public_id="session")
-    args = {"interrupt_id": "pause", "decision": "allow", "logical_run_id": "turn", "execution_id": "resume"}
+    job = ResumeJob(
+        session_id="session", run_id="turn", execution_id="resume", interrupt_id="pause", decision="allow",
+    )
     with pytest.raises(TimeoutError):
-        await hub.start_resume(session, **args)
+        await hub.publish_job(job)
     await buffer.append("session:resume", {"type": "ai", "content": "started"})
-    assert await hub.start_resume(session, **args) == "resume"
+    assert await hub.publish_job(job) == "resume"
     assert len(redis.stream) == 1
     assert (await buffer.read("session:resume", 0))[0][1]["content"] == "started"
 
