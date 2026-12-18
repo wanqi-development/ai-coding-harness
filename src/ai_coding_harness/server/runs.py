@@ -73,8 +73,24 @@ class RunAccess:
         self._buffer = buffer
         self._lock = lock
 
-    async def start(self, session_id: str, session: Session, message: str, **kwargs: Any) -> str:
-        raise NotImplementedError
+    async def start(
+        self,
+        session_id: str,
+        session: Session,
+        message: str,
+        *,
+        logical_run_id: str | None = None,
+        clarification_id: str | None = None,
+        answers: list[dict[str, Any]] | None = None,
+    ) -> str:
+        """Build a chat job and dispatch it through the active runtime."""
+        return await self._dispatch(
+            session, ChatJob(
+                session_id=session_id, run_id=logical_run_id or uuid4().hex, execution_id=None, message=message,
+                clarification_id=clarification_id, answers=answers,
+                actor_id=getattr(session, "request_actor_id", None),
+            ),
+        )
 
     async def start_resume(
         self, session: Session, *, interrupt_id: str, decision: str, logical_run_id: str | None,
@@ -211,24 +227,6 @@ class RunHub(RunAccess):
         self._text_batch_chars = max(1, int(text_batch_chars))
         self._text_batch_flush_seconds = max(0.0, float(text_batch_flush_seconds))
         self._runs: dict[str, _Local] = {}
-
-    async def start(
-        self,
-        session_id: str,
-        session: Session,
-        message: str,
-        *,
-        logical_run_id: str | None = None,
-        clarification_id: str | None = None,
-        answers: list[dict[str, Any]] | None = None,
-    ) -> str:
-        return await self._dispatch(
-            session, ChatJob(
-                session_id=session_id, run_id=logical_run_id or uuid4().hex, execution_id=None, message=message,
-                clarification_id=clarification_id, answers=answers,
-                actor_id=getattr(session, "request_actor_id", None),
-            ),
-        )
 
     async def _dispatch(self, session: Session, job: AgentJob) -> str:
         return await self._start_job(session, job, open_buffer=True)
