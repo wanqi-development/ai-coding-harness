@@ -28,7 +28,9 @@ flowchart TD
     B4 -->|"未确认"| B5["Gateway 按退避时间用原执行 ID 重试"]
     B5 --> BD
     B4 -->|"已确认"| B6["queued：Worker 领取任务"]
-    B6 --> B7["取得会话执行锁，原子认领为 running"]
+    B6 --> BL{"AgentWorker 取得 Redis 会话执行租约？"}
+    BL -->|"未取得"| BR["保留队列消息，等待重领"]
+    BL -->|"取得"| B7["启动 Watchdog，校验执行记录并原子认领为 running"]
     B7 -->|"普通聊天"| B8["Worker 识别意图，准备聊天记录与任务上下文"]
     B8 --> C0
 
@@ -54,7 +56,7 @@ flowchart TD
     G0["⑥ 把正文与待办落库（assistant 记录）"] --> G1{"本轮形态要沉淀记忆？<br/>(coding)"}
     G1 -->|"要"| G2["轮末打底：按 Gitee 实况刷新记忆<br/>(文件头 / PR 状态 / 摘老表)"]
     G1 -->|"不要"| G3["不动记忆"]
-    G2 --> Z5["Worker 写数据库终态，发送 done，再确认队列任务"]
+    G2 --> Z5["Worker 写数据库终态，发送 done，释放租约并确认队列任务"]
     G3 --> Z5
 
     Z5 -.-> H1{"⑦ 用户接下来做什么"}
@@ -68,6 +70,10 @@ flowchart TD
 SSE 订阅可在任务排队时建立，第一条输出事件创建 Redis Stream。浏览器断线后，Worker 继续执行。Redis 事件过期或已被裁剪时，前端重新读取数据库中的聊天记录。同一逻辑轮次内的恢复执行继续更新原助手记录。
 
 Gateway 在事务提交后通过 `job_delivery.deliver()` 将普通聊天和中断恢复分别构造成 `ChatJob`、`ResumeJob`，统一由 `GatewayRunHub.publish_job()` 发布。同一任务的直接投递通过行锁串行处理。后台补投用 `SKIP LOCKED` 跳过正在投递的记录，并按原执行 ID 重试到期任务。
+
+普通聊天在会话锁外解析会话、脱敏并检查 Redis。在 PostgreSQL 会话变更事务内重新确认会话仍活跃，检查活跃执行和待处理中断，然后写入 `queuing`。Worker 开始执行后由 Redis 租约保证同一会话的互斥，执行进度与终态保存在 PostgreSQL。
+
+Watchdog 负责续期。丢失执行租约时，Worker 中止正在执行的任务并保留消息待重领。Gateway 扫描到遗留的 `running` 记录时，尝试获取同一把租约，获取成功后按当前状态将遗留执行收尾为 `interrupted`，避免重复执行工具。用户主动取消时，任一 Gateway 都可写入该执行 ID 对应的取消信号，Worker 提交 `cancelled`，再发送带取消标记的 `done`。
 
 ---
 
