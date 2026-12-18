@@ -9,9 +9,11 @@ from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
+from fastapi import FastAPI
 from redis.asyncio import Redis
 from redis.exceptions import TimeoutError as RedisTimeoutError
 
+from ai_coding_harness.api.routes import chat as chat_route
 from ai_coding_harness.config import Settings
 from ai_coding_harness.db.models import AgentSession, ExecutionRun
 from ai_coding_harness.server import job_delivery
@@ -22,6 +24,8 @@ from ai_coding_harness.server.run_store import RedisRunLock, RunCursorExpired, r
 from ai_coding_harness.server.runs import RunHub
 from ai_coding_harness.server.stream_run_buffer import RedisStreamRunBuffer
 from tests.postgres_database import PostgresTestDatabase, postgres_url
+from tests.session_cache_fake import StubSessionCache
+from tests.test_chat_stream_route import _Client
 
 
 @pytest.fixture
@@ -50,7 +54,8 @@ async def execution_database():
         await database.dispose()
 
 
-async def test_distributed_output_can_resume_from_each_gateway(redis_namespace, execution_database):
+@pytest.mark.parametrize("cancel", [False, True], ids=["complete", "cancel"])
+async def test_distributed_output_can_resume_from_each_gateway(redis_namespace, execution_database, cancel):
     redis, prefix = redis_namespace
     queue = RedisRunQueue(redis, prefix=prefix)
 
@@ -83,6 +88,8 @@ async def test_distributed_output_can_resume_from_each_gateway(redis_namespace, 
             run_id=logical_id, execution_type="chat", payload={"message": "hello"},
         )
     assert await job_delivery.deliver(execution_database, gateway, run_id)
+    async with execution_database.session() as db:
+        assert (await db.get(ExecutionRun, run_id)).status == "queued"
     assert await other_gateway.latest_run_id(session.public_id) == run_id
     assert not await other_gateway.has_run(session.public_id, run_id)
 
@@ -101,27 +108,79 @@ async def test_distributed_output_can_resume_from_each_gateway(redis_namespace, 
     assert job is not None and job.execution_id == run_id and job.run_id == logical_id
     task = asyncio.create_task(worker._execute(job, asyncio.Semaphore(0)))
 
-    stream = other_gateway.subscribe(session.public_id, run_id=run_id)
+    def app_for(hub):
+        app = FastAPI()
+        app.include_router(chat_route.router)
+        app.state.runs = hub
+        app.state.database = execution_database
+        app.state.session_cache = StubSessionCache({session.public_id: session})
+        return app
+
+    first_frame = asyncio.Event()
+    reconnect_started = asyncio.Event()
+
+    class DisconnectAfterFirstFrame(_Client):
+        async def _send(self, message):
+            await super()._send(message)
+            if b"id: 1\r\n" in message.get("body", b""):
+                first_frame.set()
+
+        async def _receive(self):
+            if not self._delivered:
+                return await super()._receive()
+            await first_frame.wait()
+            return {"type": "http.disconnect"}
+
+    class ReconnectingClient(_Client):
+        async def _send(self, message):
+            await super()._send(message)
+            if message["type"] == "http.response.start":
+                reconnect_started.set()
+
+    path = f"/chat/{session.public_id}/stream"
+    original = DisconnectAfterFirstFrame("GET", path, query=f"execution_id={run_id}")
+    reconnected = ReconnectingClient("GET", path, query=f"execution_id={run_id}&after=1")
+    reconnect = None
     try:
-        assert (await asyncio.wait_for(anext(stream), 3))[0] == 1
+        await original.run(app_for(gateway))
+        assert original.execution_id == run_id
+        assert original.events == [{"id": "1", "event": "message", "data": {"type": "ai", "content": "first"}}]
         async with execution_database.session() as db:
             assert (await db.get(ExecutionRun, run_id)).status == "running"
         assert not await redis.exists(f"{prefix}output:{{{session.public_id}}}:{run_id}:state")
-        release.set()
-        assert [seq async for seq, _ in stream] == [2, 3]
+        reconnect = asyncio.create_task(reconnected.run(app_for(other_gateway)))
+        await asyncio.wait_for(reconnect_started.wait(), 3)
+        assert reconnected.status == 200
+        if cancel:
+            assert await other_gateway.cancel(session.public_id)
+        else:
+            release.set()
+        await reconnect
+        assert reconnected.execution_id == run_id
+        assert [event["id"] for event in reconnected.events] == (["2"] if cancel else ["2", "3"])
+        assert reconnected.events[-1]["data"] == (
+            {"type": "done", "cancelled": True} if cancel else {"type": "done"}
+        )
         await asyncio.wait_for(task, 3)
         async with execution_database.session() as db:
-            assert (await db.get(ExecutionRun, run_id)).status == "completed"
+            assert (await db.get(ExecutionRun, run_id)).status == ("cancelled" if cancel else "completed")
+        assert not await queue.has_job(session.public_id)
+        assert await redis.xpending(f"{prefix}agent-jobs", "agent-workers") == {
+            "pending": 0, "min": None, "max": None, "consumers": [],
+        }
     finally:
         release.set()
-        await stream.aclose()
+        if reconnect is not None:
+            reconnect.cancel()
+            await asyncio.gather(reconnect, return_exceptions=True)
         await worker_hub.shutdown()
         await asyncio.gather(task, return_exceptions=True)
 
-    newer = await gateway.start(session.public_id, session, "next")
-    assert newer and newer != run_id
-    assert [seq async for seq, _ in gateway.subscribe(session.public_id, 1, run_id=run_id)] == [2, 3]
-    assert [seq async for seq, _ in other_gateway.subscribe(session.public_id, 2, run_id=run_id)] == [3]
+    if not cancel:
+        newer = await gateway.start(session.public_id, session, "next")
+        assert newer and newer != run_id
+        assert [seq async for seq, _ in gateway.subscribe(session.public_id, 1, run_id=run_id)] == [2, 3]
+        assert [seq async for seq, _ in other_gateway.subscribe(session.public_id, 2, run_id=run_id)] == [3]
     assert not await other_gateway.has_run("other-session", run_id)
 
 
