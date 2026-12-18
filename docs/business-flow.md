@@ -23,9 +23,10 @@ flowchart TD
     B0["② 前端 POST /chat/{session_id}（SSE 流式返回）"] --> B1{"会话正在排队、执行或等待中断决定？"}
     B1 -->|"是"| B2["409：等当前轮次结束或接回执行"]
     B1 -->|"否"| B3["消息与自填回答脱敏，创建 PostgreSQL 执行记录 queuing"]
-    B3 --> B4{"Redis 确认入队？"}
+    B3 --> BD["Gateway 构造 ChatJob 或 ResumeJob，经 publish_job 投递"]
+    BD --> B4{"Redis 确认入队？"}
     B4 -->|"未确认"| B5["Gateway 按退避时间用原执行 ID 重试"]
-    B5 --> B4
+    B5 --> BD
     B4 -->|"已确认"| B6["queued：Worker 领取任务"]
     B6 --> B7["取得会话执行锁，原子认领为 running"]
     B7 -->|"普通聊天"| B8["Worker 识别意图，准备聊天记录与任务上下文"]
@@ -42,7 +43,7 @@ flowchart TD
     E5 -->|"发生业务中断"| P0["保存中断与 checkpoint，本次执行以 paused 收尾"]
     P0 --> P1["用户提交决定或 Gateway 处理到期"]
     P1 --> P2["沿用 run_id，创建新的恢复 execution_id"]
-    P2 -->|"同事务写入决定和 queuing 记录"| B4
+    P2 -->|"同事务写入决定和 queuing 记录"| BD
     B7 -->|"恢复任务：从原 checkpoint 继续"| E5
     E5 -->|"继续执行"| F1{"本轮形态挂子智能体？<br/>(coding)"}
     F1 -->|"挂：派子智能体"| F2["planner → coder → reviewer（见 §四）"]
@@ -66,7 +67,7 @@ flowchart TD
 
 SSE 订阅可在任务排队时建立，第一条输出事件创建 Redis Stream。浏览器断线后，Worker 继续执行。Redis 事件过期或已被裁剪时，前端重新读取数据库中的聊天记录。同一逻辑轮次内的恢复执行继续更新原助手记录。
 
-Gateway 在事务提交后投递，同一任务的直接投递通过行锁串行处理。后台补投用 `SKIP LOCKED` 跳过正在投递的记录，并继续处理其他到期任务。
+Gateway 在事务提交后通过 `job_delivery.deliver()` 将普通聊天和中断恢复分别构造成 `ChatJob`、`ResumeJob`，统一由 `GatewayRunHub.publish_job()` 发布。同一任务的直接投递通过行锁串行处理。后台补投用 `SKIP LOCKED` 跳过正在投递的记录，并按原执行 ID 重试到期任务。
 
 ---
 
@@ -335,7 +336,7 @@ PR 没建成就不写这条。
 | Worker 失去执行者且执行仍为 `running` | 收尾为 `interrupted`，同步处理关联的待恢复中断，避免重放工具 | `server/execution_lifecycle.py` |
 | 平台侧 DB 不可用 | 请求 500（不重试）；**注意**：连接超时目前是操作系统默认值，隧道断掉时一次请求可能挂 130 秒 | `db/engine.py` |
 | 浏览器刷新 / 断网 | Worker 继续执行。用原 `execution_id` 和 `after` 续读，超出事件保留范围时重新加载会话记录 | `api/routes/chat.py` / `server/stream_run_buffer.py` |
-| 用户点「终止」 | 取消本轮 task；已挂的订阅者干净收尾（**不产 error 帧**），库里记中断标记 | `RunHub.cancel` |
+| 用户点「终止」 | 任一 Gateway 可写入取消信号。持有任务的 Worker 取消本地执行，写入 `cancelled` 终态并发送取消标记的 `done` 帧，再确认队列任务 | `GatewayRunHub.cancel()` / `WorkerRunHub._watch()` |
 
 ---
 
@@ -344,9 +345,9 @@ PR 没建成就不写这条。
 | 步骤 | 代码 |
 | --- | --- |
 | 建会话 / 会话列表 / 删会话 | `api/routes/sessions.py`、`session/manager.py` |
-| 消息入口、SSE 订阅 | `api/routes/chat.py`、`server/runs.py` |
+| 请求入口、统一投递和 SSE 订阅 | `api/routes/chat.py`、`server/job_delivery.py`、`server/gateway_runs.py` |
 | 凭据脱敏、意图分类、分发、收尾 | `server/chat_submission.py`、`server/turn/*.py`（`HarnessService` 组合）、`server/intent.py` |
-| 运行宿主（断线不影响运行、跨 worker） | `server/runs.py`、`server/run_store.py` |
+| 任务认领、执行、取消和输出 | `server/agent_worker.py`、`server/worker_runs.py`、`server/run_store.py` |
 | 中间件（记忆 / 边界 / 委派闸门 / 循环守卫 / 兜底 / 脱敏） | `agent/middleware/*.py`、`infra/circuit.py` |
 | 形态 → 提示词 / 工具 / 子智能体 | `agent/profiles.py`、`agent/prompts.py`、`tools/register.py` |
 | 沙箱与工作区卷 | `sandbox/*.py` |

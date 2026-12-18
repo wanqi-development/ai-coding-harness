@@ -6,6 +6,7 @@ import asyncio
 import os
 import uuid
 from dataclasses import replace
+from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 
 import pytest
@@ -15,14 +16,18 @@ from redis.exceptions import TimeoutError as RedisTimeoutError
 
 from ai_coding_harness.api.routes import chat as chat_route
 from ai_coding_harness.config import Settings
-from ai_coding_harness.db.models import AgentSession, ExecutionRun
+from ai_coding_harness.core.interrupts import InterruptKind
+from ai_coding_harness.db.dao import interrupts
+from ai_coding_harness.db.models import AgentSession, ExecutionRun, TurnInterrupt
 from ai_coding_harness.server import job_delivery
 from ai_coding_harness.server.agent_worker import AgentWorker
 from ai_coding_harness.server.gateway_runs import GatewayRunHub
+from ai_coding_harness.server.interrupts import service as interrupt_service
 from ai_coding_harness.server.run_queue import ChatJob, RedisRunQueue, ResumeJob
 from ai_coding_harness.server.run_store import RedisRunLock, RunCursorExpired, run_buffer_key
 from ai_coding_harness.server.stream_run_buffer import RedisStreamRunBuffer
 from ai_coding_harness.server.worker_runs import WorkerRunHub
+from tests.interrupt_helpers import submit_choice
 from tests.postgres_database import PostgresTestDatabase, postgres_url
 from tests.run_fakes import chat_job
 from tests.session_cache_fake import StubSessionCache
@@ -55,8 +60,13 @@ async def execution_database():
         await database.dispose()
 
 
-@pytest.mark.parametrize("cancel", [False, True], ids=["complete", "cancel"])
-async def test_distributed_output_can_resume_from_each_gateway(redis_namespace, execution_database, cancel):
+@pytest.mark.parametrize(
+    ("execution_type", "cancel"), [("chat", False), ("chat", True), ("resume", False)],
+    ids=["chat-complete", "chat-cancel", "resume-complete"],
+)
+async def test_distributed_output_can_resume_from_each_gateway(
+    redis_namespace, execution_database, execution_type, cancel, monkeypatch,
+):
     redis, prefix = redis_namespace
     queue = RedisRunQueue(redis, prefix=prefix)
 
@@ -67,6 +77,24 @@ async def test_distributed_output_can_resume_from_each_gateway(redis_namespace, 
 
     class Service:
         async def chat(self, *_):
+            assert execution_type == "chat"
+            async for frame in self.output():
+                yield frame
+
+        async def resume_interrupt(self, active_session, interrupt_id, decision):
+            assert execution_type == "resume" and (interrupt_id, decision) == (pending_id, "allow")
+            async with execution_database.session() as db:
+                row = await db.get(TurnInterrupt, interrupt_id)
+                assert row.session_id == active_session.db_id and row.graph_interrupt_id == "checkpoint"
+                assert await interrupt_service.begin_resume(db, row=row, choice=decision) is not None
+            async for frame in self.output():
+                if frame["type"] == "done":
+                    async with execution_database.session() as db:
+                        row = await db.get(TurnInterrupt, interrupt_id)
+                        await interrupt_service.finish_request(db, row=row)
+                yield frame
+
+        async def output(self):
             yield {"type": "ai", "content": "first"}
             await release.wait()
             yield {"type": "ai", "content": "second"}
@@ -83,11 +111,26 @@ async def test_distributed_output_can_resume_from_each_gateway(redis_namespace, 
         queue=queue, buffer=new_buffer(), lock=lock, database=execution_database,
     )
     run_id, logical_id = uuid.uuid4().hex, uuid.uuid4().hex
+    pending_id = None
     async with execution_database.session() as db:
-        job_delivery.stage(
-            db, execution_id=run_id, session_id=session.db_id, thread_id=session.public_id,
-            run_id=logical_id, execution_type="chat", payload={"message": "hello"},
-        )
+        if execution_type == "resume":
+            pending = await interrupts.create_or_get_interrupt(
+                db, session_id=session.db_id, run_id=logical_id, execution_id=uuid.uuid4().hex,
+                kind=InterruptKind.GIT_APPROVAL, thread_id=session.public_id, request_hash="git",
+                payload={"options": [{"id": "allow"}], "action": "", "details": {}},
+                expires_at=datetime.now(UTC) + timedelta(minutes=5),
+            )
+            pending_id = pending.id
+            await interrupts.bind_checkpoint(
+                db, session_id=session.db_id, interrupt_id=pending.id,
+                graph_interrupt_id="checkpoint", continuation={},
+            )
+            run_id = await submit_choice(db, pending, "allow")
+        else:
+            job_delivery.stage(
+                db, execution_id=run_id, session_id=session.db_id, thread_id=session.public_id,
+                run_id=logical_id, execution_type="chat", payload={"message": "hello"},
+            )
     assert await job_delivery.deliver(execution_database, gateway, run_id)
     async with execution_database.session() as db:
         assert (await db.get(ExecutionRun, run_id)).status == "queued"
@@ -106,7 +149,18 @@ async def test_distributed_output_can_resume_from_each_gateway(redis_namespace, 
         database=execution_database,
     )
     job = await queue.claim(consumer=worker.consumer, block_ms=1)
-    assert job is not None and job.execution_id == run_id and job.run_id == logical_id
+    assert isinstance(job, ResumeJob if execution_type == "resume" else ChatJob)
+    assert job.execution_id == run_id and job.run_id == logical_id
+    original_ack = queue.ack
+
+    async def ack_after_finalization(**kwargs):
+        async with execution_database.session() as db:
+            assert (await db.get(ExecutionRun, run_id)).status == ("cancelled" if cancel else "completed")
+        frames = await new_buffer().read(run_buffer_key(session.public_id, run_id), 0)
+        assert frames[-1][1]["type"] == "done"
+        await original_ack(**kwargs)
+
+    monkeypatch.setattr(queue, "ack", ack_after_finalization)
     task = asyncio.create_task(worker._execute(job, asyncio.Semaphore(0)))
 
     def app_for(hub):
@@ -165,6 +219,9 @@ async def test_distributed_output_can_resume_from_each_gateway(redis_namespace, 
         await asyncio.wait_for(task, 3)
         async with execution_database.session() as db:
             assert (await db.get(ExecutionRun, run_id)).status == ("cancelled" if cancel else "completed")
+            if pending_id is not None:
+                pending = await db.get(TurnInterrupt, pending_id)
+                assert (pending.status, pending.resume_execution_id) == ("completed", run_id)
         assert not await queue.has_job(session.public_id)
         assert await redis.xpending(f"{prefix}agent-jobs", "agent-workers") == {
             "pending": 0, "min": None, "max": None, "consumers": [],

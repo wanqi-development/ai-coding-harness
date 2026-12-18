@@ -10,9 +10,7 @@ API 网关：
 uv run --locked python -m ai_coding_harness.main
 ```
 
-Gateway 负责 HTTP、SSE、认证、CSRF、普通业务 API、工作区准备接口和队列提交；
-它不执行 Agent、不调用模型、不运行业务工具。工作区准备与连接仍由 Gateway-owned
-`/workspace` API 完成，Agent 工具实际在 worker 中使用同一个沙箱。
+Gateway 负责 HTTP、SSE、认证、CSRF、普通业务 API、工作区准备和队列提交。`GatewayRunHub` 负责发布任务、查询执行状态、订阅输出和发送取消信号。待处理澄清与中断由 HTTP 路由直接查询 `HarnessService`。Gateway 的 `/workspace` 接口准备工作区，Worker 执行工具时连接同一个沙箱。
 
 Agent worker：
 
@@ -20,12 +18,11 @@ Agent worker：
 uv run --locked python -m ai_coding_harness.worker_main
 ```
 
-Worker 不暴露 HTTP 端口，只消费 `RUN_JOB_STREAM`，执行 LangGraph / 模型 / 工具 / 沙箱，
-并把事件写入共享 Redis Streams。
+`AgentWorker` 消费 `RUN_JOB_STREAM`，领取执行权并确认消息。`WorkerRunHub` 管理本地执行、租约续期、取消和退出清理，运行 LangGraph、调用模型与工具，并把事件写入共享 Redis Streams。
 
 ## Redis 数据
 
-- `harness:agent-jobs`：Redis Stream，consumer group 为 `harness:agent-workers`；
+- 默认 Redis Stream 为 `harness:agent-jobs`，消费者组为 `agent-workers`。名称分别由 `RUN_JOB_STREAM`、`RUN_JOB_GROUP` 配置。
 - `harness:queued:<session>` 保存当前入队任务的执行 ID。确认任务时按执行 ID 清理，迟到的确认不会清除下一次执行的标记。
 - `harness:active-job:<session>` 保存 Worker 消费心跳，用于延迟重领仍活跃的任务。
 - `harness:chat:<execution_id>` 和 `harness:resume:<execution_id>` 用于投递去重。
@@ -38,10 +35,11 @@ Worker 每 30 秒续一次 job heartbeat。进程崩溃后，pending message 在
 
 ## 一致性
 
-1. Gateway 在 PostgreSQL 的 `execution_runs` 写入 `queuing` 和待投递参数。Redis 确认入队后转为 `queued`，并清理待投递参数。Redis 临时不可用时，Gateway 每 3 秒扫描到期记录，按退避时间用原执行 ID 重试。
+1. Gateway 在 PostgreSQL 的 `execution_runs` 写入 `queuing` 和待投递参数。事务提交后，`job_delivery.deliver()` 将 Chat 或 Resume 任务统一交给 `GatewayRunHub.publish_job()`。Redis 确认入队后转为 `queued`，并清理待投递参数。Redis 临时不可用时，Gateway 每 3 秒扫描到期记录，按退避时间用原执行 ID 重试。
 2. Worker 通过独立 PostgreSQL 连接持有会话级 advisory lock，再将目标执行从 `queuing` 或 `queued` 条件更新为 `running`。前一种情况覆盖 Redis 已接收任务、Gateway 尚未收到确认的窗口。Worker 在执行前重载运行配置。
 3. Worker 完成数据库收尾后发送 `done`，再确认 Redis 任务。重领终态记录时直接确认，失去执行者的 `running` 记录按 `interrupted` 收尾，避免重放可能已经执行的工具。
 4. SSE 订阅使用 `execution_id` 和 `after`。任务排队时，Gateway 可依据数据库状态等待首帧。输出超出 Redis 保留窗口后，前端重新加载已持久化的会话记录。
+5. 任一 Gateway 可按执行 ID 写入 Redis 取消信号。持有任务的 Worker 收到信号后停止执行，提交 `cancelled` 并写出带取消标记的 `done` 帧，再 ACK 队列消息。断开的客户端可通过另一台 Gateway 按原执行 ID 和游标续读。
 
 新聊天响应通过 `X-Run-ID` 标识逻辑轮次，通过 `X-Execution-ID` 标识单次执行。执行审计按单次执行记录，QA 可按逻辑轮次聚合。
 
@@ -80,6 +78,8 @@ Gateway 同时扫描已到期的业务中断，无需用户刷新或打开页面
 Worker 准备失败时会更新执行和关联中断。扫描器根据数据库执行终态补偿未收尾的中断。
 
 ## 部署与迁移
+
+本次组件拆分和统一投递沿用已有数据库表与 Redis 消息格式。升级时请同步部署 Gateway 和 Worker。首次迁移到统一中断版本时，按以下顺序处理旧审批和数据库迁移。
 
 1. 暂停接收新聊天，保留旧 Gateway 和 Worker 处理已接收任务及待决审批。迁移前处理完依赖 `git_approvals` 的旧 Git 审批。迁移 `e307c8a9156b` 会删除该表，旧审批只留有 LangGraph checkpoint 时也无法恢复。
 2. 停止接收恢复请求，并停止旧 Gateway 和 Worker。核对目标数据库与 Alembic 版本，备份现有数据，然后运行 `uv run alembic upgrade head`。
