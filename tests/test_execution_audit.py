@@ -46,6 +46,7 @@ from ai_coding_harness.server.output_run_context import (
     current_execution_outcome,
     current_logical_run,
 )
+from ai_coding_harness.server.turn import execution_scope
 from ai_coding_harness.server.turn.continuation import TurnContinuation
 from ai_coding_harness.server.turn.runner import TurnExecutor
 from ai_coding_harness.tools.execution_audit import build_execution_audit_tools
@@ -61,6 +62,41 @@ class _FakeModel(GenericFakeChatModel):
 class _DisconnectedModel(_FakeModel):
     async def _agenerate(self, *args, **kwargs):
         raise ConnectionError("primary unavailable")
+
+
+@pytest.mark.parametrize("paused", [False, True])
+async def test_closing_executor_preserves_snapshots_only_after_approval(monkeypatch, paused):
+    context = turn_context()
+    context.pr.review_snapshot_dirs.add("/review/snapshot")
+    executor = TurnExecutor(
+        settings=Mock(), manager=Mock(), approvals=Mock(), changes=Mock(),
+        clarifications=Mock(), records=Mock(), usage=Mock(),
+    )
+    calls = []
+
+    async def execute(*args, **kwargs):
+        try:
+            yield {"type": "approval"} if paused else {"type": "ai"}
+        finally:
+            calls.append("close")
+
+    async def cleanup(backend, pr):
+        calls.append("cleanup")
+
+    monkeypatch.setattr(executor, "_execute", execute)
+    monkeypatch.setattr(execution_scope, "cleanup_pr_review_snapshots", cleanup)
+    outcome = ExecutionOutcome()
+    token = current_execution_outcome.set(outcome)
+    try:
+        stream = executor.execute(context, "coding", (), agent=Mock(), graph_input={})
+        assert await anext(stream) == ({"type": "approval"} if paused else {"type": "ai"})
+        await stream.aclose()
+    finally:
+        current_execution_outcome.reset(token)
+
+    assert calls == (["close"] if paused else ["close", "cleanup"])
+    assert outcome.status == ExecutionStatus.CANCELLED
+    assert context.execution_audit is None
 
 
 async def test_pause_and_resume_keep_distinct_executions_under_one_logical_run(monkeypatch):

@@ -26,24 +26,13 @@ from ai_coding_harness.agent.profiles import (
 from ai_coding_harness.agent.turn_context import TurnContext
 from ai_coding_harness.config import Settings
 from ai_coding_harness.db import Database
-from ai_coding_harness.db.dao.execution_runs import ExecutionStatus, transition
-from ai_coding_harness.observability.execution_audit import (
-    AUDIT_RUN_METADATA_KEY,
-    ExecutionRecorder,
-    sanitize,
-)
+from ai_coding_harness.observability.execution_audit import AUDIT_RUN_METADATA_KEY
 from ai_coding_harness.observability.logging import MAIN_AGENT
 from ai_coding_harness.safety.redact import redact
-from ai_coding_harness.server.output_run_context import (
-    current_execution_id,
-    current_execution_outcome,
-    current_logical_run,
-)
+from ai_coding_harness.server.output_run_context import current_logical_run
 from ai_coding_harness.session.manager import SessionManager
-from ai_coding_harness.tools.review import SAVE_REVIEW_TOOL, cleanup_pr_review_snapshots
+from ai_coding_harness.tools.review import SAVE_REVIEW_TOOL
 from ai_coding_harness.tools.work_task import WORK_TARGET_INTERRUPT
-
-logger = logging.getLogger(__name__)
 
 from .approvals import ApprovalStore
 from .changes import TurnChanges
@@ -53,9 +42,13 @@ from .common import (
     _PLAN_TOOLS,
 )
 from .continuation import TurnContinuation
+from .execution import TurnExecution
+from .execution_scope import TurnExecutionScope
 from .records import TurnRecords
 from .task_target import WorkTarget, bind_work_target
 from .usage import TurnUsage
+
+logger = logging.getLogger(__name__)
 
 
 def _elapsed_ms(started_at: float) -> int:
@@ -85,6 +78,7 @@ class TurnExecutor:
         self._records = records
         self._usage = usage
         self._database = database
+        self._execution_scope = TurnExecutionScope(database)
 
     async def execute(
         self,
@@ -98,77 +92,18 @@ class TurnExecutor:
         started_at: float | None = None,
         continuation: TurnContinuation | None = None,
     ) -> AsyncIterator[dict[str, Any]]:
-        session = context.session
-        audit = None
-        execution_id = current_execution_id.get()
-        outcome = current_execution_outcome.get()
-        logical_run_id = current_logical_run.get()
-        if self._database is not None and execution_id and logical_run_id:
-            project = getattr(getattr(session, "repo", None), "full_name", "")
-            task_id = context.task.task_id if context.task else None
-            try:
-                async with self._database.session() as db:
-                    started = await transition(
-                        db, execution_id=execution_id, session_id=session.db_id,
-                        expected=(ExecutionStatus.RUNNING,), status=ExecutionStatus.RUNNING,
-                        project=project, intent=intent, task_id=task_id,
-                    )
-            except Exception:
-                logger.warning("Could not update execution record %s", execution_id, exc_info=True)
-            else:
-                if started:
-                    audit = ExecutionRecorder(
-                        self._database, execution_id=execution_id, logical_run_id=logical_run_id, terms=terms,
-                    )
-        context.execution_audit = audit
-        paused = False
-        status = ExecutionStatus.COMPLETED
-        detail: dict[str, Any] = {}
-        try:
-            async with aclosing(self._execute(
+        execution = TurnExecution(context, intent, terms)
+        async with (
+            self._execution_scope.open(execution),
+            aclosing(self._execute(
                 context, intent, terms,
                 clarification=clarification, started_at=started_at,
                 agent=agent, graph_input=graph_input, continuation=continuation,
-            )) as stream:
-                async for frame in stream:
-                    if frame["type"] == "approval" or (frame["type"] == "done" and frame.get("paused")):
-                        paused = True
-                        status = ExecutionStatus.PAUSED
-                    yield frame
-        except (asyncio.CancelledError, GeneratorExit):
-            status = ExecutionStatus.CANCELLED
-            raise
-        except Exception as exc:
-            status = ExecutionStatus.FAILED
-            detail = {"error_type": type(exc).__name__, "message": redact(str(exc), terms)[:800]}
-            raise
-        finally:
-            if not paused and context.pr.review_snapshot_dirs:
-                try:
-                    await cleanup_pr_review_snapshots(context.runtime.backend, context.pr)
-                except Exception:
-                    logger.exception("回收 PR 审查快照失败")
-            context.execution_audit = None
-            if context.guard.aborted is not None:
-                status = ExecutionStatus.INTERRUPTED
-                detail = {"message": context.guard.aborted.marker, **context.guard.aborted.extra}
-            if outcome is not None and status != ExecutionStatus.COMPLETED:
-                outcome.status = status
-                outcome.detail = sanitize(detail, terms)
-            if audit is not None:
-                task = context.task
-                try:
-                    if task is not None:
-                        async with self._database.session() as db:
-                            await transition(
-                                db, execution_id=audit.execution_id, session_id=session.db_id,
-                                expected=(ExecutionStatus.RUNNING,), status=ExecutionStatus.RUNNING,
-                                task_id=task.task_id,
-                            )
-                except Exception:
-                    logger.warning("Could not finalize execution %s", audit.execution_id, exc_info=True)
-                finally:
-                    await audit.finish()
+            )) as stream,
+        ):
+            async for frame in stream:
+                execution.observe_frame(frame)
+                yield frame
 
     async def _execute(
         self,
