@@ -30,7 +30,7 @@ class GatewayRunHub:
         database: Database | None = None,
     ) -> None:
         self._buffer = buffer
-        self._lock = lock
+        self.execution_lock = lock
         self._queue = queue
         self._database = database
 
@@ -47,16 +47,13 @@ class GatewayRunHub:
             return True
         if await self._queue.has_job(session_id):
             return True
-        return await has_running_output(self._buffer, self._lock, session_id)
-
-    async def has_execution_lease(self, session_id: str) -> bool:
-        return await self._lock.held(session_id)
+        return await has_running_output(self._buffer, self.execution_lock, session_id)
 
     async def is_busy_for_archive(self, session_id: str) -> bool:
         if await self.is_running(session_id):
             return True
         # The worker can still hold the lease before any output is visible.
-        return not self._lock.cross_process or await self.has_execution_lease(session_id)
+        return not self.execution_lock.cross_process or await self.execution_lock.held(session_id)
 
     async def _active_execution(self, session_id: str) -> str | None:
         if self._database is None:
@@ -78,7 +75,7 @@ class GatewayRunHub:
         if execution_id := await self._active_execution(session_id):
             await self._buffer.request_cancel(run_buffer_key(session_id, execution_id))
             return True
-        if not self._lock.cross_process:
+        if not self.execution_lock.cross_process:
             return False
         return await request_output_cancel(self._buffer, session_id, await self.latest_run_id(session_id))
 

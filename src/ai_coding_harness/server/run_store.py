@@ -39,7 +39,12 @@ def run_buffer_key(session_id: str, run_id: str) -> str:
     return f"{session_id}:{run_id}"
 
 
+class LeaseLost(RuntimeError):
+    """The current holder can no longer prove ownership."""
+
+
 class RunLease(Protocol):
+    async def check(self) -> None: ...
     async def release(self) -> None: ...
 
 

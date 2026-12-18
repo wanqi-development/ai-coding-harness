@@ -92,7 +92,7 @@ async def test_worker_claims_database_execution_without_output_and_does_not_repl
         assert calls == ["hello"]
         assert queue.ack.await_count == 2
         assert [frame["type"] for _, frame in await buffer.read(output_key, 0)] == ["ai", "done"]
-        await execution_lifecycle.reconcile_abandoned(database)
+        await execution_lifecycle.reconcile_abandoned(database, runs.execution_lock)
         async with database.session() as db:
             assert (await db.get(ExecutionRun, execution_id)).status == "completed"
             assert (await db.get(ExecutionRun, abandoned_id)).status == "interrupted"

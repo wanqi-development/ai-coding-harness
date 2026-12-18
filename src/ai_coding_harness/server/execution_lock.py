@@ -11,6 +11,8 @@ from redis.exceptions import ConnectionError as RedisConnectionError
 from redis.exceptions import LockNotOwnedError, RedisError
 from redis.exceptions import TimeoutError as RedisTimeoutError
 
+from ai_coding_harness.server.run_store import LeaseLost
+
 logger = logging.getLogger(__name__)
 
 
@@ -22,16 +24,17 @@ class RedisLease:
         self._interval = ttl / 4
         self._guard = guard
         self._on_lost = on_lost
+        self._deadline = started + 3 * self._interval
         self._watchdog = asyncio.create_task(self._watch(started), name=f"watchdog:{lock.name}")
 
     async def _watch(self, started: float) -> None:
         # Count from the request start, not the reply. Reserve the last quarter
         # of each TTL for stopping the agent before another holder can enter.
         loop = asyncio.get_running_loop()
-        delay = self._interval
+        delay = max(0, started + self._interval - loop.time())
         try:
             while True:
-                deadline = started + 3 * self._interval
+                deadline = self._deadline
                 await asyncio.sleep(delay)
                 attempt = loop.time()
                 if attempt >= deadline:
@@ -51,11 +54,22 @@ class RedisLease:
                 if loop.time() >= deadline:
                     break
                 started = attempt
+                self._deadline = started + 3 * self._interval
                 delay = max(0, started + self._interval - loop.time())
         except Exception:
             logger.exception("执行锁续期异常：%s", self._lock.name)
         logger.warning("无法确认执行锁所有权，停止执行：%s", self._lock.name)
+        self._deadline = 0
         self._on_lost()
+
+    async def check(self) -> None:
+        """Reject stale work even when the watchdog has not polled yet."""
+        loop = asyncio.get_running_loop()
+        if loop.time() < self._deadline:
+            async with asyncio.timeout_at(min(self._deadline, loop.time() + self._guard)):
+                if await self._lock.owned() and loop.time() < self._deadline:
+                    return
+        raise LeaseLost(self._lock.name)
 
     async def release(self) -> None:
         self._watchdog.cancel()

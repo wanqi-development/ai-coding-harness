@@ -13,13 +13,14 @@ import pytest
 from fastapi import FastAPI
 from redis.asyncio import Redis
 from redis.exceptions import TimeoutError as RedisTimeoutError
+from sqlalchemy import text
 
 from ai_coding_harness.api.routes import chat as chat_route
 from ai_coding_harness.config import Settings
 from ai_coding_harness.core.interrupts import InterruptKind
 from ai_coding_harness.db.dao import interrupts
 from ai_coding_harness.db.models import AgentSession, ExecutionRun, TurnInterrupt
-from ai_coding_harness.server import job_delivery
+from ai_coding_harness.server import execution_lifecycle, job_delivery
 from ai_coding_harness.server.agent_worker import AgentWorker
 from ai_coding_harness.server.execution_lock import RedisRunLock
 from ai_coding_harness.server.gateway_runs import GatewayRunHub
@@ -59,6 +60,125 @@ async def execution_database():
         yield database
     finally:
         await database.dispose()
+
+
+@pytest.mark.parametrize("loss", [False, True], ids=["renew", "lost"])
+async def test_worker_lease_covers_preparation_execution_and_recovery(redis_namespace, execution_database, loss):
+    redis, prefix = redis_namespace
+    database = execution_database
+    queue = RedisRunQueue(redis, prefix=prefix)
+    ttl = 4
+    lock = RedisRunLock(redis, prefix=prefix, ttl_seconds=ttl)
+    other = RedisRunLock(redis, prefix=prefix, ttl_seconds=ttl)
+    preparing, start, running, finish = (asyncio.Event() for _ in range(4))
+    job = chat_job(str(uuid.uuid4()), "hold")
+    parallel = chat_job(str(uuid.uuid4()), "independent")
+    key = f"{prefix}run:{job.session_id}:lock"
+    async with database.session() as db:
+        for item in (job, parallel):
+            owner = AgentSession(public_id=uuid.UUID(item.session_id))
+            db.add(owner)
+            await db.flush()
+            job_delivery.stage(
+                db, execution_id=item.execution_id, session_id=owner.id, thread_id=item.session_id,
+                run_id=item.run_id, execution_type="chat", payload={"message": item.message},
+            )
+
+    async def load(session_id):
+        preparing.set()
+        await start.wait()
+        return SimpleNamespace(public_id=session_id)
+
+    class Service:
+        async def chat(self, session, message):
+            if session.public_id == job.session_id:
+                running.set()
+                await finish.wait()
+            yield {"type": "done"}
+
+    def worker_for(locks):
+        hub = WorkerRunHub(
+            Service(), buffer=RedisStreamRunBuffer(redis, prefix=prefix, ttl_seconds=30, max_frames=10),
+            lock=locks, poll_interval=30,
+        )
+        return AgentWorker(
+            settings=Settings(_env_file=None), runs=hub, queue=queue, session_loader=load, database=database,
+        )
+
+    worker, contender = worker_for(lock), worker_for(other)
+    task = asyncio.create_task(worker._execute_durable(database, job))
+    try:
+        await asyncio.wait_for(preparing.wait(), 5)
+        assert await other.held(job.session_id)
+        assert database._engine.pool.checkedout() == 0
+        assert not await contender._execute_durable(database, job)
+        await execution_lifecycle.reconcile_abandoned(database, other)
+        start.set()
+        await asyncio.wait_for(running.wait(), 5)
+        assert database._engine.pool.checkedout() == 0
+        assert await asyncio.wait_for(contender._execute_durable(database, parallel), 3)
+        async with database.session() as db:
+            assert (await db.get(ExecutionRun, parallel.execution_id)).status == "completed"
+        assert not task.done()
+        # The former dedicated NullPool connection was invisible to checkedout().
+        async with database.session() as db:
+            assert not await db.scalar(text("""
+                SELECT EXISTS (
+                    SELECT FROM pg_locks
+                    WHERE locktype = 'advisory' AND granted AND objsubid = 1
+                      AND (classid::bigint << 32 | objid::bigint) = hashtextextended(:key, 0)
+                )
+            """), {"key": f"execution:{job.session_id}"})
+        if loss:
+            await redis.set(key, "successor", xx=True, ex=10)
+            assert not await asyncio.wait_for(task, 3)
+            assert await redis.get(key) == b"successor"
+            await execution_lifecycle.reconcile_abandoned(database, other)
+            async with database.session() as db:
+                assert (await db.get(ExecutionRun, job.execution_id)).status == "running"
+            await redis.delete(key)
+            await execution_lifecycle.reconcile_abandoned(database, other)
+        else:
+            await asyncio.sleep(ttl + 0.2)
+            assert not await contender._execute_durable(database, job)
+            finish.set()
+            assert await asyncio.wait_for(task, 3)
+        assert not await other.held(job.session_id)
+        async with database.session() as db:
+            assert (await db.get(ExecutionRun, job.execution_id)).status == ("interrupted" if loss else "completed")
+        assert await contender._execute_durable(database, job)
+    finally:
+        start.set()
+        finish.set()
+        await asyncio.gather(task, return_exceptions=True)
+        await worker._runs.shutdown()
+        await contender._runs.shutdown()
+
+
+async def test_sweeper_rechecks_status_after_acquiring_lease(redis_namespace, execution_database, monkeypatch):
+    redis, prefix = redis_namespace
+    lock = RedisRunLock(redis, prefix=prefix)
+    job = chat_job(str(uuid.uuid4()), "queued again")
+    async with execution_database.session() as db:
+        owner = AgentSession(public_id=uuid.UUID(job.session_id))
+        db.add(owner)
+        await db.flush()
+        db.add(ExecutionRun(
+            id=job.execution_id, session_id=owner.id, thread_id=job.session_id, run_id=job.run_id,
+            status="running", execution_type="chat", created_at=datetime.now(UTC),
+        ))
+    acquire = lock.acquire
+
+    async def requeue_before_acquire(session_id, *, on_lost):
+        async with execution_database.session() as db:
+            (await db.get(ExecutionRun, job.execution_id)).status = "queued"
+        return await acquire(session_id, on_lost=on_lost)
+
+    monkeypatch.setattr(lock, "acquire", requeue_before_acquire)
+    await execution_lifecycle.reconcile_abandoned(execution_database, lock)
+    async with execution_database.session() as db:
+        assert (await db.get(ExecutionRun, job.execution_id)).status == "queued"
+    assert not await lock.held(job.session_id)
 
 
 @pytest.mark.parametrize(
@@ -155,6 +275,7 @@ async def test_distributed_output_can_resume_from_each_gateway(
     original_ack = queue.ack
 
     async def ack_after_finalization(**kwargs):
+        assert not await lock.held(session.public_id)
         async with execution_database.session() as db:
             assert (await db.get(ExecutionRun, run_id)).status == ("cancelled" if cancel else "completed")
         frames = await new_buffer().read(run_buffer_key(session.public_id, run_id), 0)

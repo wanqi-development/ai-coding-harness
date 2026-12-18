@@ -1,7 +1,7 @@
 """Execute Agent jobs and manage Worker-local tasks.
 
 Workers share Redis Streams and use a watcher for cross-process cancellation
-and a separate watchdog for lock renewal.
+while AgentWorker manages the execution lease.
 """
 
 from __future__ import annotations
@@ -28,7 +28,6 @@ from ai_coding_harness.server.run_store import (
     RunBuffer,
     RunCursorExpired,
     RunInProgress,
-    RunLease,
     RunLock,
     has_running_output,
     request_output_cancel,
@@ -54,8 +53,6 @@ class _Local:
     execution_id: str
     task: asyncio.Task | None = None
     started: bool = False
-    finishing: bool = False
-    lease_lost: bool = False
     cancel_requested: bool = False
     done: bool = False
     watcher: asyncio.Task | None = None
@@ -81,10 +78,11 @@ class WorkerRunHub:
     ) -> None:
         self._service = service
         self._buffer = buffer
-        self._lock = lock
+        self.execution_lock = lock
         self._poll = poll_interval
         self._text_batch_chars = max(1, int(text_batch_chars))
         self._text_batch_flush_seconds = max(0.0, float(text_batch_flush_seconds))
+        self._starting: set[str] = set()
         self._runs: dict[str, _Local] = {}
 
     async def execute_job(
@@ -95,16 +93,9 @@ class WorkerRunHub:
         current = self._runs.get(session_id)
         if current is not None and not current.done:
             raise RunInProgress(session_id)
-        run = _Local(execution_id=job.execution_id or "", session=session)
-
-        def on_lost() -> None:
-            run.lease_lost = True
-            if not run.finishing:
-                self._request_local_cancel(run)
-
-        lease = await self._lock.acquire(session_id, on_lost=on_lost)
-        if lease is None:
+        if session_id in self._starting:
             raise RunInProgress(session_id)
+        self._starting.add(session_id)
         try:
             if isinstance(job, ChatJob) and await self._has_pending_interrupt(session):
                 raise RunInProgress(session_id)
@@ -113,16 +104,13 @@ class WorkerRunHub:
                 execution_id = await self._buffer.latest_run_id(session_id)
             if execution_id is None:
                 raise RunCursorExpired(session_id)
-            if run.lease_lost:
-                raise RunInProgress(session_id)
-        except BaseException:
-            await lease.release()
-            raise
+        finally:
+            self._starting.discard(session_id)
+        run = _Local(execution_id=execution_id, session=session)
         job = replace(job, execution_id=execution_id, run_id=job.run_id or execution_id)
-        run.execution_id = execution_id
         self._runs[session_id] = run
-        run.task = asyncio.create_task(self._pump(session, job, run, finalize, lease), name=f"run:{session_id}")
-        if self._lock.cross_process:
+        run.task = asyncio.create_task(self._pump(session, job, run, finalize), name=f"run:{session_id}")
+        if self.execution_lock.cross_process:
             run.watcher = asyncio.create_task(
                 self._watch(session_id, run), name=f"watch:{session_id}"
             )
@@ -142,7 +130,6 @@ class WorkerRunHub:
 
     async def _pump(
         self, session: Session, job: AgentJob, run: _Local, finalize: FinalizeExecution | None,
-        lease: RunLease,
     ) -> None:
         session_id = job.session_id
         output_key = run_buffer_key(session_id, run.execution_id)
@@ -200,24 +187,18 @@ class WorkerRunHub:
             outcome.status = ExecutionStatus.FAILED
             output.offer({"type": "error", "error": RUN_ERROR_MESSAGE})
         finally:
-            run.finishing = True
             current_logical_run.reset(run_token)
             current_execution_id.reset(execution_token)
             current_execution_outcome.reset(outcome_token)
             try:
                 await output.finish()
                 if finalize:
-                    if run.lease_lost:
-                        outcome.status = ExecutionStatus.INTERRUPTED
                     await finalize(outcome.status, outcome.detail)
                     await self._close_output(output_key, final_frame)
                 else:
                     await self._buffer.finish(output_key)
             finally:
-                try:
-                    await lease.release()
-                finally:
-                    run.done = True
+                run.done = True
 
     async def _close_output(self, key: str, frame: dict[str, Any]) -> None:
         try:
@@ -244,14 +225,11 @@ class WorkerRunHub:
         lookup = getattr(self._service, "pending_interrupt", None)
         return lookup is not None and bool(await lookup(session))
 
-    async def has_execution_lease(self, session_id: str) -> bool:
-        return await self._lock.held(session_id)
-
     async def is_running(self, session_id: str) -> bool:
         local = self._runs.get(session_id)
         if local is not None and not local.done:
             return True
-        return await has_running_output(self._buffer, self._lock, session_id)
+        return await has_running_output(self._buffer, self.execution_lock, session_id)
 
     async def is_output_interrupted(self, session: Session, execution_id: str) -> bool:
         check = getattr(self._service, "is_output_interrupted", None)
@@ -268,7 +246,10 @@ class WorkerRunHub:
         local = self._runs.get(session_id)
         if local is None or local.task is None:
             return
-        await asyncio.shield(local.task)
+        # A cancelled waiter drains the pump after requesting cancellation.
+        # Keep its result available for that second wait, including lease loss.
+        await asyncio.wait({local.task})
+        local.task.result()
 
     async def fail_resume_execution(self, job: AgentJob) -> None:
         if isinstance(job, ResumeJob) and job.execution_id:
@@ -292,7 +273,7 @@ class WorkerRunHub:
         local = self._runs.get(session_id)
         if local is not None and not local.done:
             return self._request_local_cancel(local)
-        if not self._lock.cross_process:
+        if not self.execution_lock.cross_process:
             return False
         selected = await self._buffer.latest_run_id(session_id)
         return await request_output_cancel(self._buffer, session_id, selected)

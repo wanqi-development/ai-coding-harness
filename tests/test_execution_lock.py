@@ -8,9 +8,7 @@ import pytest
 from redis.asyncio import Redis
 from redis.exceptions import ConnectionError as RedisConnectionError
 
-from ai_coding_harness.db.dao.execution_runs import ExecutionStatus
 from ai_coding_harness.server.execution_lock import RedisRunLock
-from tests.run_fakes import GatedService, StubSession, build_test_run_hub, chat_job
 
 
 @pytest.fixture
@@ -99,24 +97,3 @@ async def test_disconnected_client_never_grants_or_renews_without_redis(clients,
     finally:
         await lease.release()
     assert lease._watchdog.done()
-
-
-async def test_worker_stops_on_lock_loss_even_if_cancel_poll_is_slow(clients):
-    first, second, prefix = clients
-    lock = RedisRunLock(first, prefix=prefix, ttl_seconds=1)
-    service = GatedService([{"type": "done"}])
-    hub = build_test_run_hub(service, lock=lock, poll_interval=30)
-    outcomes = []
-
-    async def finalize(status, detail):
-        outcomes.append(status)
-
-    try:
-        await hub.execute_job(StubSession(), chat_job("s", "hi"), finalize=finalize)
-        await asyncio.sleep(0.05)
-        await second.delete(f"{prefix}run:s:lock")
-        await asyncio.wait_for(hub.wait("s"), 2)
-        assert outcomes == [ExecutionStatus.INTERRUPTED]
-        assert not await lock.held("s")
-    finally:
-        await hub.shutdown()

@@ -110,9 +110,7 @@ async def sweep(database: Database, runs: GatewayRunHub) -> None:
             logger.exception("中断超时处理失败 interrupt_id=%s", interrupt_id)
     await job_delivery.retry_due(database, runs)
 
-    await execution_lifecycle.reconcile_abandoned(
-        database, runs.has_execution_lease if isinstance(runs, GatewayRunHub) else None,
-    )
+    await execution_lifecycle.reconcile_abandoned(database, runs.execution_lock)
     async with database.session() as db:
         unfinished = list(await db.scalars(
             select(TurnInterrupt)

@@ -87,9 +87,9 @@ async def test_worker_entrypoint_loads_session_and_executes_job(monkeypatch):
     queue = SimpleNamespace(prepare=AsyncMock(), ack=AsyncMock(), touch=AsyncMock())
     runs = SimpleNamespace(execute_job=AsyncMock(), wait=AsyncMock(), fail_external_run=AsyncMock())
 
-    @asynccontextmanager
-    async def execution_lease():
-        yield SimpleNamespace(scalar=AsyncMock(return_value=True), execute=AsyncMock())
+    from tests.memory_run_store import MemoryRunLock
+
+    runs.execution_lock = MemoryRunLock()
 
     @asynccontextmanager
     async def database_session():
@@ -100,7 +100,7 @@ async def test_worker_entrypoint_loads_session_and_executes_job(monkeypatch):
 
     runtime = SimpleNamespace(
         runs=runs, run_jobs=queue,
-        database=SimpleNamespace(execution_lease=execution_lease, session=database_session),
+        database=SimpleNamespace(session=database_session),
         manager=object(), session_cache=object(),
     )
     loaded = []

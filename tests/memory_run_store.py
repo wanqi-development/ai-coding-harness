@@ -129,6 +129,9 @@ class MemoryLease:
     held: set[str]
     session_id: str
 
+    async def check(self) -> None:
+        assert self.session_id in self.held
+
     async def release(self) -> None:
         self.held.discard(self.session_id)
 

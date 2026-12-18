@@ -37,7 +37,7 @@ async def execute_test_chat(hub: WorkerRunHub, session_id: str, session: Any, me
 
 
 def output_gateway_for(hub: WorkerRunHub) -> GatewayRunHub:
-    return GatewayRunHub(buffer=hub._buffer, lock=hub._lock, queue=RedisRunQueue(None, prefix="test:"))
+    return GatewayRunHub(buffer=hub._buffer, lock=hub.execution_lock, queue=RedisRunQueue(None, prefix="test:"))
 
 
 class StubSession:

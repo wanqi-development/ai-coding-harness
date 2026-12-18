@@ -4,8 +4,8 @@ from enum import StrEnum
 from typing import Any
 from uuid import UUID
 
-from sqlalchemy import func, or_, select, update
-from sqlalchemy.ext.asyncio import AsyncConnection, AsyncSession
+from sqlalchemy import or_, update
+from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.sql.elements import ColumnElement
 
 from ai_coding_harness.db.models import ExecutionRun
@@ -24,12 +24,6 @@ class ExecutionStatus(StrEnum):
 
 WAITING = (ExecutionStatus.QUEUING, ExecutionStatus.QUEUED)
 ACTIVE = (*WAITING, ExecutionStatus.RUNNING)
-
-
-async def try_session_execution_lock(db: AsyncSession | AsyncConnection, public_id: str) -> bool:
-    return bool(await db.scalar(
-        select(func.pg_try_advisory_xact_lock(func.hashtextextended(f"execution:{public_id}", 0)))
-    ))
 
 
 def matching_executions(identifier: UUID) -> ColumnElement[bool]:
