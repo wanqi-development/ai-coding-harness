@@ -403,11 +403,7 @@ class Settings(BaseSettings):
     )
     # JSON policy overrides keyed by "default", agent role, or main-agent form.
     context_compaction_policies: str = os.getenv("CONTEXT_COMPACTION_POLICIES", "{}")
-    # 摘要那次调用最多吃多少 token（上游 ``trim_tokens_to_summarize``）。上游**工厂**的默认是
-    # ``None`` ＝完全不裁，等于把被逐出的全部历史再发一遍给主控那个贵模型，还可能自己溢出
-    # （溢出时它不像主调用那样有兜底，会把整轮带崩）。原始全文另有 offload
-    # （``/conversation_history/{thread_id}.md``）且摘要里带路径可回看，所以这里裁掉的是
-    # 「更早的那部分不进摘要」，不是「丢了」。
+    # 摘要调用读取的历史消息上限。原文另行归档，最近消息的保留范围按当次可用输入预算计算。
     context_summary_input_tokens: int = int(
         os.getenv("CONTEXT_SUMMARY_INPUT_TOKENS", "40000")
     )
