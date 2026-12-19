@@ -467,6 +467,56 @@ async def test_approved_request_executes_after_parallel_tool_results(monkeypatch
     assert result["messages"][-1].content == "continued"
 
 
+def _with_approved_compaction(history, offered):
+    tool = "request_context_compaction"
+    return [
+        *history,
+        AIMessage(content="", tool_calls=[{"id": "comp", "name": tool, "args": {}}]),
+        ToolMessage(
+            content="approved", name=tool, tool_call_id="comp",
+            artifact={"decision": "approved", "candidate_ids": offered["candidate_ids"]},
+        ),
+    ]
+
+
+@pytest.mark.parametrize("failure", ["summary_error", "insufficient_savings"])
+async def test_ordinary_compaction_failure_keeps_original_history(monkeypatch, failure):
+    middleware = build_summarization(_model(window=18_500), _backend(), _settings())
+    history = _long_history(4)
+    before = await middleware.awrap_model_call(_request(history), _ok_handler)
+    messages = _with_approved_compaction(history, before.command.update[COMPACTION_STATE_KEY])
+    execute = AsyncMock(return_value=(messages[1:], {}))
+    if failure == "summary_error":
+        execute.side_effect = RuntimeError("summary unavailable")
+    monkeypatch.setattr(middleware, "_execute_compaction", execute)
+    handler = AsyncMock(side_effect=_ok_handler)
+
+    result = await middleware.awrap_model_call(_request(messages, state=before.command.update), handler)
+
+    execute.assert_awaited_once()
+    assert handler.await_args.args[0].messages == messages
+    assert "_summarization_event" not in result.command.update
+
+
+async def test_emergency_compacts_without_an_agent_request(monkeypatch):
+    middleware = build_summarization(_model(window=16_500), _backend(), _settings())
+    history = _long_history(4)
+    monkeypatch.setattr(middleware, "_acreate_summary", AsyncMock(return_value="summary"))
+    monkeypatch.setattr(
+        middleware, "_aoffload_inline_media", AsyncMock(side_effect=lambda _, msgs: (msgs, 0))
+    )
+    archive = AsyncMock(return_value="/conversation_history/test.md")
+    monkeypatch.setattr(middleware, "_aoffload_to_backend", archive)
+    handler = AsyncMock(side_effect=_ok_handler)
+
+    result = await middleware.awrap_model_call(_request(history), handler)
+
+    event = result.command.update["_summarization_event"]
+    assert event["cutoff_index"] == 3
+    assert handler.await_args.args[0].messages == [event["summary_message"], history[-1]]
+    archive.assert_awaited_once()
+
+
 async def test_revalidate_offered_range_when_the_input_budget_grows(monkeypatch):
     middleware = build_summarization(_model(window=21_120), _backend(), _settings())
     history = [
@@ -480,15 +530,7 @@ async def test_revalidate_offered_range_when_the_input_budget_grows(monkeypatch)
     assert offered["candidate_ids"] == ["old", "middle"]
 
     # 系统提示变短后，原候选末条落入了应保留的最近 25%，旧申请不能再执行。
-    tool = "request_context_compaction"
-    messages = [
-        *history,
-        AIMessage(content="", tool_calls=[{"id": "comp", "name": tool, "args": {}}]),
-        ToolMessage(
-            content="approved", name=tool, tool_call_id="comp",
-            artifact={"decision": "approved", "candidate_ids": offered["candidate_ids"]},
-        ),
-    ]
+    messages = _with_approved_compaction(history, offered)
     execute = AsyncMock()
     monkeypatch.setattr(middleware, "_execute_compaction", execute)
     handler = AsyncMock(side_effect=_ok_handler)
