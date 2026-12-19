@@ -7,7 +7,11 @@ from dataclasses import dataclass, field, replace
 from ai_coding_harness.config import Settings
 from ai_coding_harness.core.codeplatform import Platform, RepoSpec, parse_repo_url
 from ai_coding_harness.db import Database
-from ai_coding_harness.db.dao.session_repositories import RepositoryBinding, list_bindings, repository_index
+from ai_coding_harness.db.dao.session_repositories import (
+    RepositoryBinding,
+    list_bindings,
+    repository_index,
+)
 from ai_coding_harness.db.models import AgentSession
 from ai_coding_harness.session.user_runtime import UserRuntimeSettings, load_user_runtime_settings
 
@@ -17,6 +21,7 @@ class Session:
     """会话级身份和配置，仓库按 session_repositories.id 索引。"""
 
     public_id: str  # 对外会话 ID（uuid）
+    title: str | None = field(default=None, kw_only=True)  # 会话标题，用于显示在 UI 中
     db_id: int  # 业务库内部主键
     user_id: int | None = None
     runtime_settings: UserRuntimeSettings | None = field(default=None, repr=False)
@@ -65,7 +70,7 @@ class Session:
         """Load stable fields. Settings and bindings are refreshed separately."""
         return cls(
             public_id=str(row.public_id), db_id=row.id, user_id=row.user_id,
-            status=row.status,
+            status=row.status, title=row.title,
         )
 
 

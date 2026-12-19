@@ -42,9 +42,11 @@ async def test_overlapping_chats_do_not_share_intent_usage_or_live_throttle(monk
     monkeypatch.setattr(intent_module, "detect_intent", classify)
     # Keep both runs in the same throttle window without changing asyncio's clock.
     monkeypatch.setattr(usage_module, "time", SimpleNamespace(monotonic=lambda: 10.0))
+    settings = Settings(_env_file=None, intent_history_turns=0, intent_llm_enabled=False)
     service = HarnessService(
-        settings=Settings(_env_file=None, intent_history_turns=0, intent_llm_enabled=False),
+        settings=settings,
         manager=SimpleNamespace(
+            settings_for=lambda _: settings,
             ensure_runtime=ensure_runtime,
             get_agent=build_agent,
             thread_id=lambda s: s.public_id,
@@ -60,6 +62,7 @@ async def test_overlapping_chats_do_not_share_intent_usage_or_live_throttle(monk
             SimpleNamespace(
                 db_id=id,
                 public_id=f"session-{id}",
+                title=None,
                 repo=GiteeRepo(owner="team", repo="app", token=""),
             ),
             message,
@@ -97,14 +100,16 @@ async def test_chat_turn_adds_inherited_messages_only_before_child_has_a_checkpo
         SimpleNamespace(values={"messages": [parent_reply]}),
     ])
     runtime = SimpleNamespace(backend=None)
+    settings = Settings(_env_file=None)
     manager = SimpleNamespace(
+        settings_for=lambda _: settings,
         ensure_runtime=AsyncMock(return_value=runtime),
         get_agent=lambda *_args: agent,
         thread_id=lambda session: session.public_id,
     )
     database = SimpleNamespace(session=db_session)
-    service = HarnessService(settings=Settings(_env_file=None), manager=manager, database=database)
-    child = SimpleNamespace(db_id=2, public_id="child", repo=None)
+    service = HarnessService(settings=settings, manager=manager, database=database)
+    child = SimpleNamespace(db_id=2, public_id="child", repo=None, title="已有标题")
     inherited = AsyncMock(return_value=[parent_reply])
     monkeypatch.setattr(chat_module, "inherited_checkpoint_messages", inherited)
     monkeypatch.setattr(service._intents, "detect", AsyncMock(return_value=IntentDecision("qa", SOURCE_LLM, "")))
@@ -117,6 +122,7 @@ async def test_chat_turn_adds_inherited_messages_only_before_child_has_a_checkpo
         assert frames[-1] == {"type": "done"}
         assert all(frame["type"] != "error" for frame in frames)
 
+    service._records.name_session.assert_not_awaited()
     assert inputs == [
         {"messages": [parent_reply, {"role": "user", "content": "第一次提问"}]},
         {"messages": [{"role": "user", "content": "第二次提问"}]},

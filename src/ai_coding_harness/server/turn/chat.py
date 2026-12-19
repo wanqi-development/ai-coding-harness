@@ -80,8 +80,7 @@ class ChatTurn:
         每个会话级请求都从那儿过，连 ``/workspace`` 触发的 provisioning 也算这个会话的日志。
         """
         started_at = time.perf_counter()
-        get_settings = getattr(self._manager, "settings_for", None)
-        settings = get_settings(session) if get_settings is not None else self._settings
+        settings = self._manager.settings_for(session)
         terms = credential_terms(settings, session.repo)
         detector = credential_detector(terms)
         message = redact_credentials(message, detector)
@@ -143,7 +142,8 @@ class ChatTurn:
             content=record_content,
             extra=record_extra,
         )
-        await self._records.name_session(session, message)
+        if not session.title:
+            await self._records.name_session(session, message)
 
         request.message = message
         # 工作区到这一跳才准备：拒收的消息上面就 return 了，不会白建一个容器

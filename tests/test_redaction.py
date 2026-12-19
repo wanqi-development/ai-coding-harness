@@ -413,6 +413,9 @@ class _FakeManager:
     def __init__(self, events: list[dict]) -> None:
         self._events = events
 
+    def settings_for(self, session: Any) -> Settings:
+        return Settings(_env_file=None, intent_llm_enabled=False, intent_history_turns=0)
+
     async def ensure_runtime(self, session: Any) -> SimpleNamespace:
         """工作区运行时（这里只当搬运工：把会话上挂的假沙箱交出去）。"""
         return SimpleNamespace(sandbox=session.sandbox, backend=None)
@@ -493,6 +496,7 @@ class TestServiceOutputs:
         session = SimpleNamespace(
             public_id=uuid.uuid4(),
             db_id=1,
+            title=None,
             repo=GiteeRepo(owner="o", repo="r", token=FAKE),
             repo_url="https://gitee.com/o/r.git",
             sandbox=_FakeSandbox(stdout=""),
@@ -560,6 +564,7 @@ def _session_with_token(token: str) -> SimpleNamespace:
     return SimpleNamespace(
         public_id=uuid.uuid4(),
         db_id=1,
+        title=None,
         repo=GiteeRepo(owner="o", repo="r", token=token),
         repo_url="https://gitee.com/o/r.git",
         sandbox=_FakeSandbox(stdout=""),
@@ -592,6 +597,20 @@ def _service(manager: Any) -> HarnessService:
 
 
 class TestEntryRedaction:
+    async def test_historical_credentials_are_redacted_before_classification(self, spy, monkeypatch):
+        service = _service(_TrackingManager([text_delta("好")]))
+        history = TurnRequest(dialogue=[{"role": "user", "content": f"历史输入 {FAKE}"}])
+        classify = AsyncMock(return_value=IntentDecision("qa", "keyword"))
+        monkeypatch.setattr(service._intents, "load_context", AsyncMock(return_value=history))
+        monkeypatch.setattr(service._intents, "detect", classify)
+
+        frames = [frame async for frame in service.chat(_session_with_token(FAKE), "继续")]
+
+        assert frames[-1]["type"] == "done"
+        assert classify.await_args.args[1].dialogue == [
+            {"role": "user", "content": f"历史输入 {CREDENTIAL_REDACTION}"}
+        ]
+
     @pytest.mark.parametrize("secret", [FAKE, FAKE_PREFIXED])
     async def test_credential_is_redacted_and_turn_continues(self, spy, monkeypatch, secret):
         manager = _TrackingManager([text_delta("好")])
