@@ -46,7 +46,6 @@ from ai_coding_harness.agent.middleware.context_calibration import CalibratedTok
 from ai_coding_harness.agent.reasoning_history import strip_reasoning_history
 from ai_coding_harness.agent.turn_context import current_task
 from ai_coding_harness.config import Settings
-from ai_coding_harness.observability.execution_audit import current_recorder
 from ai_coding_harness.observability.logging import MAIN_AGENT
 from ai_coding_harness.safety.redact import redact
 from ai_coding_harness.tools.context import get_configurable, get_redact_terms
@@ -213,7 +212,6 @@ class HarnessSummarizationMiddleware(SummarizationMiddleware):
         messages: list[Any],
         cutoff: int,
         refs: list[str],
-        cooldown: dict[str, int] | None,
         *,
         has_summary: bool,
     ) -> dict[str, Any]:
@@ -230,18 +228,7 @@ class HarnessSummarizationMiddleware(SummarizationMiddleware):
             "candidate_tokens": (
                 self._count_tokens(messages[int(has_summary) : cutoff], None, None) if cutoff else 0
             ),
-            "cooldown": self._cooling_down(request.state.get("messages", []), cooldown),
         }
-
-    def _cooling_down(self, messages: list[Any], cooldown: dict[str, int] | None) -> bool:
-        if cooldown is None:
-            return False
-        policy = self._controller.policy
-        return (
-            cooldown["calls"] < policy.min_calls
-            or self._count_tokens(messages[cooldown["raw_count"] :], None, None)
-            < policy.min_new_tokens
-        )
 
     @staticmethod
     def _completed_batch(messages: list[Any]) -> list[ToolMessage] | None:
@@ -261,7 +248,7 @@ class HarnessSummarizationMiddleware(SummarizationMiddleware):
         self, request: ModelRequest, snapshot: dict[str, Any], messages: list[Any], cutoff: int
     ) -> ModelRequest:
         policy = self._controller.policy
-        if snapshot["usage_ratio"] < policy.usage_threshold or not cutoff or snapshot["cooldown"]:
+        if snapshot["usage_ratio"] < policy.usage_threshold or not cutoff:
             return request
         base = request.system_message
         note = (
@@ -320,12 +307,9 @@ class HarnessSummarizationMiddleware(SummarizationMiddleware):
         previous = state.get("_summarization_event")
         messages = self._get_effective_messages(request)
         stored = state.get(COMPACTION_STATE_KEY) or {}
-        cooldown = stored.get("since_compaction")
         # 拿到有效消息的范围id，以及保留的索引坐标
         cutoff, refs = self._candidate(messages, previous)
-        snapshot = self._snapshot(
-            request, messages, cutoff, refs, cooldown, has_summary=bool(previous)
-        )
+        snapshot = self._snapshot(request, messages, cutoff, refs, has_summary=bool(previous))
         batch = self._completed_batch(raw_history)
         approved = next(
             (
@@ -350,7 +334,6 @@ class HarnessSummarizationMiddleware(SummarizationMiddleware):
                 messages,
                 accepted_cutoff,
                 accepted_refs,
-                cooldown,
                 has_summary=bool(previous),
             )
             decision = self._controller.decide(checked, approved["candidate_ids"])
@@ -362,9 +345,7 @@ class HarnessSummarizationMiddleware(SummarizationMiddleware):
         if decision["decision"] == "deferred":
             sent = self._notice(request, snapshot, messages, cutoff)
             if sent is not request:
-                snapshot = self._snapshot(
-                    sent, messages, cutoff, refs, cooldown, has_summary=bool(previous)
-                )
+                snapshot = self._snapshot(sent, messages, cutoff, refs, has_summary=bool(previous))
                 decision = self._controller.decide(
                     snapshot, [], force_reason="no_input_budget" if not snapshot["budget"] else None
                 )
@@ -402,9 +383,8 @@ class HarnessSummarizationMiddleware(SummarizationMiddleware):
                 sent = request
                 messages = compacted
                 update["_summarization_event"] = event
-                cooldown = {"raw_count": len(raw_history), "calls": 0}
                 cutoff, refs = self._candidate(compacted, event)
-                snapshot = self._snapshot(sent, messages, cutoff, refs, cooldown, has_summary=True)
+                snapshot = self._snapshot(sent, messages, cutoff, refs, has_summary=True)
                 execution = {
                     "decision": decision["decision"],
                     "trigger": decision["trigger"],
@@ -423,10 +403,6 @@ class HarnessSummarizationMiddleware(SummarizationMiddleware):
         self._record_usage(response, self._count_tokens(messages, sent.system_message, sent.tools))
         if execution is not None:
             self._audit("executed", **execution)
-        if cooldown is not None:
-            cooldown = {**cooldown, "calls": cooldown["calls"] + 1}
-            snapshot["since_compaction"] = cooldown
-            snapshot["cooldown"] = self._cooling_down(raw_history, cooldown)
         update[COMPACTION_STATE_KEY] = snapshot
         return self._with_state(response, update)
 
@@ -484,13 +460,15 @@ def build_summarization(
     if not settings.context_summary_enabled:
         return None
     policies = json.loads(settings.context_compaction_policies)
-    policy = CompactionPolicy(
-        **{
-            **policies.get("default", {}),
-            **policies.get(agent, {}),
-            **(policies.get(form, {}) if form else {}),
-        }
-    )
+    overrides = {
+        **policies.get("default", {}),
+        **policies.get(agent, {}),
+        **(policies.get(form, {}) if form else {}),
+    }
+    # 已部署的策略可能仍带有旧门槛，其他未知配置继续由 CompactionPolicy 报错。
+    for retired in ("redundancy_threshold", "min_new_tokens", "min_calls"):
+        overrides.pop(retired, None)
+    policy = CompactionPolicy(**overrides)
     return HarnessSummarizationMiddleware(
         model,
         backend=backend,

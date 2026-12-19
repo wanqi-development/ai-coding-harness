@@ -279,36 +279,39 @@ class TestSummaryPrompt:
 
 
 @pytest.mark.parametrize(
-    ("override", "refs", "expected"),
+    ("override", "refs", "decision", "reason"),
     [
-        ({"usage_ratio": 0.69}, ["a", "b"], "below_usage_threshold"),
-        ({}, ["a", "unknown"], "invalid_candidate_range"),
-        ({"candidate_tokens": 2_999}, ["a", "b"], "below_redundancy_threshold"),
-        ({"candidate_tokens": 5_999}, ["a", "b"], "below_min_reclaimable_tokens"),
-        ({"cooldown": True}, ["a", "b"], "cooldown"),
-        ({}, ["a", "b"], "all_conditions_satisfied"),
-        ({"cooldown": True, "usage_ratio": 0.9}, [], "emergency_threshold"),
+        ({"usage_ratio": 0.6999}, ["a", "b"], "deferred", "below_usage_threshold"),
+        ({}, ["a", "unknown"], "deferred", "invalid_candidate_range"),
+        ({}, [], "deferred", "invalid_candidate_range"),
+        ({"candidate_tokens": 6_999}, ["a", "b"], "deferred", "below_min_reclaimable_tokens"),
+        ({}, ["a", "b"], "approved", "all_conditions_satisfied"),
+        ({"usage_ratio": 0.8499}, [], "deferred", "invalid_candidate_range"),
+        ({"usage_ratio": 0.85}, [], "forced", "emergency_threshold"),
     ],
 )
-def test_controller_checks_objective_metrics(override, refs, expected):
-    controller = ContextCompactionController(CompactionPolicy(summary_tokens=2_000))
+def test_controller_checks_objective_metrics(override, refs, decision, reason):
+    controller = ContextCompactionController(CompactionPolicy())
     snapshot = {
         "usage_ratio": 0.7,
-        "history_tokens": 10_000,
-        "candidate_tokens": 6_000,
+        "history_tokens": 27_000,
+        "candidate_tokens": 7_000,
         "candidate_ids": ["a", "b"],
         **override,
     }
-    assert controller.decide(snapshot, refs)["reason"] == expected
+    result = controller.decide(snapshot, refs)
+    assert (result["decision"], result["reason"]) == (decision, reason)
+    if decision == "approved":
+        assert result["reclaimable_tokens"] == 4_000
 
 
 def test_policy_is_per_agent_with_fallback_window():
     settings = _settings(
         context_compaction_policies=json.dumps(
             {
-                "default": {"usage_threshold": 0.72},
-                "main": {"min_calls": 3},
-                "qa": {"usage_threshold": 0.8},
+                "default": {"usage_threshold": 0.72, "redundancy_threshold": 0.9},
+                "main": {"min_calls": 3, "min_reclaimable_tokens": 5_000},
+                "qa": {"usage_threshold": 0.8, "min_new_tokens": 20_000},
                 "coder": {"usage_threshold": 0.68},
             }
         )
@@ -316,7 +319,7 @@ def test_policy_is_per_agent_with_fallback_window():
     qa = build_summarization(_model(window=None), _backend(), settings, agent="main", form="qa")
     coder = build_summarization(_model(), _backend(), settings, agent="coder")
     assert qa._window == settings.fallback_context_window
-    assert qa._controller.policy == CompactionPolicy(usage_threshold=0.8, min_calls=3)
+    assert qa._controller.policy == CompactionPolicy(usage_threshold=0.8, min_reclaimable_tokens=5_000)
     assert coder._controller.policy == CompactionPolicy(usage_threshold=0.68)
 
 
@@ -408,9 +411,49 @@ async def test_approved_request_executes_after_parallel_tool_results(monkeypatch
     assert json.loads(tool_result.content)["decision"] == "approved"
     archive.assert_awaited_once()
     assert checkpoint["_summarization_event"]["cutoff_index"] == cutoff
-    assert checkpoint[COMPACTION_STATE_KEY]["since_compaction"]["calls"] == 1
+    assert "since_compaction" not in checkpoint[COMPACTION_STATE_KEY]
+    assert "cooldown" not in checkpoint[COMPACTION_STATE_KEY]
     assert result["messages"][0].id == "old"  # complete raw history stays in the checkpoint
     assert result["messages"][-1].content == "continued"
+
+
+async def test_next_request_can_compact_again_despite_legacy_cooldown(monkeypatch):
+    middleware = build_summarization(_model(window=4_500), _backend(), _small_window_settings())
+    previous = {
+        "cutoff_index": 1,
+        "summary_message": HumanMessage(content="previous summary"),
+        "file_path": "/conversation_history/first.md",
+    }
+    history = [
+        HumanMessage(id="old", content="already summarized"),
+        HumanMessage(id="next", content="甲" * 5_100),
+        HumanMessage(id="recent", content="continue"),
+    ]
+    state = {
+        "_summarization_event": previous,
+        COMPACTION_STATE_KEY: {"cooldown": True, "since_compaction": {"calls": 1, "raw_count": 1}},
+    }
+    handler = AsyncMock(side_effect=_ok_handler)
+    response = await middleware.awrap_model_call(_request(history, state=state), handler)
+    snapshot = response.command.update[COMPACTION_STATE_KEY]
+    assert "request_context_compaction" in handler.await_args.args[0].system_message.content
+    assert snapshot["candidate_ids"] == ["next", "next"]
+    assert "cooldown" not in snapshot and "since_compaction" not in snapshot
+
+    tool_name = "request_context_compaction"
+    history.extend([
+        AIMessage(content="", tool_calls=[{"id": "second", "name": tool_name, "args": {}}]),
+        ToolMessage(
+            content="approved", name=tool_name, tool_call_id="second",
+            artifact={"decision": "approved", "candidate_ids": snapshot["candidate_ids"]},
+        ),
+    ])
+    state[COMPACTION_STATE_KEY] = snapshot
+    monkeypatch.setattr(middleware, "_acreate_summary", AsyncMock(return_value="updated summary"))
+    monkeypatch.setattr(middleware, "_aoffload_inline_media", AsyncMock(side_effect=lambda _, msgs: (msgs, 0)))
+    monkeypatch.setattr(middleware, "_aoffload_to_backend", AsyncMock(return_value="/conversation_history/next.md"))
+    result = await middleware.awrap_model_call(_request(history, state=state), _ok_handler)
+    assert result.command.update["_summarization_event"]["cutoff_index"] == 2
 
 
 async def test_legacy_trim_event_is_ignored_while_summary_event_applies():
