@@ -71,10 +71,27 @@
 和 `INTENT_CLARIFY_CONFIDENCE`（默认 0.55）。前两项控制上下文环图提示，
 第三项控制意图识别的低置信度澄清。修改环境变量或 `.env` 后重启服务生效。
 
-上下文压缩的阈值由服务端配置。默认使用率达到 70% 时提醒 Agent 评估历史消息。
-普通压缩由 Agent 请求，Controller 校验候选范围、冗余率、预计净节省量和冷却条件。
-90% 启动紧急保护。可用 `CONTEXT_COMPACTION_POLICIES` 按角色或主 Agent 形态覆盖策略。
-旧 checkpoint 中的工具剪裁事件会被忽略。
+### 上下文压缩配置
+
+`CONTEXT_SUMMARY_ENABLED` 默认开启。每个 Agent 按自己的模型窗口和本次请求开销计算可用输入预算。
+最近原始消息的保留目标为该预算的 25%，切分位置会避开工具调用批次。具体流程见 [上下文工程](../README.md#上下文工程)。
+
+`CONTEXT_COMPACTION_POLICIES` 接受 JSON 对象。主 Agent 按 `default`、角色、形态的顺序逐字段覆盖，
+子 Agent 只应用 `default` 和自身角色。以下参数均可按此顺序覆盖。
+
+| 参数 | 默认值 | 作用 |
+| --- | --- | --- |
+| `usage_threshold` | 0.70 | 达到此使用率且候选范围、预计收益和工具批次均符合条件时，提醒 Agent 申请压缩 |
+| `emergency_enabled` | true | 控制按使用率触发的强制压缩。输入预算耗尽和模型报告溢出时仍会启动保护 |
+| `emergency_threshold` | 0.85 | 达到此使用率时直接触发强制压缩 |
+| `summary_tokens` | 3,000 | 从候选历史 Token 数中扣除的摘要估算量 |
+| `min_reclaimable_tokens` | 4,000 | 普通压缩的预计和实际净回收量下限 |
+| `output_reserve` | 4,096 | 与请求模型的 `max_tokens` 取较大值，预留给输出 |
+| `safety_margin` | 1,024 | 计算可用输入预算时额外扣除的 Token 数 |
+
+生成摘要时读取的历史消息量由 `CONTEXT_SUMMARY_INPUT_TOKENS` 单独控制，默认上限为 40,000 Token。
+升级时可移除环境变量 `CONTEXT_SUMMARY_KEEP_TOKENS` 和策略中的 `redundancy_threshold`、
+`min_new_tokens`、`min_calls`。服务会忽略这些旧配置，已有检查点中的摘要仍可用于恢复。
 
 ## 三、模型配置
 

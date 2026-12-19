@@ -6,12 +6,11 @@ import asyncio
 import logging
 import uuid
 from collections.abc import Iterable, Mapping
-from contextlib import nullcontext
 from copy import copy
 from datetime import datetime
 from typing import Any
 
-from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import FileResponse, RedirectResponse
 from pydantic import BaseModel, Field
 from sqlalchemy.exc import IntegrityError
@@ -38,7 +37,7 @@ from ai_coding_harness.api.schemas import (
     UsageActor,
     UsageSnapshot,
 )
-from ai_coding_harness.api.session_guard import guard_session_mutation, session_mutation
+from ai_coding_harness.api.session_guard import session_mutation
 from ai_coding_harness.api.session_lookup import (
     can_read_session,
     current_user_id,
@@ -66,7 +65,7 @@ from ai_coding_harness.server.archive_storage import (
     archive_store,
     discard_uncommitted_archive,
 )
-from ai_coding_harness.server.distributed_runs import DistributedRunHub
+from ai_coding_harness.server.gateway_runs import GatewayRunHub
 from ai_coding_harness.server.interrupts import service as interrupts
 from ai_coding_harness.server.service import WORKSPACE_ERROR_MESSAGE
 from ai_coding_harness.server.session_archive import (
@@ -221,7 +220,7 @@ async def get_session_detail(session_id: str, request: Request) -> SessionDetail
     latest = getattr(runs, "latest_run_id", None)
     canonical_id = str(row.public_id)
     pending_delivery = None
-    if row.status == "active" and isinstance(runs, DistributedRunHub):
+    if row.status == "active" and isinstance(runs, GatewayRunHub):
         async with db.session() as connection:
             pending_delivery = await job_delivery.pending_execution(connection, row.id)
     return SessionDetail(
@@ -252,22 +251,19 @@ async def rename_session(session_id: str, body: SessionTitle, request: Request) 
     except ValueError:
         raise HTTPException(status_code=400, detail="invalid session_id") from None
 
-    async with session_mutation(request, session_id) as locked_db:
-        transaction = nullcontext(locked_db) if locked_db else request.app.state.database.session()
-        async with transaction as db:
-            row = await dao.get_session_by_public_id(db, public_id)
-            if row is None or row.user_id != user_id:
-                raise HTTPException(status_code=404, detail="session not found")
-            if row.status != "active":
-                raise HTTPException(status_code=409, detail="只有活跃会话可以改名")
-            row.title = body.title
+    async with session_mutation(request, session_id) as db:
+        row = await dao.get_session_by_public_id(db, public_id)
+        if row is None or row.user_id != user_id:
+            raise HTTPException(status_code=404, detail="session not found")
+        if row.status != "active":
+            raise HTTPException(status_code=409, detail="只有活跃会话可以改名")
+        row.title = body.title
     return body
 
 
 @router.post(
     "/{session_id}/workspace",
     response_model=SessionResponse,
-    dependencies=[Depends(guard_session_mutation)],
 )
 async def ensure_workspace(session_id: str, request: Request) -> SessionResponse:
     """准备代码工作区并**等它就绪**；幂等，已就绪直接返回。
@@ -277,7 +273,8 @@ async def ensure_workspace(session_id: str, request: Request) -> SessionResponse
     """
     session = await resolve_session(request, session_id)
     try:
-        await request.app.state.manager.ensure_runtime(session)
+        async with session_mutation(request, session_id, active_id=session.db_id):
+            await request.app.state.manager.ensure_runtime(session)
     except WorkspaceError as exc:
         # 固定措辞：原始异常可能夹带沙箱侧输出，只进日志与 sessions.workspace_error
         raise HTTPException(
@@ -440,11 +437,11 @@ async def archive_session(
     abandon = body.abandon_tasks_version if body else None
     if continuation and abandon:
         raise HTTPException(422, "续接和废弃任务不能同时选择。")
+    source = await _archive_source(request, session_id)
+    session_id = str(source.public_id)
+    if source.status == "archived":
+        return await get_archive(session_id, request)
     async with session_mutation(request, session_id) as db:
-        source = await _archive_source(request, session_id)
-        session_id = str(source.public_id)
-        if source.status == "archived":
-            return await get_archive(session_id, request)
         source = await db.get(AgentSession, source.id, with_for_update=True)
         if source is None or source.status != "active" or source.user_id != current_user_id(request):
             raise HTTPException(409, "只有自己的活跃会话可以归档。")
@@ -535,22 +532,23 @@ async def branch_session(
         raise HTTPException(409, "当前会话不能创建分支。")
     if req.plan_id is not None:
         raise HTTPException(409, "方案和工作区移交暂不可用，未创建分支。")
+    if source.status == "archived":
+        async with state.database.session() as db:
+            entry = await db.get(SessionArchive, source.id)
+        if entry is None:
+            raise HTTPException(404, "找不到归档记录。")
+        try:
+            rows = await asyncio.to_thread(
+                archived_conversation, archive_store(state.settings), entry, req.record_id,
+            )
+        except Exception as exc:
+            logger.exception("分支创建时读取归档失败：session=%s", session_id)
+            raise HTTPException(503, "无法读取归档记录，未创建分支。") from exc
     async with session_mutation(request, session_id) as db:
         locked = await db.get(AgentSession, source.id, with_for_update=True)
         if locked is None or locked.status != source.status or locked.user_id != source.user_id:
             raise HTTPException(409, "会话状态已变化，请刷新后重试。")
-        if locked.status == "archived":
-            entry = await db.get(SessionArchive, locked.id)
-            if entry is None:
-                raise HTTPException(404, "找不到归档记录。")
-            try:
-                rows = await asyncio.to_thread(
-                    archived_conversation, archive_store(state.settings), entry, req.record_id,
-                )
-            except Exception as exc:
-                logger.exception("分支创建时读取归档失败：session=%s", session_id)
-                raise HTTPException(503, "无法读取归档记录，未创建分支。") from exc
-        else:
+        if locked.status == "active":
             rows = await live_conversation(db, locked.id, req.record_id)
         try:
             branch = await create_context_branch(db, locked, rows, req.record_id)
@@ -619,7 +617,7 @@ async def get_pending_clarification(
 ) -> ClarificationInfo | None:
     """当前待回答的意图澄清；刷新页面后前端据此恢复弹窗。"""
     session = await resolve_session(request, session_id)
-    data = await request.app.state.runs.pending_clarification(session)
+    data = await request.app.state.service.pending_clarification(session)
     return None if data is None else ClarificationInfo(**data)
 
 
@@ -885,7 +883,7 @@ async def cancel_run(session_id: str, request: Request) -> dict[str, bool]:
     return {"cancelled": await request.app.state.runs.cancel(session_id)}
 
 
-@router.delete("/{session_id}", dependencies=[Depends(guard_session_mutation)])
+@router.delete("/{session_id}")
 async def destroy_session(session_id: str, request: Request) -> dict[str, bool]:
     """销毁会话：软取消在飞的构建、终止代码工作区、库里标记 destroyed。
 
@@ -896,10 +894,11 @@ async def destroy_session(session_id: str, request: Request) -> dict[str, bool]:
     session_id = session.public_id
     manager = request.app.state.manager
     cache = getattr(request.app.state, "session_cache", None)
-    if cache is not None:
-        await cache.invalidate(session_id)
-    # 会话要拆了，正在跑的那一轮留着只会对着废掉的工作区写库
-    await request.app.state.runs.cancel(session_id)
+    async with session_mutation(request, session_id, active_id=session.db_id):
+        if cache is not None:
+            await cache.invalidate(session_id)
+        # 会话要拆了，正在跑的那一轮留着只会对着废掉的工作区写库
+        await request.app.state.runs.cancel(session_id)
 
-    await manager.destroy_session(public_id=session_id, db_id=session.db_id)
+        await manager.destroy_session(public_id=session_id, db_id=session.db_id)
     return {"ok": True}

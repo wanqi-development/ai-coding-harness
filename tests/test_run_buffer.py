@@ -1,4 +1,4 @@
-"""Inline replay bounds and distributed session lock behavior."""
+"""Inline replay bounds."""
 
 from __future__ import annotations
 
@@ -7,11 +7,9 @@ import asyncio
 import pytest
 
 from ai_coding_harness.server.run_store import (
-    RedisRunLock,
     RunCursorExpired,
     run_buffer_key,
 )
-from tests.fake_redis import FakeRedis
 from tests.memory_run_store import MemoryRunBuffer
 
 
@@ -57,18 +55,3 @@ async def test_inline_subscribers_get_independent_cursors():
     await asyncio.sleep(0)
     await buffer.finish(key)
     assert await asyncio.wait_for(tail, timeout=1) == []
-
-
-async def test_redis_lock_excludes_a_second_worker_until_ttl_expires():
-    redis = FakeRedis()
-    a = RedisRunLock(redis, prefix="test:", ttl_seconds=120, owner="a")
-    b = RedisRunLock(redis, prefix="test:", ttl_seconds=120, owner="b")
-    assert await a.acquire("session") is True
-    assert await b.acquire("session") is False
-    redis.advance(121)
-    assert await b.acquire("session") is True
-    assert await a.renew("session") is False
-    await a.release("session")
-    assert await b.held("session") is True
-    await b.release("session")
-    assert await a.held("session") is False

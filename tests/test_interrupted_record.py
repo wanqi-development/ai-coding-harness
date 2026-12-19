@@ -111,7 +111,7 @@ async def _run_failing(agent, terms: tuple[str, ...] = ()) -> None:
 async def _run_cancelled(agent, terms: tuple[str, ...] = ()) -> None:
     """跑一轮并断言 ``CancelledError`` **原样**抛出。
 
-    这条是关键：吞掉它的话 ``RunHub`` 就看不出这是用户终止，pump 会把这一轮当成跑完 ——
+    这条是关键：吞掉它的话 ``WorkerRunHub`` 就看不出这是用户终止，pump 会把这一轮当成跑完 ——
     前端「终止」之后按钮不会复位，``is_running`` 也一直为真。
     """
     with pytest.raises(asyncio.CancelledError):

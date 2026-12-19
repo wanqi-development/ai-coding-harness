@@ -1466,11 +1466,19 @@ body.resizing {
   border-top: 1px solid var(--border);
   padding: 14px var(--chat-pad) 20px;
   display: flex;
+  flex-wrap: wrap;
   gap: 10px;
   align-items: flex-end;
   max-width: var(--chat-max);
   margin: 0 auto;
   width: 100%;
+}
+
+.composer-credential-hint {
+  flex: 0 0 100%;
+  margin: 0;
+  color: var(--text-muted);
+  font-size: 12px;
 }
 
 .git-approval-reopen {

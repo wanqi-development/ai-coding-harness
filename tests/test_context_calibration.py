@@ -158,11 +158,8 @@ class TestThroughTheMiddleware:
                 return {"ls_provider": "openai"}
 
         model = Fake(messages=iter([AIMessage(content="ok")]))
-        model.profile = {"max_input_tokens": 1_000_000}
-        settings = Settings(
-            _env_file=None,
-            context_summary_keep_tokens=1_000,
-        )
+        model.profile = {"max_input_tokens": 26_000}
+        settings = Settings(_env_file=None)
         middleware = build_summarization(model, SimpleNamespace(), settings, agent="coder")
         assert middleware is not None
         messages = [HumanMessage(content="甲" * 3000)]  # ≈1875 tokens，过 1000 的样本门槛
@@ -182,9 +179,17 @@ class TestThroughTheMiddleware:
                 ]
             )
 
+        history = [HumanMessage(content="甲" * 4_000) for _ in range(4)]
+        request = ModelRequest(model=model, messages=history, state={"messages": history})
+        before = middleware._snapshot(request, history, None)
         await middleware.awrap_model_call(
             ModelRequest(model=model, messages=messages, state={"messages": messages}),
             handler,
         )
 
         assert CALIBRATION.ratio("http://127.0.0.1:1/v1|m-cal") > 1.0
+        after = middleware._snapshot(request, history, None)
+        assert after["budget"] == before["budget"]
+        assert after["history_tokens"] > before["history_tokens"]
+        assert after["candidate_cutoff"] > before["candidate_cutoff"]
+        assert middleware.token_counter(history[after["candidate_cutoff"] :]) <= after["budget"] // 4

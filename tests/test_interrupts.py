@@ -21,6 +21,7 @@ from ai_coding_harness.core.interrupts import (
 from ai_coding_harness.db.dao import interrupts
 from ai_coding_harness.db.models import AgentSession, ExecutionRun, TurnInterrupt
 from ai_coding_harness.server import job_delivery
+from ai_coding_harness.server.run_queue import ResumeJob
 from tests.interrupt_helpers import submit_choice
 from tests.postgres_database import PostgresTestDatabase, postgres_url
 
@@ -206,20 +207,23 @@ async def test_delivery_retries_across_gateways_without_changing_execution(inter
             await submit_choice(db, row, "deny")
 
     offline = AsyncMock()
-    offline.start_resume.side_effect = ConnectionError("Redis offline")
+    offline.publish_job.side_effect = ConnectionError("Redis offline")
     assert not await job_delivery.deliver(database, offline, execution_id)
     async with database.session() as db:
         item = await db.get(ExecutionRun, execution_id)
+        owner = await db.get(AgentSession, session_id)
         assert item.delivery_attempts == 1
         item.next_attempt_at = datetime.now(UTC) - timedelta(seconds=1)
         assert (await db.get(TurnInterrupt, row.id)).status == "submitted"
     gateway = AsyncMock()
     gateway.has_run.return_value = False
     await asyncio.gather(delivery.sweep(database, gateway), delivery.sweep(database, gateway))
-    gateway.start_resume.assert_awaited_once()
-    sent = gateway.start_resume.await_args.kwargs
-    assert sent == {"interrupt_id": row.id, "decision": "allow", "logical_run_id": row.run_id,
-                        "execution_id": execution_id}
+    job = ResumeJob(
+        session_id=str(owner.public_id), actor_id=owner.user_id, run_id=row.run_id,
+        execution_id=execution_id, interrupt_id=row.id, decision="allow",
+    )
+    offline.publish_job.assert_awaited_once_with(job)
+    gateway.publish_job.assert_awaited_once_with(job)
     async with database.session() as db:
         saved = await db.get(ExecutionRun, execution_id)
         assert (saved.status, saved.job_payload) == ("queued", None)
@@ -228,12 +232,12 @@ async def test_delivery_retries_across_gateways_without_changing_execution(inter
 async def test_expiry_without_an_http_request_and_worker_preparation_failure(interrupt_db):
     from unittest.mock import AsyncMock
 
+    from ai_coding_harness.db.dao.execution_runs import ExecutionStatus
+    from ai_coding_harness.server import execution_lifecycle
     from ai_coding_harness.server.interrupts import delivery
-    from ai_coding_harness.server.turn.approvals import ApprovalStore
 
     database, session_id = interrupt_db
     async with database.session() as db:
-        owner = await db.get(AgentSession, session_id)
         row = await _create(db, session_id, expires_at=datetime.now(UTC) - timedelta(seconds=1))
         row.payload = {"action": "", "details": {}, "options": []}
         await db.flush()
@@ -244,14 +248,17 @@ async def test_expiry_without_an_http_request_and_worker_preparation_failure(int
     gateway.has_run.return_value = False
     await delivery.sweep(database, gateway)
     await delivery.sweep(database, gateway)
-    gateway.start_resume.assert_awaited_once()
-    execution_id = gateway.start_resume.await_args.kwargs["execution_id"]
-    store = ApprovalStore(database=database, manager=None, settings=Settings(_env_file=None))
-    await store.fail_execution(str(owner.public_id), row.id, "different-execution")
+    gateway.publish_job.assert_awaited_once()
+    job = gateway.publish_job.await_args.args[0]
+    assert isinstance(job, ResumeJob)
+    execution_id = job.execution_id
     async with database.session() as db:
+        assert not await execution_lifecycle.finish(db, session_id, "different-execution", ExecutionStatus.FAILED)
         saved = await db.get(TurnInterrupt, row.id)
         assert saved.status == "submitted" and saved.response == {"decision": "expired"}
-    await store.fail_execution(str(owner.public_id), row.id, execution_id)
+        (await db.get(ExecutionRun, execution_id)).status = "running"
+    async with database.session() as db:
+        assert await execution_lifecycle.finish(db, session_id, execution_id, ExecutionStatus.FAILED)
     async with database.session() as db:
         assert (await db.get(TurnInterrupt, row.id)).status == "failed"
         assert await interrupts.list_open_interrupts(db, session_id=session_id) == []
@@ -274,12 +281,12 @@ async def test_terminal_execution_repairs_unfinished_interrupt_without_reexecuti
     gateway = AsyncMock()
     gateway.has_run.return_value = False
     assert await job_delivery.deliver(database, gateway, execution_id)
-    gateway.start_resume.reset_mock()
+    gateway.publish_job.reset_mock()
     async with database.session() as db:
         (await db.get(ExecutionRun, execution_id)).status = "failed"
     await delivery.sweep(database, gateway)
     await delivery.sweep(database, gateway)
-    gateway.start_resume.assert_not_awaited()
+    gateway.publish_job.assert_not_awaited()
     async with database.session() as db:
         assert (await db.get(TurnInterrupt, row.id)).status == "failed"
         assert await interrupts.list_open_interrupts(db, session_id=session_id) == []

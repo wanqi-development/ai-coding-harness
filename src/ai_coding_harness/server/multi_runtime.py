@@ -2,18 +2,20 @@
 
 import os
 import socket
-from contextlib import asynccontextmanager
+from collections.abc import AsyncIterator
+from contextlib import AbstractAsyncContextManager, asynccontextmanager
+from typing import cast
 
 from ai_coding_harness.config import Settings
 from ai_coding_harness.infra.circuit import PROBE_LEASE_SECONDS, RedisCircuitStore
 from ai_coding_harness.infra.redis_cache import build_redis, command_guard_seconds
-from ai_coding_harness.server.distributed_runs import DistributedRunHub
+from ai_coding_harness.server.execution_lock import RedisRunLock
+from ai_coding_harness.server.gateway_runs import GatewayRunHub
 from ai_coding_harness.server.interrupts.delivery import delivery_loop
 from ai_coding_harness.server.run_queue import RedisRunQueue
-from ai_coding_harness.server.run_store import RedisRunLock
-from ai_coding_harness.server.runs import RunHub
-from ai_coding_harness.server.runtime import open_runtime
+from ai_coding_harness.server.runtime import Runtime, open_runtime
 from ai_coding_harness.server.stream_run_buffer import RedisStreamRunBuffer
+from ai_coding_harness.server.worker_runs import WorkerRunHub
 from ai_coding_harness.session.session_cache import build_session_cache
 
 
@@ -27,7 +29,9 @@ def get_settings() -> Settings:
 
 
 @asynccontextmanager
-async def _open_multi_runtime(settings: Settings, *, worker: bool):
+async def _open_multi_runtime(
+    settings: Settings, *, worker: bool,
+) -> AsyncIterator[Runtime[GatewayRunHub | WorkerRunHub]]:
     settings.validate_deployment()
     if not settings.redis_url:
         raise ValueError("Multi Worker 必须配置 REDIS_URL")
@@ -44,7 +48,6 @@ async def _open_multi_runtime(settings: Settings, *, worker: bool):
         lock = RedisRunLock(
             redis, prefix=settings.redis_prefix,
             ttl_seconds=settings.run_lock_ttl_seconds,
-            cooldown_seconds=settings.redis_degrade_cooldown_seconds,
             guard_seconds=command_guard_seconds(settings),
         )
         queue = RedisRunQueue(
@@ -60,34 +63,33 @@ async def _open_multi_runtime(settings: Settings, *, worker: bool):
             guard_seconds=command_guard_seconds(settings),
         )
 
-        def make_runs(service, database):
-            options = {
-                "buffer": buffer, "lock": lock, "poll_interval": settings.run_poll_interval_seconds,
-                "renew_interval": max(settings.run_lock_ttl_seconds / 4, 1.0),
-                "text_batch_chars": settings.sse_text_batch_chars,
-                "text_batch_flush_seconds": settings.sse_text_flush_ms / 1000,
-            }
+        def make_runs(service, database) -> WorkerRunHub | GatewayRunHub:
             if worker:
-                return RunHub(service, **options)
-            return DistributedRunHub(service, queue=queue, database=database, **options)
+                return WorkerRunHub(
+                    service, buffer=buffer, lock=lock,
+                    poll_interval=settings.run_poll_interval_seconds,
+                    text_batch_chars=settings.sse_text_batch_chars,
+                    text_batch_flush_seconds=settings.sse_text_flush_ms / 1000,
+                )
+            return GatewayRunHub(queue=queue, buffer=buffer, lock=lock, database=database)
 
         worker_log_id = f"{socket.gethostname()}-{os.getpid()}" if worker else None
         async with open_runtime(
             settings, make_runs=make_runs, session_cache=build_session_cache(redis, settings),
             circuit_store=circuit, redis=redis, run_jobs=queue, worker_log_id=worker_log_id,
         ) as runtime:
-            if worker:
-                yield runtime
-            else:
+            if isinstance(runtime.runs, GatewayRunHub):
                 async with delivery_loop(runtime.database, runtime.runs):
                     yield runtime
+            else:
+                yield runtime
     finally:
         await redis.aclose()
 
 
-def open_http_runtime(settings: Settings):
-    return _open_multi_runtime(settings, worker=False)
+def open_http_runtime(settings: Settings) -> AbstractAsyncContextManager[Runtime[GatewayRunHub]]:
+    return cast("AbstractAsyncContextManager[Runtime[GatewayRunHub]]", _open_multi_runtime(settings, worker=False))
 
 
-def open_worker_runtime(settings: Settings):
-    return _open_multi_runtime(settings, worker=True)
+def open_worker_runtime(settings: Settings) -> AbstractAsyncContextManager[Runtime[WorkerRunHub]]:
+    return cast("AbstractAsyncContextManager[Runtime[WorkerRunHub]]", _open_multi_runtime(settings, worker=True))

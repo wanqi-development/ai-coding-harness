@@ -124,6 +124,18 @@ class MemoryRunBuffer:
         return bool(run is not None and run.cancel)
 
 
+@dataclass
+class MemoryLease:
+    held: set[str]
+    session_id: str
+
+    async def check(self) -> None:
+        assert self.session_id in self.held
+
+    async def release(self) -> None:
+        self.held.discard(self.session_id)
+
+
 class MemoryRunLock:
     """Reserve the session even while start() is awaiting the approval lookup."""
 
@@ -132,17 +144,11 @@ class MemoryRunLock:
     def __init__(self) -> None:
         self._held: set[str] = set()
 
-    async def acquire(self, session_id: str) -> bool:
+    async def acquire(self, session_id: str, *, on_lost=None) -> MemoryLease | None:
         if session_id in self._held:
-            return False
+            return None
         self._held.add(session_id)
-        return True
-
-    async def renew(self, session_id: str) -> bool:
-        return session_id in self._held
-
-    async def release(self, session_id: str) -> None:
-        self._held.discard(session_id)
+        return MemoryLease(self._held, session_id)
 
     async def held(self, session_id: str) -> bool:
         return session_id in self._held

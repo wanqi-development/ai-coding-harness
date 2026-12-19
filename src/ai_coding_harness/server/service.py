@@ -46,7 +46,7 @@ from .turn.usage import TurnUsage
 
 
 class HarnessService:
-    """Stable API for RunHub and HTTP, with explicit workflow composition."""
+    """Stable API for WorkerRunHub and HTTP, with explicit workflow composition."""
 
     def __init__(
         self,
@@ -95,14 +95,12 @@ class HarnessService:
         message: str,
         *,
         clarification_id: str | None = None,
-        choice: int | str | None = None,
         answers: list[dict[str, Any]] | None = None,
     ) -> AsyncIterator[dict[str, Any]]:
         return self._chat_turn.chat(
             session,
             message,
             clarification_id=clarification_id,
-            choice=choice,
             answers=answers,
         )
 
@@ -114,14 +112,8 @@ class HarnessService:
     ) -> AsyncIterator[dict[str, Any]]:
         return self._resume_turn.resume(session, interrupt_id, decision)
 
-    async def fail_resume_execution(self, session_id: str, interrupt_id: str, execution_id: str) -> None:
-        await self._approval_store.fail_execution(session_id, interrupt_id, execution_id)
-
     async def pending_interrupt(self, session: Session) -> dict[str, Any] | None:
         return await self._approval_store.pending(session)
-
-    async def is_output_interrupted(self, session: Session, execution_id: str) -> bool:
-        return await self._records.is_output_interrupted(session, execution_id)
 
     async def pending_clarification(self, session: Session) -> dict[str, Any] | None:
         return await self._clarifications.pending_clarification(session)

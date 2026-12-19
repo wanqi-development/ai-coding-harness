@@ -4,6 +4,7 @@ import asyncio
 from contextlib import asynccontextmanager
 from types import SimpleNamespace
 from unittest.mock import Mock
+from uuid import UUID
 
 import httpx
 import pytest
@@ -31,7 +32,9 @@ def service(monkeypatch):
         yield None
 
     async def create(db, *, public_id, user_id):
-        row = SimpleNamespace(id=len(rows) + 1, public_id=public_id, user_id=user_id, status="active")
+        row = SimpleNamespace(
+            id=len(rows) + 1, public_id=public_id, user_id=user_id, status="active", title=None,
+        )
         rows[public_id] = row
         bindings[row.id] = []
         await asyncio.sleep(0)
@@ -66,6 +69,18 @@ async def test_same_repo_concurrent_sessions_are_independent(service):
     assert first.id != second.id
     assert first.url == second.url == BACKEND
     assert a.session.repo is b.session.repo is None
+
+
+async def test_worker_loads_existing_title_from_database(service):
+    created = await service.create_session([BACKEND])
+    assert created.session.title is None
+    row = service._db.rows[UUID(created.session.public_id)]
+    row.title = "已有标题"
+    session = await session_loader.load_worker_session(
+        settings=service._settings, database=service._db, cache=None,
+        public_id=created.session.public_id,
+    )
+    assert session is not None and session.title == row.title
 
 
 @pytest.mark.parametrize("urls", [[WEB, BACKEND], [BACKEND, WEB]])
@@ -166,7 +181,6 @@ async def test_target_is_request_local_and_not_cached(service):
 
 
 async def test_archived_worker_job_rejected_even_with_cached_session(service):
-    from uuid import UUID
     from ai_coding_harness.session.session_cache import SessionSnapshot
 
     session = (await service.create_session([BACKEND])).session

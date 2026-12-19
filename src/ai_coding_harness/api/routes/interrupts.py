@@ -28,7 +28,7 @@ router = APIRouter(
 @router.get("/pending")
 async def pending_interrupt(request: Request, session_id: str) -> InterruptInfo | None:
     session = await resolve_session(request, session_id)
-    data = await request.app.state.runs.pending_interrupt(session)
+    data = await request.app.state.service.pending_interrupt(session)
     return InterruptInfo.from_pending(data) if data else None
 
 
@@ -43,7 +43,7 @@ async def resume_interrupt(
     state = request.app.state
     session = await resolve_session(request, session_id)
     try:
-        async with session_mutation(request, session_id) as db:
+        async with session_mutation(request, session_id, active_id=session.db_id) as db:
             row = await service.get_request(
                 db,
                 session_id=session.db_id,

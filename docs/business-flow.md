@@ -22,12 +22,15 @@ flowchart TD
 
     B0["② 前端 POST /chat/{session_id}（SSE 流式返回）"] --> B1{"会话正在排队、执行或等待中断决定？"}
     B1 -->|"是"| B2["409：等当前轮次结束或接回执行"]
-    B1 -->|"否"| B3["消息脱敏，创建 PostgreSQL 执行记录 queuing"]
-    B3 --> B4{"Redis 确认入队？"}
+    B1 -->|"否"| B3["消息与自填回答脱敏，创建 PostgreSQL 执行记录 queuing"]
+    B3 --> BD["Gateway 构造 ChatJob 或 ResumeJob，经 publish_job 投递"]
+    BD --> B4{"Redis 确认入队？"}
     B4 -->|"未确认"| B5["Gateway 按退避时间用原执行 ID 重试"]
-    B5 --> B4
+    B5 --> BD
     B4 -->|"已确认"| B6["queued：Worker 领取任务"]
-    B6 --> B7["取得会话执行锁，原子认领为 running"]
+    B6 --> BL{"AgentWorker 取得 Redis 会话执行租约？"}
+    BL -->|"未取得"| BR["保留队列消息，等待重领"]
+    BL -->|"取得"| B7["启动 Watchdog，校验执行记录并原子认领为 running"]
     B7 -->|"普通聊天"| B8["Worker 识别意图，准备聊天记录与任务上下文"]
     B8 --> C0
 
@@ -42,7 +45,7 @@ flowchart TD
     E5 -->|"发生业务中断"| P0["保存中断与 checkpoint，本次执行以 paused 收尾"]
     P0 --> P1["用户提交决定或 Gateway 处理到期"]
     P1 --> P2["沿用 run_id，创建新的恢复 execution_id"]
-    P2 -->|"同事务写入决定和 queuing 记录"| B4
+    P2 -->|"同事务写入决定和 queuing 记录"| BD
     B7 -->|"恢复任务：从原 checkpoint 继续"| E5
     E5 -->|"继续执行"| F1{"本轮形态挂子智能体？<br/>(coding)"}
     F1 -->|"挂：派子智能体"| F2["planner → coder → reviewer（见 §四）"]
@@ -53,7 +56,7 @@ flowchart TD
     G0["⑥ 把正文与待办落库（assistant 记录）"] --> G1{"本轮形态要沉淀记忆？<br/>(coding)"}
     G1 -->|"要"| G2["轮末打底：按 Gitee 实况刷新记忆<br/>(文件头 / PR 状态 / 摘老表)"]
     G1 -->|"不要"| G3["不动记忆"]
-    G2 --> Z5["Worker 写数据库终态，发送 done，再确认队列任务"]
+    G2 --> Z5["Worker 写数据库终态，发送 done，释放租约并确认队列任务"]
     G3 --> Z5
 
     Z5 -.-> H1{"⑦ 用户接下来做什么"}
@@ -65,6 +68,25 @@ flowchart TD
 ```
 
 SSE 订阅可在任务排队时建立，第一条输出事件创建 Redis Stream。浏览器断线后，Worker 继续执行。Redis 事件过期或已被裁剪时，前端重新读取数据库中的聊天记录。同一逻辑轮次内的恢复执行继续更新原助手记录。
+
+Gateway 在事务提交后通过 `job_delivery.deliver()` 将普通聊天和中断恢复分别构造成 `ChatJob`、`ResumeJob`，统一由 `GatewayRunHub.publish_job()` 发布。同一任务的直接投递通过行锁串行处理。后台补投用 `SKIP LOCKED` 跳过正在投递的记录，并按原执行 ID 重试到期任务。
+
+普通聊天在会话锁外解析会话、脱敏并检查 Redis。在 PostgreSQL 会话变更事务内重新确认会话仍活跃，检查活跃执行和待处理中断，然后写入 `queuing`。Worker 开始执行后由 Redis 租约保证同一会话的互斥，执行进度与终态保存在 PostgreSQL。
+
+Watchdog 负责续期。丢失执行租约时，Worker 中止正在执行的任务并保留消息待重领。Gateway 扫描到遗留的 `running` 记录时，尝试获取同一把租约，获取成功后按当前状态将遗留执行收尾为 `interrupted`，避免重复执行工具。用户主动取消时，任一 Gateway 都可写入该执行 ID 对应的取消信号，Worker 提交 `cancelled`，再发送带取消标记的 `done`。
+
+### 一轮执行与结果收尾
+
+普通聊天和中断恢复准备好各自的图输入后，都调用 `server/turn/runner.py` 中的 `TurnExecutor.execute()`。
+
+| 组件 | 执行职责 |
+| --- | --- |
+| `TurnExecutionScope` | 打开和结束本次审计，在退出时报告执行结果并按需清理 PR 审查快照。Worker 根据结果写入物理执行终态。 |
+| `TurnGraphRunner` | 消费 LangGraph 流，并发送工具、计划、审查和实时用量事件。工作区绑定完成后自动续跑。需要用户决定时先绑定中断及恢复上下文，再发送审批事件。 |
+| `TurnOutputCheckpoint` | 按逻辑轮次 ID 定时保存输出，只在内容有变化时写入。审批暂停时先等待定时任务退出，再强制保存暂停快照，随后发送暂停的 `done`。 |
+| `TurnFinalizer` | 完成时保存助手记录、澄清、用量和变更信息，再依序发送正文或澄清、变更及最终用量事件。取消、异常和执行限制触发的中断按各自路径保存已生成的内容。 |
+
+恢复执行时，图从原检查点继续，结果沿用同一逻辑轮次的助手记录。业务中断的审批事件由 Gateway 转成 SSE `interrupt` 帧。
 
 ---
 
@@ -79,6 +101,13 @@ SSE 订阅可在任务排队时建立，第一条输出事件创建 Redis Stream
 | 失败 | 未配置 / 超时 / 报错 / 非法标签 / 低置信度 | 直接进入 `qa` 意图澄清，不使用弱关键字兜底，没有默认意图 |
 
 意图分类使用消息和会话历史。PR 事实在操作指定 PR 时按需获取。
+
+### 多步澄清
+
+1. 澄清弹窗逐步收集回答。点击预设选项会自动前进，点击「其他」会展开输入框。去除首尾空白后的自填内容须为 1 至 2000 个字符。返回上一步可继续编辑，确认页展示当前选定的全部回答。
+2. 前端随 `clarification_id` 一次提交全部 `answers`。每项包含 `step_id` 以及预设下标 `choice` 或自填文本 `other`。
+3. Gateway 在写入 `queuing` 记录前静默脱敏 `message` 和 `answers[].other`。正常受理响应不携带匹配提示，聊天输入区和自填区域始终显示固定凭据提示。任务重试只使用脱敏后的载荷。
+4. Worker 核对步骤、消费待澄清记录，并按步骤顺序把回答合并进原始消息。首步选预设时沿用绑定意图，首步自填时用合并后的消息重新识别意图。普通聊天和业务中断恢复仍沿用各自的入口。
 
 `qa` 对仓库工作区只读、不改变 PR，但可把经过代码验证的分析结论、缺口和风险写入仓库记忆，
 其中缺口与风险必须带代码路径或验证提交。
@@ -313,7 +342,7 @@ PR 没建成就不写这条。
 
 | 情况 | 行为 | 在哪 |
 | --- | --- | --- |
-| 消息里含凭据 | 分布式 Gateway 在写入待投递记录前脱敏，Worker 继续处理脱敏后的消息 | `api/routes/chat.py` / `server/turn/chat.py` |
+| 消息或澄清自填含凭据 | Gateway 在写入待投递记录前静默脱敏，Worker 在分类与记录前继续检查 | `server/chat_submission.py` / `server/turn/chat.py` |
 | 同一会话已有排队、执行或未处理的中断 | 409，已有执行仍可继续订阅 | `api/routes/chat.py` / `AgentWorker` |
 | 工作区建不出来 / 重连失败 | error 帧「代码工作区不可用」+ done（可点重试） | `ensure_runtime` |
 | 目标 PR 查询失败 | 回报所请求的 PR 无法核对，活跃代码任务保留原状态 | `pull_tracking` / `openWorkTask` |
@@ -326,7 +355,7 @@ PR 没建成就不写这条。
 | Worker 失去执行者且执行仍为 `running` | 收尾为 `interrupted`，同步处理关联的待恢复中断，避免重放工具 | `server/execution_lifecycle.py` |
 | 平台侧 DB 不可用 | 请求 500（不重试）；**注意**：连接超时目前是操作系统默认值，隧道断掉时一次请求可能挂 130 秒 | `db/engine.py` |
 | 浏览器刷新 / 断网 | Worker 继续执行。用原 `execution_id` 和 `after` 续读，超出事件保留范围时重新加载会话记录 | `api/routes/chat.py` / `server/stream_run_buffer.py` |
-| 用户点「终止」 | 取消本轮 task；已挂的订阅者干净收尾（**不产 error 帧**），库里记中断标记 | `RunHub.cancel` |
+| 用户点「终止」 | 任一 Gateway 可写入取消信号。持有任务的 Worker 取消本地执行，写入 `cancelled` 终态并发送取消标记的 `done` 帧，再确认队列任务 | `GatewayRunHub.cancel()` / `WorkerRunHub._watch()` |
 
 ---
 
@@ -335,9 +364,9 @@ PR 没建成就不写这条。
 | 步骤 | 代码 |
 | --- | --- |
 | 建会话 / 会话列表 / 删会话 | `api/routes/sessions.py`、`session/manager.py` |
-| 消息入口、SSE 订阅 | `api/routes/chat.py`、`server/runs.py` |
-| 凭据拒收、意图分类、分发、收尾 | `server/turn/*.py`（`HarnessService` 组合）、`server/intent.py` |
-| 运行宿主（断线不影响运行、跨 worker） | `server/runs.py`、`server/run_store.py` |
+| 请求入口、统一投递和 SSE 订阅 | `api/routes/chat.py`、`server/job_delivery.py`、`server/gateway_runs.py` |
+| 凭据脱敏、意图分类、分发、收尾 | `server/chat_submission.py`、`server/turn/*.py`（`HarnessService` 组合）、`server/intent.py` |
+| 任务认领、执行、取消和输出 | `server/agent_worker.py`、`server/worker_runs.py`、`server/run_store.py` |
 | 中间件（记忆 / 边界 / 委派闸门 / 循环守卫 / 兜底 / 脱敏） | `agent/middleware/*.py`、`infra/circuit.py` |
 | 形态 → 提示词 / 工具 / 子智能体 | `agent/profiles.py`、`agent/prompts.py`、`tools/register.py` |
 | 沙箱与工作区卷 | `sandbox/*.py` |

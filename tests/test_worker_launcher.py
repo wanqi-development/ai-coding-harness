@@ -87,20 +87,20 @@ async def test_worker_entrypoint_loads_session_and_executes_job(monkeypatch):
     queue = SimpleNamespace(prepare=AsyncMock(), ack=AsyncMock(), touch=AsyncMock())
     runs = SimpleNamespace(execute_job=AsyncMock(), wait=AsyncMock(), fail_external_run=AsyncMock())
 
-    @asynccontextmanager
-    async def execution_lease():
-        yield SimpleNamespace(scalar=AsyncMock(return_value=True), execute=AsyncMock())
+    from tests.memory_run_store import MemoryRunLock
+
+    runs.execution_lock = MemoryRunLock()
 
     @asynccontextmanager
     async def database_session():
         yield SimpleNamespace(
             scalar=AsyncMock(side_effect=[SimpleNamespace(id=1, status="active"), "exec"]),
-            get=AsyncMock(return_value=SimpleNamespace(session_id=1, run_id="turn", status="queued")),
+            get=AsyncMock(return_value=SimpleNamespace(session_id=1, run_id="turn", execution_type="chat", status="queued")),
         )
 
     runtime = SimpleNamespace(
         runs=runs, run_jobs=queue,
-        database=SimpleNamespace(execution_lease=execution_lease, session=database_session),
+        database=SimpleNamespace(session=database_session),
         manager=object(), session_cache=object(),
     )
     loaded = []
@@ -136,6 +136,7 @@ async def test_worker_logs_record_each_session_and_restore_context(tmp_path):
     import logging
     from unittest.mock import AsyncMock
 
+    from ai_coding_harness.config import Settings
     from ai_coding_harness.observability.context import (
         get_session_id,
         reset_session_id,
@@ -143,10 +144,15 @@ async def test_worker_logs_record_each_session_and_restore_context(tmp_path):
     )
     from ai_coding_harness.observability.logging import _DATEFMT, _FORMAT, _TraceIdFilter
     from ai_coding_harness.server.agent_worker import AgentWorker
-    from ai_coding_harness.server.run_queue import ChatJob
+    from tests.memory_run_store import MemoryRunLock
+    from tests.postgres_database import PostgresTestDatabase, postgres_url
+    from tests.run_fakes import chat_job
+    from tests.test_distributed_runs import _stage
 
     path = tmp_path / "worker.log"
-    log = logging.Logger("ai_coding_harness.agent.middleware.logging")
+    log = logging.getLogger("test.worker.session-context")
+    previous = log.level
+    log.setLevel(logging.INFO)
     handler = logging.FileHandler(path, encoding="utf-8")
     handler.addFilter(_TraceIdFilter())
     handler.setFormatter(logging.Formatter(_FORMAT, _DATEFMT))
@@ -156,30 +162,39 @@ async def test_worker_logs_record_each_session_and_restore_context(tmp_path):
     other_id = "11111111-2222-3333-4444-555555555555"
 
     class Runs:
-        async def execute_job(self, _session, job):
+        execution_lock = MemoryRunLock()
+
+        async def execute_job(self, _session, job, *, finalize):
             async def agent_task():
                 await asyncio.sleep(0)
                 log.info("model call: %s", job.message)
                 log.info("tool completed: %s", job.message)
+                await finalize("completed")
 
             self.task = asyncio.create_task(agent_task())
 
         async def wait(self, _session_id):
             await self.task
 
+    database = PostgresTestDatabase(Settings(_env_file=None, database_url=postgres_url()))
+    await database.prepare()
     worker = AgentWorker(
-        settings=SimpleNamespace(),
+        settings=SimpleNamespace(), database=database,
         runs=Runs(),
         queue=queue,
         session_loader=AsyncMock(return_value=object()),
     )
     outer = set_session_id("outer-session")
     try:
-        await worker._execute(ChatJob(message_id="1-1", session_id=session_id, message="target", run_id=None, execution_id=None), asyncio.Semaphore(0))
-        assert get_session_id() == "outer-session"
-        await worker._execute(ChatJob(message_id="1-2", session_id=other_id, message="unrelated", run_id=None, execution_id=None), asyncio.Semaphore(0))
-        assert get_session_id() == "outer-session"
+        for sid, message in [(session_id, "target"), (other_id, "unrelated")]:
+            job = chat_job(sid, message)
+            await _stage(database, job)
+            await worker._execute(job, asyncio.Semaphore(0))
+            assert get_session_id() == "outer-session"
     finally:
+        await database.dispose()
+        log.removeHandler(handler)
+        log.setLevel(previous)
         reset_session_id(outer)
         handler.close()
 

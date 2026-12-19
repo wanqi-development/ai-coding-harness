@@ -1,6 +1,6 @@
 """Chat route — SSE streaming; 业务逻辑在 server 层。
 
-运行本身在 ``RunAccess`` 里，HTTP 只是订阅者：请求断了断的是订阅，不是这一轮。
+Worker 执行任务，HTTP 订阅 Gateway 的输出：断开连接时任务可以继续执行。
 """
 
 from __future__ import annotations
@@ -9,6 +9,7 @@ import asyncio
 import json
 import re
 from collections.abc import AsyncIterator
+from contextlib import suppress
 from typing import Any
 from uuid import uuid4
 
@@ -17,22 +18,24 @@ from redis.exceptions import ConnectionError as RedisConnectionError
 from redis.exceptions import TimeoutError as RedisTimeoutError
 from sse_starlette.sse import EventSourceResponse
 
+from ai_coding_harness.api.routes.command_environment import CredentialInputRoute
 from ai_coding_harness.api.schemas import ChatRequest, InterruptInfo
 from ai_coding_harness.api.session_guard import session_mutation
 from ai_coding_harness.api.session_lookup import resolve_session
 from ai_coding_harness.db.dao.execution_runs import ACTIVE, ExecutionStatus
 from ai_coding_harness.db.models import ExecutionRun
-from ai_coding_harness.safety.credential_pii import (
-    credential_detector,
-    credential_terms,
-    redact_credentials,
-)
 from ai_coding_harness.server import job_delivery
-from ai_coding_harness.server.distributed_runs import DistributedRunHub
-from ai_coding_harness.server.run_store import RunCursorExpired
-from ai_coding_harness.server.runs import RunAccess, RunInProgress
+from ai_coding_harness.server.chat_submission import build_chat_payload
+from ai_coding_harness.server.gateway_runs import GatewayRunHub
+from ai_coding_harness.server.interrupts import service as interrupts
+from ai_coding_harness.server.run_store import RunCursorExpired, RunInProgress
 
-router = APIRouter(prefix="/chat", tags=["chat"])
+
+class ChatInputRoute(CredentialInputRoute):
+    validation_error_detail = "聊天请求格式无效，请检查消息和澄清回答。"
+
+
+router = APIRouter(prefix="/chat", tags=["chat"], route_class=ChatInputRoute)
 
 
 def _sse(seq: int, event: dict[str, Any]) -> dict[str, str]:
@@ -54,7 +57,7 @@ def _sse(seq: int, event: dict[str, Any]) -> dict[str, str]:
 
 
 async def _stream(
-    runs: RunAccess, session_id: str, after: int, execution_id: str | None
+    runs: GatewayRunHub, session_id: str, after: int, execution_id: str | None
 ) -> AsyncIterator[dict[str, str]]:
     try:
         kwargs = {"run_id": execution_id} if execution_id else {}
@@ -85,53 +88,39 @@ async def chat(
 ) -> EventSourceResponse:
     """向会话发送消息，SSE 流式返回。
 
-    这里只解析出会话描述（不建工作区）；工作区在该用的时候由 server 层按需准备，
-    这样「消息含凭据被拒收」这类请求不会白建一个容器。
+    此处解析会话描述并在落库前脱敏；工作区由 Worker 按需准备。
 
     本轮已在跑时返回 409 —— 运行不再挂在请求上，同一个会话并发两轮会互相踩
     （同一个 thread_id、同一个工作区）。
     """
     state = request.app.state
-    runs: RunAccess = state.runs
-    distributed = isinstance(runs, DistributedRunHub)
+    runs: GatewayRunHub = state.runs
+    session = await resolve_session(request, session_id)
+    session_id = session.public_id
+    payload = build_chat_payload(req, session, state.settings)
+    run_id = uuid4().hex
+    execution_id = uuid4().hex
     try:
-        async with session_mutation(request, session_id) as db:
-            session = await resolve_session(request, session_id)
-            session_id = session.public_id
-            run_id = uuid4().hex
-            payload = {
-                "clarification_id": req.clarification_id,
-                "choice": req.choice,
-                "answers": (
-                    [answer.model_dump() for answer in req.answers]
-                    if req.answers
-                    else None
-                ),
-            }
-            if distributed:
-                if await job_delivery.pending_execution(db, session.db_id) or await runs.pending_interrupt(session):
-                    raise RunInProgress(session_id)
-                try:
-                    if await runs.is_running(session_id):
-                        raise RunInProgress(session_id)
-                except (RedisConnectionError, RedisTimeoutError):
-                    # PostgreSQL can accept the request while the queue is unavailable.
-                    pass
-                execution_id = uuid4().hex
-                detector = credential_detector(credential_terms(state.settings, session.repo))
-                payload["message"] = redact_credentials(req.message, detector)
-                payload["actor_id"] = session.request_actor_id
-                job_delivery.stage(
-                    db, execution_id=execution_id, session_id=session.db_id, thread_id=session_id,
-                    run_id=run_id, execution_type="chat", payload=payload,
-                )
-            else:
-                execution_id = await runs.start(session_id, session, req.message, logical_run_id=run_id, **payload)
+        # Redis 暂时不可用时仍可持久化请求，等待后台重试。
+        with suppress(RedisConnectionError, RedisTimeoutError):
+            if await runs.has_pending_work(session_id):
+                raise RunInProgress(session_id)
+        async with session_mutation(request, session_id, active_id=session.db_id) as db:
+            # 当前会话已经有一条正在执行的消息，即还未入队的消息或者还在中断中时，说明本轮已在执行中
+            # 这里也是判断ExecutionRun的状态， Running 或 Queuing 或 Queued 都会返回 True
+            if (await job_delivery.has_active_execution(db, session.db_id)
+                    or await interrupts.pending_request(db, session_id=session.db_id)):
+                raise RunInProgress(session_id)
+            job_delivery.stage(
+                db, execution_id=execution_id, session_id=session.db_id, thread_id=session_id,
+                run_id=run_id, execution_type="chat", payload=payload,
+            )
     except RunInProgress:
         raise HTTPException(
             status_code=409, detail="本轮仍在进行中，等它结束或刷新页面接回。"
         ) from None
-    queued = not distributed or await job_delivery.deliver(state.database, runs, execution_id)
+    # 等会话事务提交后再投递，确保 Worker 能读取执行记录。
+    queued = await job_delivery.deliver(state.database, runs, execution_id)
     return EventSourceResponse(
         _stream(runs, session_id, 0, execution_id)
         if queued else _wait_for_delivery(state.database, runs, session_id, execution_id),
@@ -148,7 +137,7 @@ async def stream(
     本轮已结束（缓冲还在）也能用 —— 拿到的是完整重放，前端据此把这一轮补全。
     """
     session = await resolve_session(request, session_id, allow_admin_read=True)
-    runs: RunAccess = request.app.state.runs
+    runs: GatewayRunHub = request.app.state.runs
     if "run_id" in request.query_params or after < 0:
         raise HTTPException(status_code=400, detail="请使用 execution_id 和非负游标")
     if execution_id is not None:

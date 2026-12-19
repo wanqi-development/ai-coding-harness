@@ -1,4 +1,4 @@
-"""``RunHub`` 及其路由的测试假件（照 ``v3_events.py`` 的做法共用一份）。
+"""``WorkerRunHub`` 及其路由的测试假件（照 ``v3_events.py`` 的做法共用一份）。
 
 ``GatedService`` 是这里的关键：一帧一放行，才测得了「跑到一半」—— 断流、晚订阅、
 并发发起都发生在一轮还没跑完的时候。
@@ -8,19 +8,36 @@ from __future__ import annotations
 
 import asyncio
 from typing import Any
+from uuid import uuid4
 
-
-from ai_coding_harness.server.runs import RunHub
+from ai_coding_harness.server.gateway_runs import GatewayRunHub
+from ai_coding_harness.server.run_queue import ChatJob, RedisRunQueue
+from ai_coding_harness.server.worker_runs import WorkerRunHub
 from tests.memory_run_store import MemoryRunBuffer, MemoryRunLock
 
 
-def build_test_run_hub(service, *, buffer=None, lock=None, **kwargs) -> RunHub:
-    return RunHub(
+def build_test_run_hub(service, *, buffer=None, lock=None, **kwargs) -> WorkerRunHub:
+    return WorkerRunHub(
         service,
         buffer=buffer if buffer is not None else MemoryRunBuffer(),
         lock=lock if lock is not None else MemoryRunLock(),
         **kwargs,
     )
+
+
+def chat_job(session_id: str, message: str, *, actor_id: int | None = None) -> ChatJob:
+    return ChatJob(
+        session_id=session_id, run_id=uuid4().hex, execution_id=uuid4().hex,
+        message=message, actor_id=actor_id,
+    )
+
+
+async def execute_test_chat(hub: WorkerRunHub, session_id: str, session: Any, message: str) -> str:
+    return await hub.execute_job(session, chat_job(session_id, message))
+
+
+def output_gateway_for(hub: WorkerRunHub) -> GatewayRunHub:
+    return GatewayRunHub(buffer=hub._buffer, lock=hub.execution_lock, queue=RedisRunQueue(None, prefix="test:"))
 
 
 class StubSession:

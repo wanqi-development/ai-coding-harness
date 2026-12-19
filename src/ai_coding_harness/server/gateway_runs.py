@@ -1,33 +1,38 @@
-"""ASGI-side RunHub that submits work to separate Agent workers."""
+"""Gateway task delivery, execution status, and output replay."""
 
 from __future__ import annotations
 
-from dataclasses import replace
+from collections.abc import AsyncIterator
 from typing import Any
-from uuid import uuid4
 
 from sqlalchemy import select
 
 from ai_coding_harness.db import Database
 from ai_coding_harness.db.dao.execution_runs import ACTIVE
 from ai_coding_harness.db.models import AgentSession, ExecutionRun
-from ai_coding_harness.server.run_queue import AgentJob, ChatJob, RedisRunQueue
-from ai_coding_harness.server.run_store import RunCursorExpired, run_buffer_key
-from ai_coding_harness.server.runs import RunHub, RunInProgress
+from ai_coding_harness.server.run_queue import AgentJob, RedisRunQueue
+from ai_coding_harness.server.run_store import (
+    RunBuffer,
+    RunCursorExpired,
+    RunInProgress,
+    RunLock,
+    has_running_output,
+    request_output_cancel,
+    run_buffer_key,
+)
 
 
-class DistributedRunHub(RunHub):
+class GatewayRunHub:
     """Gateway coordinator: no local Agent task is started here."""
 
-    def __init__(self, service, *, queue: RedisRunQueue, database: Database | None = None, **kwargs: Any) -> None:
-        super().__init__(service, **kwargs)
+    def __init__(
+        self, *, queue: RedisRunQueue, buffer: RunBuffer, lock: RunLock,
+        database: Database | None = None,
+    ) -> None:
+        self._buffer = buffer
+        self.execution_lock = lock
         self._queue = queue
         self._database = database
-
-    async def _dispatch(self, session, job: AgentJob) -> str:
-        if isinstance(job, ChatJob) and await self.pending_interrupt(session):
-            raise RunInProgress(job.session_id)
-        return await self.publish_job(replace(job, execution_id=job.execution_id or uuid4().hex))
 
     async def publish_job(self, job: AgentJob) -> str:
         session_id = job.session_id
@@ -40,9 +45,19 @@ class DistributedRunHub(RunHub):
     async def is_running(self, session_id: str) -> bool:
         if await self._active_execution(session_id) is not None:
             return True
+        return await self.has_pending_work(session_id)
+
+    async def has_pending_work(self, session_id: str) -> bool:
+        """Check Redis queue and output before opening a session transaction."""
         if await self._queue.has_job(session_id):
             return True
-        return await super().is_running(session_id)
+        return await has_running_output(self._buffer, self.execution_lock, session_id)
+
+    async def is_busy_for_archive(self, session_id: str) -> bool:
+        if await self.is_running(session_id):
+            return True
+        # The worker can still hold the lease before any output is visible.
+        return not self.execution_lock.cross_process or await self.execution_lock.held(session_id)
 
     async def _active_execution(self, session_id: str) -> str | None:
         if self._database is None:
@@ -55,15 +70,22 @@ class DistributedRunHub(RunHub):
             )
 
     async def latest_run_id(self, session_id: str) -> str | None:
-        return await self._active_execution(session_id) or await super().latest_run_id(session_id)
+        return await self._active_execution(session_id) or await self._buffer.latest_run_id(session_id)
+
+    async def has_run(self, session_id: str, run_id: str) -> bool:
+        return await self._buffer.exists(run_buffer_key(session_id, run_id))
 
     async def cancel(self, session_id: str) -> bool:
         if execution_id := await self._active_execution(session_id):
             await self._buffer.request_cancel(run_buffer_key(session_id, execution_id))
             return True
-        return await super().cancel(session_id)
+        if not self.execution_lock.cross_process:
+            return False
+        return await request_output_cancel(self._buffer, session_id, await self.latest_run_id(session_id))
 
-    async def subscribe(self, session_id: str, after: int = 0, *, run_id: str | None = None):
+    async def subscribe(
+        self, session_id: str, after: int = 0, *, run_id: str | None = None,
+    ) -> AsyncIterator[tuple[int, dict[str, Any]]]:
         selected = run_id or await self.latest_run_id(session_id)
         if selected is None:
             return
@@ -86,6 +108,3 @@ class DistributedRunHub(RunHub):
                         )
                     if status not in ACTIVE:
                         raise RunCursorExpired(key)
-
-
-__all__ = ["DistributedRunHub"]

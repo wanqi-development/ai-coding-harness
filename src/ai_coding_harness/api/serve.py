@@ -35,12 +35,7 @@ def serve_http(app: FastAPI, settings: Settings) -> None:
                 return
             while not shutdown_file.exists():
                 await asyncio.sleep(0.2)
-            runs = getattr(app.state, "runs", None)
-            try:
-                if runs is not None:
-                    await runs.shutdown()
-            finally:
-                server.should_exit = True
+            server.should_exit = True
 
         watcher = asyncio.create_task(watch_shutdown(), name="watch-shutdown")
         try:

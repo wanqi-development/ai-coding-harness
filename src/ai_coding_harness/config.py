@@ -403,13 +403,7 @@ class Settings(BaseSettings):
     )
     # JSON policy overrides keyed by "default", agent role, or main-agent form.
     context_compaction_policies: str = os.getenv("CONTEXT_COMPACTION_POLICIES", "{}")
-    # 压缩后保留最近的消息。切分点会避开尚未完成的工具批次。
-    context_summary_keep_tokens: int = int(os.getenv("CONTEXT_SUMMARY_KEEP_TOKENS", "20000"))
-    # 摘要那次调用最多吃多少 token（上游 ``trim_tokens_to_summarize``）。上游**工厂**的默认是
-    # ``None`` ＝完全不裁，等于把被逐出的全部历史再发一遍给主控那个贵模型，还可能自己溢出
-    # （溢出时它不像主调用那样有兜底，会把整轮带崩）。原始全文另有 offload
-    # （``/conversation_history/{thread_id}.md``）且摘要里带路径可回看，所以这里裁掉的是
-    # 「更早的那部分不进摘要」，不是「丢了」。
+    # 摘要调用读取的历史消息上限。原文另行归档，最近消息的保留范围按当次可用输入预算计算。
     context_summary_input_tokens: int = int(
         os.getenv("CONTEXT_SUMMARY_INPUT_TOKENS", "40000")
     )
@@ -479,7 +473,7 @@ class Settings(BaseSettings):
     # 1 = 关闭字符聚合；0 = 关闭定时刷新。工具、思考、Todo、审批等帧始终立即刷新。
     sse_text_batch_chars: int = int(os.getenv("SSE_TEXT_BATCH_CHARS", "10"))
     sse_text_flush_ms: int = int(os.getenv("SSE_TEXT_FLUSH_MS", "40"))
-    # 会话运行权的 TTL（持有者进程被 kill 后的兜底）与续期间隔
+    # Watchdog 每 TTL / 4 续期，取消请求单独按 run_poll_interval_seconds 轮询。
     run_lock_ttl_seconds: int = int(os.getenv("RUN_LOCK_TTL_SECONDS", "120"))
     run_poll_interval_seconds: float = float(os.getenv("RUN_POLL_INTERVAL_SECONDS", "0.2"))
     archive_minio_endpoint: str = "192.168.220.128:9000"

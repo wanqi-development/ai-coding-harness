@@ -2,11 +2,8 @@
 
 from typing import Any
 
-from sqlalchemy import select
-
 from ai_coding_harness.config import Settings
 from ai_coding_harness.db import Database
-from ai_coding_harness.db.models import AgentSession
 from ai_coding_harness.safety.redact import secret_terms
 from ai_coding_harness.server.interrupts import service as interrupts
 from ai_coding_harness.session.manager import Session, SessionManager
@@ -65,13 +62,3 @@ class ApprovalStore:
             row = await interrupts.get_request(db, session_id=session.db_id, interrupt_id=approval_id, lock=True)
             if row is not None:
                 await interrupts.finish_request(db, row=row, failed=failed)
-
-    async def fail_execution(self, session_id: str, interrupt_id: str, execution_id: str) -> None:
-        """Finalize an execution which could not even prepare its Session."""
-        async with self._db.session() as db:
-            owner_id = await db.scalar(select(AgentSession.id).where(AgentSession.public_id == session_id))
-            if owner_id is None:
-                return
-            row = await interrupts.get_request(db, session_id=owner_id, interrupt_id=interrupt_id, lock=True)
-            if row is not None and row.resume_execution_id == execution_id:
-                await interrupts.finish_request(db, row=row, failed=True)

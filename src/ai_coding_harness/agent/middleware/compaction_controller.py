@@ -34,38 +34,27 @@ class CompactionRequest(BaseModel):
 @dataclass(frozen=True)
 class CompactionPolicy:
     usage_threshold: float = 0.70
-    redundancy_threshold: float = 0.30
     min_reclaimable_tokens: int = 4_000
     emergency_enabled: bool = True
-    emergency_threshold: float = 0.90
-    min_new_tokens: int = 10_000
-    min_calls: int = 2
-    summary_tokens: int = 20_000
+    emergency_threshold: float = 0.85
+    summary_tokens: int = 3_000
     output_reserve: int = 4_096
     safety_margin: int = 1_024
 
     def __post_init__(self) -> None:
         if not 0 < self.usage_threshold <= self.emergency_threshold <= 1:
             raise ValueError("Compaction thresholds must satisfy 0 < usage <= emergency <= 1")
-        if not 0 <= self.redundancy_threshold <= 1:
-            raise ValueError("Compaction redundancy threshold must be between 0 and 1")
-        if (
-            min(
-                self.min_reclaimable_tokens,
-                self.min_new_tokens,
-                self.min_calls,
-                self.summary_tokens,
-                self.output_reserve,
-                self.safety_margin,
-            )
-            < 0
-        ):
-            raise ValueError("Compaction token budgets and call counts must be nonnegative")
+        if min(self.min_reclaimable_tokens, self.summary_tokens, self.output_reserve, self.safety_margin) < 0:
+            raise ValueError("Compaction token budgets must be nonnegative")
 
 
 class ContextCompactionController:
     def __init__(self, policy: CompactionPolicy) -> None:
         self.policy = policy
+
+    def can_request(self, snapshot: dict[str, Any]) -> bool:
+        """Only offer a range that would pass the same checks as a tool request."""
+        return self.decide(snapshot, snapshot["candidate_ids"])["decision"] == "approved"
 
     def decide(
         self,
@@ -78,28 +67,24 @@ class ContextCompactionController:
         usage = snapshot.get("usage_ratio", 0.0)
         verified = bool(candidate_ids) and candidate_ids == snapshot.get("candidate_ids")
         candidate_tokens = snapshot.get("candidate_tokens", 0) if verified else 0
-        redundancy = candidate_tokens / max(1, snapshot.get("history_tokens", 0))
         reclaimable = max(0, candidate_tokens - policy.summary_tokens)
         decision, trigger = "deferred", "agent_requested"
+        if not force_reason and snapshot.get("budget") == 0:
+            force_reason = "no_input_budget"
         if force_reason or (policy.emergency_enabled and usage >= policy.emergency_threshold):
             decision, trigger, reason = "forced", "emergency", force_reason or "emergency_threshold"
         elif usage < policy.usage_threshold:
             reason = "below_usage_threshold"
         elif not verified:
             reason = "invalid_candidate_range"
-        elif redundancy < policy.redundancy_threshold:
-            reason = "below_redundancy_threshold"
         elif reclaimable < policy.min_reclaimable_tokens:
             reason = "below_min_reclaimable_tokens"
-        elif snapshot.get("cooldown"):
-            reason = "cooldown"
         else:
             decision, reason = "approved", "all_conditions_satisfied"
         return {
             "decision": decision,
             "trigger": trigger,
             "usage_ratio": usage,
-            "redundancy_ratio": redundancy,
             "verified_candidate_tokens": candidate_tokens,
             "reclaimable_tokens": reclaimable,
             "reason": reason,

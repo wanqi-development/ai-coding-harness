@@ -68,10 +68,9 @@ class TurnClarifications:
         session: Session,
         *,
         clarification_id: str,
-        choice: int | str | None = None,
         answers: Sequence[Mapping[str, Any]] | None = None,
-    ) -> tuple[str, str, str] | None:
-        """校验并消费全部结构化选择；成功返回 (补充后原话, 意图, 选项摘要)。"""
+    ) -> tuple[str, str | None, str] | None:
+        """返回补充后原话、绑定意图（首步自填时为空）和回答摘要。"""
         try:
             async with self._db.session() as db:
                 row = await dao.get_clarification(db, session_id=session.db_id)
@@ -80,90 +79,64 @@ class TurnClarifications:
                         await dao.delete_clarification(db, session_id=session.db_id)
                     return None
                 steps = self._clarification_steps(row)
-                picked = await self._pick_clarification_answers(
-                    steps, choice=choice, answers=answers
-                )
-                if picked is None:
-                    await dao.delete_clarification(db, session_id=session.db_id)
-                    return None
-                first = picked[0]
-                intent = str(first["selected"].get("intent") or "").strip()
-                if intent not in CLARIFY_INTENTS:
-                    await dao.delete_clarification(db, session_id=session.db_id)
-                    return None
-                labels = [str(item["selected"].get("label") or "未命名选项") for item in picked]
+                picked = self._pick_clarification_answers(steps, answers=answers)
                 await dao.delete_clarification(db, session_id=session.db_id)
-                message = row.original_message
-                if answers:
-                    lines = [message, "", "用户在澄清弹窗中的选择："]
-                    for item in picked:
-                        question = str(
-                            item["step"].get("question") or item["step"].get("id") or ""
-                        )
-                        label = str(item["selected"].get("label") or "未命名选项")
-                        lines.append(f"- {question}：{label}")
-                    message = "\n".join(lines)
-                return message, intent, " / ".join(labels)
+                if not picked:
+                    return None
+                first_option = picked[0][1]
+                intent = None if first_option is None else str(first_option.get("intent") or "").strip()
+                if first_option is not None and intent not in CLARIFY_INTENTS:
+                    return None
+                labels = [
+                    other if option is None else str(option.get("label") or "未命名选项")
+                    for other, option in picked
+                ]
+                lines = [row.original_message, "", "用户在澄清弹窗中的选择："]
+                for step, label in zip(steps, labels, strict=True):
+                    question = step.get("question") or step.get("id") or ""
+                    lines.append(f"- {question}：{label}")
+                return "\n".join(lines), intent, " / ".join(labels)
         except Exception:
             logger.exception("消费待澄清状态失败")
             return None
 
-    async def _pick_clarification_answers(
-        self,
+    @staticmethod
+    def _pick_clarification_answers(
         steps: list[dict[str, Any]],
         *,
-        choice: int | str | None,
         answers: Sequence[Mapping[str, Any]] | None,
-    ) -> list[dict[str, Any]] | None:
-        """按 step_id 校验答案；旧 choice 只允许单题记录继续使用。"""
-        raw_answers = list(answers or [])
-        if not raw_answers:
-            if choice is None or len(steps) != 1:
-                return None
-            first_step = steps[0]
-            options = first_step.get("options") if isinstance(first_step, dict) else None
-            if not isinstance(options, list):
-                return None
-            index = self._choice_index(options, choice)
-            if index is None:
-                return None
-            return [{"step": first_step, "selected": options[index]}]
-
+    ) -> list[tuple[str, dict[str, Any] | None]] | None:
+        """按步骤顺序返回自填文本或绑定选项。"""
+        if not answers:
+            return None
         by_step = {
-            str(answer.get("step_id") or ""): answer.get("choice")
-            for answer in raw_answers
+            str(answer.get("step_id") or ""): answer
+            for answer in answers
             if isinstance(answer, Mapping)
         }
-        picked: list[dict[str, Any]] = []
+        if len(by_step) != len(answers) or len(by_step) != len(steps):
+            return None
+        picked = []
         for step in steps:
             step_id = str(step.get("id") or "")
-            options = step.get("options")
-            if not step_id or step_id not in by_step or not isinstance(options, list):
+            answer = by_step.pop(step_id, None)
+            if not step_id or answer is None:
                 return None
-            index = self._choice_index(options, by_step[step_id])
-            if index is None:
-                return None
-            picked.append({"step": step, "selected": options[index]})
-        return picked if len(by_step) == len(steps) else None
-
-    @staticmethod
-    def _choice_index(options: list[Any], choice: Any) -> int | None:
-        try:
-            index = int(choice)
-        except (TypeError, ValueError):
-            index = -1
-        if 0 <= index < len(options) and isinstance(options[index], dict):
-            return index
-        wanted = str(choice or "").strip().lower()
-        for index, item in enumerate(options):
-            if not isinstance(item, dict):
+            other = answer.get("other")
+            choice = answer.get("choice")
+            if other is not None:
+                if choice is not None or not isinstance(other, str) or not (other := other.strip()):
+                    return None
+                picked.append((other, None))
                 continue
-            if wanted and wanted in {
-                str(item.get("intent") or "").strip().lower(),
-                str(item.get("value") or "").strip().lower(),
-            }:
-                return index
-        return None
+            options = step.get("options")
+            if (
+                type(choice) is not int or not isinstance(options, list)
+                or not 0 <= choice < len(options) or not isinstance(options[choice], dict)
+            ):
+                return None
+            picked.append(("", options[choice]))
+        return picked
 
     async def save(
         self,

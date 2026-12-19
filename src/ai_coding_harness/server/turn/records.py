@@ -7,12 +7,12 @@ from collections.abc import Mapping
 from datetime import UTC, datetime
 from typing import Any
 
-from sqlalchemy import func, select
+from sqlalchemy import select
 from sqlalchemy.dialects.postgresql import insert
 
 from ai_coding_harness.db import Database, dao
 from ai_coding_harness.db.dao import structured_plans as structured
-from ai_coding_harness.db.models import Plan, SessionRecord, SessionRecordDetail, TurnInterrupt
+from ai_coding_harness.db.models import Plan, SessionRecord, SessionRecordDetail
 from ai_coding_harness.safety.redact import (
     redact,
 )
@@ -163,45 +163,6 @@ class TurnRecords:
         except Exception:
             logger.exception("写入本轮累计快照失败：run_id=%s", run_id)
             return None
-
-    async def is_output_interrupted(self, session: Session, execution_id: str) -> bool:
-        async with self._db.session() as db:
-            # Later executions can replace the assistant snapshot. A durable
-            # checkpoint still proves that the earlier execution reached a pause.
-            paused = await db.scalar(
-                select(TurnInterrupt.id).where(
-                    TurnInterrupt.session_id == session.db_id,
-                    TurnInterrupt.execution_id == execution_id,
-                    TurnInterrupt.graph_interrupt_id.is_not(None),
-                ).limit(1)
-            )
-            if paused is not None:
-                return True
-            return (
-                await db.scalar(
-                    select(SessionRecord.id)
-                    .join(SessionRecordDetail, SessionRecordDetail.record_id == SessionRecord.id)
-                    .where(
-                        SessionRecord.session_id == session.db_id,
-                        func.coalesce(
-                            SessionRecordDetail.extra["execution_id"].as_string(),
-                            SessionRecordDetail.extra["run_id"].as_string(),
-                        ) == execution_id,
-                        (
-                            (
-                                SessionRecordDetail.extra["reason"].as_string()
-                                == "output_unavailable"
-                            )
-                            | (
-                                SessionRecordDetail.extra["output_snapshot_status"].as_string()
-                                .in_(("final", "paused"))
-                            )
-                        ),
-                    )
-                    .limit(1)
-                )
-                is not None
-            )
 
     async def record_plan_once(self, session: Session, plan: dict[str, Any]) -> None:
         """把「方案已生成」写进聊天流（``type='plan'``），**同一份方案只写一条**。
