@@ -106,6 +106,8 @@ async def chat(
             if await runs.has_pending_work(session_id):
                 raise RunInProgress(session_id)
         async with session_mutation(request, session_id, active_id=session.db_id) as db:
+            # 当前会话已经有一条正在执行的消息，即还未入队的消息或者还在中断中时，说明本轮已在执行中
+            # 这里也是判断ExecutionRun的状态， Running 或 Queuing 或 Queued 都会返回 True
             if (await job_delivery.has_active_execution(db, session.db_id)
                     or await interrupts.pending_request(db, session_id=session.db_id)):
                 raise RunInProgress(session_id)
