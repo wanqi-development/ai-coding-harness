@@ -52,6 +52,10 @@ class ContextCompactionController:
     def __init__(self, policy: CompactionPolicy) -> None:
         self.policy = policy
 
+    def can_request(self, snapshot: dict[str, Any]) -> bool:
+        """Only offer a range that would pass the same checks as a tool request."""
+        return self.decide(snapshot, snapshot["candidate_ids"])["decision"] == "approved"
+
     def decide(
         self,
         snapshot: dict[str, Any],
@@ -65,6 +69,8 @@ class ContextCompactionController:
         candidate_tokens = snapshot.get("candidate_tokens", 0) if verified else 0
         reclaimable = max(0, candidate_tokens - policy.summary_tokens)
         decision, trigger = "deferred", "agent_requested"
+        if not force_reason and snapshot.get("budget") == 0:
+            force_reason = "no_input_budget"
         if force_reason or (policy.emergency_enabled and usage >= policy.emergency_threshold):
             decision, trigger, reason = "forced", "emergency", force_reason or "emergency_threshold"
         elif usage < policy.usage_threshold:

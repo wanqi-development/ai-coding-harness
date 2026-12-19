@@ -22,7 +22,7 @@ from langchain.agents.middleware import (
 from langchain.tools import tool
 from langchain_core.exceptions import ContextOverflowError
 from langchain_core.language_models.fake_chat_models import GenericFakeChatModel
-from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, ToolMessage
+from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, SystemMessage, ToolMessage
 from langgraph.checkpoint.memory import InMemorySaver
 
 from ai_coding_harness.agent import graph as graph_mod
@@ -129,12 +129,62 @@ async def _ok_handler(request: ModelRequest) -> ModelResponse:
 
 
 class TestTrigger:
-    def test_the_keep_line_is_absolute_too(self):
-        """keep 用绝对值：``("fraction", 0.10)`` 在 1M 窗口下等于「压完还留 100k」，
-        而触发线才 120k —— 压了等于没压。"""
-        middleware = build_summarization(_model(), _backend(), _settings())
+    @pytest.mark.parametrize("window", [32_000, 64_000, 128_000, 256_000])
+    def test_retention_tracks_each_requests_available_budget(self, window):
+        middleware = build_summarization(_model(window=window), _backend(), _settings())
+        history = _long_history(32)
+        request = _request(history)
+        larger_prompt = request.override(system_message=SystemMessage(content="甲" * 18_000))
+        initial = middleware._snapshot(request, history, None)
+        reduced = middleware._snapshot(larger_prompt, history, None)
+        assert initial["budget"] == window - 4_096 - 1_024
+        assert reduced["candidate_cutoff"] > initial["candidate_cutoff"]
+        for snapshot in (initial, reduced):
+            cutoff = snapshot["candidate_cutoff"]
+            target = snapshot["budget"] // 4
+            assert 0 < cutoff < len(history)
+            assert middleware.token_counter(history[cutoff:]) <= target
+            assert middleware.token_counter(history[cutoff - 1:]) > target
+        assert middleware._snapshot(request, history, None) == initial
 
-        assert middleware._lc_helper.keep == ("tokens", 20_000)
+    def test_retention_preserves_a_complete_tool_batch_at_the_boundary(self):
+        middleware = build_summarization(_model(), _backend(), _settings())
+        messages = [HumanMessage(id="old", content="old"), *_tool_steps(1)]
+        # 预算仅能装下工具返回值时，需要连同对应的 AI 工具请求一起保留。
+        budget = middleware.token_counter(messages[-1:]) * 4
+        assert middleware._candidate(messages, None, budget=budget) == (1, ["old", "old"])
+
+    @pytest.mark.parametrize("eligible", [False, True])
+    async def test_reminder_and_tool_use_the_same_reclaim_threshold(self, eligible):
+        messages = _long_history(4)
+        candidate_tokens = context_token_counter(messages[:3])
+        threshold = candidate_tokens - 3_000 + (0 if eligible else 1)
+        settings = _settings(context_compaction_policies=json.dumps({
+            "default": {"min_reclaimable_tokens": threshold},
+        }))
+        middleware = build_summarization(_model(window=18_500), _backend(), settings)
+        handler = AsyncMock(side_effect=_ok_handler)
+        response = await middleware.awrap_model_call(_request(messages), handler)
+        snapshot = response.command.update[COMPACTION_STATE_KEY]
+        assert 0.7 <= snapshot["usage_ratio"] < 0.85
+        assert snapshot["candidate_tokens"] == candidate_tokens
+        decision = middleware._controller.decide(snapshot, snapshot["candidate_ids"])
+        assert (decision["decision"] == "approved") is eligible
+        prompt = handler.await_args.args[0].system_message
+        if eligible:
+            assert "request_context_compaction" in prompt.content
+            assert json.dumps(snapshot["candidate_ids"]) in prompt.content
+        else:
+            assert prompt is None
+        assert "_summarization_event" not in response.command.update
+
+    async def test_no_reminder_during_an_unfinished_tool_batch(self):
+        middleware = build_summarization(_model(window=18_500), _backend(), _settings())
+        messages = [*_long_history(4), *_tool_steps(1)[:1]]
+        handler = AsyncMock(side_effect=_ok_handler)
+        response = await middleware.awrap_model_call(_request(messages), handler)
+        assert middleware._controller.can_request(response.command.update[COMPACTION_STATE_KEY])
+        assert handler.await_args.args[0].system_message is None
 
     def test_the_switch_turns_it_off(self):
         settings = _settings(context_summary_enabled=False)
@@ -325,7 +375,6 @@ def test_policy_is_per_agent_with_fallback_window():
 
 def _small_window_settings():
     return _settings(
-        context_summary_keep_tokens=100,
         context_compaction_policies=json.dumps(
             {
                 "default": {
@@ -351,7 +400,8 @@ async def test_approved_request_executes_after_parallel_tool_results(monkeypatch
     ]
     # Choose the retained tail once, as the Agent does using the system reminder.
     probe = build_summarization(_model(window=4_500), _backend(), _small_window_settings())
-    cutoff, refs = probe._candidate(history, None)
+    candidate = probe._snapshot(_request(history), history, None)
+    cutoff, refs = candidate["candidate_cutoff"], candidate["candidate_ids"]
     seen = []
 
     @tool
@@ -415,6 +465,39 @@ async def test_approved_request_executes_after_parallel_tool_results(monkeypatch
     assert "cooldown" not in checkpoint[COMPACTION_STATE_KEY]
     assert result["messages"][0].id == "old"  # complete raw history stays in the checkpoint
     assert result["messages"][-1].content == "continued"
+
+
+async def test_revalidate_offered_range_when_the_input_budget_grows(monkeypatch):
+    middleware = build_summarization(_model(window=21_120), _backend(), _settings())
+    history = [
+        HumanMessage(id="old", content="甲" * 12_000),
+        HumanMessage(id="middle", content="乙" * 2_000),
+        HumanMessage(id="latest", content="丙" * 4_000),
+    ]
+    request = _request(history).override(system_message=SystemMessage(content="丁" * 1_950))
+    before = await middleware.awrap_model_call(request, _ok_handler)
+    offered = before.command.update[COMPACTION_STATE_KEY]
+    assert offered["candidate_ids"] == ["old", "middle"]
+
+    # 系统提示变短后，原候选末条落入了应保留的最近 25%，旧申请不能再执行。
+    tool = "request_context_compaction"
+    messages = [
+        *history,
+        AIMessage(content="", tool_calls=[{"id": "comp", "name": tool, "args": {}}]),
+        ToolMessage(
+            content="approved", name=tool, tool_call_id="comp",
+            artifact={"decision": "approved", "candidate_ids": offered["candidate_ids"]},
+        ),
+    ]
+    execute = AsyncMock()
+    monkeypatch.setattr(middleware, "_execute_compaction", execute)
+    handler = AsyncMock(side_effect=_ok_handler)
+    after = await middleware.awrap_model_call(_request(messages, state=before.command.update), handler)
+    updated = after.command.update[COMPACTION_STATE_KEY]
+    assert updated["budget"] > offered["budget"]
+    assert updated["candidate_ids"] == ["old", "old"]
+    assert json.dumps(updated["candidate_ids"]) in handler.await_args.args[0].system_message.content
+    execute.assert_not_awaited()
 
 
 async def test_next_request_can_compact_again_despite_legacy_cooldown(monkeypatch):
@@ -502,7 +585,7 @@ async def test_emergency_refuses_to_cut_an_unfinished_tool_batch():
 
 
 async def test_provider_overflow_falls_back_to_emergency_and_pauses_on_failure(monkeypatch):
-    middleware = build_summarization(_model(), _backend(), _small_window_settings())
+    middleware = build_summarization(_model(window=20_000), _backend(), _small_window_settings())
     handler = AsyncMock(side_effect=ContextOverflowError("provider rejected request"))
     execute = AsyncMock(side_effect=RuntimeError("summary unavailable"))
     monkeypatch.setattr(middleware, "_execute_compaction", execute)

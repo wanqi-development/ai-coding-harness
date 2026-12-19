@@ -403,8 +403,6 @@ class Settings(BaseSettings):
     )
     # JSON policy overrides keyed by "default", agent role, or main-agent form.
     context_compaction_policies: str = os.getenv("CONTEXT_COMPACTION_POLICIES", "{}")
-    # 压缩后保留最近的消息。切分点会避开尚未完成的工具批次。
-    context_summary_keep_tokens: int = int(os.getenv("CONTEXT_SUMMARY_KEEP_TOKENS", "20000"))
     # 摘要那次调用最多吃多少 token（上游 ``trim_tokens_to_summarize``）。上游**工厂**的默认是
     # ``None`` ＝完全不裁，等于把被逐出的全部历史再发一遍给主控那个贵模型，还可能自己溢出
     # （溢出时它不像主调用那样有兜底，会把整轮带崩）。原始全文另有 offload

@@ -6,6 +6,7 @@ import json
 import logging
 import time
 from collections.abc import Awaitable, Callable
+from copy import copy
 from dataclasses import replace
 from typing import Annotated, Any, NoReturn, NotRequired
 
@@ -186,15 +187,16 @@ class HarnessSummarizationMiddleware(SummarizationMiddleware):
         messages: list[Any],
         previous_event: dict[str, Any] | None,
         *,
+        budget: int,
         limit: int | None = None,
     ) -> tuple[int, list[str]]:
-        """
-        Determine the candidate prefix to summarize.
-        Exceptional situations, return empty candidate, but nearly never happens.
-        """
-        cutoff = min(self._determine_cutoff_index(messages), max(0, len(messages) - 1))
+        """Retain a quarter of this request's input budget, respecting complete tool batches."""
+        # 同一个 Agent 可处理不同预算的请求。只修改本次切分用的副本，复用上游的工具批次保护。
+        helper = copy(self._lc_helper)
+        helper.keep = ("tokens", max(1, budget // 4))
+        cutoff = min(helper._determine_cutoff_index(messages), max(0, len(messages) - 1))
         if limit is not None:
-            if limit > cutoff or isinstance(messages[limit], ToolMessage):
+            if not 0 < limit <= cutoff or isinstance(messages[limit], ToolMessage):
                 return 0, []
             cutoff = limit
         if cutoff <= (1 if previous_event else 0) or isinstance(messages[cutoff], ToolMessage):
@@ -210,15 +212,15 @@ class HarnessSummarizationMiddleware(SummarizationMiddleware):
         self,
         request: ModelRequest,
         messages: list[Any],
-        cutoff: int,
-        refs: list[str],
+        previous_event: dict[str, Any] | None,
         *,
-        has_summary: bool,
+        limit: int | None = None,
     ) -> dict[str, Any]:
         # 纯上下文的token数量
         history_tokens = self._count_tokens(messages, None, None)
         # 可使用的总的token数，去除系统提示词，工具信息，输出。安全余量
         budget = self._budget(request)
+        cutoff, refs = self._candidate(messages, previous_event, budget=budget, limit=limit)
         return {
             "usage_ratio": history_tokens / max(1, budget),
             "budget": budget,
@@ -226,7 +228,7 @@ class HarnessSummarizationMiddleware(SummarizationMiddleware):
             "candidate_ids": refs,
             "candidate_cutoff": cutoff,
             "candidate_tokens": (
-                self._count_tokens(messages[int(has_summary) : cutoff], None, None) if cutoff else 0
+                self._count_tokens(messages[int(bool(previous_event)) : cutoff], None, None) if cutoff else 0
             ),
         }
 
@@ -245,11 +247,9 @@ class HarnessSummarizationMiddleware(SummarizationMiddleware):
         return results
 
     def _notice(
-        self, request: ModelRequest, snapshot: dict[str, Any], messages: list[Any], cutoff: int
+        self, request: ModelRequest, snapshot: dict[str, Any], messages: list[Any]
     ) -> ModelRequest:
-        policy = self._controller.policy
-        if snapshot["usage_ratio"] < policy.usage_threshold or not cutoff:
-            return request
+        cutoff = snapshot["candidate_cutoff"]
         base = request.system_message
         note = (
             "Context is above the compaction review threshold. Consider whether the "
@@ -307,9 +307,7 @@ class HarnessSummarizationMiddleware(SummarizationMiddleware):
         previous = state.get("_summarization_event")
         messages = self._get_effective_messages(request)
         stored = state.get(COMPACTION_STATE_KEY) or {}
-        # 拿到有效消息的范围id，以及保留的索引坐标
-        cutoff, refs = self._candidate(messages, previous)
-        snapshot = self._snapshot(request, messages, cutoff, refs, has_summary=bool(previous))
+        snapshot = self._snapshot(request, messages, previous)
         batch = self._completed_batch(raw_history)
         approved = next(
             (
@@ -321,41 +319,29 @@ class HarnessSummarizationMiddleware(SummarizationMiddleware):
             ),
             None,
         )
-        decision = self._controller.decide(
-            snapshot, [], force_reason="no_input_budget" if not snapshot["budget"] else None
-        )
-        compact_cutoff = cutoff
+        decision = self._controller.decide(snapshot, [])
+        compact_cutoff = snapshot["candidate_cutoff"]
         if approved is not None and decision["decision"] != "forced":
-            accepted_cutoff, accepted_refs = self._candidate(
-                messages, previous, limit=stored.get("candidate_cutoff")
-            )
-            checked = self._snapshot(
-                request,
-                messages,
-                accepted_cutoff,
-                accepted_refs,
-                has_summary=bool(previous),
-            )
+            checked = self._snapshot(request, messages, previous, limit=stored.get("candidate_cutoff"))
             decision = self._controller.decide(checked, approved["candidate_ids"])
             if decision["decision"] == "approved":
-                compact_cutoff = accepted_cutoff
+                compact_cutoff = checked["candidate_cutoff"]
             self._audit("revalidated", **decision)
         update: dict[str, Any] = {}
         sent = request
-        if decision["decision"] == "deferred":
-            sent = self._notice(request, snapshot, messages, cutoff)
-            if sent is not request:
-                snapshot = self._snapshot(sent, messages, cutoff, refs, has_summary=bool(previous))
-                decision = self._controller.decide(
-                    snapshot, [], force_reason="no_input_budget" if not snapshot["budget"] else None
-                )
+        if decision["decision"] == "deferred" and batch is not None and self._controller.can_request(snapshot):
+            sent = self._notice(request, snapshot, messages)
+            # 提醒也占用输入预算，重新检查紧急阈值，同时保留已告知 Agent 的候选范围。
+            budget = self._budget(sent)
+            snapshot.update(budget=budget, usage_ratio=snapshot["history_tokens"] / max(1, budget))
+            decision = self._controller.decide(snapshot, [])
         response = None
         if decision["decision"] == "deferred":
             try:
                 response = await handler(sent.override(messages=messages))
             except ContextOverflowError:
                 decision = self._controller.decide(
-                    snapshot, refs, force_reason="provider_context_overflow"
+                    snapshot, snapshot["candidate_ids"], force_reason="provider_context_overflow"
                 )
 
         execution = None
@@ -383,8 +369,7 @@ class HarnessSummarizationMiddleware(SummarizationMiddleware):
                 sent = request
                 messages = compacted
                 update["_summarization_event"] = event
-                cutoff, refs = self._candidate(compacted, event)
-                snapshot = self._snapshot(sent, messages, cutoff, refs, has_summary=True)
+                snapshot = self._snapshot(sent, messages, event)
                 execution = {
                     "decision": decision["decision"],
                     "trigger": decision["trigger"],
@@ -435,12 +420,7 @@ class HarnessSummarizationMiddleware(SummarizationMiddleware):
 
 
 def profile_window(model: Any) -> int | None:
-    """模型 profile 里的 ``max_input_tokens``；没有（或不是正整数）就 ``None``。
-
-    这一格由 ``agent/llm.py::_model_from`` 按解析出来的窗口写进去。**写不进去就没有
-    fraction 可用** —— 上游 ``__init__`` 见到 fraction 而拿不到 profile 会直接 ``ValueError``，
-    所以下面那份取值必须按它分档。
-    """
+    """读取模型的有效输入窗口，缺失时由调用方使用配置的兜底窗口。"""
     profile = getattr(model, "profile", None)
     if not isinstance(profile, dict):
         return None
@@ -473,7 +453,6 @@ def build_summarization(
         model,
         backend=backend,
         trigger=None,
-        keep=("tokens", settings.context_summary_keep_tokens),
         summary_prompt=HARNESS_SUMMARY_PROMPT,
         token_counter=CalibratedTokenCounter(model, agent=agent),
         trim_tokens_to_summarize=settings.context_summary_input_tokens,
