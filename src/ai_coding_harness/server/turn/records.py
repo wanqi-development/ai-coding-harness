@@ -279,11 +279,16 @@ class TurnRecords:
         except Exception:
             logger.exception("写会话标题失败（不影响主流程）")
 
-    async def plan_snapshot(self, session: Session) -> dict[str, Any] | None:
-        """读该会话最新方案并序列化；无方案或读库失败返回 None（不打断对话）。"""
+    async def plan_snapshot(self, session: Session, *, plan_id: int | None = None) -> dict[str, Any] | None:
+        """读取正在更新的方案，未指定时才取会话最新可见方案。"""
         try:
             async with self._db.session() as db:
-                plan = await dao.get_latest_plan(db, session_id=session.db_id)
+                if plan_id is None:
+                    plan = await dao.get_latest_plan(db, session_id=session.db_id)
+                else:
+                    plan = await dao.get_plan(db, session_id=session.db_id, plan_id=plan_id)
+                    if plan is not None and plan.status in {"draft", "closed", "superseded"}:
+                        return None
                 return None if plan is None else await load_plan_payload(db, plan)
         except Exception:
             logger.exception("读方案失败（不影响主流程）")

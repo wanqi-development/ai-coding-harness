@@ -65,10 +65,14 @@ async def test_plan_content_scope_does_not_include_steps(monkeypatch, reader):
     monkeypatch.setattr(plan_mod.dao, "get_plan", get_plan)
     tool = next(t for t in build_plan_tools(_Db(), _session(), Settings(_env_file=None), reader=reader) if t.name == "get_plan")
     content = json.loads(await tool.ainvoke({"plan_id": 7}))
-    assert content["content"] == "正文" and "steps" not in content
+    assert "steps" not in content
+    if reader == "coding":
+        assert "summary" in content and "content" not in content
+    else:
+        assert content["content"] == "正文"
     result = await tool.ainvoke({"plan_id": 7, "key": "steps"})
     if reader == "coding":
-        assert "只能查询方案全局正文" in result
+        assert "只能查询方案概要" in result
     else:
         assert json.loads(result)["steps"] == [{"goal": "step details"}]
 
@@ -300,8 +304,8 @@ def test_exports_plan_tools():
     ]
 
 
-def test_coder_only_writes_the_progress_not_the_plan():
-    """进度回写留在 coder 手上（实施期间的实时进度靠它）；方案内容的改动不归它。"""
+def test_coder_only_writes_progress_and_restricted_step_definitions():
+    """Coder 只可回写进度和调整未执行步骤的技术依赖及读写范围。"""
     tools = build_subagent_tools(
         "coder",
         Settings(),
@@ -314,5 +318,6 @@ def test_coder_only_writes_the_progress_not_the_plan():
     assert [t.name for t in tools] == [
         "get_plan",
         "recordPlanStep",
+        "update_step_definition",
         "list_pr_comments",
     ]

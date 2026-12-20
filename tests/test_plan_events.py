@@ -206,9 +206,16 @@ async def _run(
     intent: str = "coding",
     pr_refs: dict[str, str] | None = None,
     review: dict | None = None,
+    bound_plan: int | None = None,
 ) -> list[dict]:
     class Agent(FakeAgent):
         async def astream_events(self, *args, context, **kwargs):
+            if bound_plan is not None:
+                from ai_coding_harness.session.task_context import TaskContext
+                from tests.turn_context import turn_context
+
+                context.runtime = turn_context(task=TaskContext(42, 5, "/repo", plan_id=bound_plan)).runtime
+                context.plan.bind(bound_plan)
             context.pr.refs = pr_refs
             context.pr.review_payload = review
             return await super().astream_events(*args, context=context, **kwargs)
@@ -313,6 +320,20 @@ class TestPlanEventWiring:
         assert plans[0]["plan"]["steps"][0]["status"] == "running"
         assert plan_reads == [42]
 
+    @pytest.mark.parametrize("tool", ["recordPlanStep", "update_step_definition", "create_pr", "updatePlanStatus"])
+    async def test_resumed_plan_updates_its_own_card(self, monkeypatch, plan_reads, tool):
+        async def get_selected(db, *, session_id, plan_id):
+            assert (session_id, plan_id) == (42, 17)
+            return _plan(id=17, status="done" if tool == "create_pr" else "executing")
+
+        monkeypatch.setattr(service_mod.dao, "get_plan", get_selected)
+        events = await _run(_tool_call(tool), bound_plan=17)
+        plan, = [e["plan"] for e in events if e["type"] == "plan"]
+        assert plan["plan_id"] == 17
+        if tool == "create_pr":
+            assert plan["status"] == "done"
+        assert not plan_reads
+
     async def test_dedupes_identical_snapshots(self, plan_reads):
         """同一状态连推两次工具调用，只发一帧（读还是每次都读，读的是最新值）。"""
         out = await _run([*_tool_call("recordPlanStep"), *_tool_call("recordPlanStep", call_id="t2")])
@@ -334,7 +355,7 @@ class TestPlanEventWiring:
 
     @pytest.mark.parametrize(
         "name",
-        ["create_plan", "deletePlan", "updatePlanStatus", "recordPlanStep"],
+        ["create_plan", "deletePlan", "updatePlanStatus", "recordPlanStep", "update_step_definition"],
     )
     async def test_every_plan_writing_tool_pushes_a_snapshot(self, name, plan_reads):
         """改方案的每一个工具都要推快照 —— 漏一个，前端面板就停在旧状态上。"""

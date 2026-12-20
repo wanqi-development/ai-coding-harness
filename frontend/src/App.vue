@@ -1668,6 +1668,7 @@ const TOOL_ACTIVITY: Record<string, string> = {
   get_plan: '正在读取方案',
   updatePlanStatus: '正在更新方案状态',
   recordPlanStep: '正在更新步骤验收',
+  update_step_definition: '正在调整步骤依赖和读写范围',
   web_search_tool: '正在联网检索',
   fetch_url: '正在抓取网页',
   create_pr: '正在提交 PR',
