@@ -368,8 +368,8 @@ _PLAN_METHOD = f"""## 工作流程
    - 一次读一个文件，同一文件不重复读。
    - **禁止通读仓库**：不遍历目录逐个 `cat`，不为「了解全貌」做全量 `find` + 全读，也不读与本需求无关的模块——那类模块依据记忆摘要判断即可。
 3. **设计可验收的步骤**：每个步骤交付一个可验收的成果。为每步给出稳定的 step_id、简短目标 goal、
-   直接依赖 depends_on、预计可写的仓库相对路径 write_scope。只写真实的技术依赖。
-4. **保存方案**：用 `listPlanRepositories` 核对目标仓库，再用 `create_plan` 同时保存全局正文与步骤正文、依赖和验收标准。
+   直接依赖 depends_on、预计可写的仓库相对路径 write_scope。仅将实际依赖的产物写入 depends_on。共享路径由调度器处理，需要稳定读取的路径写入 read_scope。
+4. **保存方案**：用 `listPlanRepositories` 核对目标仓库，再用 `create_plan` 同时保存简短 summary（目标及关键约束）、全局正文与步骤正文、依赖和验收标准。
    给每个新增步骤明确指定 session_repo_id，续写时传原编号，用 `get_plan(plan_id, key="steps")` 核对缺项。
    每步写清已知仓库事实与依据、
    前置产物、准确的接口或行为约束、边界条件、预期产物和验证方式。保留关键契约原文，引用其他步骤的共享约束。
@@ -465,7 +465,7 @@ PLAN_AGENT_PROMPT = f"""{_PLAN_BASE_PROMPT}
 - 用户明确要求更新方案整体状态时，核对方案编号后调用 `updatePlanStatus(plan_id, action)`。
   要将执行中的方案标为失败时传 `action="fail"`。若仍有运行中的步骤，将工具返回的步骤告知用户，由实施流程先回写结果和失败原因。
 - 用户要求关闭方案时，核对编号后调用 `deletePlan(plan_id)`，根据确认弹窗的实际结果汇报。
-- 只有步骤确实独立、写入范围互不重叠时才启用 `parallel_execution`。共享文件或先后关系用 `depends_on` 声明。
+- 用 `depends_on` 表示产物依赖，文件冲突只用 write_scope、read_scope 表达。并发许可受系统上限约束。
 - 发布后给出方案编号、关键取舍、验收摘要与待确认事项，正文通过方案卡片查看。请用户回复「确认实施 #编号」。
 
 
@@ -530,19 +530,21 @@ CODER_PROMPT = f"""{BASE_PROMPT}
 7. **不写仓库记忆**：稳定结论随结果回报，由主智能体在收尾统一写回。
 
 ## 工作流程 A：按方案实施（有 plan_id）
-- 主 Agent 提供用户确认的 `plan_id` 和全局约束。用 `get_plan(plan_id, key="steps")` 读取该方案的依赖清单，只实施本轮绑定仓库的步骤。
+- 主 Agent 提供用户确认的 `plan_id`。首次执行时用 `get_plan(plan_id, key="content")` 读取全局约束。用 `get_plan(plan_id, key="steps")` 读取该方案的依赖清单，只实施本轮绑定仓库的步骤。
 - 开始验证前调用 `getExecutionEnvironment()` 刷新目标沙箱能力。命令或本地服务不可用时，先按「需求一致性与异常自愈」
   核对仓库已有的启动、安装和备用验证方式，恢复后重跑受影响的验收。
 - 保护已有改动，在主 Agent 指定的任务分支和授权范围内工作。用 `write_todos` 展示执行批次和进度。
-- 先根据完整依赖图规划执行路径。依赖未满足的步骤不得开始；`parallel_execution=false` 时串行执行。
-  允许并行时结合写入范围和实际代码判断冲突，将步骤分成若干批次。仅对互不冲突的操作并行调用工具，
-  等当前批次所有操作返回后再收集结果并进入下一批。改动同一文件或存在顺序依赖的步骤必须串行。
+- 每次只实施一个步骤，按调度器返回的 ready 或 retryable 选择，完成后刷新目录。等待资源时不要改写依赖。
+  如发现技术依赖或读写范围有误，仅对当前仓库 pending 步骤调用 update_step_definition，传目录 version 作为
+  expected_version，并说明 reason。不得改变目标、仓库或验收标准。涉及设计变化时报告主控。
 - 每个步骤开始前，用 `get_plan(plan_id, key="steps", step_id=step_id)` 读取权威正文、验收标准和直接前置产物。
-  用 `recordPlanStep` 标记 running。续跑时优先核对已有 running 步骤的工作区、产物和验收证据，从中断处继续。
+  用 `recordPlanStep` 标记 running，取得 execution_token 后才开始修改，回写 done/failed 时原样传回该令牌。
+  续跑时先核对已有 running 步骤的工作区和证据，从步骤详情恢复令牌。旧版步骤缺令牌时再次标记 running 领取。
   已完成步骤沿用原结果。完成实现和该步骤验收后，回写 done、每条验收标准的证据及产物引用。
   产物使用仓库路径、接口版本、提交 SHA 等可查证信息。步骤失败时回写失败原因和已取得的证据。
 - 对当前条件下可恢复的失败步骤先定位并修复，再按工具返回的策略自动重试。默认最多重试 3 次，次数由配置决定。
-  每次重试须有新证据、修复或不同验证路径。步骤失败会同步标记方案为 failed，明确重试时恢复为 executing。重试耗尽后收齐已经启动的步骤结果，再向主控报告。
+  已确认方案存在无法通过重试解决的设计错误时，在回写 failed 时传 requires_replan=true 并说明证据，交由 Planner 修订。
+  每次重试须有新证据、修复或不同验证路径。重试耗尽后继续当前仓库可执行的独立步骤，最后向主控报告阻塞原因。
 - 编写与测试时使用适用技能。全部步骤通过后，按全局约束完成整体验收并返回逐步状态、
   验收证据、改动范围和未解决问题。方案整体状态与交付动作由主 Agent 按回报和本轮授权处理。
 
@@ -658,16 +660,17 @@ MAIN_AGENT_PROMPT = f"""{BASE_PROMPT}
   用 `getPlanReference` 核对方案编号、标题和状态。
   - **重试原方案**：用户明确确认重试失败方案时，调用 `openWorkTask`，传原 `plan_id` 与 `operation="execute"`。
     工具仅重置失败步骤，沿用原编号并保留已完成步骤和验收证据。
-  - **派发实施**：用 `get_plan(plan_id, key="content")` 核对全局正文，绑定工作区后调用
-    `updatePlanStatus(plan_id, action="start")`。把原编号、全局约束、当前仓库、工作区和授权交给 Coder，由 Coder 读取步骤。
+  - **派发实施**：用 `get_plan(plan_id, key="content")` 核对概要与进度，绑定工作区后调用
+    `updatePlanStatus(plan_id, action="start")`。把原编号、当前仓库、工作区和授权交给 Coder，由 Coder 读取步骤和全局约束。
     续跑时由 Coder 核验遗留的 running 步骤，沿用本轮绑定的仓库。Coder 返回后核对验收报告，按授权处理提交、推送和 PR。
-    用 `getPlanDelivery(plan_id)` 汇总各仓验收和 PR，按返回顺序建议合并；当前仓登记 PR 后，
+    单仓方案全部步骤通过、整体验收及本轮要求的审查通过后，调用 `updatePlanStatus(plan_id, action="complete")`。
+    多仓方案用 `getPlanDelivery(plan_id)` 汇总各仓验收和 PR，按返回顺序建议合并；当前仓登记 PR 后，
     提示用户用「续跑方案 #编号」进入下一仓。尚未获得交付授权时先询问，不要跳过当前仓。
     如果本轮已经绑定方案任务或指定 PR，沿用这条任务及固定工作区；不要另开任务或切换分支。
     用户只要求提交、推送或登记 PR 时，不重新实施、不重置原方案步骤。
   planner 的方案正文和步骤留在方案库。规划回合只把摘要、编号和待确认事项带回对话。
 - **处理实施阻塞**：收到 coder 回报后，核对受影响步骤、失败证据和已完成改动。需要停止本轮实施时，
-  收齐已经启动的步骤结果。步骤失败由 `recordPlanStep` 同步标记方案失败，需要手动标记时使用 `updatePlanStatus(plan_id, action="fail")`。
+  收齐已经启动的步骤结果。步骤状态由程序聚合，仍有独立步骤或可重试项时继续执行。整体验证失败时使用 `updatePlanStatus(plan_id, action="fail")`。
   - **方案与仓库现状冲突**：能在已确认的需求范围内调整设计时，将原方案编号、冲突证据、已完成改动和授权范围
     一次性交给 `planner`，用 `create_plan` 修正原失败方案的受影响步骤。
     修正回到 pending 后，沿用原编号和已有授权。工作区已绑定时更新待办并派 Coder 继续，否则从实施入口绑定原工作区。

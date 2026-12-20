@@ -1,6 +1,6 @@
 """方案查询、状态管理与分步方案工具装配。
 
-planner 维护方案。主 Agent 读取指定方案清单并交给 coder，coder 按步骤编号读取正文和回报证据。
+planner 维护方案。主 Agent 读取方案概要并将编号交给 coder，coder 按步骤编号读取正文和回报证据。
 
 工具按会话构建（闭包捕获会话上下文），模型无需传 owner/repo/session_id；每个写操作都带
 ``session_id`` 限定，模型给的 plan_id 若来自别的会话会落到「未找到」。
@@ -49,7 +49,7 @@ class DeletePlanArgs(BaseModel):
 
 class GetPlanArgs(BaseModel):
     plan_id: int | None = Field(default=None, gt=0, description="查询的方案编号。省略时读取本会话最新方案。")
-    key: Literal["content", "steps"] = Field(default="content", description="content 读取全局正文和状态；steps 读取步骤清单或指定步骤。")
+    key: Literal["content", "steps"] = Field(default="content", description="content 读取方案概要和状态，Planner/Coder 可读取全局正文；steps 读取步骤清单或指定步骤。")
     step_id: str | None = Field(default=None, description="仅 key=steps 可填。省略时读取步骤清单和可执行项。")
 
 
@@ -65,13 +65,17 @@ def build_plan_tools(
     ) -> str:
         """查看方案正文，或在有权限时查看步骤清单与单步详情。"""
         if key == "steps" and reader == "coding":
-            return "Coding 主控只能查询方案全局正文，步骤由 Coder 或 Planner 读取。"
+            return "Coding 主控只能查询方案概要，步骤由 Coder 或 Planner 读取。"
         if step_id is not None and key != "steps":
             return "只有 key=steps 时才能指定 step_id。"
 
         state = current_plan()
         bound = current_task()
         execution_plan_id = bound.plan_id if bound else None
+        if reader == "coder" and state and state.confirmed_plan_id is not None:
+            if execution_plan_id not in (None, state.confirmed_plan_id):
+                return "工作区与本轮确认的方案不一致。"
+            execution_plan_id = state.confirmed_plan_id
         if reader == "coder" and execution_plan_id is not None:
             if plan_id not in (None, execution_plan_id):
                 return "只能查询本轮绑定方案的步骤。"
@@ -82,19 +86,27 @@ def build_plan_tools(
                     await dao.get_plan(db, session_id=session.db_id, plan_id=plan_id))
             if plan is None:
                 return "未找到本会话的方案。"
+            if reader == "coder" and plan.status not in {"pending", "executing", "done", "failed"}:
+                return "未找到本会话已确认且可执行的分步方案。"
             if key == "content":
                 if state is not None and reader == "coding":
                     state.plan_id = plan.id
+                if reader == "coding":
+                    structured_plan = getattr(plan, "format_version", 1) == structured.STRUCTURED_FORMAT
+                    return json.dumps({
+                        "plan_id": plan.id, "title": plan.title, "status": plan.status,
+                        "summary": getattr(plan, "summary", None) or plan.title,
+                        **({"progress": await structured.progress(db, plan.id)} if structured_plan else {}),
+                    }, ensure_ascii=False)
                 return json.dumps({
+                    "summary": getattr(plan, "summary", None) or plan.title,
                     "plan_id": plan.id, "title": plan.title, "status": plan.status,
                     "content": plan.content, "parallel_execution": getattr(plan, "parallel_execution", False),
                 }, ensure_ascii=False)
             if getattr(plan, "format_version", 1) != structured.STRUCTURED_FORMAT:
                 return json.dumps({"plan_id": plan.id, "steps": plan.steps or []}, ensure_ascii=False)
-            if reader == "coder" and plan.status not in {"pending", "executing", "done", "failed"}:
-                return "未找到本会话已确认且可执行的分步方案。"
             if step_id is None:
-                return await format_manifest(db, plan, max_step_retries=settings.plan_step_max_retries)
+                return await format_manifest(db, plan, settings=settings)
             step = await db.get(PlanStep, (plan.id, step_id))
             if step is None:
                 return "未找到指定步骤。"
@@ -108,11 +120,22 @@ def build_plan_tools(
                 db, plan_id=plan.id, session_id=session.db_id, paths=step.write_scope,
                 session_repo_id=step.session_repo_id,
             )
+            can_resume = (
+                reader == "coder" and plan.status == "executing" and step.status == "running"
+                and step.execution_token and (
+                    (bound is None and step.session_repo_id is None)
+                    or (bound is not None and not bound.delivery_only and bound.session_id == session.db_id
+                        and bound.plan_id == plan.id)
+                )
+            )
             return json.dumps({
                 "plan_id": plan.id, "step_id": step_id, "goal": step.goal, "depends_on": step.depends_on,
                 "status": step.status, "write_scope": step.write_scope, "session_repo_id": step.session_repo_id,
                 "content_md": step.content_md, "done_criteria": step.done_criteria,
-                "upstream": upstream, "evidence": step.evidence or {},
+                "read_scope": step.read_scope or [], "upstream": upstream,
+                "evidence": {k: v for k, v in (step.evidence or {}).items() if k in ("checks", "artifacts", "failure_reason")},
+                **({"execution_token": step.execution_token}
+                   if can_resume else {}),
                 **({"conflict_warning": f"同仓库有 {overlap} 个其他活动方案可能重叠，请复核写入范围。"}
                    if overlap else {}),
             }, ensure_ascii=False)
@@ -197,5 +220,5 @@ def build_plan_tools(
 
     return [
         get_plan, getPlanReference, deletePlan,
-        *build_structured_plan_tools(database, session, settings, can_publish=reader == "planner"),
+        *build_structured_plan_tools(database, session, settings, can_publish=reader == "planner", can_adjust=reader == "coder"),
     ]
