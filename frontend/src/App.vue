@@ -17,7 +17,6 @@ import {
   archiveDownloadUrl,
   destroySession,
   ensureWorkspace,
-  getRecords,
   getClarification,
   getPendingInterrupt,
   resumeInterrupt,
@@ -38,10 +37,6 @@ import {
   type ClarificationAnswer,
   type ClarificationInfo,
   type InterruptInfo,
-  type PlanInfo,
-  type ReviewInfo,
-  type PlanStep,
-  type RecordItem,
   type SessionItem,
   type TodoItem,
   type UsageContext,
@@ -51,6 +46,7 @@ import {
   type AuthUser,
   type MyProfile,
 } from './lib/api'
+import { getChatPage, type ChatRecord } from './lib/chatHistory'
 import { renderMarkdown } from './lib/markdown'
 import MarkdownContent from './components/MarkdownContent.vue'
 import MemoryPanel from './components/panels/MemoryPanel.vue'
@@ -60,7 +56,6 @@ import UsagePanel from './components/panels/UsagePanel.vue'
 import RepositoryPicker from './components/RepositoryPicker.vue'
 import RepoPanel from './components/panels/RepoPanel.vue'
 import ChangesPanel from './components/panels/ChangesPanel.vue'
-import ReviewCard from './components/ReviewCard.vue'
 import SettingsPage from './components/settings/SettingsPage.vue'
 import ClarificationDialog from './components/ClarificationDialog.vue'
 import CredentialRequestDialog from './components/CredentialRequestDialog.vue'
@@ -91,14 +86,6 @@ type Part =
   | ReasoningPart
   | ProgressPart
   | { kind: 'todos'; items: TodoItem[] }
-  /**
-   * 方案：以**一条链接**出现在聊天流里，点开就地展开。
-   *
-   * 原来方案只活在右侧「计划」面板里 —— 面板取消之后，方案改由聊天流承载：实时那帧来自
-   * SSE 的 `plan` 事件，刷新后那条来自落库的 `type='plan'` 记录，两边形状一样。
-   */
-  | { kind: 'plan'; plan: PlanInfo }
-  | { kind: 'review'; review: ReviewInfo }
   | { kind: 'handoff'; tree: RunTree }
 
 interface Message {
@@ -165,7 +152,7 @@ function usageActorLabel(key: string): string {
   return USAGE_ACTOR_LABEL[key] ?? key
 }
 
-/** 展开的角标（消息下标 → 是否展开明细）。与待办折叠、方案步骤同一套做法。 */
+/** 展开的角标（消息下标 → 是否展开明细）。与待办折叠同一套做法。 */
 const usageOpen = ref<Record<number, boolean>>({})
 
 function toggleUsage(index: number) {
@@ -359,37 +346,6 @@ function pushTodos(parts: Part[], items: TodoItem[]) {
   parts.push({ kind: 'todos', items })
 }
 
-/** 取这条消息里的方案块（没有就是 null）。一条消息最多一块 —— 见 `pushPlan`。 */
-function planPart(m: Message): PlanInfo | null {
-  for (const p of m.parts) if (p.kind === 'plan') return p.plan
-  return null
-}
-
-/**
- * 方案块：**同一份方案只占一块**。
- *
- * 方案在实施过程中会被反复改（`recordPlanStep` 更新步骤进度后推送快照），追加式渲染会变成
- * 一屏「方案已更新」；所以按「这条消息里已有的那块」就地替换。传 `null` 表示方案被删了，
- * 把块摘掉。
- */
-function pushPlan(parts: Part[], info: PlanInfo | null) {
-  const at = parts.findIndex((p) => p.kind === 'plan')
-  if (!info) {
-    if (at >= 0) parts.splice(at, 1)
-    return
-  }
-  if (at >= 0) (parts[at] as { kind: 'plan'; plan: PlanInfo }).plan = info
-  else parts.push({ kind: 'plan', plan: info })
-}
-
-function pushReview(parts: Part[], review: ReviewInfo) {
-  const index = parts.findIndex(
-    (part) => part.kind === 'review' && part.review.review_id === review.review_id,
-  )
-  if (index >= 0) parts[index] = { kind: 'review', review }
-  else parts.push({ kind: 'review', review })
-}
-
 function pushRun(parts: Part[], trace: import('./lib/api').RunTrace) {
   let part = parts.find(
     (p): p is Extract<Part, { kind: 'handoff' }> =>
@@ -408,74 +364,6 @@ function handoffParts(m: Message): RunTree[] {
   return m.parts
     .filter((p): p is Extract<Part, { kind: 'handoff' }> => p.kind === 'handoff')
     .map((p) => p.tree)
-}
-
-/** 落库那条方案记录 → 方案块。字段来自后端 `plan_payload`（extra 里带 plan_id/status/steps）。 */
-function planFromRecord(r: {
-  content: string | null
-  summary: string | null
-  extra: any
-}): PlanInfo | null {
-  const extra = r.extra ?? {}
-  const planId = Number(extra.plan_id ?? 0)
-  if (!planId) return null
-  return {
-    plan_id: planId,
-    title: r.summary ?? null,
-    status: String(extra.status ?? 'pending'),
-    steps: Array.isArray(extra.steps) ? extra.steps : [],
-    content: r.content ?? null,
-    updated_at: '',
-  }
-}
-
-// 方案链接的展开态（按 plan_id 记）。默认收起：它常常只是「这轮做了什么」的索引，
-// 正文和步骤都点开才看，免得一屏被方案全文占满。
-const planOpen = ref<Record<number, boolean>>({})
-
-function isPlanOpen(id: number): boolean {
-  return Boolean(planOpen.value[id])
-}
-
-function togglePlan(id: number) {
-  planOpen.value = { ...planOpen.value, [id]: !planOpen.value[id] }
-}
-
-/* 模板里用的取值助手：都返回安全值，省得在模板里写非空断言。 */
-function planTitle(m: Message): string {
-  return planPart(m)?.title || '实施计划'
-}
-
-function planStatus(m: Message): string {
-  return planPart(m)?.status || 'pending'
-}
-
-function planSteps(m: Message): PlanStep[] {
-  return planPart(m)?.steps ?? []
-}
-
-function planMarkdown(m: Message): string {
-  return planPart(m)?.content ?? ''
-}
-
-function planProgress(m: Message): string {
-  const info = planPart(m)
-  if (!info || !info.steps.length) return ''
-  return `已完成 ${planDone(info)}/${info.steps.length}`
-}
-
-function reviewParts(m: Message): ReviewInfo[] {
-  return m.parts.filter((part): part is Extract<Part, { kind: 'review' }> =>
-    part.kind === 'review',
-  ).map((part) => part.review)
-}
-
-function requestCreatePr(review: ReviewInfo): void {
-  if (loading.value || !workspaceReady.value || !currentId.value) return
-  input.value =
-    `请基于当前代码任务创建 PR（最近一次 review_id=${review.review_id}）；` +
-    '随后对最终 PR Diff 做正式审查，并明确提醒我合并以完成本阶段任务。'
-  void send()
 }
 
 /** 取一条消息的待办树（没有就是空数组）。 */
@@ -498,12 +386,12 @@ function showsTodos(m: Message): boolean {
 type TextPart = Extract<Part, { kind: 'text' }>
 
 /**
- * 正文、进度与思考在同一条流里。待办、方案等独立组件不切断相邻正文，
+ * 正文、进度与思考在同一条流里。待办等独立组件不切断相邻正文，
  * 临时块移除后，同一份正式回复也可以连续渲染为 Markdown。
  *
  * 为什么要分组：流式分块（见 streamblocks.ts）会把一段长回复切成多块，块与块之间只是
  * 「这一帧哪些内容要重渲染」的界限，视觉上必须还是一条连续正文 —— 每块各占一个气泡的话，
- * 每 1.5 KB 就会断一次、还多出 16px 间距。待办 / 方案不参与这条流，仍固定在底部渲染。
+ * 每 1.5 KB 就会断一次、还多出 16px 间距。待办不参与这条流，仍固定在底部渲染。
  */
 type FlowEntry =
   | { kind: 'text'; parts: TextPart[] }
@@ -697,21 +585,12 @@ async function loadOlder() {
   const previousTop = box?.scrollTop ?? 0
   loadingOlder.value = true
   try {
-    const page = await getRecords(id, before, 20, viewingArchive.value)
+    const page = await getChatPage(id, before, viewingArchive.value)
     if (currentId.value !== id) return
     const older = page.items
       .map(recordToMessage)
-      .filter((m): m is Message => m !== null && m.parts.length > 0)
+      .filter((m) => m.parts.length > 0)
     if (older.length) {
-      for (const message of older) {
-        const plan = planPart(message)
-        if (!plan) continue
-        const duplicate = messages.value.find((m) => planPart(m)?.plan_id === plan.plan_id)
-        if (!duplicate) continue
-        const livePlan = planPart(duplicate)
-        if (livePlan?.updated_at) pushPlan(message.parts, livePlan)
-        pushPlan(duplicate.parts, null)
-      }
       messages.value = [...older, ...messages.value]
       fillElapsedFromUser(messages.value)
     }
@@ -930,8 +809,6 @@ const {
 // 右侧栏：代码 / 记忆 / PR / Token。初始固定为代码，之后可自由切换。
 type PanelTab = 'code' | 'memory' | 'pulls' | 'usage' | 'environment'
 const rightTab = ref<PanelTab>('code')
-// 方案链接里展开的步骤（按 index 记）：随会话切换重置
-const expandedSteps = ref<number[]>([])
 // 右侧栏「全屏」（面板盖满整个窗口）：临时状态，不持久化
 const panelFullscreen = ref(false)
 // 左下角的设置入口：设置**整页工作台**（左菜单按权限显示）。
@@ -1202,7 +1079,7 @@ watch(showUsage, (on) => {
 })
 
 /**
- * 初次加载恢复上次的页面：优先回到上次打开的会话（直接复用 ``openSession`` —— 历史、方案、
+ * 初次加载恢复上次的页面：优先回到上次打开的会话（直接复用 ``openSession`` —— 历史、
  * 「本轮还在跑就接回直播」、工作区准备都在那一条路径上）；上次停在「新建对话」页就回到那一页。
  *
  * 会话已被删 / 已失效时**清掉记录**、复位到欢迎页并给一条轻提示 —— 不能让用户停在一个
@@ -1369,30 +1246,9 @@ async function confirmNewChat() {
   }
 }
 
-function recordToMessage(r: RecordItem): Message | null {
-  if (r.type === 'plan') {
-    const plan = planFromRecord(r)
-    return {
-      role: 'assistant',
-      parts: plan ? [{ kind: 'plan', plan }] : [],
-      at: r.created_at,
-      recordId: r.id,
-    }
-  }
-  if (r.type === 'review') {
-    const review = r.extra?.review as ReviewInfo | undefined
-    return review
-      ? {
-          role: 'assistant',
-          parts: [{ kind: 'review', review }],
-          at: r.created_at,
-          recordId: r.id,
-        }
-      : null
-  }
-  if (r.type !== 'user' && r.type !== 'assistant') return null
+function recordToMessage(r: ChatRecord): Message {
   return {
-    role: r.type === 'user' ? 'user' : 'assistant',
+    role: r.type,
     parts: partsOf(r),
     at: r.created_at,
     usage: r.usage ?? undefined,
@@ -1461,7 +1317,7 @@ async function openSession(id: string) {
   if (detail?.read_only) readOnlySessionId.value = id
   let page
   try {
-    page = await getRecords(id, null, 20, viewingArchive.value)
+    page = await getChatPage(id, null, viewingArchive.value)
   } catch (err) {
     if (currentId.value === id) setNotice(err instanceof Error ? err.message : String(err))
     return
@@ -1469,9 +1325,8 @@ async function openSession(id: string) {
   if (currentId.value !== id) return
   hasMoreHistory.value = page.has_more
   nextBeforeId.value = page.next_before_id
-  // 用户 / 助手 / 方案 / 审查都进聊天流；方案与审查以链接卡片出现。
   messages.value = page.items.map(recordToMessage)
-    .filter((m): m is Message => m !== null && m.parts.length > 0)
+    .filter((m) => m.parts.length > 0)
   fillElapsedFromUser(messages.value)
   visibleTail.value = VISIBLE_TAIL
   scrollToBottom()
@@ -1622,25 +1477,6 @@ async function saveSessionRename() {
 }
 
 
-// ---------------- 计划面板 ----------------
-
-const STEP_LABEL: Record<string, string> = {
-  pending: '待办',
-  running: '进行中',
-  done: '完成',
-  failed: '失败',
-}
-
-const PLAN_LABEL: Record<string, string> = {
-  awaiting_confirmation: '待确认',
-  pending: '待实施',
-  executing: '实施中',
-  done: '已完成',
-  failed: '实施失败',
-  superseded: '已替代',
-  closed: '已删除',
-}
-
 /** 工具名 → 活动描述。只说「在做什么」，不提是谁在做 —— 唯一的例外是 `task` 那一格，
  * 派出去的是谁直接决定它在做什么，所以走下面那张按角色的表。 */
 const TOOL_ACTIVITY: Record<string, string> = {
@@ -1672,25 +1508,6 @@ const SUBAGENT_ACTIVITY: Record<string, string> = {
   reviewer: '正在评审',
 }
 
-/** 方案里已完成的步数（方案链接上的「3/7」用它）。 */
-function planDone(info: PlanInfo): number {
-  return info.steps.filter((s) => s.status === 'done').length
-}
-
-function stepLabel(status: string): string {
-  return STEP_LABEL[status] ?? status
-}
-
-function planLabel(status: string): string {
-  return PLAN_LABEL[status] ?? status
-}
-
-function toggleStep(index: number) {
-  expandedSteps.value = expandedSteps.value.includes(index)
-    ? expandedSteps.value.filter((i) => i !== index)
-    : [...expandedSteps.value, index]
-}
-
 const activeTab = computed<PanelTab>(
   () => rightTab.value,
 )
@@ -1699,9 +1516,6 @@ const activeTab = computed<PanelTab>(
  * 右侧标签（竖着排）。
  *
  * **加标签只往这张表里加一项** —— 模板是 `v-for` 渲染的，不用动结构。
- *
- * 「计划」不再在这里：方案改成聊天流里的一条链接（面板取消，2026-10-06）。第二批加的
- * 是「仓库记忆 / PR」，最后加的是「Token」（本会话消耗，只读聚合）。
  */
 const panelTabs = computed<
   { key: PanelTab; label: string; dot?: string }[]
@@ -1771,27 +1585,11 @@ watch(panelFullscreen, (on) => {
   else window.removeEventListener('keydown', onFullscreenKeydown)
 })
 
-// 方案里的文件路径 → 仓库内相对路径。模型写的路径三种形态都有（`src/a.py`、
-// `/ai_coding/project/<repo>/src/a.py`、`./src/a.py`），把沙箱那层前缀剥掉就行。
-function planPathToRepoPath(path: string): string {
-  return path
-    .trim()
-    .replace(/^\/ai_coding\/project\/[^/]+\//, '')
-    .replace(/^\/ai_coding\/project\//, '')
-    .replace(/^\.?\/*/, '')
-}
-
-// 方案步骤里的「涉及文件」→ 切到代码标签并打开它（同一路径连点两次也重开）
-function openCodeFile(path: string) {
-  openResource({ kind: 'workspace', path: planPathToRepoPath(path), ref: '', line: null })
-}
-
-/** 切会话时把面板与各种「展开态」复位：跳转目标、方案步骤、待办折叠。 */
+/** 切会话时把面板与各种「展开态」复位：跳转目标、待办折叠。 */
 function resetPanels() {
   resourceTabs.value = []
   activeResource.value = null
   changesPage.value = null
-  expandedSteps.value = []
   // 折叠态按「消息下标 + 文本」记，跨会话留着会让新会话的同位项莫名是展开的
   todoOpen.value = {}
 }
@@ -1876,7 +1674,7 @@ function onResourceLink(event: MouseEvent) {
 const RENDER_INTERVAL_MS = 100
 
 /**
- * 把一条 assistant 消息接上流：正文攒着按间隔刷新，并处理工具 / 待办 / 方案事件。
+ * 把一条 assistant 消息接上流：正文攒着按间隔刷新，并处理工具和待办事件。
  *
  * 「发一条新消息」与「接回正在跑的那一轮」走同一套 —— 两处各写一遍事件分支，
  * 迟早只改其中一处。
@@ -1960,17 +1758,6 @@ function attachStream(msg: Message, isCurrent: () => boolean) {
       // 委派帧带了角色就先按角色说（「正在编码」），其余照工具名说，不认识再退回泛化文案
       activity.value =
         SUBAGENT_ACTIVITY[ev.agent ?? ''] ?? TOOL_ACTIVITY[ev.name ?? ''] ?? '正在处理'
-    } else if (ev.type === 'plan') {
-      const plan = ev.plan ?? null
-      const existing = plan && messages.value.find((m) => planPart(m)?.plan_id === plan.plan_id)
-      pushPlan((existing || msg).parts, plan)
-    } else if (ev.type === 'plan_closed' && ev.plan_id !== undefined) {
-      for (const message of messages.value) {
-        if (planPart(message)?.plan_id === ev.plan_id) pushPlan(message.parts, null)
-      }
-    } else if (ev.type === 'review' && ev.review) {
-      pushReview(msg.parts, ev.review)
-      schedule()
     } else if (ev.type === 'run' && ev.run) {
       pushRun(msg.parts, ev.run)
       const run = ev.run
@@ -2028,6 +1815,7 @@ async function runStream(
       .reverse()
       .find((item) => item !== msg && item.role === 'assistant' && item.recordId)?.recordId ?? 0
   let completed = false
+  let receivedCard = false
   let paused = false
   let failed = false
   let cancelled = false
@@ -2038,6 +1826,7 @@ async function runStream(
       resp,
       (ev) => {
         if (!isCurrent()) return
+        if (ev.type === 'plan' || ev.type === 'review') receivedCard = true
         if (ev.type === 'interrupt' && ev.interrupt) paused = true
         if (ev.type === 'error') failed = true
         if (ev.type === 'done') cancelled = ev.cancelled === true
@@ -2060,19 +1849,15 @@ async function runStream(
       try {
         const latest = executionId ? (await getSession(id)).execution_id : null
         if (!latest || latest === executionId) {
-          const page = await getRecords(id)
-          persisted =
-            [...page.items]
-              .reverse()
-              .filter((item) =>
-                item.type === 'assistant' && (
-                  executionId && typeof item.extra?.execution_id === 'string'
-                    ? item.extra.execution_id === executionId
-                    : item.id > previousAssistantId
-                )
-              )
-              .map(recordToMessage)
-              .find((item): item is Message => item !== null) ?? null
+          const page = await getChatPage(id)
+          const record = [...page.items].reverse().find((item) =>
+            item.type === 'assistant' && (
+              executionId && typeof item.extra?.execution_id === 'string'
+                ? item.extra.execution_id === executionId
+                : item.id > previousAssistantId
+            )
+          )
+          persisted = record ? recordToMessage(record) : null
         }
       } catch {
         persisted = null
@@ -2098,7 +1883,11 @@ async function runStream(
       append('\n\n[连接在完成帧前中断，本轮可能仍在后台运行。请刷新页面接回。]')
       flush()
     }
-    if (!persisted && ended) {
+    if (!persisted && ended && receivedCard && !msg.parts.length && !msg.changes && isCurrent()) {
+      // 只有卡片事件且没有助手正文时，移除流式占位气泡。
+      const at = messages.value.indexOf(msg)
+      if (at >= 0) messages.value.splice(at, 1)
+    } else if (!persisted && ended) {
       msg.at = new Date().toISOString()
       // 计时收尾：从开跑那一刻算起，冻结下来（之后刷新回放也照实显示这个数）
       if (msg.startedAt) msg.elapsedMs = Date.now() - msg.startedAt
@@ -2676,7 +2465,7 @@ onUnmounted(() => {
         <!-- 更早的历史先不挂进 DOM（见 visibleTail）：真要翻再点出来 -->
         <div v-if="loadingOlder" class="load-earlier">正在加载更早的历史…</div>
         <div v-else-if="hasMoreHistory" class="load-earlier">
-          <button type="button" @click="showEarlier">加载更早的 20 条</button>
+          <button type="button" @click="showEarlier">加载更早的消息</button>
         </div>
         <!-- key 与待办折叠 key 一律用**绝对**下标（hiddenCount + i）：窗口往前滑时下标不能跟着变，
              否则同一个下标会落到另一条消息上，折叠状态会串 -->
@@ -2720,80 +2509,9 @@ onUnmounted(() => {
                 <div v-else class="streaming-plain">{{ groupText(entry.parts) }}</div>
               </div>
             </template>
-            <ReviewCard
-              v-for="(review, ri) in reviewParts(m)"
-              :key="`review:${review.review_id}:${ri}`"
-              :review="review"
-              :read-only="readOnlyChat"
-              @create-pr="requestCreatePr"
-            />
             <!-- 待办树固定画在正文下面：它表示「现在什么状态」，不是「说到哪儿了」。
                  整棵全完成、且这一轮已收尾就不画（见 showsTodos）—— 那份全绿清单只是噪音，
                  没做完才要留着；空列表是「参数还没流完」的中间态，也不占位 -->
-            <!-- 方案：以一条链接出现，点开就地展开步骤与全文。原来它只活在右侧「计划」
-                 面板里，面板取消后改由聊天流承载（落库记录 + 实时帧同一形状）。 -->
-            <div v-if="planPart(m)" class="ai-part plan-link">
-              <button class="plan-head" :aria-expanded="isPlanOpen(planPart(m)!.plan_id)" @click="togglePlan(planPart(m)!.plan_id)">
-                <span class="plan-icon">📋</span>
-                <span class="plan-anchor">方案：{{ planTitle(m) }}</span>
-                <span class="plan-badge" :class="planStatus(m)">{{ planLabel(planStatus(m)) }}</span>
-                <span v-if="planProgress(m)" class="plan-progress">{{ planProgress(m) }}</span>
-                <span class="plan-caret" :class="{ open: isPlanOpen(planPart(m)!.plan_id) }"></span>
-              </button>
-              <div v-if="isPlanOpen(planPart(m)!.plan_id)" class="plan-body">
-                <ol v-if="planSteps(m).length" class="plan-steps">
-                  <li v-for="s in planSteps(m)" :key="s.index" class="plan-step" :class="s.status">
-                    <div class="step-row" :title="s.goal || ''" @click="toggleStep(s.index)">
-                      <span class="step-dot" :class="s.status"></span>
-                      <span class="step-index">{{ s.index }}</span>
-                      <span class="step-goal">{{ s.goal }}</span>
-                      <span class="step-caret" :class="{ open: expandedSteps.includes(s.index) }">›</span>
-                    </div>
-                    <div v-if="expandedSteps.includes(s.index)" class="step-detail">
-                      <!-- 列表里 goal 被截成一行，点开才给全 —— 旧格式（goal 写得长）也能读全 -->
-                      <div class="step-field">
-                        <span class="detail-label">目标</span>
-                        <span class="step-criteria">{{ s.goal }}</span>
-                      </div>
-                      <div class="step-field">
-                        <span class="detail-label">状态</span>
-                        <span class="step-status" :class="s.status">{{ stepLabel(s.status) }}</span>
-                      </div>
-                      <div v-if="s.files && s.files.length" class="step-field">
-                        <span class="detail-label">涉及文件</span>
-                        <span class="step-files">
-                          <!-- 点一下就跳到代码面板并打开这个文件（不切走当前对话） -->
-                          <button
-                            v-for="(f, i) in s.files"
-                            :key="i"
-                            class="step-file"
-                            :title="`在代码面板打开 ${f}`"
-                            @click="openCodeFile(f)"
-                          >
-                            {{ f }}
-                          </button>
-                        </span>
-                      </div>
-                      <div v-if="s.done_criteria" class="step-field">
-                        <span class="detail-label">完成标准</span>
-                        <span class="step-criteria">{{ s.done_criteria }}</span>
-                      </div>
-                      <div v-if="!s.files?.length && !s.done_criteria" class="step-field muted">
-                        该步未填写涉及文件与完成标准
-                      </div>
-                    </div>
-                  </li>
-                </ol>
-                <p v-else class="plan-empty">该方案没有结构化步骤</p>
-                <!-- 方案全文（Markdown）：步骤是索引，正文才是细节 -->
-                <MarkdownContent
-                  v-if="planMarkdown(m)"
-                  v-memo="[planMarkdown(m)]"
-                  class="plan-content"
-                  :source="planMarkdown(m)"
-                />
-              </div>
-            </div>
             <ul v-if="showsTodos(m)" class="ai-part todos">
               <li v-for="(t, k) in todosPart(m)" :key="k" :class="statusClass(t.status)">
                 <div class="todo-row">
