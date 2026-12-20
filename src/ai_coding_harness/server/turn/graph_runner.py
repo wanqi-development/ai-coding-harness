@@ -118,8 +118,16 @@ class TurnGraphRunner:
                 elif isinstance(item, ToolFinished):
                     if item.name == SAVE_REVIEW_TOOL and context.pr.review_payload:
                         yield {"type": "review", "review": context.pr.review_payload}
-                    if item.name in _PLAN_TOOLS:
-                        latest = await self._records.plan_snapshot(session)
+                    # A resumed plan may predate another visible plan in the same session.
+                    bound_id = context.task.plan_id if context.task else None
+                    if item.name in _PLAN_TOOLS or (item.name == "create_pr" and bound_id is not None):
+                        if item.name == "deletePlan":
+                            plan_id = None
+                        elif item.name in {"recordPlanStep", "update_step_definition", "create_pr"}:
+                            plan_id = bound_id or context.plan.confirmed_plan_id
+                        else:
+                            plan_id = context.plan.plan_id
+                        latest = await self._records.plan_snapshot(session, plan_id=plan_id)
                         if latest != graph.last_plan:
                             graph.last_plan = latest
                             if latest is not None:

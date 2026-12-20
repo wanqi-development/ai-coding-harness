@@ -36,6 +36,7 @@ _PLAN_TOOLS = frozenset(
         "create_plan",
         "updatePlanStatus",
         "recordPlanStep",
+        "update_step_definition",
     }
 )
 
@@ -55,7 +56,10 @@ def plan_payload(plan: Any, structured_steps=None) -> dict[str, Any]:
     ``steps`` 容忍历史脏数据（整列不是 list、元素不是 dict）：跳掉渲染不了的条目，
     而不是让一个坏步骤把整个面板打挂。
     """
-    raw_steps = plan.steps if isinstance(plan.steps, list) else []
+    version = getattr(plan, "format_version", 1)
+    raw_steps = [] if version == structured.STRUCTURED_FORMAT else plan.steps
+    if not isinstance(raw_steps, list):
+        raw_steps = []
     steps = [
         {
             "index": step.get("index", i),
@@ -68,7 +72,6 @@ def plan_payload(plan: Any, structured_steps=None) -> dict[str, Any]:
         if isinstance(step, dict)
     ]
     content = plan.content
-    version = getattr(plan, "format_version", 1)
     if structured_steps is not None:
         content = structured.plan_document(plan, structured_steps)
         steps = [
