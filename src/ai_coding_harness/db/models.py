@@ -382,6 +382,8 @@ class Plan(Base):
     parallel_execution: Mapped[bool] = mapped_column(
         Boolean, nullable=False, default=False, server_default=sa_false()
     )
+    summary: Mapped[str | None] = mapped_column(Text)
+    max_parallelism: Mapped[int | None] = mapped_column(Integer)
     parallel_validation: Mapped[dict | None] = mapped_column(_JSON, nullable=True)
     replaces_plan_id: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
     status: Mapped[str] = mapped_column(
@@ -428,6 +430,8 @@ class PlanStep(Base):
     position: Mapped[int] = mapped_column(Integer, nullable=False)
     goal: Mapped[str] = mapped_column(Text, nullable=False)
     depends_on: Mapped[list[str]] = mapped_column(_JSON, nullable=False)
+    read_scope: Mapped[list[str] | None] = mapped_column(_JSON)
+    execution_token: Mapped[str | None] = mapped_column(String(32))
     write_scope: Mapped[list[str]] = mapped_column(_JSON, nullable=False)
     content_md: Mapped[str | None] = mapped_column(Text, nullable=True)
     done_criteria: Mapped[list[str]] = mapped_column(_JSON, nullable=False)

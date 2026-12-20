@@ -68,7 +68,7 @@ _FORM_TOOLS: dict[str, tuple[str, ...]] = {
         "list_execution_events",
         "list_execution_checkpoints",
     ),
-    # 主控核对方案并传入执行清单，coder 按步骤编号读取具体正文。
+    # 主控核对方案概要，Coder 按需读取全局约束、步骤清单和具体正文。
     ORCHESTRATE_FORM: (
         "get_pr_info",
         "list_pr_comments",
@@ -79,7 +79,6 @@ _FORM_TOOLS: dict[str, tuple[str, ...]] = {
         "getPlanDelivery",
         "get_plan",
         "updatePlanStatus",
-        # 首先核对方案引用，用户确认后由主 Agent 读取执行清单并传给 coder。
         "save_repo_memory",
         "read_repo_memory",
         "getActiveWorkTask",
@@ -289,7 +288,7 @@ def build_subagent_tools(
     """子智能体工具：
 
     - planner: 方案草稿、查询与维护工具，以及有证据的仓库记忆读写
-    - coder: get_plan + recordPlanStep + list_pr_comments
+    - coder: get_plan + recordPlanStep + update_step_definition + list_pr_comments
       （**只读**评论；写代码、commit、push 归 coder，建 PR 归主控）
     - reviewer: list_pr_comments + get_pr_info + 本地审查记录工具
     """
@@ -365,6 +364,7 @@ def build_subagent_tools(
             environment_tools
             + _by_name(plan_tools, "get_plan")
             + _by_name(plan_tools, "recordPlanStep")
+            + _by_name(plan_tools, "update_step_definition")
             + _by_name(pr_tools, "list_pr_comments")
             + memory_reads
             + skills

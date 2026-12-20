@@ -21,15 +21,15 @@ def legacy():
     try:
         with engine.begin() as db:
             for statement in (
-                "CREATE TABLE plans (id INTEGER PRIMARY KEY, session_id INTEGER, owner TEXT NOT NULL, "
-                "repo TEXT NOT NULL, status TEXT)",
+                ("CREATE TABLE plans (id INTEGER PRIMARY KEY, session_id INTEGER, owner TEXT NOT NULL, "
+                "repo TEXT NOT NULL, status TEXT)"),
                 "CREATE TABLE repositories (session_id INTEGER, owner TEXT, name TEXT)",
                 "CREATE TABLE repository_identities (id INTEGER PRIMARY KEY, owner_key TEXT, name_key TEXT)",
                 "CREATE TABLE session_repositories (id INTEGER PRIMARY KEY, session_id INTEGER, repository_id INTEGER)",
-                "CREATE TABLE plan_steps (plan_id INTEGER, step_id TEXT, session_repo_id INTEGER, "
-                "position INTEGER, depends_on JSON)",
-                "CREATE TABLE plan_repositories (plan_id INTEGER, session_repo_id INTEGER, position INTEGER, "
-                "PRIMARY KEY(plan_id, session_repo_id), UNIQUE(plan_id, position))",
+                ("CREATE TABLE plan_steps (plan_id INTEGER, step_id TEXT, session_repo_id INTEGER, "
+                "position INTEGER, depends_on JSON)"),
+                ("CREATE TABLE plan_repositories (plan_id INTEGER, session_repo_id INTEGER, position INTEGER, "
+                "PRIMARY KEY(plan_id, session_repo_id), UNIQUE(plan_id, position))"),
                 "INSERT INTO repositories VALUES (1,'Team','Backend')",
                 "INSERT INTO repository_identities VALUES (10,'team','backend'), (20,'team','frontend')",
                 "INSERT INTO session_repositories VALUES (11,1,10), (12,1,20), (21,2,10)",
@@ -78,3 +78,26 @@ def test_ambiguous_or_invalid_bindings_abort_before_drop(legacy, invalid):
     with pytest.raises(RuntimeError, match="Plan #79"):
         MIGRATION["upgrade"]()
     assert legacy.exec_driver_sql("SELECT owner, repo FROM plans").one() == ("Team", "Backend")
+
+
+def test_scheduling_migration_preserves_existing_plans():
+    migration = runpy.run_path(str(
+        Path(__file__).resolve().parents[1] / "alembic/versions/45a8c12bad90_plan_scheduling.py"
+    ))
+    engine = sa.create_engine(postgres_url())
+    try:
+        with engine.begin() as db, Operations.context(MigrationContext.configure(db)):
+            db.exec_driver_sql("CREATE TABLE plans (id INTEGER PRIMARY KEY)")
+            db.exec_driver_sql("CREATE TABLE plan_steps (status TEXT)")
+            db.exec_driver_sql("INSERT INTO plans VALUES (1)")
+            db.exec_driver_sql("INSERT INTO plan_steps VALUES ('running')")
+            migration["upgrade"]()
+            assert db.exec_driver_sql("SELECT id, summary, max_parallelism FROM plans").one() == (1, None, None)
+            assert db.exec_driver_sql("SELECT status, read_scope, execution_token FROM plan_steps").one() == (
+                "running", None, None,
+            )
+            migration["downgrade"]()
+            assert db.exec_driver_sql("SELECT * FROM plan_steps").one() == ("running",)
+            assert db.exec_driver_sql("SELECT * FROM plans").one() == (1,)
+    finally:
+        engine.dispose()

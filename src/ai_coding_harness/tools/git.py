@@ -193,7 +193,7 @@ def build_pr_tools(
                     stages = await list_repository_stages(
                         db, session_id=session_id, plan_id=bound.plan_id,
                     )
-                    if len(stages) > 1 and not any(
+                    if stages and not any(
                         stage.binding.id == bound.session_repo_id and stage.verified
                         for stage in stages
                     ):
@@ -263,7 +263,7 @@ def build_pr_tools(
                 if plan_id is not None and session_id is not None:
                     stages = await list_repository_stages(db, session_id=session_id, plan_id=plan_id)
                     if len(stages) > 1 and all(stage.delivered for stage in stages):
-                        plan = await dao.get_plan(db, session_id=session_id, plan_id=plan_id)
+                        plan = await dao.get_plan(db, session_id=session_id, plan_id=plan_id, for_update=True)
                         if plan is not None and plan.status == "executing":
                             await dao.set_plan_status(db, plan_id, "done", session_id=session_id)
             if linked is not None and context and context.workspace:

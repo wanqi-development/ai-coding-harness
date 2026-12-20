@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Sequence
 from graphlib import CycleError, TopologicalSorter
 
-from sqlalchemy import select, update
+from sqlalchemy import case, func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ai_coding_harness.db.dao._common import _now
@@ -70,18 +70,26 @@ async def list_plan_steps(
 
 async def missing_step_details(db: AsyncSession, plan_id: int) -> list[str]:
     rows = await db.execute(
-        select(PlanStep.step_id, PlanStep.content_md, PlanStep.done_criteria)
-        .where(PlanStep.plan_id == plan_id)
+        select(PlanStep.step_id)
+        .where(
+            PlanStep.plan_id == plan_id,
+            (func.coalesce(PlanStep.content_md, "") == "") | (PlanStep.done_criteria == []),
+        )
         .order_by(PlanStep.position)
     )
-    return [step_id for step_id, content, criteria in rows if not content or not criteria]
+    return list(rows.scalars())
 
 
 async def step_index(db: AsyncSession, plan_id: int) -> list[dict]:
+    attempts = PlanStep.evidence["attempts"]
     rows = await db.execute(
         select(
             PlanStep.step_id, PlanStep.goal, PlanStep.depends_on, PlanStep.write_scope,
-            PlanStep.status, PlanStep.session_repo_id
+            PlanStep.status, PlanStep.session_repo_id, PlanStep.read_scope,
+            case(
+                (func.jsonb_typeof(attempts) == "array", func.jsonb_array_length(attempts)), else_=0,
+            ).label("attempt_count"),
+            (PlanStep.evidence["requires_replan"].astext == "true").label("requires_replan"),
         )
         .where(PlanStep.plan_id == plan_id)
         .order_by(PlanStep.position)
@@ -102,7 +110,18 @@ async def upstream_results(
             PlanStep.status == "done",
         )
     )
-    return {step_id: evidence or {} for step_id, evidence in rows}
+    return {
+        step_id: {key: value for key, value in (evidence or {}).items()
+                  if key in ("checks", "artifacts", "summary", "integration")}
+        for step_id, evidence in rows
+    }
+
+
+async def progress(db: AsyncSession, plan_id: int) -> dict[str, int]:
+    counts = dict((await db.execute(
+        select(PlanStep.status, func.count()).where(PlanStep.plan_id == plan_id).group_by(PlanStep.status)
+    )).all())
+    return {"total": sum(counts.values()), **{k: counts.get(k, 0) for k in ("pending", "running", "done", "failed")}}
 
 
 async def confirm_plan(
@@ -126,6 +145,7 @@ def reset_failed_step(step: PlanStep, *, reset_at: str) -> None:
     evidence = dict(step.evidence or {})
     history = [item for item in (evidence.pop("reset_history", None) or []) if isinstance(item, dict)]
     history.append({"reset_at": reset_at, "evidence": evidence})
+    step.execution_token = None
     step.status = "pending"
     step.evidence = {"reset_history": history}
 
