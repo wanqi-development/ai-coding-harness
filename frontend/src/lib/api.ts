@@ -251,11 +251,13 @@ export interface SessionDetail extends SessionItem {
   workspace_status: WorkspaceStatus
   /** 本会话有一轮对话正在跑：刷新后据它决定要不要接回直播流。 */
   running: boolean
+  run_id?: string | null
   execution_id?: string | null
 }
 
 export interface RecordItem {
   id: number
+  run_id?: string | null
   type: string
   summary: string | null
   content: string | null
@@ -706,13 +708,20 @@ export async function getRecords(
   beforeId?: number | null,
   limit = 20,
   archived = false,
+  runId?: string,
 ): Promise<RecordPage> {
   const q = new URLSearchParams({ limit: String(limit) })
   if (beforeId) q.set('before_id', String(beforeId))
+  if (runId) q.set('run_id', runId)
   const path = archived ? 'archive/records' : 'records'
   const r = await fetch(`/sessions/${encodeURIComponent(id)}/${path}?${q}`)
   if (!r.ok) throw new Error(`记录加载失败：${r.status}`)
   return r.json()
+}
+
+export async function getAssistantSnapshot(id: string, runId: string): Promise<RecordItem | undefined> {
+  const page = await getRecords(id, null, 1, false, runId)
+  return page.items.find((item) => item.type === 'assistant' && item.run_id === runId)
 }
 
 /** 该会话最新方案的快照；没有方案返回 null。 */
