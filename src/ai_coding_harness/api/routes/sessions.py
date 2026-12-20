@@ -13,6 +13,7 @@ from typing import Any
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import FileResponse, RedirectResponse
 from pydantic import BaseModel, Field
+from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 
 from ai_coding_harness.agent.middleware.repo_memory_pack import document_entries
@@ -50,6 +51,7 @@ from ai_coding_harness.backends.composite import (
     read_memory_document,
 )
 from ai_coding_harness.db import dao
+from ai_coding_harness.db.dao.execution_runs import ACTIVE
 from ai_coding_harness.db.dao.session_repositories import (
     RepositoryBinding,
     add_binding,
@@ -57,7 +59,7 @@ from ai_coding_harness.db.dao.session_repositories import (
     list_bindings,
 )
 from ai_coding_harness.db.dao.structured_plans import STRUCTURED_FORMAT
-from ai_coding_harness.db.models import AgentSession, SessionArchive
+from ai_coding_harness.db.models import AgentSession, ExecutionRun, SessionArchive
 from ai_coding_harness.infra.temporary_credentials import TemporaryCredentials
 from ai_coding_harness.observability.run_log import account_key
 from ai_coding_harness.server import job_delivery
@@ -217,12 +219,16 @@ async def get_session_detail(session_id: str, request: Request) -> SessionDetail
             if parent is not None and parent.user_id == owner_id:
                 parent_public_id = str(parent.public_id)
     runs = request.app.state.runs
-    latest = getattr(runs, "latest_run_id", None)
-    canonical_id = str(row.public_id)
-    pending_delivery = None
+    # Read both IDs from one execution, even before its first SSE frame exists.
+    execution_id = run_id = None
     if row.status == "active" and isinstance(runs, GatewayRunHub):
         async with db.session() as connection:
-            pending_delivery = await job_delivery.pending_execution(connection, row.id)
+            active = await connection.execute(
+                select(ExecutionRun.id, ExecutionRun.run_id)
+                .where(ExecutionRun.session_id == row.id, ExecutionRun.status.in_(ACTIVE))
+                .order_by(ExecutionRun.created_at.desc(), ExecutionRun.id.desc()).limit(1)
+            )
+            execution_id, run_id = active.first() or (None, None)
     return SessionDetail(
         session_id=str(row.public_id),
         parent_session_id=parent_public_id,
@@ -231,10 +237,9 @@ async def get_session_detail(session_id: str, request: Request) -> SessionDetail
         repositories=_repository_items(bindings),
         status=row.status,
         workspace_status=row.workspace_status,
-        running=row.status == "active" and (pending_delivery is not None or await runs.is_running(canonical_id)),
-        execution_id=pending_delivery or (
-            await latest(canonical_id) if latest is not None and row.status == "active" else None
-        ),
+        running=row.status == "active" and (execution_id is not None or await runs.is_running(str(row.public_id))),
+        run_id=run_id,
+        execution_id=execution_id,
         read_only=user_id is not None and owner_id != user_id,
         created_at=row.created_at,
     )
@@ -289,8 +294,9 @@ async def get_records(
     request: Request,
     limit: int = 20,
     before_id: int | None = None,
+    run_id: str | None = None,
 ) -> RecordPage:
-    """会话时间线的一页（默认最近 20 条），``before_id`` 向前翻。"""
+    """会话时间线按 before_id 翻页，指定 run_id 时只读该轮助手快照。"""
     session = await resolve_session(request, session_id, allow_admin_read=True)
     db = request.app.state.database
     async with db.session() as s:
@@ -298,6 +304,7 @@ async def get_records(
             s,
             session_id=session.db_id,
             before_id=before_id,
+            run_id=run_id,
             limit=max(1, min(limit, 100)),
         )
         items = []
@@ -318,6 +325,7 @@ async def get_records(
                     extra = {**extra, "status": snapshot["status"], "steps": snapshot["steps"]}
             items.append(RecordItem(
                 id=rec.id,
+                run_id=rec.run_id,
                 type=rec.type,
                 summary=summary,
                 content=content,

@@ -148,6 +148,7 @@ class SessionDetail(BaseModel):
     workspace_status: str
     running: bool = False
     read_only: bool = False
+    run_id: str | None = None
     execution_id: str | None = None
     created_at: datetime
 
@@ -545,6 +546,7 @@ class UsageSnapshot(BaseModel):
 
 class RecordItem(BaseModel):
     id: int
+    run_id: str | None = None
     type: str
     summary: str | None = None
     content: str | None = None

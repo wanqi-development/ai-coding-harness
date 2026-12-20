@@ -98,6 +98,7 @@ async def write_archive(
                     json.dumps(
                         {
                             "id": record.id,
+                            "run_id": record.run_id,
                             "type": record.type,
                             "summary": record.summary,
                             "ref_id": record.ref_id,
