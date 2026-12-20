@@ -533,6 +533,8 @@ class Settings(BaseSettings):
     agent_tool_call_limit: int = Field(default=DEFAULT_AGENT_TOOL_CALL_LIMIT, ge=1)
     turn_tool_call_limit: int = Field(default=DEFAULT_TURN_TOOL_CALL_LIMIT, ge=0)
     turn_tool_call_warning: int = Field(default=DEFAULT_TURN_TOOL_CALL_WARNING, ge=0)
+    #: 单个方案同时领取的步骤上限，默认串行。
+    plan_max_parallelism: int = Field(default=1, ge=1)
     #: 每个方案步骤首次失败后的自动重试上限。
     plan_step_max_retries: int = Field(default=3, ge=0)
 
