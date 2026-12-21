@@ -86,7 +86,9 @@ class TurnRecords:
         content: str | None = None,
         extra: dict | list | None = None,
     ) -> int | None:
-        run_id = current_logical_run.get() or current_execution_id.get()
+        run_id = current_logical_run.get()
+        if type == "assistant" and current_execution_id.get() and not run_id:
+            raise RuntimeError("Assistant output requires a logical run ID")
         if type == "assistant" and run_id:
             return await self.save_output_snapshot(
                 session,

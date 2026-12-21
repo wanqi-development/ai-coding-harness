@@ -324,6 +324,7 @@ async def list_records_page(
     *,
     session_id: int,
     before_id: int | None = None,
+    run_id: str | None = None,
     limit: int = 20,
 ) -> tuple[list[tuple[SessionRecord, SessionRecordDetail | None]], bool, int | None]:
     """取一页**较新的历史**，返回 ``(按时间正序的条目, 是否还有更早, 下一页游标)``。
@@ -352,6 +353,8 @@ async def list_records_page(
             )
         )
     )
+    if run_id is not None:
+        query = query.where(SessionRecord.run_id == run_id, SessionRecord.type == "assistant")
     if before_id is not None:
         query = query.where(SessionRecord.id < before_id)
     rows = list(

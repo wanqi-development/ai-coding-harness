@@ -18,6 +18,7 @@ import {
   destroySession,
   ensureWorkspace,
   getRecords,
+  getAssistantSnapshot,
   getClarification,
   getPendingInterrupt,
   resumeInterrupt,
@@ -79,6 +80,7 @@ import { readView, watchView, writeView, type AppView, type SettingsPanel } from
 import { draftFor, withDraft, type SessionDrafts } from './lib/sessionDrafts'
 import { selectedRepositoryId, repositoryResource, sessionResourceLink, resourceKey, resourceTitle, type ResourceLink } from './lib/resourceLinks'
 import { formatMessageTime } from './lib/messageTime'
+import { assistantForRun, ensureAssistant, prependHistory, replayParts } from './lib/runMessages'
 
 type ReasoningPart = { kind: 'reasoning'; id: number; agent: string; content: string }
 type ProgressPart = { kind: 'progress_text'; content: string; source: string }
@@ -108,8 +110,8 @@ interface Message {
   recordId?: number
   /** 该条消息的时间，ISO 串（历史来自记录，实时取本地钟）；流没结束时是空串。 */
   at: string
-  /** 用于重放同一轮时替换未确认完成的消息。 */
-  executionId?: string
+  /** 同一轮的暂停、恢复和最终快照共用这个 ID。 */
+  runId?: string
   /**
    * 这一轮的 token 账（只有 AI 消息有）。历史来自记录里的 `usage` 字段，实时来自 SSE 的
    * `usage` 帧 —— **两者同一份形状**，所以一条渲染路径。
@@ -401,6 +403,11 @@ function pushRun(parts: Part[], trace: import('./lib/api').RunTrace) {
     parts.push(part)
     return
   }
+  // 从第 0 帧重放时按根节点重建对应子树，其余已完成的子树保持原样。
+  if (trace.node_kind === 'handoff' && trace.phase === 'start' && trace.run_id === part.tree.root_id) {
+    part.tree = createRunTree(trace)
+    return
+  }
   applyRunTrace(part.tree, trace)
 }
 
@@ -517,7 +524,7 @@ function isFlowPart(part: Part): part is TextPart | ReasoningPart | ProgressPart
 function flowEntries(m: Message): FlowEntry[] {
   const out: FlowEntry[] = []
   let current: TextPart[] | null = null
-  for (const p of m.parts) {
+  for (const p of m.at ? m.parts : replayParts(m.parts)) {
     if (!isFlowPart(p)) continue
     if (p.kind !== 'text') {
       current = null
@@ -712,7 +719,7 @@ async function loadOlder() {
         if (livePlan?.updated_at) pushPlan(message.parts, livePlan)
         pushPlan(duplicate.parts, null)
       }
-      messages.value = [...older, ...messages.value]
+      messages.value = prependHistory(older, messages.value)
       fillElapsedFromUser(messages.value)
     }
     hasMoreHistory.value = page.has_more
@@ -831,7 +838,7 @@ watch([currentId, pendingInterrupt, expiredInterrupt], ([id, approval, expiredId
         if (pending.resume_execution_id) {
           pendingInterrupt.value = null
           abortCurrentStream()
-          await attachRunning(id, pending.resume_execution_id, true)
+          await attachRunning(id, pending.resume_execution_id, pending.run_id)
           return
         }
       } catch {
@@ -1397,7 +1404,10 @@ function recordToMessage(r: RecordItem): Message | null {
     at: r.created_at,
     usage: r.usage ?? undefined,
     changes: (r.extra?.changes as ChangesInfo | undefined) ?? undefined,
-    executionId: typeof r.extra?.execution_id === 'string' ? r.extra.execution_id : undefined,
+    // 旧归档只在 extra 中保存逻辑轮次。卡片和用户消息独立展示。
+    runId: r.type === 'assistant'
+      ? r.run_id ?? (typeof r.extra?.run_id === 'string' ? r.extra.run_id : undefined)
+      : undefined,
     elapsedMs:
       typeof r.extra?.elapsed_ms === 'number' && r.extra.elapsed_ms >= 0
         ? r.extra.elapsed_ms
@@ -1470,14 +1480,15 @@ async function openSession(id: string) {
   hasMoreHistory.value = page.has_more
   nextBeforeId.value = page.next_before_id
   // 用户 / 助手 / 方案 / 审查都进聊天流；方案与审查以链接卡片出现。
-  messages.value = page.items.map(recordToMessage)
+  const history = page.items.map(recordToMessage)
     .filter((m): m is Message => m !== null && m.parts.length > 0)
+  messages.value = prependHistory(history, [])
   fillElapsedFromUser(messages.value)
   visibleTail.value = VISIBLE_TAIL
   scrollToBottom()
   if (viewingArchive.value) return
   if (viewingOtherUser.value) {
-    if (detail?.running && detail.execution_id) void attachRunning(id, detail.execution_id)
+    if (detail?.running && detail.execution_id) void attachRunning(id, detail.execution_id, detail.run_id)
     return
   }
   try {
@@ -1486,11 +1497,13 @@ async function openSession(id: string) {
     clarification.value = null
   }
   let executionId = detail?.running ? detail.execution_id : null
+  let runId = detail?.run_id
   try {
     const pending = await getPendingInterrupt(id)
     if (currentId.value !== id) return
     if (pending?.resume_execution_id) {
       executionId = pending.resume_execution_id
+      runId = pending.run_id
     } else {
       pendingInterrupt.value = pending
       pendingInterruptOpen.value = pending !== null
@@ -1501,7 +1514,7 @@ async function openSession(id: string) {
   }
   // 已暂停时只展示数据库中的中断，不能重放旧流覆盖新状态。
   if (currentId.value !== id) return
-  if (executionId && !pendingInterrupt.value) void attachRunning(id, executionId)
+  if (executionId && !pendingInterrupt.value) void attachRunning(id, executionId, runId)
   // 已就绪就别再碰工作区（免得白等一次重连）；异常态只显示重试，不自动重踢
   if (detail?.workspace_status === 'ready' || detail?.workspace_status === 'failed') {
     workspaceStatus.value = detail.workspace_status
@@ -1937,14 +1950,18 @@ function attachStream(msg: Message, isCurrent: () => boolean) {
       queue({ kind: 'progress_text', source: `main:${ev.run_id ?? ''}`, content: ev.content })
     } else if (ev.type === 'ai' && ev.content) {
       activity.value = '正在生成回答'
-      // 正式回复可能与刚展示的草稿相同，只替换这段重复的尾部进度。
+      // ai 是本轮完整正文。替换已加载的草稿，保留卡片、待办和子树。
       flush()
+      msg.parts = msg.parts.filter((part) => part.kind !== 'text')
       const last = lastPart()
       if (last?.kind === 'progress_text' && last.source.startsWith('main:') &&
           last.content.trim() === ev.content.trim()) {
         msg.parts.splice(msg.parts.indexOf(last), 1)
       }
-      append(ev.content)
+      // 同步换入完整正文，避免先清空快照、等下一次定时刷新才出现答案。
+      pushText(msg.parts, ev.content)
+      splitLongText(msg.parts)
+      scrollToBottom(nearBottom())
     } else if (ev.type === 'reasoning' && ev.content) {
       // 思考只在前端攒着，后端不落库；主控与子智能体都发，按角色分段
       const agent = ev.agent || 'main'
@@ -2021,12 +2038,6 @@ async function runStream(
   const isCurrent = () =>
     generation === streamGeneration && currentId.value === id
   const { onEvent, flush, append, clearTemporary } = attachStream(msg, isCurrent)
-  const executionId = resp.headers.get('X-Execution-ID')
-  if (executionId) msg.executionId = executionId
-  const previousAssistantId =
-    [...messages.value]
-      .reverse()
-      .find((item) => item !== msg && item.role === 'assistant' && item.recordId)?.recordId ?? 0
   let completed = false
   let paused = false
   let failed = false
@@ -2058,21 +2069,9 @@ async function runStream(
     // 暂停仍属于同一轮。只有确认结束或已读到最终记录才清理临时内容。
     if (isCurrent() && !pausedForApproval) {
       try {
-        const latest = executionId ? (await getSession(id)).execution_id : null
-        if (!latest || latest === executionId) {
-          const page = await getRecords(id)
-          persisted =
-            [...page.items]
-              .reverse()
-              .filter((item) =>
-                item.type === 'assistant' && (
-                  executionId && typeof item.extra?.execution_id === 'string'
-                    ? item.extra.execution_id === executionId
-                    : item.id > previousAssistantId
-                )
-              )
-              .map(recordToMessage)
-              .find((item): item is Message => item !== null) ?? null
+        const record = msg.runId ? await getAssistantSnapshot(id, msg.runId) : undefined
+        if (record && record.extra?.output_snapshot_status === 'final') {
+          persisted = recordToMessage(record)
         }
       } catch {
         persisted = null
@@ -2087,13 +2086,7 @@ async function runStream(
         }
       }
       const at = messages.value.indexOf(msg)
-      const existing = messages.value.findIndex((item) => item !== msg && item.recordId === persisted?.recordId)
-      if (existing >= 0) {
-        messages.value[existing] = persisted
-        if (at >= 0) messages.value.splice(at, 1)
-      } else if (at >= 0) {
-        messages.value[at] = persisted
-      }
+      if (at >= 0) messages.value[at] = persisted
     } else if (!ended && !pausedForApproval && isCurrent()) {
       append('\n\n[连接在完成帧前中断，本轮可能仍在后台运行。请刷新页面接回。]')
       flush()
@@ -2231,6 +2224,8 @@ async function sendTurn(choice?: { info: ClarificationInfo; answers: Clarificati
     alert(e.message ?? '发送失败')
     return
   }
+  if (currentId.value !== id || generation !== streamGeneration) return
+  msg.runId = resp.headers.get('X-Run-ID') ?? undefined
   await runStream(id, resp, msg, generation, controller.signal)
 }
 
@@ -2253,7 +2248,7 @@ async function submitInterrupt(body: InterruptResponse) {
     pendingInterrupt.value = null
     pendingInterruptOpen.value = false
     abortCurrentStream()
-    await attachRunning(id, resumed.execution_id, true)
+    await attachRunning(id, resumed.execution_id, resumed.run_id)
   } catch (e: any) {
     if (e instanceof InterruptExpiredError && pendingInterrupt.value === info) {
       expiredInterrupt.value = info.interrupt_id
@@ -2301,13 +2296,8 @@ async function stopRun() {
   }
 }
 
-/**
- * 接回本会话正在跑的那一轮。
- *
- * 刷新页面断掉的是**订阅**，后端那一轮还在跑（帧也攒着），所以这里能从头发起重放。
- * 用户那条已经在 `/records` 里了，只补一条 assistant 消息接住重放的帧。
- */
-async function attachRunning(id: string, executionId: string, continuation = false) {
+/** 首次订阅、刷新和审批恢复都按逻辑轮次绑定消息，执行 ID 只选择输出流。 */
+async function attachRunning(id: string, executionId: string, expectedRunId?: string | null) {
   if (streamAbort && streamSessionId === id && !streamAbort.signal.aborted) return
   if (streamAbort) abortCurrentStream()
   // 接回来的流同样可终止：刷新断的只是订阅，后端那一轮还在跑
@@ -2317,45 +2307,52 @@ async function attachRunning(id: string, executionId: string, continuation = fal
   const generation = ++streamGeneration
   loading.value = true
   activity.value = '正在接续本轮'
-  let resp: Response
+  const current = () => currentId.value === id && generation === streamGeneration && streamAbort === controller
+  let runId = expectedRunId
   try {
-    resp = await subscribeExecution(id, executionId, 0, controller.signal)
+    const resp = await subscribeExecution(id, executionId, 0, controller.signal)
+    if (!current()) return
+    runId = resp.headers.get('X-Run-ID') ?? expectedRunId
+    if (!runId || (expectedRunId && runId !== expectedRunId)) {
+      controller.abort()
+      setNotice('无法确认消息所属轮次，请刷新会话。')
+      return
+    }
+    // 该轮可能早于当前历史分页，也可能尚未写入首个快照。
+    const snapshot = assistantForRun(messages.value, runId)
+      ? undefined
+      : await getAssistantSnapshot(id, runId).catch(() => undefined)
+    if (!current()) return
+    const msg = ensureAssistant<Message>(messages.value, runId, () =>
+      (snapshot && recordToMessage(snapshot)) ?? { role: 'assistant', parts: [], at: '' },
+    )
+    const lastUser = [...messages.value].reverse().find((item) => item.role === 'user')
+    const startedAt = lastUser ? Date.parse(lastUser.at) : NaN
+    msg.startedAt ??= Number.isFinite(startedAt) ? startedAt : Date.now()
+    msg.at = ''
+    msg.elapsedMs = undefined
+    scrollToBottom()
+    await runStream(id, resp, msg, generation, controller.signal)
   } catch {
-    if (streamAbort === controller) {
+    // 订阅之前流可能已过期，仍可按同一轮次读取数据库中的最终结果。
+    if (!current() || !runId) return
+    const snapshot = await getAssistantSnapshot(id, runId).catch(() => undefined)
+    if (!current()) return
+    const saved = snapshot && recordToMessage(snapshot)
+    if (saved) {
+      const existing = assistantForRun(messages.value, runId)
+      if (existing) messages.value[messages.value.indexOf(existing)] = saved
+      else messages.value.push(saved)
+    }
+    if (snapshot?.extra?.output_snapshot_status !== 'final') setNotice('暂时无法接回本轮，请刷新会话。')
+  } finally {
+    if (current()) {
       streamAbort = null
       streamSessionId = ''
       loading.value = false
       activity.value = ''
     }
-    // 接不上就当没有直播，读库那条路照样把历史显示出来，不打断「打开会话」
-    return
   }
-  if (currentId.value !== id || generation !== streamGeneration || streamAbort !== controller) {
-    controller.abort()
-    return
-  }
-  // 重新打开时这一轮**已经在跑**：起点取**用户那条消息的时间** —— 于是计时器显示的是
-  // 「这一轮已经跑了多久」，而不是「我看了多久」（用户口径：不需要很精确）
-  const lastUser = [...messages.value].reverse().find((item) => item.role === 'user')
-  const startedAt = lastUser ? Date.parse(lastUser.at) : NaN
-  const last = messages.value[messages.value.length - 1]
-  if (!continuation || last?.role !== 'assistant') {
-    const resumedExecutionId = resp.headers.get('X-Execution-ID') || executionId
-    const placeholder: Message = {
-      role: 'assistant',
-      parts: [],
-      at: '',
-      startedAt: Number.isFinite(startedAt) ? startedAt : Date.now(),
-    }
-    if (resumedExecutionId && last?.role === 'assistant' && last.executionId === resumedExecutionId) {
-      messages.value[messages.value.length - 1] = placeholder
-    } else {
-      messages.value.push(placeholder)
-    }
-  }
-  const msg = messages.value[messages.value.length - 1]
-  scrollToBottom()
-  await runStream(id, resp, msg, generation, controller.signal)
 }
 
 // 初次加载：先拉会话列表，再恢复上次的页面（见 restoreLastView）

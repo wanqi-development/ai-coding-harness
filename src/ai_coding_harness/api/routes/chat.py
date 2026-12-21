@@ -140,27 +140,30 @@ async def stream(
     runs: GatewayRunHub = request.app.state.runs
     if "run_id" in request.query_params or after < 0:
         raise HTTPException(status_code=400, detail="请使用 execution_id 和非负游标")
+    if execution_id is None:
+        if after > 0:
+            raise HTTPException(status_code=409, detail="续读需要提供原轮次 execution_id")
+        latest = getattr(runs, "latest_run_id", None)
+        execution_id = await latest(session.public_id) if latest is not None else None
+    elif not re.fullmatch(r"[0-9a-f]{32}", execution_id):
+        raise HTTPException(status_code=400, detail="invalid execution_id")
+    headers = None
     if execution_id is not None:
-        if not re.fullmatch(r"[0-9a-f]{32}", execution_id):
-            raise HTTPException(status_code=400, detail="invalid execution_id")
         async with request.app.state.database.session() as db:
             execution = await db.get(ExecutionRun, execution_id)
-        if (execution is not None and execution.session_id == session.db_id
-                and execution.status == ExecutionStatus.QUEUING):
+        if execution is None or execution.session_id != session.db_id:
+            raise HTTPException(status_code=410, detail="输出流已过期，请重新加载聊天记录")
+        if execution.status == ExecutionStatus.QUEUING:
             raise HTTPException(425, "请求已保存，等待投递", headers={"Retry-After": "2"})
-        if execution is None or execution.session_id != session.db_id or execution.status not in ACTIVE:
+        if execution.status not in ACTIVE:
             try:
                 available = await runs.has_run(session.public_id, execution_id)
             except (RedisConnectionError, RedisTimeoutError):
                 raise HTTPException(503, "输出流暂不可用，请稍后重试") from None
             if not available:
                 raise HTTPException(status_code=410, detail="输出流已过期，请重新加载聊天记录")
-    else:
-        latest = getattr(runs, "latest_run_id", None)
-        execution_id = await latest(session.public_id) if latest is not None else None
-        if after > 0:
-            raise HTTPException(status_code=409, detail="续读需要提供原轮次 execution_id")
+        headers = {"X-Run-ID": execution.run_id, "X-Execution-ID": execution_id}
     return EventSourceResponse(
         _stream(runs, session.public_id, after, execution_id),
-        headers={"X-Execution-ID": execution_id} if execution_id else None,
+        headers=headers,
     )

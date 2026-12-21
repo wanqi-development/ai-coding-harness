@@ -240,6 +240,7 @@ async def test_a_client_disconnect_does_not_kill_the_round() -> None:
     await reconnect
     assert not await app.state.runs.is_running("s-1")
     assert resumed.execution_id == client.execution_id
+    assert dict(resumed.sent[0]["headers"])[b"x-run-id"] == dict(client.sent[0]["headers"])[b"x-run-id"]
     assert [event["id"] for event in resumed.events] == ["1", "2", "3"]
 
 
@@ -418,6 +419,7 @@ async def test_interrupt_routes_resume_same_turn_on_new_stream(kind, choice, rou
         stream = _Client("GET", path, query="execution_id=" + result["execution_id"])
         await stream.run(app)
         assert stream.execution_id == result["execution_id"]
+        assert dict(stream.sent[0]["headers"])[b"x-run-id"].decode() == info["run_id"]
         assert stream.events[0]["data"]["content"] == info["run_id"]
         assert (await client.get(root + "/pending")).json() is None
         repeated = await client.post(resume_url, json={"choice": choice})
@@ -425,6 +427,47 @@ async def test_interrupt_routes_resume_same_turn_on_new_stream(kind, choice, rou
         assert (await client.get(path, params={"run_id": info["run_id"]})).status_code == 400
         assert (await client.get(path, params={"execution_id": info["run_id"]})).status_code == 410
     await app.state.worker.shutdown()
+
+
+async def test_reopen_during_resume_uses_same_logical_run_for_history_and_subscription(route_database):
+    from uuid import uuid4
+
+    from ai_coding_harness.api.routes import sessions
+    from ai_coding_harness.server import job_delivery
+    from ai_coding_harness.server.turn.records import TurnRecords
+
+    app = _app(ScriptedService([]))
+    app.include_router(sessions.router)
+    app.state.database = route_database
+    run_id, execution_id = uuid4().hex, uuid4().hex
+    async with route_database.session() as db:
+        owner = AgentSession(public_id=uuid4())
+        db.add(owner)
+        await db.flush()
+        sid = str(owner.public_id)
+        job_delivery.stage(
+            db, session_id=owner.id, thread_id=sid, execution_id=execution_id,
+            run_id=run_id, execution_type="resume", payload={},
+        )
+    session = SimpleNamespace(public_id=sid, db_id=owner.id, user_id=None, repo=None)
+    app.state.session_cache = StubSessionCache({sid: session})
+    records = TurnRecords(database=route_database)
+    token = current_execution_id.set(uuid4().hex)
+    try:
+        with pytest.raises(RuntimeError, match="logical run ID"):
+            await records.record(session, type="assistant", content="no logical run")
+        record_id = await records.save_output_snapshot(session, run_id, "paused", {}, status="paused")
+    finally:
+        current_execution_id.reset(token)
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+        detail = (await client.get(f"/sessions/{sid}")).json()
+        assert detail["running"] and (detail["run_id"], detail["execution_id"]) == (run_id, execution_id)
+        item, = (await client.get(f"/sessions/{sid}/records")).json()["items"]
+        assert (item["id"], item["run_id"]) == (record_id, run_id)
+        assert item["extra"]["execution_id"] != execution_id
+        path = f"/sessions/{sid}/records"
+        assert (await client.get(path, params={"run_id": run_id})).json()["items"] == [item]
+        assert (await client.get(path, params={"run_id": execution_id})).json()["items"] == []
 
 
 async def test_queued_resume_stream_waits_even_when_redis_is_offline():
