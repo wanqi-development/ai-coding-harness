@@ -306,8 +306,7 @@ class TestPlanEventWiring:
             for event in live
         )
 
-        handoff = next(part for part in records[0]["extra"]["parts"] if part["kind"] == "handoff")
-        saved = handoff["events"]
+        saved = records[0]["extra"]["parts"][0]["events"]
         assert all(
             (event.get("data") or {}).get("part") != "reasoning"
             for event in saved
@@ -321,9 +320,7 @@ class TestPlanEventWiring:
         assert plans[0]["plan"]["steps"][0]["status"] == "running"
         assert plan_reads == [42]
 
-    @pytest.mark.parametrize(
-        "tool", ["openWorkTask", "recordPlanStep", "update_step_definition", "create_pr", "updatePlanStatus"],
-    )
+    @pytest.mark.parametrize("tool", ["recordPlanStep", "update_step_definition", "create_pr", "updatePlanStatus"])
     async def test_resumed_plan_updates_its_own_card(self, monkeypatch, plan_reads, tool):
         async def get_selected(db, *, session_id, plan_id):
             assert (session_id, plan_id) == (42, 17)
@@ -353,7 +350,7 @@ class TestPlanEventWiring:
         """加钩子不能把原来的 tool 事件吃掉（起止各一帧）。"""
         out = await _run(_tool_call("updatePlanStatus"))
         # usage 帧的数量不在这里钉（跑动中每个进度点都会推一帧，见 test_token_usage）
-        assert [e["type"] for e in out if e["type"] != "usage"] == ["tool", "tool", "plan", "ai"]
+        assert [e["type"] for e in out if e["type"] != "usage"] == ["tool", "tool", "plan"]
         assert out[-1]["type"] == "usage"
 
     @pytest.mark.parametrize(
@@ -408,8 +405,7 @@ class TestPlanEventWiring:
         monkeypatch.setattr(service_mod.dao, "get_latest_plan", boom)
         out = await _run(_tool_call("recordPlanStep"))
         # 最后一帧固定是本轮的账（usage）：读方案失败不该把它也带走
-        assert [e["type"] for e in out if e["type"] != "usage"] == ["tool", "tool", "ai"]
-        assert "未取得可确认的执行结论" in out[-2]["content"]
+        assert [e["type"] for e in out if e["type"] != "usage"] == ["tool", "tool"]
         assert out[-1]["type"] == "usage"
 
     async def test_finished_frame_carries_the_name_resolved_from_started(self, plan_reads):
@@ -521,9 +517,7 @@ class TestUserVisibleStream:
                 reasoning("先看代码。", ns=SUB_NS, agent="coder"),
             ]
         )
-        reply, = [e["content"] for e in out if e["type"] == "ai"]
-        assert "未取得可确认的执行结论" in reply
-        assert "Let me look at the repo first." not in reply
+        assert [e for e in out if e["type"] == "ai"] == []
         assert [e for e in out if e["type"] == "reasoning"] == [
             {"type": "reasoning", "content": "先看代码。", "agent": "coder"}
         ]
@@ -581,7 +575,7 @@ class TestUserVisibleStream:
             [*_tool_call("task"), text_delta("Let me look.", ns=SUB_NS, agent="coder")]
         )
         # 子智能体的正文被过滤，但工具帧与账都得留着
-        assert [e["type"] for e in out if e["type"] != "usage"] == ["tool", "tool", "ai"]
+        assert [e["type"] for e in out if e["type"] != "usage"] == ["tool", "tool"]
         assert out[-1]["type"] == "usage"
 
     async def test_delegation_frames_carry_the_subagent_role(self, plan_reads):

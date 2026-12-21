@@ -61,9 +61,9 @@ bubblewrap。因此项目代码在会话销毁后仍保留；同一会话重建�
 
 1. **`/ai_coding/.secrets/`**：存放平台注入的会话 git 令牌（Gitee / GitHub，0400）。智能体**绝不能读取、复制或引用**其内容；命令层按路径关键字直接拒绝，`read_file` / `ls` 这类文件接口也单独拦一道。凭据只由 askpass / create_pr / comment_pr 在受控路径内消费。
 2. **`/ai_coding/policies/`、`/ai_coding/skills/`**：平台预置的规则与技能，谁都不许改（`execute` 写到这两个目录同样被拒）。
-3. **`/ai_coding/project/`** 下的 QA 从当前会话项目根目录开始，可只读检查所有已有仓库、方案和 PR 工作区。
-   QA 不调用 `openWorkTask`，不克隆、同步或切换分支。用 `listPlanRepositories` 返回的
-   `repository_id` 定位目录，并核对分支及未提交修改。明确的修改请求交给 Coding 绑定工作区。
+3. **`/ai_coding/project/`**：只有主控编码形态与 `coder` 可自由读写源码。QA 的源码内容
+   仍只读，但可调用受控 `sync_repo_code` 执行 clone 或 fast-forward 更新；出方案与审查
+   不改工作区。
 4. **出方案不落文件**：方案通过草稿和步骤工具落库，再由 `publishPlan` 发布，不另存一份文件 —— 主控 `plan` 与子智能体
    `planner` 同形，写工具都已撤掉。仓库记忆另走 `save_repo_memory` /
    文档级 `save_repo_memory`（StoreBackend），与沙箱文件不是一回事。
@@ -72,7 +72,7 @@ bubblewrap。因此项目代码在会话销毁后仍保留；同一会话重建�
 
 判定是「反滑不反敌」：拦的是模型手滑与越界意图，不是铁了心绕的对手。
 
-- QA 的相对写入路径从会话项目根目录解析，识别直接写命令、重定向和部分脚本写入。命令检查不能替代操作系统只读挂载，间接执行或动态构造的路径仍可能无法识别。
+- 判不出落点的相对路径放过：命令里没有 `cd`、或 `cd` 到了我们看不懂的地方（`cd $DIR`、`cd ~`）时，相对目标不拦。沙箱当前工作目录不在我们手里，硬判会误伤大量正当命令。
 - 间接执行看不出：`find … | xargs rm`、`python -c "open(...,'w')"`、`base64 -d | sh` 这类绕法不管。真正不可挽回的那批由 `permissions.py` 的底线兜。
 - 同一件事的另一层：`OpenSandboxBackend.aexecute` 仍跑一遍 `CommandSafety`，是底线规则的第二道（这里的中间件拒绝能给出可读理由，那边只能把理由塞进命令输出）。**按角色的目录范围只有中间件这一道** —— 后端是会话级共享的（一个会话一个后端，换形态不重建），挂不上按角色的范围。
 

@@ -76,8 +76,8 @@ async def test_overlapping_chats_do_not_share_intent_usage_or_live_throttle(monk
         for stream, tokens in ((a, 10), (b, 200)):
             frames = [event async for event in stream]
             # The second graph event is throttled; the final usage frame is not.
-            assert [event["type"] for event in frames] == ["ai", "usage", "done"]
-            assert frames[1]["usage"]["totals"]["input"] == tokens + 2
+            assert [event["type"] for event in frames] == ["usage", "done"]
+            assert frames[0]["usage"]["totals"]["input"] == tokens + 2
     assert accumulators["请求甲"] is not accumulators["请求乙"]
 
 

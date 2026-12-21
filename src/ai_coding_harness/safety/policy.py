@@ -33,7 +33,6 @@ from __future__ import annotations
 
 import posixpath
 import re
-import shlex
 from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
@@ -182,12 +181,6 @@ _TOKEN = re.compile(r"^[A-Za-z0-9._/@+~?*\[\]{}^-]+$")
 _GLOB_CHARS = "*?[]{}"
 _REDIRECT = re.compile(r"(?:^|[^>])>>?\s*([^\s;&|><]+)")
 _HEREDOC = re.compile(r"<<-?\s*(['\"]?)([A-Za-z_][A-Za-z0-9_]*)\1")
-# Inline probes are common during QA. Catch direct writes that have no shell
-# redirection, including probes passed to the interpreter on stdin.
-_PROBE_WRITE = re.compile(
-    r"""\bopen\s*\([^,\n]*,\s*(?:mode\s*=\s*)?['"][rwaxbt+]*[wax+]|"""
-    r"\b(?:write_text|write_bytes|writeFile(?:Sync)?|appendFile(?:Sync)?|unlink|rmtree|rename|touch)\s*\("
-)
 
 
 @dataclass(frozen=True)
@@ -216,10 +209,8 @@ class AgentPolicy:
             return f"{self.name} 不使用 {tool_name}"
         for key in _READ_ARGS.get(tool_name, ()):
             value = args.get(key)
-            if isinstance(value, str):
-                path = posixpath.join(self.execution_cwd or "", value)
-                if _under_any(_norm(path), PROTECTED_READ):
-                    return f"{self.name} 不允许访问 {value}"
+            if isinstance(value, str) and _under_any(_norm(value), PROTECTED_READ):
+                return f"{self.name} 不允许访问 {value}"
             if (
                 self.name == "skill-creator"
                 and (
@@ -264,22 +255,11 @@ class AgentPolicy:
                     f"{self.name} 装依赖要落在 /tmp 的仓库副本里（先 `cd /tmp/…`）；"
                     f"不要写进 {self.project_root or paths.SANDBOX_PROJECT_DIR}"
                 )
-        if self.name == "qa":
-            if _PROBE_WRITE.search(command) and re.search(
-                r"(?:^|[;&|\n])\s*(?:[\w./-]+/)?(?:python[\d.]*|node)\s", command,
-            ):
-                return "QA 的临时探针只用于读取，请使用只读查询"
-            try:
-                return self._check_targets(_qa_write_targets(command, self.project_root))
-            except ValueError:
-                return "QA 无法确定命令的写入位置，请改用明确的只读查询"
         return self._check_targets(command_write_targets(command, cwd=self.execution_cwd))
 
     def _check_targets(self, targets: list[str]) -> str | None:
         """写目标逐个判：平台资产谁都不许写，其余按各自的写根。"""
         for target in targets:
-            if self.name == "qa" and _under_any(target, (self.project_root,)):
-                return f"QA 工作区只读，不允许写入 {target}"
             if _under_any(target, PROTECTED_WRITE):
                 return f"{self.name} 不允许写入 {target}"
             if self.name != "skill-creator" and _under_any(target, WRITE_EXEMPT):
@@ -307,8 +287,6 @@ def policy_for(
     在工具返回里看到理由 —— 比默默拿到全目录写权限小得多。
     """
     entry = _ROOTS.get(name)
-    if name == "qa":
-        project_root_override = _root("project", settings)
     project_root = project_root_override or _root("project", settings)
     if name == "skill-creator":
         return AgentPolicy(
@@ -324,7 +302,7 @@ def policy_for(
         name=name,
         write_roots=roots,
         hidden_tools=entry[1],
-        writes_project=name != "qa" and project_root in roots,
+        writes_project=project_root in roots,
         project_root=project_root,
         execution_cwd=project_root_override,
         allow_install=name in _INSTALL_OK,
@@ -347,7 +325,7 @@ _ROOTS: dict[str, tuple[tuple[str, ...], frozenset[str]]] = {
     # `write_todos` 也撤掉 —— 一轮问答没有多步进度可报，清单只会多出一份「查一下、答一下」的
     # 空转（提示词里对应那一段也摘了，见 `prompts.TODO_PROMPT`）。
     # 合并原 analysis 后，允许在 tmp 落取证台账；任务代码与 output 仍不可写。
-    "qa": (("tmp",), frozenset({"write_todos", "write_file", "edit_file", "openWorkTask", "sync_repo_code"})),
+    "qa": (("tmp",), frozenset({"write_todos", "write_file", "edit_file"})),
     # 子智能体 planner：方案写库，不再落文件（写文件等于同一件事记两遍）
     "planner": ((), frozenset({"write_file", "edit_file"})),
     # 子智能体 coder：只动工程目录与临时区
@@ -560,21 +538,19 @@ def _install_segments(command: str) -> list[tuple[str | None, str]]:
     return found
 
 
-def _segment_targets(tokens: list[str], *, parsed: bool = False) -> list[str]:
+def _segment_targets(tokens: list[str]) -> list[str]:
     """一段命令（``;`` / ``&&`` / ``|`` 之间）会写到哪些路径。"""
     args = _verb_tokens(tokens)
     if not args:
         return []
     verb = args[0].lstrip("(){}!")
     rest = args[1:]
-    if parsed:
-        verb = posixpath.basename(verb)
-    candidates = [t for t in rest if not t.startswith("-")] if parsed else [t for t in rest if _path_like(t)]
     if verb in _INPLACE_VERBS:
         if not any(flag.startswith("-i") for flag in rest):
             return []  # 不加 -i 是只读
         # 只认最后一个 token：``sed -i 's|/a|/b|' file`` 里脚本本身含斜杠与引号
-        return candidates[-1:]
+        last = next((t for t in reversed(rest) if _path_like(t)), None)
+        return [last] if last else []
     if verb not in _WRITE_VERBS:
         return []
     if verb in {"cp", "ln", "rsync"}:
@@ -583,43 +559,11 @@ def _segment_targets(tokens: list[str], *, parsed: bool = False) -> list[str]:
         if "-t" in rest:
             index = rest.index("-t")
             return [rest[index + 1]] if index + 1 < len(rest) else []
+        candidates = [t for t in rest if _path_like(t)]
         return candidates[-1:]
     if verb == "dd":
         return [target[3:] for target in rest if target.startswith("of=")]
-    return candidates
-
-
-def _qa_write_targets(command: str, cwd: str) -> list[str]:
-    """Resolve quoted workspace paths and redirections at each command's own cwd."""
-    found = []
-    for segment in _segments(_strip_heredocs(command)):
-        lexer = shlex.shlex(segment, posix=True, punctuation_chars=">")
-        lexer.whitespace_split = True
-        lexer.commenters = ""
-        tokens, redirects = [], []
-        for token in lexer:
-            if token in {">", ">>"}:
-                target = next(lexer, None)
-                if target is not None:
-                    redirects.append(target)
-            else:
-                tokens.append(token)
-        head = _verb_tokens(tokens)
-        for target in redirects + _segment_targets(tokens, parsed=True):
-            if any(char in target for char in "$`~"):
-                raise ValueError("dynamic write target")
-            found.append(_norm(posixpath.join(cwd, _literal(target))))
-        if not head:
-            continue
-        if head[0] == "find" and "-delete" in head:
-            raise ValueError("recursive deletion")
-        if head[0] == "cd" and len(head) > 1:
-            cwd = _norm(posixpath.join(cwd, head[-1]))
-        elif posixpath.basename(head[0]) in {"bash", "sh", "dash", "zsh"} and "-c" in head:
-            index = head.index("-c") + 1
-            if index < len(head):
-                found.extend(_qa_write_targets(head[index], cwd))
-    return found
+    return [target for target in rest if _path_like(target)]
 
 
 def _resolve(target: str, cwd: str | None) -> str | None:

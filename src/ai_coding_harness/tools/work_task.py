@@ -426,10 +426,7 @@ class OpenWorkTaskArgs(BaseModel):
     )
     operation: Literal["execute", "resume", "verify", "deliver"] = Field(
         default="verify",
-        description=(
-            "首次实施或用户已确认重试 failed 方案用 execute，按 task_id 续接也一样。"
-            "resume 仅续跑未失败的方案。仅验收用 verify，交付用 deliver。"
-        ),
+        description="方案操作。实施或续跑时分别指定 execute 或 resume，验收或交付沿用现有工作区。",
     )
 
 

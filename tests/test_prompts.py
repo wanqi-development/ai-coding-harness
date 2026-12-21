@@ -56,7 +56,7 @@ class TestQa:
     def test_it_can_run_verification_but_cannot_change_code(self) -> None:
         assert "可以执行验证" in QA_AGENT_PROMPT
         assert "不许改任务代码" in QA_AGENT_PROMPT
-        assert "`sync_repo_code`" not in QA_AGENT_PROMPT
+        assert "`sync_repo_code`" in QA_AGENT_PROMPT
         assert "`git add`" in QA_AGENT_PROMPT
         assert "`git commit`" in QA_AGENT_PROMPT
 
@@ -160,16 +160,6 @@ class TestCoding:
         assert "`openWorkTask`" in implementation
         assert '`operation="execute"`' in implementation
         assert "重置失败步骤，沿用原编号" in implementation
-        assert "允许，继续" in implementation
-        assert "本轮改用 execute" in implementation
-        assert "自动进入 executing，再派 Coder" in implementation
-
-        from ai_coding_harness.tools.work_task import OpenWorkTaskArgs
-
-        operation = OpenWorkTaskArgs.model_json_schema()["properties"]["operation"]["description"]
-        assert "重试 failed 方案用 execute" in operation
-        assert "resume 仅续跑未失败的方案" in operation
-
     def test_coding_passes_the_plan_reference_and_reads_only_content(self) -> None:
         assert '`get_plan(plan_id, key="content")`' in CODING_PROMPT
         assert "由 Coder 读取步骤" in CODING_PROMPT
@@ -204,13 +194,8 @@ class TestReviewer:
 
 
 class TestQA:
-    def test_qa_locates_existing_workspaces_and_can_write_analysis_memory(self) -> None:
-        assert "openWorkTask" not in QA_AGENT_PROMPT
-        assert "listPlanRepositories" in QA_AGENT_PROMPT
-        assert "plans/plan-<plan_id>/repo-<repository_id>" in QA_AGENT_PROMPT
-        assert "pulls/repo-<repository_id>/pr-<pr_number>" in QA_AGENT_PROMPT
-        assert "不要凭默认分支缺少文件推断改动丢失" in QA_AGENT_PROMPT
-        assert 'handoffTask(target_intent="coding")' in QA_AGENT_PROMPT
+    def test_qa_can_update_code_checkout_and_write_analysis_memory(self) -> None:
+        assert "sync_repo_code" in QA_AGENT_PROMPT
         assert "QA 可用文档级 `save_repo_memory`" in QA_AGENT_PROMPT
         assert "写回不归问答轮" not in QA_AGENT_PROMPT
 
@@ -256,8 +241,7 @@ class TestCoder:
         assert '`get_plan(plan_id, key="content")`' in MAIN_AGENT_PROMPT
         assert '`get_plan(plan_id, key="steps")`' in CODER_PROMPT
         assert '`get_plan(plan_id, key="steps", step_id=step_id)`' in CODER_PROMPT
-        assert '`recordPlanStep(status="running")` 领取' in CODER_PROMPT
-        assert '`recordPlanStep(status="resume")` 恢复令牌并继续原尝试' in CODER_PROMPT
+        assert "用 `recordPlanStep` 标记 running" in CODER_PROMPT
         assert "方案整体状态与交付动作由主 Agent" in CODER_PROMPT
         assert "不跳步、不合并、不擅自改序" not in CODER_PROMPT
         assert "一项对应方案的一步" not in CODER_PROMPT

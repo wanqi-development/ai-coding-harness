@@ -9,7 +9,6 @@ from ai_coding_harness.agent.clarification import clarification_fallback_text, p
 from ai_coding_harness.agent.guard_state import TurnStop
 from ai_coding_harness.agent.middleware.logging import log_turn_calls
 from ai_coding_harness.observability.logging import MAIN_AGENT
-from ai_coding_harness.safety.redact import redact
 from ai_coding_harness.session.context import Session
 from ai_coding_harness.session.manager import SessionManager
 
@@ -105,8 +104,6 @@ class TurnFinalizer:
         clarification_frame = None
         if clarification_requested:
             text, clarification_frame = await self._resolve_clarification(session, original_message, text)
-        if clarification_frame is None and not text.strip():
-            text = await self._empty_reply(execution, graph, result.progress)
         logger.info(
             "智能体完成：public_id=%s intent=%s 工具请求 %d 次 / 输出 %d 字",
             session.public_id, intent, context.guard.tool_attempts, len(text),
@@ -144,50 +141,6 @@ class TurnFinalizer:
             "type": "usage", "usage": extra["usage"],
             **({"record_id": record_id} if type(record_id) is int else {}),
         }
-
-    async def _empty_reply(
-        self, execution: TurnExecution, graph: TurnGraphState, progress: list[str],
-    ) -> str:
-        """Use this turn's known state when the main agent emits no visible summary."""
-        context = execution.context
-        logger.warning("主控未输出可见正文，按本轮状态生成回执", extra={"agent": MAIN_AGENT})
-        if context.binding_failed:
-            return "本轮未能绑定任务工作区，执行已停下。请核对工作区状态后再继续。"
-        plan_id = (
-            (context.task.plan_id if context.task else None)
-            or context.plan.confirmed_plan_id
-            or context.plan.plan_id
-        )
-        plan = None
-        if plan_id is not None:
-            plan = graph.last_plan
-            if plan is None or plan.get("plan_id") != plan_id:
-                plan = await self._records.plan_snapshot(context.session, plan_id=plan_id)
-        if plan:
-            steps = plan.get("steps") or []
-            state_text = {
-                "awaiting_confirmation": "正在等待确认。",
-                "pending": "等待执行。",
-                "failed": "已阻塞，尚未完成。",
-                "done": "已完成。",
-            }.get(plan.get("status"), "在本轮结束时尚未确认完成。")
-            result = f"方案 #{plan_id} {state_text}"
-            if steps:
-                completed = sum(step.get("status") == "done" for step in steps)
-                result += f" 已完成 {completed}/{len(steps)} 个步骤。"
-            failed = [step for step in steps if step.get("status") == "failed"]
-            if failed:
-                numbers = [f"#{step['index']}" for step in failed[:10] if type(step.get("index")) is int]
-                named = f"（{', '.join(numbers)}）" if numbers else ""
-                result += f" 有 {len(failed)} 个步骤未通过{named}。请查看执行记录中的失败原因。"
-            if running := sum(step.get("status") == "running" for step in steps):
-                result += f" 仍有 {running} 个步骤处于执行中。"
-            return result
-        if context.pr.refs and context.pr.number is not None:
-            return f"本轮关联 PR #{context.pr.number}，可查看交付记录。"
-        if latest := next((part.strip() for part in reversed(progress) if part.strip()), ""):
-            return "本轮已结束，最后一条可见进展如下。\n\n" + redact(latest, execution.terms)[:800]
-        return "本轮已结束，未取得可确认的执行结论。请查看本轮执行记录。"
 
     async def _resolve_clarification(
         self, session: Session, original_message: str, text: str,
