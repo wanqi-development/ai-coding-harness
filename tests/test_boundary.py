@@ -60,7 +60,7 @@ class TestPolicyTable:
             ),
             ("planning", (), ("edit_file", "write_file", "execute")),
             # qa 合并原 analysis：结论进回复，只留 tmp 放取证台账。
-            (QA_FORM, ("/ai_coding/tmp",), ("write_todos", "write_file", "edit_file")),
+            (QA_FORM, ("/ai_coding/tmp",), ("write_todos", "write_file", "edit_file", "openWorkTask", "sync_repo_code")),
             # 子智能体 planner 不写文件，写工具一并撤掉
             ("planner", (), ("edit_file", "write_file")),
             ("coder", ("/ai_coding/project", "/ai_coding/tmp"), ()),
@@ -620,6 +620,69 @@ class TestGlobalFloor:
             middleware, "read_file", {"file_path": "/ai_coding/output/a.md"}
         )
         assert isinstance(out, ToolMessage) and out.status != "error"
+
+
+@pytest.mark.parametrize("command", [
+    "git -C repos/repo-2 status --short --branch",
+    "git -C plans/plan-84/repo-2 diff -- src/file.py",
+    "git -C pulls/repo-2/pr-39 blame src/file.py",
+    "git -C /ai_coding/project/repos/repo-2 worktree list --porcelain",
+    "cd plans/plan-84/repo-2 && git branch --show-current",
+    "cd repos/repo-2 && git -C /ai_coding/project/plans/plan-84/repo-2 status",
+    "cd /tmp/verify && pytest -q",
+])
+async def test_qa_can_inspect_any_session_checkout(command):
+    result = await _through_tool_boundary(BoundaryMiddleware(policy_for(QA_FORM)), "execute", {"command": command})
+    assert result.status != "error", result.content
+
+
+@pytest.mark.parametrize("command", [
+    "git -C ../elsewhere status",
+    "git -C /other-session/project/repos/repo-2 status",
+    "git -C repos/repo-2 worktree remove plans/plan-84/repo-2",
+    "git -C plans/plan-84/repo-2 fetch origin",
+    "git -C pulls/repo-2/pr-39 branch new",
+    "git -C repos/repo-2 diff --output=file",
+    "git -C repos/repo-2 checkout main",
+    "cd plans/plan-84/repo-2 && touch new-file",
+    "echo change > repos/repo-2/file",
+    "rm 'pulls/repo-2/pr-39/a file'",
+    'echo change > "plans/plan-84/repo-2/file"',
+    "echo change > repos/repo-2/file && cd /tmp",
+    "sh -c 'echo change > plans/plan-84/repo-2/file'",
+    "python -c \"open('repos/repo-2/file', 'w').write('x')\"",
+    "python3 - <<'PY'\nPath('plans/plan-84/repo-2/file').write_text('change')\nPY",
+    "find repos/repo-2 -name '*.py' -delete",
+])
+async def test_qa_cannot_change_checkouts_or_target_an_external_git_directory(command):
+    result = await _through_tool_boundary(BoundaryMiddleware(policy_for(QA_FORM)), "execute", {"command": command})
+    assert result.status == "error"
+
+
+@pytest.mark.parametrize("tool", ["openWorkTask", "sync_repo_code", "edit_file", "write_file"])
+async def test_qa_rejects_replayed_task_and_file_writes(tool):
+    result = await _through_tool_boundary(BoundaryMiddleware(policy_for(QA_FORM)), tool)
+    assert result.status == "error"
+
+
+def test_qa_preserves_secret_read_guards_and_custom_project_root():
+    policy = policy_for(QA_FORM)
+    assert policy.check_tool("read_file", {"file_path": "../.secrets/key"})
+    policy = policy_for(QA_FORM, Settings(sandbox_project_dir="/tmp/session/project"))
+    assert policy.check_command("touch repos/repo-2/test")
+    assert policy.check_command("touch /tmp/verify/test") is None
+
+
+async def test_binding_failure_does_not_disable_qa_inspection(monkeypatch):
+    from types import SimpleNamespace
+
+    from ai_coding_harness.agent.middleware import boundary
+
+    monkeypatch.setattr(boundary, "current_turn", lambda: SimpleNamespace(binding_failed=True))
+    args = {"command": "git -C repos/repo-2 status"}
+    for role, blocked in ((QA_FORM, False), (ORCHESTRATE_FORM, True)):
+        result = await _through_tool_boundary(BoundaryMiddleware(policy_for(role)), "execute", args)
+        assert (result.status == "error") is blocked
 
 
 class TestPolicyObject:

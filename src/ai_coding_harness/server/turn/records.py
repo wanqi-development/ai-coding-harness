@@ -354,7 +354,11 @@ class TurnRecords:
             if plan.status == "failed":
                 if resume:
                     raise ValueError(
-                        f"方案 #{plan.id} 已失败，请先用 create_plan 修正，或明确确认重试。"
+                        f"方案 #{plan.id} 已失败，resume 不会重置失败步骤。"
+                        '若用户已授权按原方案重试，本轮直接重新调用 openWorkTask，保留原目标和授权范围，'
+                        '改传 operation="execute"。'
+                        "绑定成功后方案自动进入 executing，再派 Coder。不要用 updatePlanStatus 代替重试。"
+                        "若需修改方案，请先用 create_plan 修正。未获重试授权时先向用户确认。"
                     )
                 if not await structured.lock_structured_plan(
                     db,

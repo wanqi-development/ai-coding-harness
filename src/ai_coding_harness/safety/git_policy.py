@@ -489,12 +489,39 @@ def _quote_paths(paths: tuple[str, ...]) -> str:
     return " ".join(shlex.quote(path) for path in paths)
 
 
+def _workspace_inspection(parsed: _ParsedGit, root: str, cwd: str) -> bool:
+    """QA may inspect any checkout in this session, including linked worktrees."""
+    options = iter(parsed.argv[1 : -1 - len(parsed.args)])
+    for option in options:
+        if option in {"--no-pager", "--no-optional-locks"}:
+            continue
+        if option != "-C":
+            return False
+        target = next(options, "")
+        cwd = posixpath.normpath(posixpath.join(cwd, target))
+        if not _path_inside(cwd, root):
+            return False
+    args = parsed.args
+    if any(arg.startswith(("--output", "--ext-diff", "--textconv", "--open-files-in-pager")) for arg in args):
+        return False
+    if parsed.subcommand == "worktree":
+        return args[:1] == ("list",)
+    if parsed.subcommand == "branch":
+        return all(arg in {"--show-current", "--list", "-a", "-r", "-v", "-vv", "--all"} for arg in args)
+    return parsed.subcommand in {
+        "status", "diff", "log", "show", "rev-parse", "ls-files", "diff-tree",
+        "blame", "ls-tree", "rev-list", "shortlog", "describe", "merge-base",
+        "show-ref", "cat-file", "grep", "name-rev", "for-each-ref",
+    }
+
+
 def evaluate_git_command(
     command: str,
     *,
     repo_root: str,
     protected_branches: tuple[str, ...] = ("main", "master"),
     read_only: bool = False,
+    workspace_inspection: bool = False,
 ) -> GitPolicyDecision:
     """Classify all Git segments in a shell command by highest risk."""
     protected = {item.strip() for item in protected_branches if item.strip()}
@@ -532,7 +559,7 @@ def evaluate_git_command(
                         if target.startswith("/")
                         else posixpath.join(current_root, target)
                     )
-                    if not _path_inside(current_root, root):
+                    if not _path_inside(current_root, root) and (not workspace_inspection or "git" in command):
                         return _deny(
                             f"命令切换到仓库外目录后执行 Git：{current_root}",
                             action="external_repository",
@@ -548,6 +575,8 @@ def evaluate_git_command(
                         risk="opaque_command",
                     )
                 continue
+            if workspace_inspection and not _workspace_inspection(parsed, root, current_root):
+                return _deny("QA 只允许在当前会话工作区执行只读 Git 查询", action=parsed.subcommand)
             if read_only:
                 allowed = {"status", "diff", "log", "show", "rev-parse", "ls-files", "diff-tree"}
                 # The scheduler owns refs and config. Allow only inspections from the bound cwd.
@@ -560,7 +589,7 @@ def evaluate_git_command(
             seen_git = True
             decision = _evaluate_parsed(
                 parsed,
-                repo_root=current_root,
+                repo_root=root if workspace_inspection else current_root,
                 protected_branches=protected,
             )
             if _LEVEL_ORDER[decision.level] > _LEVEL_ORDER[best.level]:
