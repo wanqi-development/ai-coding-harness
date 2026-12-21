@@ -1018,16 +1018,19 @@ body.resizing {
   border: 1.5px solid var(--todo-ring);
   border-radius: 50%;
 }
-.ai-part.todos li.in_progress .todo-mark {
+.ai-part.todos li.in_progress > .todo-row > .todo-mark,
+.ai-part.todos li.in_progress > .todo-mark {
   border-color: var(--todo-mark);
   background: conic-gradient(var(--todo-mark) 0 50%, transparent 50% 100%);
   background-clip: padding-box;
 }
-.ai-part.todos li.completed .todo-mark {
+.ai-part.todos li.completed > .todo-row > .todo-mark,
+.ai-part.todos li.completed > .todo-mark {
   border-color: var(--todo-mark);
   background: var(--todo-mark);
 }
-.ai-part.todos li.completed .todo-mark::after {
+.ai-part.todos li.completed > .todo-row > .todo-mark::after,
+.ai-part.todos li.completed > .todo-mark::after {
   content: '';
   display: block;
   width: 3px;
@@ -1037,7 +1040,8 @@ body.resizing {
   border-width: 0 1.5px 1.5px 0;
   transform: rotate(45deg);
 }
-.ai-part.todos li.completed .todo-text {
+.ai-part.todos li.completed > .todo-row > .todo-text,
+.ai-part.todos li.completed > .todo-text {
   text-decoration: line-through;
   opacity: 0.55;
 }
