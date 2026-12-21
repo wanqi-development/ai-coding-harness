@@ -25,8 +25,10 @@ from ai_coding_harness.db.dao.plan_repositories import (
 )
 from ai_coding_harness.db.dao.session_repositories import list_bindings
 from ai_coding_harness.db.models import AgentSession, Plan, PlanStep
+from ai_coding_harness.server.output_run_context import current_logical_run
 from ai_coding_harness.server.plan_delivery import list_repository_stages, next_repository_stage
 from ai_coding_harness.session.context import Session
+from ai_coding_harness.session.task_context import TaskContext
 
 logger = logging.getLogger(__name__)
 
@@ -110,11 +112,11 @@ class RecordPlanStepArgs(BaseModel):
     requires_replan: bool = Field(
         default=False, description="仅 failed 可用。已确认方案有误且当前步骤无法通过重试解决时设为 true，并说明原因。",
     )
-    execution_token: str | None = Field(default=None, description="完成或失败时回传领取步骤得到的执行令牌。")
+    execution_token: str | None = Field(default=None, description="完成或失败时回传执行令牌。恢复时可省略，也可传回原令牌用于验证。")
     model_config = ConfigDict(extra="forbid")
     plan_id: int = Field(gt=0, description="本轮绑定的方案编号。")
     step_id: str = Field(min_length=1, description="要回写的方案步骤 ID。")
-    status: Literal["running", "done", "failed"] = Field(description="开始或重试、验收通过，或执行失败。")
+    status: Literal["running", "resume", "done", "failed"] = Field(description="running 领取待执行步骤，resume 恢复已领取步骤，done/failed 回写结果。")
     checks: list[CriterionEvidence] | None = Field(default=None, description="验收证据。完成步骤时按验收标准逐项填写。")
     artifacts: list[str] | None = Field(default=None, description="可查证的产物引用，例如仓库路径或提交 SHA。")
     failure_reason: str | None = Field(default=None, description="失败步骤的具体原因，标记 failed 时必填。")
@@ -229,6 +231,29 @@ def _version(plan: Plan) -> str:
     return plan.updated_at.astimezone(UTC).isoformat()
 
 
+def _claim_identity(step: PlanStep) -> dict:
+    saved = (step.evidence or {}).get("claim")
+    return saved if isinstance(saved, dict) else {}
+
+
+async def can_resume_step(
+    db: AsyncSession, step: PlanStep, bound: TaskContext | None, *, session_id: int,
+) -> bool:
+    """Check the workspace and, when stored, the identity of the claiming task."""
+    if (
+        bound is None or bound.delivery_only
+        or bound.session_id != session_id or bound.plan_id != step.plan_id
+    ):
+        return False
+    owner = _claim_identity(step).get("task_id")
+    if owner is not None and owner != bound.task_id:
+        return False
+    if step.session_repo_id is not None:
+        return step.session_repo_id == bound.session_repo_id
+    targets = await list_plan_repository_ids(db, session_id=session_id, plan_id=step.plan_id)
+    return list(targets) == [bound.session_repo_id]
+
+
 async def format_manifest(db, plan: Plan, *, settings: Settings) -> str:
     index = await structured.step_index(db, plan.id)
     bound = current_task()
@@ -253,9 +278,10 @@ async def format_manifest(db, plan: Plan, *, settings: Settings) -> str:
 def build_list_plan_repositories_tool(session: Session) -> BaseTool:
     @tool
     async def listPlanRepositories() -> str:
-        """列出本会话绑定的目标仓库及其 session_repo_id，不返回凭据。"""
+        """列出本会话仓库。工作区目录用 repository_id，方案步骤归属用 session_repo_id。"""
         return _json({"repositories": [{
             "session_repo_id": binding.id, "full_name": binding.full_name,
+            "repository_id": binding.repository_id, "checkout_subdir": binding.checkout_subdir,
             "url": binding.url, "platform": binding.platform,
         } for binding in session.repositories.values()]})
 
@@ -587,18 +613,16 @@ def build_structured_plan_tools(
     async def recordPlanStep(
         plan_id: int,
         step_id: str,
-        status: Literal["running", "done", "failed"],
+        status: Literal["running", "resume", "done", "failed"],
         checks: list[CriterionEvidence] | None = None,
         artifacts: list[str] | None = None,
         failure_reason: str | None = None, execution_token: str | None = None,
         requires_replan: bool = False,
     ) -> str:
-        """领取步骤时传 running，成功后才开始实施。done/failed 必须回传本次 execution_token；done 需要逐项证据。"""
+        """用 running 领取待执行步骤。续跑已有 running 步骤时用 resume 恢复原令牌。done/failed 回传令牌，done 需要逐项证据。"""
         bound = current_task()
         if requires_replan and status != "failed":
             return "只有 failed 可以声明需要修订方案。"
-        if status == "running" and execution_token is not None:
-            return "领取步骤不能携带旧执行令牌。"
         if bound and bound.delivery_only:
             return "本轮仅交付现有改动，不修改方案步骤状态。"
         overlap = 0
@@ -628,20 +652,52 @@ def build_structured_plan_tools(
                 target_id = targets[0]
             if target_id is not None and (bound is None or (bound.plan_id, bound.session_repo_id) != (plan_id, target_id)):
                 return "步骤目标与本轮方案工作区不匹配，请按方案编号重新进入执行。"
-            if step.status == "running" and status == "running":
-                if step.execution_token:
-                    return "步骤已被领取，请核对已有执行结果。"
-                # Adopt a running step created before token support without charging another attempt.
-                step.execution_token = uuid4().hex
-                plan.updated_at = datetime.now(UTC)
-                return _json({"plan_id": plan_id, "step_id": step_id, "status": status,
-                              "execution_token": step.execution_token})
             evidence = dict(step.evidence or {})
             attempts = evidence.get("attempts")
             # Never mutate the nested list attached to the ORM's original JSONB value.
             attempts = list(attempts) if isinstance(attempts, list) else []
             attempt_count = len(attempts)
+            claim = _claim_identity(step)
+            run_id = current_logical_run.get()
+            owner = claim.get("task_id")
+            if step.status == "running" and owner is not None and (bound is None or owner != bound.task_id):
+                return "该步骤由其他执行任务领取。"
+            if status == "resume" and step.status != "running":
+                return "只有已领取并处于 running 的步骤可以恢复。"
+            if step.status == "running" and status in ("running", "resume"):
+                if execution_token is not None and execution_token != step.execution_token:
+                    return "执行令牌已失效，不能恢复该步骤。"
+                if step.execution_token is None and status == "running" and bound is None:
+                    # Keep legacy, unbound pre-token steps compatible with the original claim flow.
+                    step.execution_token = uuid4().hex
+                    plan.updated_at = datetime.now(UTC)
+                    return _json({"plan_id": plan_id, "step_id": step_id, "status": "running",
+                                  "execution_token": step.execution_token})
+                recover = (
+                    status == "resume" or execution_token is not None
+                    or (bound is not None and bound.operation == "resume" and run_id is not None
+                        and claim.get("run_id") != run_id)
+                )
+                if not recover:
+                    return "步骤已被领取。核对工作区与证据后，用 status=resume 恢复原令牌。"
+                if bound is None or bound.task_id is None or bound.plan_id != plan_id:
+                    return "只有该步骤绑定的执行任务可以恢复令牌。"
+                if step.execution_token is None:
+                    step.execution_token = uuid4().hex
+                claim = {"task_id": bound.task_id, "run_id": run_id}
+                if evidence.get("claim") != claim:
+                    step.evidence = {**evidence, "claim": claim}
+                    plan.updated_at = datetime.now(UTC)
+                if state is not None:
+                    state.record_attempt(plan_id, step_id, attempt_count)
+                return _json({
+                    "plan_id": plan_id, "step_id": step_id, "status": "running",
+                    "execution_token": step.execution_token, "resumed": True,
+                    "attempts_used": attempt_count,
+                })
             if status == "running":
+                if execution_token is not None:
+                    return "领取步骤不能携带旧执行令牌。"
                 if step.status not in ("pending", "failed"):
                     return "只有待执行或待重试步骤可以开始。"
                 decision = _schedule(plan, await structured.step_index(db, plan_id), settings, target_id)
@@ -669,6 +725,8 @@ def build_structured_plan_tools(
                     session_repo_id=target_id,
                 )
                 attempts.append({"attempt": attempt_number, "status": "running"})
+                if bound is not None and bound.task_id is not None:
+                    evidence["claim"] = {"task_id": bound.task_id, "run_id": run_id}
                 step.evidence = {**evidence, "attempts": attempts}
             else:
                 if step.status != "running":
@@ -700,6 +758,7 @@ def build_structured_plan_tools(
                     attempts[-1] = attempt_result
                 else:
                     attempts.append(attempt_result)
+                evidence.pop("claim", None)
                 step.evidence = {
                     **evidence,
                     "checks": checks_data,

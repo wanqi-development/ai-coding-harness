@@ -31,7 +31,11 @@ from ai_coding_harness.server.interrupts.handlers import (
 )
 from ai_coding_harness.session.context import Session
 from ai_coding_harness.tools.context import get_configurable
-from ai_coding_harness.tools.structured_plan import build_structured_plan_tools, format_manifest
+from ai_coding_harness.tools.structured_plan import (
+    build_structured_plan_tools,
+    can_resume_step,
+    format_manifest,
+)
 
 _PLAN_CLOSE_OPTIONS = [
     {"id": "deny", "label": "保留方案", "tone": "safe"},
@@ -120,22 +124,22 @@ def build_plan_tools(
                 db, plan_id=plan.id, session_id=session.db_id, paths=step.write_scope,
                 session_repo_id=step.session_repo_id,
             )
-            can_resume = (
-                reader == "coder" and plan.status == "executing" and step.status == "running"
-                and step.execution_token and (
-                    (bound is None and step.session_repo_id is None)
-                    or (bound is not None and not bound.delivery_only and bound.session_id == session.db_id
-                        and bound.plan_id == plan.id)
+            can_resume = False
+            legacy_unbound = False
+            if reader == "coder" and plan.status == "executing" and step.status == "running":
+                can_resume = await can_resume_step(db, step, bound, session_id=session.db_id)
+                legacy_unbound = (
+                    bound is None and step.session_repo_id is None and not (step.evidence or {}).get("claim")
                 )
-            )
             return json.dumps({
                 "plan_id": plan.id, "step_id": step_id, "goal": step.goal, "depends_on": step.depends_on,
                 "status": step.status, "write_scope": step.write_scope, "session_repo_id": step.session_repo_id,
                 "content_md": step.content_md, "done_criteria": step.done_criteria,
                 "read_scope": step.read_scope or [], "upstream": upstream,
                 "evidence": {k: v for k, v in (step.evidence or {}).items() if k in ("checks", "artifacts", "failure_reason")},
+                **({"resume_action": "resume"} if can_resume and bound is not None and bound.task_id is not None else {}),
                 **({"execution_token": step.execution_token}
-                   if can_resume else {}),
+                   if step.execution_token and (can_resume or legacy_unbound) else {}),
                 **({"conflict_warning": f"同仓库有 {overlap} 个其他活动方案可能重叠，请复核写入范围。"}
                    if overlap else {}),
             }, ensure_ascii=False)

@@ -299,6 +299,16 @@ class SessionManager:
         settings = self.settings_for(session)
         user_id = session.user_id
         main_model = self._model_for(profile.form, user_id)
+        # QA can also be entered from a bound Coding turn. Keep the caller's backend
+        # and task intact while giving this graph its own session-wide working directory.
+        if profile.form == QA_FORM:
+            backend = runtime.backend
+            if isinstance(getattr(backend, "default", None), OpenSandboxBackend):
+                backend = build_composite_backend(
+                    OpenSandboxBackend(runtime.sandbox, safety=self._safety, cwd=settings.sandbox_project_dir),
+                    self._store, settings.memories_prefix,
+                )
+            runtime = SandboxRuntime(runtime.sandbox, backend, getattr(runtime, "credential_version", 0))
         main_context = MiddlewareContext(
             settings=settings,
             session=session,
@@ -314,7 +324,6 @@ class SessionManager:
         task = workspace_task(runtime)
         repo_dir = task.repo_dir if task else None
         binding_id = task.session_repo_id if task else None
-        cwd = workspace_directory(settings, session, runtime) if not is_skill_creator else None
         script_runner = build_script_runner(settings)
         preference_tools = (
             build_user_preference_tools(UserPreferenceStore(self._store, user_id))
@@ -390,7 +399,10 @@ class SessionManager:
                 database=self._db, settings=settings, session_id=session.db_id, user_id=user_id,
                 session_repo_id=binding_id,
                 temporary_credentials=temporary_credentials,
-                cwd=cwd,
+                cwd=(
+                    settings.sandbox_project_dir if profile.form == QA_FORM
+                    else workspace_directory(settings, session, runtime)
+                ),
             ))
             if temporary_credentials is not None and profile.form == ORCHESTRATE_FORM and not profile.review_only:
                 main_tools.append(build_invalidate_task_env_tool(
