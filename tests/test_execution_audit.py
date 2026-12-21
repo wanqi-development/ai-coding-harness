@@ -196,7 +196,9 @@ async def test_pause_and_resume_keep_distinct_executions_under_one_logical_run(m
                     graph_input=Command(resume={"graph-1": "allow"}) if saved else {}, continuation=saved,
                 )]
                 if saved:
-                    assert frames == [{"type": "usage", "usage": {}}]
+                    assert [frame["type"] for frame in frames] == ["ai", "usage"]
+                    assert "未取得可确认的执行结论" in frames[0]["content"]
+                    assert frames[-1] == {"type": "usage", "usage": {}}
                 else:
                     assert frames == [
                         {"type": "approval", "approval": {"id": "approval-1"}},

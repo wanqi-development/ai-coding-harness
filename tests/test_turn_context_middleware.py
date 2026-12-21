@@ -54,6 +54,7 @@ def _first_system_text(model: _Recorder) -> str:
 
 async def _run(
     *,
+    intent: str = "coding",
     context: TurnContext | None = None,
     store=None,
     clarification: dict[str, Any] | None = None,
@@ -66,7 +67,7 @@ async def _run(
         store=store,
         checkpointer=None,
         system_prompt=_SYSTEM_PROMPT,
-        middleware=graph_middleware("main", model),
+        middleware=graph_middleware("main", model, intent=intent),
         subagents=None,
     )
     configurable: dict[str, Any] = {
@@ -138,6 +139,18 @@ class TestPromptContextMiddleware:
         assert "task_id：7" in text
         assert "feat/model-adapter" in text
         assert "实现模型协议适配" in text
+
+    async def test_qa_handoff_omits_coding_task_but_keeps_clarification(self) -> None:
+        from ai_coding_harness.session.task_context import TaskContext
+        from tests.turn_context import turn_context
+
+        context = turn_context(task=TaskContext(1, 1, "/repo", task_id=7, branch="feat/model-adapter"))
+        context.plan.confirmed_plan_id = 84
+        text = _first_system_text(await _run(intent="qa", context=context, clarification={"reason": "核对"}))
+        assert "feat/model-adapter" not in text
+        assert "本轮已确认实施方案" not in text
+        assert "本轮核对用户意图" in text
+        assert context.task.task_id == 7 and context.plan.confirmed_plan_id == 84
 
     async def test_clarification_still_injects_the_ask_block(self) -> None:
         text = _first_system_text(await _run(clarification={"reason": "结合会话判断"}))

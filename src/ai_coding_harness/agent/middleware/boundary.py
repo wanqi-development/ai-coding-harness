@@ -91,7 +91,7 @@ class BoundaryMiddleware(AgentMiddleware, MiddlewareProvider):
         approval = GitApprovalContext(
             database=context.services.database,
             session_id=session.db_id,
-            repo_dir=workspace_directory(context.settings, session, runtime),
+            repo_dir=policy.execution_cwd or workspace_directory(context.settings, session, runtime),
             backend=runtime.backend,
         )
         return cls(policy, context.services.safety, approval)
@@ -132,10 +132,10 @@ class BoundaryMiddleware(AgentMiddleware, MiddlewareProvider):
                       if isinstance(message, AIMessage)
                       and any(item.get("id") == call.get("id") for item in message.tool_calls)), ())
         bindings = [item for item in batch if item["name"] == "openWorkTask"]
-        if bindings and (len(bindings) != 1 or bindings[0].get("id") != call.get("id")):
+        if self._policy.name != "qa" and bindings and (len(bindings) != 1 or bindings[0].get("id") != call.get("id")):
             return self._tool_error(request, "请先单独调用 openWorkTask 绑定工作区，再执行其他工具。")
         turn = current_turn()
-        if turn and turn.binding_failed and name in {
+        if turn and turn.binding_failed and self._policy.name != "qa" and name in {
             "task", "execute", "write_file", "edit_file", "create_pr", "comment_pr",
             "close_pr", "recordTaskSubmission", "updateWorkTask", "invalidateTaskEnv",
         }:
@@ -155,6 +155,7 @@ class BoundaryMiddleware(AgentMiddleware, MiddlewareProvider):
                             else self._policy.project_root
                         ),
                         protected_branches=configured_protected_branches(),
+                        workspace_inspection=self._policy.name == "qa",
                     )
                     if git.level == "deny":
                         reason = git.reason
