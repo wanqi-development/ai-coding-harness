@@ -29,6 +29,7 @@ from langchain_core.messages import SystemMessage
 
 from ai_coding_harness.agent.clarification import CLARIFY_CLOSE, CLARIFY_INTENTS, CLARIFY_OPEN
 from ai_coding_harness.agent.middleware.base import MiddlewareContext, MiddlewareProvider
+from ai_coding_harness.agent.profiles import QA_FORM
 from ai_coding_harness.agent.turn_context import TurnContext
 from ai_coding_harness.tools.context import (
     get_clarification,
@@ -119,10 +120,11 @@ class PromptContextMiddleware(AgentMiddleware, MiddlewareProvider):
 
     @classmethod
     def build(cls, context: MiddlewareContext) -> PromptContextMiddleware:
-        return cls(is_main=context.is_main)
+        return cls(is_main=context.is_main, include_task=context.main_form != QA_FORM)
 
-    def __init__(self, *, is_main: bool) -> None:
+    def __init__(self, *, is_main: bool, include_task: bool = True) -> None:
         self._is_main = is_main
+        self._include_task = include_task
 
     async def awrap_model_call(
         self,
@@ -138,7 +140,7 @@ class PromptContextMiddleware(AgentMiddleware, MiddlewareProvider):
         blocks = []
         if preferences is not None:
             blocks.extend((_USER_PREFERENCE_RULES, preferences))
-        if self._is_main:
+        if self._is_main and self._include_task:
             if isinstance(context, TurnContext) and context.workspace:
                 blocks.append(work_task_block(context.workspace.task_payload()))
             confirmed_plan_id = context.plan.confirmed_plan_id if isinstance(context, TurnContext) else None
@@ -147,6 +149,7 @@ class PromptContextMiddleware(AgentMiddleware, MiddlewareProvider):
                     f"## 本轮已确认实施方案\n本轮已获授权实施 plan_id={confirmed_plan_id}。"
                     "派发实施时传这个编号。提交、推送和 PR 按用户另行授权处理。"
                 )
+        if self._is_main:
             # 澄清指令放在最后，优先于常规问答指令。
             blocks.append(clarification_block(get_clarification()))
         if not any(blocks):

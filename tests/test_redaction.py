@@ -468,12 +468,13 @@ class TestServiceOutputs:
         assert FAKE not in "\n".join(e.get("content", "") for e in out)
         progress = [e for e in out if e["type"] == "progress_text"]
         assert progress and REDACTED in progress[0]["content"]
-        assert not [e for e in out if e["type"] == "ai"]
+        reply, = [e["content"] for e in out if e["type"] == "ai"]
+        assert REDACTED in reply and "stdout" not in reply
         thoughts = [e for e in out if e["type"] == "reasoning"]
         assert thoughts, "思考应当作为独立事件下发"
         assert FAKE not in thoughts[0]["content"]
         assert REDACTED in thoughts[0]["content"]
-        assert recorded[-1]["content"] == ""
+        assert recorded[-1]["content"] == reply
         assert FAKE not in str(recorded[-1]["extra"])
         assert REDACTED in recorded[-1]["extra"]["parts"][0]["content"]
         assert "思考里带了" not in str(recorded[-1].get("extra"))

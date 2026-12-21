@@ -1151,6 +1151,100 @@ async def test_atomic_claim_and_summary(plans):
     assert json.loads(directory)["ready"] == []
 
 
+@pytest.mark.parametrize("claim_kind", ["current", "legacy_token", "legacy_no_token"])
+async def test_coder_resumes_the_same_attempt_after_interruption(plans, claim_kind):
+    import asyncio
+
+    from ai_coding_harness.db.dao.session_repositories import list_bindings
+    from ai_coding_harness.server.output_run_context import current_logical_run
+    from ai_coding_harness.session.task_context import TaskContext
+
+    database, sid, _ = plans
+    async with database.session() as db:
+        for name in ("api", "ui"):
+            await add_binding(db, session_id=sid, platform="gitee", owner="team", name=name,
+                              url=f"https://gitee.com/team/{name}")
+        api, ui = await list_bindings(db, sid)
+
+    tools = _tools(database, sid, reader="coder")
+    draft = json.loads(await _tools(database, sid)["create_plan"].ainvoke({
+        "title": "恢复步骤", "content": "实施方案",
+        "steps": [{"step_id": "A", "goal": "实现接口", "session_repo_id": api.id,
+                   "done_criteria": ["验收通过"]}],
+    }))
+    pid = draft["plan_id"]
+    async with database.session() as db:
+        await dao.set_plan_status(db, pid, "executing", session_id=sid)
+
+    task = TaskContext(sid, api.id, "/api", plan_id=pid, task_id=16, operation="execute")
+    args = {"plan_id": pid, "step_id": "A"}
+    record, get_plan = tools["recordPlanStep"], tools["get_plan"]
+    original = tool_config(turn_context(task=task))
+    run = current_logical_run.set("original-run")
+    try:
+        assert "只有已领取" in await record.ainvoke({**args, "status": "resume"}, config=original)
+        claim = json.loads(await record.ainvoke({**args, "status": "running"}, config=original))
+        assert "已被领取" in await record.ainvoke({**args, "status": "running"}, config=original)
+    finally:
+        current_logical_run.reset(run)
+    old_token = claim["execution_token"]
+
+    if claim_kind != "current":
+        async with database.session() as db:
+            step = await db.get(PlanStep, (pid, "A"))
+            step.evidence = {"attempts": step.evidence["attempts"]}
+            if claim_kind == "legacy_no_token":
+                step.execution_token = None
+    else:
+        for changes in ({"task_id": 17}, {"session_repo_id": ui.id}, {"operation": "deliver"}):
+            other = tool_config(turn_context(task=replace(task, **changes)))
+            rejected = await record.ainvoke({**args, "status": "resume", "execution_token": old_token}, config=other)
+            assert "execution_token" not in rejected and old_token not in rejected
+            unavailable = await get_plan.ainvoke({**args, "key": "steps"}, config=other)
+            assert "resume_action" not in unavailable and old_token not in unavailable
+
+    resumed = turn_context(task=replace(task, operation="resume"))
+    resumed.plan.bind(pid)
+    config = tool_config(resumed)
+    detail = json.loads(await get_plan.ainvoke({**args, "key": "steps"}, config=config))
+    assert detail["resume_action"] == "resume"
+    assert detail.get("execution_token") == (None if claim_kind == "legacy_no_token" else old_token)
+    run = current_logical_run.set("continuation-run")
+    try:
+        assert "失效" in await record.ainvoke({
+            **args, "status": "resume", "execution_token": "stale-token",
+        }, config=config)
+        if claim_kind == "legacy_no_token":
+            recovered = json.loads(await record.ainvoke({**args, "status": "resume"}, config=config))
+            assert recovered["execution_token"] != old_token
+        else:
+            responses = await asyncio.gather(*(
+                record.ainvoke({**args, "status": "running"}, config=config) for _ in range(2)
+            ))
+            assert sum("execution_token" in response for response in responses) == 1
+            assert any("已被领取" in response for response in responses)
+            recovered = json.loads(next(response for response in responses if "execution_token" in response))
+            assert recovered["execution_token"] == old_token
+
+        assert recovered["resumed"] is True and recovered["attempts_used"] == 1
+        assert resumed.plan.attempt_count(pid, "A") == 1
+        token = recovered["execution_token"]
+        repeat = json.loads(await record.ainvoke({**args, "status": "resume"}, config=config))
+        assert repeat == recovered
+        result = json.loads(await record.ainvoke({
+            **args, "status": "done", "execution_token": token,
+            "checks": [{"criterion": 1, "observation": "通过"}],
+        }, config=config))
+        assert result["status"] == "done"
+    finally:
+        current_logical_run.reset(run)
+
+    async with database.session() as db:
+        step = await db.get(PlanStep, (pid, "A"))
+        assert step.execution_token is None and "claim" not in step.evidence
+        assert [(row["attempt"], row["status"]) for row in step.evidence["attempts"]] == [(1, "done")]
+
+
 async def test_coder_revisions_are_versioned_and_preserve_delivery_order(plans):
     from ai_coding_harness.db.dao.session_repositories import add_binding, list_bindings
     from ai_coding_harness.session.task_context import TaskContext
