@@ -381,13 +381,10 @@ async def test_tool_output_without_terminal_reply_remains_progress(records):
 
     events = await _drive(Agent())
     assert [event["content"] for event in events if event["type"] == "progress_text"] == ["准备检查。"]
-    reply, = [event["content"] for event in events if event["type"] == "ai"]
-    assert "最后一条可见进展" in reply and "准备检查。" in reply
-    assert "test result" not in reply
-    assert records[0]["content"] == reply
+    assert not [event for event in events if event["type"] == "ai"]
+    assert records[0]["content"] == ""
     assert records[0]["extra"]["parts"] == [
         {"kind": "progress_text", "content": "准备检查。"},
-        {"kind": "text", "content": reply},
     ]
 
 

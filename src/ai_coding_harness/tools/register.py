@@ -34,6 +34,7 @@ from ai_coding_harness.tools.memory import (
     build_memory_tools,
 )
 from ai_coding_harness.tools.plan import build_plan_tools
+from ai_coding_harness.tools.repo_sync import RepoSyncContext, build_repo_sync_tools
 from ai_coding_harness.tools.review import ReviewContext, build_review_tools
 from ai_coding_harness.tools.skills import (
     SkillToolContext,
@@ -59,7 +60,7 @@ _FORM_TOOLS: dict[str, tuple[str, ...]] = {
         "list_pr_comments",
         "read_repo_memory",
         "save_repo_memory",
-        "listPlanRepositories",
+        "sync_repo_code",
         "get_skill",
         "list_skill_versions",
         "list_execution_runs",
@@ -153,7 +154,7 @@ def build_main_tools(
         wanted = _PLAN_MAIN_TOOLS
     else:
         wanted = _FORM_TOOLS[form]
-    if form != QA_FORM and (needs_repository or handoff is not None) and "openWorkTask" not in wanted:
+    if (needs_repository or handoff is not None) and "openWorkTask" not in wanted:
         # The tool must still exist when a bound graph replays its interrupt.
         wanted = (*wanted, "openWorkTask")
     if needs_repository and "listPlanRepositories" not in wanted:
@@ -169,7 +170,7 @@ def build_main_tools(
             backend=backend,
             plan_id=task.plan_id if task else None,
         )
-        if form != QA_FORM and database is not None and repo is not None
+        if database is not None and repo is not None
         else None
     )
     pulls = (
@@ -178,7 +179,7 @@ def build_main_tools(
             store=store, runtime=runtime,
             repo_url=f"{repo.web_url}.git", repo_dir=repo_dir,
         )
-        if form != QA_FORM and database is not None and repo is not None else None
+        if database is not None and repo is not None else None
     )
     work_task_ctx = (
         WorkTaskContext(
@@ -190,7 +191,7 @@ def build_main_tools(
             bind_worktree=needs_repository or handoff is not None,
             repository_only=form != ORCHESTRATE_FORM or review_only,
         )
-        if form != QA_FORM and database is not None and user_id is not None
+        if database is not None and user_id is not None
         else None
     )
 
@@ -239,15 +240,29 @@ def build_main_tools(
         pool.update({t.name: t for t in build_work_task_tools(work_task_ctx)})
     elif review_ctx is not None:
         pool.pop("create_pr", None)
-    if form == QA_FORM and database is not None:
-        pool.update({tool.name: tool for tool in build_skill_queries(database)})
-        if audit_thread_id is not None:
-            pool.update({
-                tool.name: tool for tool in build_execution_audit_tools(
-                    database, session_id=session.db_id, thread_id=audit_thread_id,
-                    checkpointer=audit_checkpointer,
-                )
-            })
+    if form == QA_FORM:
+        if database is not None:
+            pool.update({tool.name: tool for tool in build_skill_queries(database)})
+            if audit_thread_id is not None:
+                pool.update({
+                    tool.name: tool for tool in build_execution_audit_tools(
+                        database, session_id=session.db_id, thread_id=audit_thread_id,
+                        checkpointer=audit_checkpointer,
+                    )
+                })
+        if repo is not None:
+            pool.update(
+                {
+                    tool.name: tool
+                    for tool in build_repo_sync_tools(
+                        RepoSyncContext(
+                            backend=backend,
+                            repo_url=f"{repo.web_url}.git",
+                            repo_dir=repo_dir,
+                        )
+                    )
+                }
+            )
     handoff_tools = (
         build_handoff_tools(handoff)
         if handoff is not None and form != PLAN_FORM and not review_only

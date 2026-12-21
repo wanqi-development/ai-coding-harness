@@ -94,26 +94,25 @@ def _main_with_handoff(form: str) -> list[str]:
     )
 
 
-def test_registry_uses_bound_workspace_for_task_roles_only(monkeypatch):
+def test_registry_uses_bound_workspace_for_all_roles(monkeypatch):
     from ai_coding_harness.tools import register
 
     session = single_repo_session("s", 1, REPO, user_id=1)
     task = TaskContext(1, 8, "/project/plans/plan-79/repo-8", task_id=12, plan_id=79)
     runtime = Workspace(None, _fake_backend(), task)  # type: ignore[arg-type]
     args = (Settings(_env_file=None), _fake("search"), _fake("fetch"), session, runtime)
-    env, reviews, contexts = [], [], []
+    env, reviews, sync, contexts = [], [], [], []
     monkeypatch.setattr(register, "build_environment_tools", lambda backend, cwd: env.append((backend, cwd)) or [])
     monkeypatch.setattr(register, "build_review_tools", lambda ctx: reviews.append(ctx) or [])
+    monkeypatch.setattr(register, "build_repo_sync_tools", lambda ctx: sync.append(ctx) or [])
     monkeypatch.setattr(register, "build_work_task_tools", lambda ctx: contexts.append(ctx) or [])
-    qa = build_main_tools(*args, database=object(), form=QA_FORM, handoff=_handoff(QA_FORM))
-    assert not {"sync_repo_code", "openWorkTask"} & set(_names(qa))
-    assert not contexts and not reviews
-    for form in (PLAN_FORM, ORCHESTRATE_FORM):
+    for form in (PLAN_FORM, QA_FORM, ORCHESTRATE_FORM):
         build_main_tools(*args, database=object(), form=form)
     for role in ("coder", "planner", "reviewer"):
         build_subagent_tools(role, *args, database=object())
     assert env == [(runtime.backend, task.repo_dir)] * 3
     assert reviews and all(r.plan_id == 79 and r.repo_dir == task.repo_dir and r.backend is runtime.backend for r in reviews)
+    assert len(sync) == 1 and sync[0].repo_dir == task.repo_dir and sync[0].backend is runtime.backend
     assert contexts and all(c.session is session and c.task is task for c in contexts)
 
 

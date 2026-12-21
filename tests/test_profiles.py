@@ -2,10 +2,9 @@
 
 from __future__ import annotations
 
-import json
 from dataclasses import replace
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import Mock
 
 import pytest
 from langchain.agents.middleware import AgentMiddleware
@@ -14,7 +13,6 @@ from ai_coding_harness.agent import profiles as profiles_module
 from ai_coding_harness.agent.middleware import adapters
 from ai_coding_harness.agent.middleware.assembly import MIDDLEWARE_CONFIG, get_middleware
 from ai_coding_harness.agent.middleware.base import MiddlewareProvider
-from ai_coding_harness.agent.middleware.boundary import BoundaryMiddleware
 from ai_coding_harness.agent.middleware.logging import LoggingMiddleware
 from ai_coding_harness.agent.middleware.role_skills import RoleSkillsMiddleware
 from ai_coding_harness.agent.model_errors import is_retryable_model_error
@@ -27,8 +25,6 @@ from ai_coding_harness.agent.prompts import (
     REVIEWER_PROMPT,
     build_main_prompt,
 )
-from ai_coding_harness.backends.composite import build_composite_backend
-from ai_coding_harness.backends.opensandbox_backend import OpenSandboxBackend
 from ai_coding_harness.config import Settings
 from ai_coding_harness.constants.paths import draft_root, import_root
 from ai_coding_harness.server.intent import TASK_TYPES
@@ -158,8 +154,7 @@ class TestMiddlewareAssembly:
         assert boundary._policy.name == policy_name
         assert boundary._safety is context.services.safety
         assert boundary._approval.session_id == context.session.db_id
-        expected_root = context.settings.sandbox_project_dir if intent == "qa" else context.runtime.task.repo_dir
-        assert boundary._approval.repo_dir == boundary._policy.project_root == expected_root
+        assert boundary._approval.repo_dir == boundary._policy.project_root == context.runtime.task.repo_dir
         assert boundary._approval.backend is context.runtime.backend
         assert memory._persist_migration is memory_writable
         assert stack[-2]._role == ("planner" if intent == "plan" else context.model_role)
@@ -260,57 +255,6 @@ class TestMiddlewareAssembly:
         assert log.agent == "coder"
         assert (log.arg_limit, log.result_limit, log.delegation_result_limit) == (123, 456, 789)
 
-    @pytest.mark.parametrize("from_coding", [False, True])
-    async def test_qa_reads_all_session_workspaces_without_selecting_a_task(self, monkeypatch, from_coding):
-        monkeypatch.setattr(manager_module, "build_agent", lambda **kwargs: kwargs)
-        settings = Settings(_env_file=None, context_summary_enabled=False, sandbox_project_dir="/session/project")
-        manager = manager_module.SessionManager(
-            settings=settings, model_for=lambda role, user_id: SimpleNamespace(),
-            fallback_for=lambda role, user_id: None, web_search_tool=_fake("web_search_tool"),
-            store=None, checkpointer=None, database=Mock(),
-        )
-        context = middleware_context("main", SimpleNamespace(), intent="qa", settings=settings)
-        session = context.session
-        first = replace(session.target_binding, id=17, repository_id=2)
-        session.set_repositories((first, replace(first, id=18, repository_id=3, name="other")))
-        sandbox = SimpleNamespace(run=AsyncMock(return_value=SimpleNamespace(stdout="ok", stderr="", exit_code=0)))
-        original = "/session/project/plans/plan-84/repo-2" if from_coding else None
-        backend = build_composite_backend(OpenSandboxBackend(sandbox, cwd=original), None)
-        runtime = SandboxRuntime(sandbox, backend)
-        if from_coding:
-            session = session.for_repository(17)
-            task = replace(context.runtime.task, repo_dir=original, session_repo_id=17)
-            runtime = replace(context.runtime, sandbox=sandbox, backend=backend, task=task)
-
-        qa = manager.get_agent(runtime, session, profiles_module.profile_for("qa"))
-        tools = {tool.name: tool for tool in qa["tools"]}
-        assert {"handoffTask", "listPlanRepositories", "execute"} <= tools.keys()
-        assert not {"openWorkTask", "sync_repo_code", "getActiveWorkTask"} & tools.keys()
-        listing = json.loads(await tools["listPlanRepositories"].ainvoke({}))["repositories"]
-        assert [(r["session_repo_id"], r["repository_id"], r["checkout_subdir"]) for r in listing] == [
-            (17, 2, "repos/repo-2"), (18, 3, "repos/repo-3"),
-        ]
-        prompt = qa["system_prompt"]
-        assert "/session/project/" in prompt and "openWorkTask" not in prompt
-        assert "唯一可写" not in prompt and "sync_repo_code" not in prompt
-        boundary = next(item for item in qa["middleware"] if isinstance(item, BoundaryMiddleware))
-        policy = boundary._policy
-        assert policy.execution_cwd == policy.project_root == boundary._approval.repo_dir == "/session/project"
-        for directory in ("repos/repo-2", "repos/repo-3", "plans/plan-84/repo-2", "pulls/repo-2/pr-39"):
-            path = f"/session/project/{directory}"
-            for name in ("ls", "grep", "glob", "read_file"):
-                assert policy.check_tool(name, {"path": path, "file_path": f"{path}/file"}) is None
-            assert policy.check_tool("execute", {"command": f"git -C {path} status"}) is None
-            assert policy.check_tool("execute", {"command": f"echo x > {directory}/file"})
-            for name in ("write_file", "edit_file"):
-                assert policy.check_tool(name, {"file_path": f"{path}/file"})
-
-        await qa["backend"].aexecute("pwd")
-        assert sandbox.run.await_args.kwargs["cwd"] == "/session/project"
-        await runtime.backend.aexecute("pwd")
-        assert sandbox.run.await_args.kwargs.get("cwd") == original
-        assert session.target_binding == (first if from_coding else None)
-
     async def test_manager_uses_one_independent_skill_catalog_per_role(self, monkeypatch):
         from tests.turn_context import turn_context
 
@@ -349,10 +293,8 @@ class TestMainTools:
         assert "list_pr_comments" in names
         assert "read_repo_memory" in names
         assert "save_repo_memory" in names
-        assert "listPlanRepositories" in names
+        assert "sync_repo_code" in names
         for name in (
-            "sync_repo_code",
-            "openWorkTask",
             "comment_pr",
             "close_pr",
             "create_pr",

@@ -5,7 +5,6 @@ from dataclasses import replace
 from pydantic import BaseModel, Field, model_validator
 
 from ai_coding_harness.db import dao
-from ai_coding_harness.db.dao.structured_plans import STRUCTURED_FORMAT
 from ai_coding_harness.db.models import PullRequest
 from ai_coding_harness.session.task_context import TaskOperation
 from ai_coding_harness.session.workspace import Workspace
@@ -87,11 +86,6 @@ async def _task_payload(database, session, workspace, target, selected_pull_id, 
     prepared = workspace.task
     binding_id = prepared.session_repo_id
     async with database.session() as db:
-        execution_plan = None
-        if plan_id is not None and not existing_plan_workspace:
-            execution_plan = await dao.get_plan(db, session_id=session.db_id, plan_id=plan_id, for_update=True)
-            if execution_plan is None or execution_plan.status not in {"pending", "executing"}:
-                raise ValueError(f"方案 #{plan_id} 已变化，请重新核对执行状态。")
         task = None
         if target.task_id is not None:
             task = await dao.get_task_by_id(db, session=session, task_id=target.task_id, session_repo_id=binding_id)
@@ -129,13 +123,6 @@ async def _task_payload(database, session, workspace, target, selected_pull_id, 
             if (task.branch, task.base_ref) != (prepared.branch, prepared.base_ref):
                 raise ValueError("任务分支与目标工作区不匹配。")
         payload = dao.work_task_payload(task, await dao.submissions_for(db, task.id)) if task is not None else None
-        if execution_plan is not None and execution_plan.format_version == STRUCTURED_FORMAT:
-            if execution_plan.status == "pending" and not await dao.set_plan_status(
-                db, execution_plan.id, "executing", session_id=session.db_id,
-            ):
-                raise ValueError(f"未能启动方案 #{execution_plan.id}，请重新核对方案状态。")
-            if payload is not None:
-                payload["plan_status"] = "executing"
 
     return payload
 
@@ -166,16 +153,7 @@ async def bind_work_target(manager, database, records, session, runtime, target:
                 or target.plan_id != runtime.task.plan_id or target.pr_number != runtime.task.pr_number
                 or target.session_repo_id not in (None, runtime.task.session_repo_id)):
             raise ValueError("本轮已绑定其他工作区，请沿用当前目标。")
-        if (
-            not restoring and target.plan_id is not None and target.operation in {"execute", "resume"}
-            and runtime.task.task_id is not None and not runtime.task.delivery_only
-        ):
-            # A planner repair or a failed step can change the plan between dispatches.
-            # Reuse the verified checkout, but recheck the same task and start the plan again.
-            target = target.model_copy(update={"task_id": runtime.task.task_id})
-            pull_id = runtime.task.pull_request_id
-            await records.confirm_plan_target(session, target.plan_id, resume=target.operation == "resume")
-        elif runtime.task.task_id is not None or (target.task_id is None and target.relation is None):
+        if runtime.task.task_id is not None or (target.task_id is None and target.relation is None):
             return session, runtime
         scoped, workspace = session, runtime
     else:

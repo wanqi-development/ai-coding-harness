@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING
 
 from langchain.agents.middleware import AgentMiddleware
 
-from ai_coding_harness.agent.profiles import PLAN_FORM, QA_FORM, SKILL_CREATOR_FORM, AgentProfile
+from ai_coding_harness.agent.profiles import PLAN_FORM, SKILL_CREATOR_FORM, AgentProfile
 from ai_coding_harness.observability.logging import MAIN_AGENT
 from ai_coding_harness.session.workspace import Workspace, workspace_task
 
@@ -69,10 +69,8 @@ class MiddlewareContext:
 
     @property
     def needs_repository(self) -> bool:
-        if self.is_skill_creator or self.main_form == QA_FORM:
-            return False
         task = workspace_task(self.runtime)
-        return task is None or task.session_repo_id is None
+        return not self.is_skill_creator and (task is None or task.session_repo_id is None)
 
     @property
     def planning_policy(self) -> bool:

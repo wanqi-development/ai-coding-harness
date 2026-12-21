@@ -116,7 +116,7 @@ Watchdog 负责续期。丢失执行租约时，Worker 中止正在执行的任�
 
 | 意图 | 形态 | 子智能体 | 主控特有的工具 |
 | --- | --- | --- | --- |
-| `qa` | `qa` | —— | 无需绑定任务，使用 `listPlanRepositories` 及只读工具查看当前会话所有已有工作区。可用时查询 PR、读写分析记忆，可写 tmp 取证台账 |
+| `qa` | `qa` | —— | PR 只读、`read_repo_memory`、`save_repo_memory`、受控 `sync_repo_code`；可写 tmp 取证台账 |
 | `plan` | `plan` | —— | PR 只读、`read_repo_memory`、方案 CRUD；不写仓库记忆 |
 | `coding` | `orchestrate` | planner / coder / reviewer | PR 工具、work task 工具、仓库记忆索引/详情写入；`create_pr` 只在主控 |
 
