@@ -24,7 +24,7 @@ from ai_coding_harness.db.dao.plan_repositories import (
     sync_plan_repositories,
 )
 from ai_coding_harness.db.dao.session_repositories import list_bindings
-from ai_coding_harness.db.models import AgentSession, Plan, PlanStep
+from ai_coding_harness.db.models import AgentSession, Plan, PlanCheckout, PlanStep
 from ai_coding_harness.server.output_run_context import current_logical_run
 from ai_coding_harness.server.plan_delivery import list_repository_stages, next_repository_stage
 from ai_coding_harness.session.context import Session
@@ -70,7 +70,7 @@ class StepRevision(BaseModel):
 
 class CreatePlanArgs(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    plan_id: int | None = Field(default=None, gt=0, description="原方案编号。省略创建新草稿，传入则保存草稿或修正失败方案。")
+    plan_id: int | None = Field(default=None, gt=0, description="修订时必传原方案编号。仅创建独立新草稿时省略。")
     title: str | None = Field(default=None, min_length=1, description="方案标题，创建时必填。")
     content: str | None = Field(default=None, min_length=1, description="方案全局正文，创建时必填。")
     steps: list[StepRevision] | None = Field(default=None, description="按步骤 ID 新增或更新目标、依赖、写入范围、正文和验收标准。")
@@ -209,6 +209,14 @@ def _apply_step_revisions(
     return updated
 
 
+async def _check_repository_order(db: AsyncSession, plan: Plan, rows: list[PlanStep]) -> None:
+    order = await list_plan_repository_ids(db, session_id=plan.session_id, plan_id=plan.id)
+    if order:
+        positions = {row.step_id: order.index(row.session_repo_id) for row in rows}
+        if any(positions[parent] > positions[row.step_id] for row in rows for parent in row.depends_on):
+            raise ValueError("依赖与既定仓库交付顺序冲突。")
+
+
 def _schedule(plan: Plan, index: list[dict], settings: Settings, binding: int | None) -> Schedule:
     limit = min(settings.plan_max_parallelism, plan.max_parallelism or settings.plan_max_parallelism)
     return schedule(index, limit=limit if plan.parallel_execution else 1,
@@ -306,7 +314,7 @@ def build_structured_plan_tools(
         steps: list[StepRevision] | None = None, parallel_execution: bool | None = None,
         remove_step_ids: list[str] | None = None, summary: str | None = None, max_parallelism: int | None = None,
     ) -> str:
-        """创建或保存草稿，或原地修正failed或pending方案。修正成功后恢复为待执行。"""
+        """创建或保存草稿，或按原编号修订待确认、待执行、执行中或失败的方案。修订前须等运行中的步骤结束。"""
         if summary is not None and not summary.strip():
             return "方案概要不能留空。"
         if (title is not None and not title.strip()) or (content is not None and not content.strip()):
@@ -340,17 +348,22 @@ def build_structured_plan_tools(
                 else:
                     if not await structured.lock_structured_plan(
                         db, session_id=session.db_id, plan_id=plan_id,
-                        statuses=("draft", "failed"), touch=False,
+                        statuses=("draft", *_REPLACEABLE_PLAN_STATUSES), touch=False,
                     ):
-                        return "仅可保存本会话草稿或修正本会话失败方案。"
+                        return "仅可保存本会话草稿或修正待确认、待执行、执行中或失败的方案。请核对原编号，勿新建替代。"
                     plan = await db.get(Plan, plan_id)
                     rows = await structured.list_plan_steps(db, plan_id)
 
-                repairing = plan.status == "failed"
+                repairing = plan.status != "draft"
+                bound = current_task()
+                if repairing and bound and (
+                    bound.delivery_only or bound.session_id != session.db_id or bound.plan_id not in (None, plan.id)
+                ):
+                    raise ValueError("当前任务不允许修正该方案。")
                 if repairing and state is not None and state.confirmed_plan_id not in (None, plan.id):
                     raise ValueError("修正方案编号与本轮已获授权的方案编号不一致。")
                 if repairing and removed:
-                    raise ValueError("失败方案只能修改已有的失败或待执行步骤。")
+                    raise ValueError("已发布方案只能修改已有的失败或待执行步骤。")
 
                 plan_fields = {key: value for key, value in (
                     ("summary", summary), ("max_parallelism", max_parallelism),
@@ -373,28 +386,44 @@ def build_structured_plan_tools(
                     )
                     for step_id, fields in patches.items()
                 )
+                pinned = repairing and graph_changed and await db.scalar(
+                    select(PlanCheckout.plan_id).where(PlanCheckout.plan_id == plan.id).limit(1)
+                ) is not None
+                if pinned and any(
+                    key in existing and "session_repo_id" in fields
+                    and fields["session_repo_id"] != existing[key].session_repo_id
+                    for key, fields in patches.items()
+                ):
+                    raise ValueError("已有工作区的方案不能通过修订切换步骤的目标仓库。")
                 updated = _apply_step_revisions(db, plan, rows, patches, removed)
                 for step_id in removed:
                     await db.delete(existing[step_id])
-                if updated or removed:
+                if updated or removed or plan_fields:
                     plan.updated_at = datetime.now(UTC)
                 reset = []
                 if repairing:
                     if not updated and not plan_fields:
                         raise ValueError("方案没有实际变更，状态保持原样。")
                     now = datetime.now(UTC)
-                    for row in rows:
-                        if row.status == "failed":
+                    failures = [row for row in rows if row.status == "failed"]
+                    # A global correction can unambiguously target a lone failure.
+                    global_fix = not patches and "content" in plan_fields and len(failures) == 1
+                    for row in failures:
+                        if global_fix or row.step_id in updated:
                             structured.reset_failed_step(row, reset_at=now.isoformat())
                             reset.append(row.step_id)
-                    plan.status = "pending"
-                    plan.started_at = None
-                    plan.finished_at = None
+                    if plan.status == "failed" and (reset or not failures):
+                        plan.status = "pending"
+                        plan.started_at = None
+                        plan.finished_at = None
                     plan.parallel_validation = None
                 await db.flush()
                 current = await structured.list_plan_steps(db, plan.id)
                 if graph_changed:
-                    await sync_plan_repositories(db, plan=plan, steps=current, binding_ids={b.id for b in bindings})
+                    if pinned:
+                        await _check_repository_order(db, plan, current)
+                    else:
+                        await sync_plan_repositories(db, plan=plan, steps=current, binding_ids={b.id for b in bindings})
                 result = {
                     "plan_id": plan.id, "status": plan.status, "updated_steps": updated,
                     "reset_steps": reset, "removed_steps": sorted(removed),
@@ -412,7 +441,10 @@ def build_structured_plan_tools(
             return str(exc)
 
         if repairing and state is not None:
-            state.repaired(result["plan_id"], reset)
+            if result["status"] == structured.AWAITING_CONFIRMATION:
+                state.plan_id = state.awaiting_confirmation_id = result["plan_id"]
+            else:
+                state.repaired(result["plan_id"], reset)
         return _json(result)
 
     async def publish_plan(plan_id: int, replaces_plan_id: int | None = None) -> str:
@@ -592,11 +624,7 @@ def build_structured_plan_tools(
                 before = {k: getattr(step, k) for k in patch}
                 if not _apply_step_revisions(db, plan, rows, {step_id: patch}, set()):
                     return "步骤没有实际变化。"
-                order = await list_plan_repository_ids(db, session_id=session.db_id, plan_id=plan_id)
-                if order:
-                    positions = {row.step_id: order.index(row.session_repo_id) for row in rows}
-                    if any(positions[parent] > positions[step_id] for parent in step.depends_on):
-                        raise ValueError("依赖与既定仓库交付顺序冲突。")
+                await _check_repository_order(db, plan, rows)
                 plan.updated_at = datetime.now(UTC)
                 evidence = step.evidence or {}
                 change = {"reason": reason, "before": before, "after": patch, "at": _version(plan)}
