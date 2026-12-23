@@ -171,6 +171,59 @@ async def test_delete_plan_requires_confirmed_interrupt(plans, status, admitted,
         assert "已删除" in result["messages"][-1].text
 
 
+@pytest.mark.parametrize("choice", ["allow", "deny", "forged", "changed_old", "changed_draft", "running"])
+async def test_replacement_requires_consent_for_unchanged_plans(plans, choice):
+    database, sid, _ = plans
+    tools = await _published_revision_fixture(database, sid)
+    async with database.session() as db:
+        await dao.set_plan_status(db, 1, "executing", session_id=sid)
+    await tools["create_plan"].ainvoke({
+        "title": "独立重做", "content": "新方案",
+        "steps": [{"step_id": "A", "goal": "重做", "content_md": "新实现", "done_criteria": ["通过"]}],
+    })
+    args = {"plan_id": 2, "action": "publish", "replaces_plan_id": 1}
+    assert "需要用户确认" in await tools["updatePlanStatus"].ainvoke(args)
+    builder = StateGraph(MessagesState)
+    builder.add_node("publish", ToolNode([tools["updatePlanStatus"]]))
+    builder.add_edge(START, "publish")
+    builder.add_edge("publish", END)
+    graph = builder.compile(checkpointer=InMemorySaver())
+    config = {"configurable": {"thread_id": "replace-plan"}}
+    first = await graph.ainvoke({"messages": [_call("updatePlanStatus", "publish-new", **args)]}, config)
+    assert first.get("__interrupt__"), first["messages"][-1].text
+    [pending] = (await graph.aget_state(config)).interrupts
+    approval_id = pending.value["approval_id"]
+    decision = "deny" if choice == "deny" else "allow"
+    async with database.session() as db:
+        assert await dao.plan_status(db, session_id=sid, plan_id=1) == "executing"
+        assert await dao.plan_status(db, session_id=sid, plan_id=2) == "draft"
+        row = await interrupts.get_request(db, session_id=sid, interrupt_id=approval_id, lock=True)
+        payload = interrupts.public_payload(row)
+        assert payload["action"] == "replacePlan" and payload["details"]["plan_id"] == 1
+        assert "不会自动继承" in payload["details"]["reason"] and "#2" in payload["details"]["reason"]
+        if choice != "forged":
+            await interrupts.dao.bind_checkpoint(
+                db, session_id=sid, interrupt_id=row.id, graph_interrupt_id=pending.id, continuation={},
+            )
+            await submit_choice(db, row, decision)
+            await interrupts.begin_resume(db, row=row, choice=decision)
+        if choice == "running":
+            (await db.get(PlanStep, (1, "S1"))).status = "running"
+    if choice in {"changed_old", "changed_draft"}:
+        await tools["create_plan"].ainvoke({"plan_id": 1 if choice == "changed_old" else 2, "title": "已变更"})
+    await graph.ainvoke(Command(resume={pending.id: {"approval_id": approval_id, "choice": decision}}), config)
+    assert not (await graph.aget_state(config)).interrupts
+    async with database.session() as db:
+        old = await dao.get_plan(db, session_id=sid, plan_id=1)
+        new = await dao.get_plan(db, session_id=sid, plan_id=2)
+        row = await interrupts.get_request(db, session_id=sid, interrupt_id=approval_id)
+        assert interrupts.response_consumed(row) == (choice == "allow")
+        if choice == "allow":
+            assert (old.status, new.status, new.replaces_plan_id) == ("superseded", "awaiting_confirmation", 1)
+        else:
+            assert (old.status, new.status, new.replaces_plan_id) == ("executing", "draft", None)
+
+
 async def test_git_approval_for_executing_plan_only_offers_allow_and_deny(plans):
     database, session_id, _ = plans
     await _create_close_test_plan(database, session_id, "executing")

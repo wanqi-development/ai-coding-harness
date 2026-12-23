@@ -1796,7 +1796,8 @@ function attachStream(msg: Message, isCurrent: () => boolean) {
     } else if (ev.type === 'interrupt' && ev.interrupt) {
       pendingInterrupt.value = ev.interrupt
       pendingInterruptOpen.value = true
-      activity.value = ev.interrupt.kind === 'plan_delete' ? '等待关闭方案确认'
+      activity.value = ev.interrupt.action === 'replacePlan' ? '等待替代方案确认'
+        : ev.interrupt.kind === 'plan_delete' ? '等待关闭方案确认'
         : ev.interrupt.kind === 'skill_publish' ? '等待绑定并发布 Skill'
         : ev.interrupt.kind === 'command_environment' ? '等待补充命令凭证' : '等待 Git 操作确认'
       flush()
@@ -2714,6 +2715,7 @@ onUnmounted(() => {
           @click="pendingInterruptOpen = true"
         >
           {{ expiredInterrupt === pendingInterrupt.interrupt_id ? '中断已过期，正在同步本轮状态…'
+            : pendingInterrupt.action === 'replacePlan' ? '方案待替代 · 打开确认'
             : pendingInterrupt.kind === 'plan_delete' ? '方案待关闭 · 打开确认'
             : pendingInterrupt.kind === 'skill_publish' ? 'Skill 待发布 · 选择角色'
             : pendingInterrupt.kind === 'command_environment'

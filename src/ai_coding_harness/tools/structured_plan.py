@@ -2,20 +2,24 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Annotated, Literal
 from uuid import uuid4
 
+from langchain.tools import ToolRuntime
 from langchain_core.tools import BaseTool, tool
-from pydantic import BaseModel, ConfigDict, Field, StringConstraints
+from langgraph.types import interrupt
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_validator
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ai_coding_harness.agent.plan_scheduler import Schedule, schedule
 from ai_coding_harness.agent.turn_context import current_plan, current_task
 from ai_coding_harness.config import Settings
+from ai_coding_harness.core.interrupts import InterruptKind
 from ai_coding_harness.db import Database, dao
 from ai_coding_harness.db.dao import structured_plans as structured
 from ai_coding_harness.db.dao.plan_conflicts import count_overlapping_plans, count_plan_overlaps
@@ -24,11 +28,13 @@ from ai_coding_harness.db.dao.plan_repositories import (
     sync_plan_repositories,
 )
 from ai_coding_harness.db.dao.session_repositories import list_bindings
-from ai_coding_harness.db.models import AgentSession, Plan, PlanCheckout, PlanStep
+from ai_coding_harness.db.models import AgentSession, Plan, PlanCheckout, PlanStep, TurnInterrupt
+from ai_coding_harness.server.interrupts import service as interrupts
 from ai_coding_harness.server.output_run_context import current_logical_run
 from ai_coding_harness.server.plan_delivery import list_repository_stages, next_repository_stage
 from ai_coding_harness.session.context import Session
 from ai_coding_harness.session.task_context import TaskContext
+from ai_coding_harness.tools.context import get_thread_id
 
 logger = logging.getLogger(__name__)
 
@@ -84,7 +90,15 @@ class PlanStatusArgs(BaseModel):
     model_config = ConfigDict(extra="forbid")
     plan_id: int = Field(gt=0, description="目标方案编号。")
     action: Literal["publish", "confirm", "start", "complete", "fail"] = Field(description="状态机动作：发布、确认、开始、完成或失败。")
-    replaces_plan_id: int | None = Field(default=None, gt=0, description="仅发布时可传。用户明确要求替代旧方案时指定其编号。")
+    replaces_plan_id: int | None = Field(default=None, gt=0, description="仅发布时可传。用户明确要求替代旧方案时指定其编号，需弹窗确认。修订原方案时禁止传入。")
+
+    @model_validator(mode="before")
+    @classmethod
+    def exclude_injected_runtime(cls, values):
+        # ToolNode supplies ToolRuntime before validation and reinjects it on invocation.
+        if isinstance(values, dict) and isinstance(values.get("runtime"), ToolRuntime):
+            return {k: v for k, v in values.items() if k != "runtime"}
+        return values
 
 
 class GetPlanDeliveryArgs(BaseModel):
@@ -447,15 +461,68 @@ def build_structured_plan_tools(
                 state.repaired(result["plan_id"], reset)
         return _json(result)
 
-    async def publish_plan(plan_id: int, replaces_plan_id: int | None = None) -> str:
+    async def request_replacement(plan_id: int, previous_id: int, call_id: str | None) -> TurnInterrupt | str:
+        """Persist the exact pair before pausing. Never hold a transaction across interrupt()."""
+        if previous_id == plan_id:
+            return "不能用方案替代它自己。"
+        thread_id = get_thread_id()
+        if not thread_id or not call_id:
+            return "替代方案需要用户确认，请在会话中发起。"
+        identity = (thread_id, call_id, "replacePlan", previous_id, plan_id)
+        request_hash = hashlib.sha256(repr(identity).encode()).hexdigest()
+        async with database.session() as db:
+            approval = await interrupts.find_request(
+                db, session_id=session.db_id, kind=InterruptKind.PLAN_CLOSE,
+                thread_id=thread_id, request_hash=request_hash,
+            )
+            if approval is None:
+                draft = await dao.get_plan(db, session_id=session.db_id, plan_id=plan_id)
+                previous = await dao.get_plan(db, session_id=session.db_id, plan_id=previous_id)
+                if draft is None or draft.status != "draft" or draft.format_version != structured.STRUCTURED_FORMAT:
+                    return "未找到可发布的草稿。"
+                if (previous is None or previous.format_version != structured.STRUCTURED_FORMAT
+                        or previous.status not in _REPLACEABLE_PLAN_STATUSES):
+                    return "指定方案当前状态不支持替代。"
+                if (await structured.progress(db, previous_id))["running"]:
+                    return "旧方案仍有运行中的步骤，请等待当前批次结束。"
+                approval = await interrupts.create_request(
+                    db, session_id=session.db_id, kind=InterruptKind.PLAN_CLOSE, thread_id=thread_id,
+                    request_hash=request_hash, tool_call_id=call_id, action="replacePlan", risk="plan_replace",
+                    options=[
+                        {"id": "deny", "label": "保留原方案", "tone": "safe"},
+                        {"id": "allow", "label": "确认替代原方案", "tone": "danger"},
+                    ],
+                    details={
+                        "plan_id": previous_id, "plan_title": previous.title or "实施方案",
+                        "reason": (
+                            f"使用新方案 #{plan_id}「{draft.title}」替代原方案 #{previous_id}？"
+                            "替代后原任务不能继续执行或交付，新方案不会自动继承原工作区、未提交代码和执行进度。"
+                            "如果只需修订，请保留原方案。"
+                        ),
+                        "_previous_version": _version(previous), "_previous_status": previous.status,
+                        "_draft_version": _version(draft), "_draft_id": plan_id,
+                    },
+                    expires_at=datetime.now(UTC) + timedelta(minutes=10),
+                )
+            payload = interrupts.graph_payload(approval)
+        if interrupt(payload) != {"approval_id": payload["approval_id"], "choice": "allow"}:
+            return f"已保留方案 #{previous_id}，草稿 #{plan_id} 未发布。"
+        return approval
+
+    async def publish_plan(plan_id: int, replaces_plan_id: int | None, call_id: str | None) -> str:
         """发布独立草稿供用户确认。仅当用户明确要求放弃旧方案时才传 replaces_plan_id。"""
+        approval = None
+        if replaces_plan_id is not None:
+            approval = await request_replacement(plan_id, replaces_plan_id, call_id)
+            if isinstance(approval, str):
+                return approval
         async with database.session() as db:
             await db.scalar(
                 select(AgentSession.id).where(AgentSession.id == session.db_id).with_for_update()
             )
             if not await structured.lock_structured_plan(
                 db, session_id=session.db_id, plan_id=plan_id,
-                statuses=("draft", structured.AWAITING_CONFIRMATION),
+                statuses=("draft",) if approval else ("draft", structured.AWAITING_CONFIRMATION), touch=False,
             ):
                 return "未找到可发布的草稿。"
             plan = await db.get(Plan, plan_id)
@@ -473,23 +540,21 @@ def build_structured_plan_tools(
                     await sync_plan_repositories(db, plan=plan, steps=rows, binding_ids={b.id for b in bindings})
                 except ValueError as exc:
                     return str(exc)
-                if replaces_plan_id is not None:
-                    if replaces_plan_id == plan_id:
-                        return "不能用方案替代它自己。"
+                if approval is not None and replaces_plan_id is not None:
                     previous = await dao.get_plan(
-                        db, session_id=session.db_id, plan_id=replaces_plan_id
+                        db, session_id=session.db_id, plan_id=replaces_plan_id, for_update=True,
                     )
+                    details = interrupts.details_for(approval)
                     if (
                         previous is None
                         or previous.format_version != structured.STRUCTURED_FORMAT
                         or previous.status not in _REPLACEABLE_PLAN_STATUSES
+                        or details["plan_id"] != previous.id or details["_draft_id"] != plan.id
+                        or details["_previous_status"] != previous.status
+                        or details["_previous_version"] != _version(previous)
+                        or details["_draft_version"] != _version(plan)
                     ):
-                        return "指定方案当前状态不支持替代。"
-                    if not await structured.lock_structured_plan(
-                        db, session_id=session.db_id, plan_id=replaces_plan_id,
-                        statuses=(previous.status,),
-                    ):
-                        return "替代方案状态已变化，请重新核对后发布。"
+                        return "原方案或草稿已变化，请重新核对后发起替代确认。"
                     running = await db.scalar(
                         select(PlanStep.step_id)
                         .where(
@@ -500,6 +565,8 @@ def build_structured_plan_tools(
                     )
                     if running is not None:
                         return f"替代方案仍有运行中的步骤 {running}，请等待当前批次结束。"
+                    if not await interrupts.consume_decision(db, row=approval, decision="allow"):
+                        return "替代确认已失效，未发布草稿。"
                     await dao.set_plan_status(
                         db, previous.id, "superseded", session_id=session.db_id
                     )
@@ -515,12 +582,13 @@ def build_structured_plan_tools(
     async def updatePlanStatus(
         plan_id: int, action: Literal["publish", "confirm", "start", "complete", "fail"],
         replaces_plan_id: int | None = None,
+        runtime: ToolRuntime = None,  # type: ignore[assignment]
     ) -> str:
         """按方案当前状态执行明确的状态机动作。"""
         if action == "publish":
             if not can_publish:
                 return "请由独立 Plan 或 Planner 发布方案。"
-            return await publish_plan(plan_id, replaces_plan_id)
+            return await publish_plan(plan_id, replaces_plan_id, getattr(runtime, "tool_call_id", None))
         if replaces_plan_id is not None:
             return "replaces_plan_id 仅可用于发布动作。"
         state = current_plan()

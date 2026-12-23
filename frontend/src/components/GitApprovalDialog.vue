@@ -30,6 +30,7 @@ watch(
 
 const details = computed(() => props.info.details || {})
 const planDelete = computed(() => props.info.kind === 'plan_delete')
+const planTitle = computed(() => props.info.action === 'replacePlan' ? '替代方案确认' : '关闭方案确认')
 const skillPublish = computed(() => props.info.kind === 'skill_publish')
 const statusLines = computed(() => details.value.status ?? [])
 const cleanLines = computed(() => details.value.clean_preview ?? [])
@@ -47,12 +48,12 @@ function submit() {
 <template>
   <div class="approval-mask" @click.self="emit('close')">
     <section class="approval-card" role="dialog" aria-modal="true"
-      :aria-label="planDelete ? '关闭方案确认' : skillPublish ? 'Skill 发布确认' : 'Git 命令审批'">
+      :aria-label="planDelete ? planTitle : skillPublish ? 'Skill 发布确认' : 'Git 命令审批'">
       <button class="approval-close" type="button" title="关闭弹窗，保留待确认状态" @click="emit('close')">
         ×
       </button>
       <template v-if="planDelete">
-        <p class="approval-kicker">关闭方案确认</p>
+        <p class="approval-kicker">{{ planTitle }}</p>
         <h3>#{{ details.plan_id }} {{ details.plan_title }}</h3>
         <p class="approval-reason">{{ details.reason }}</p>
       </template>
