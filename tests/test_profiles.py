@@ -148,9 +148,9 @@ class TestMiddlewareAssembly:
             "LoopGuardMiddleware", "ToolCallIdMiddleware", "PromptContextMiddleware",
             "PIIMiddleware", "RedactionMiddleware", "SkillToolValidationMiddleware", "ModelRedactionMiddleware",
             *(["SkillSyncMiddleware"] if role == "main" else []),
-            "HistoryRepairMiddleware",
+            "HistoryRepairMiddleware", "RoleSkillsMiddleware",
             "ReasoningHistoryMiddleware", "StreamUsageMiddleware", "ExecutionModelAuditMiddleware",
-            "LoggingMiddleware", "RoleSkillsMiddleware", "ModelRetryMiddleware",
+            "LoggingMiddleware", "ModelRetryMiddleware",
         ])
 
         assert [type(middleware).__name__ for middleware in stack] == expected
@@ -162,7 +162,8 @@ class TestMiddlewareAssembly:
         assert boundary._approval.repo_dir == boundary._policy.project_root == expected_root
         assert boundary._approval.backend is context.runtime.backend
         assert memory._persist_migration is memory_writable
-        assert stack[-2]._role == ("planner" if intent == "plan" else context.model_role)
+        [skills] = [mw for mw in stack if isinstance(mw, RoleSkillsMiddleware)]
+        assert skills._role == ("planner" if intent == "plan" else context.model_role)
 
     def test_instances_are_local_to_each_build(self):
         context = middleware_context(

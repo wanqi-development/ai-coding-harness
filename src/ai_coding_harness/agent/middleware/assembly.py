@@ -63,6 +63,8 @@ _CALLS: MiddlewareStack = (
     ModelRedactionMiddleware,
     SkillSyncMiddleware,
     HistoryRepairMiddleware,
+    # 先注入角色技能，让压缩预算与模型请求使用同一份系统提示词。
+    RoleSkillsMiddleware,
     # 备用模型复用已脱敏、已压缩的请求。
     SummarizationAdapter,
     FallbackMiddleware,
@@ -72,18 +74,18 @@ _CALLS: MiddlewareStack = (
     ExecutionModelAuditMiddleware,
     # 工具日志只记录通过守卫的调用，模型日志覆盖整条重试链。
     LoggingMiddleware,
+    ModelRetryAdapter,
 )
 
 _REPOSITORY_GUARDS: MiddlewareStack = (*_BOUNDARY, MemoryAdapter, ReadGuardMiddleware)
-_REPOSITORY_CALLS: MiddlewareStack = (*_CALLS, RoleSkillsMiddleware, ModelRetryAdapter)
 
-QA_STACK: MiddlewareStack = (*_REPOSITORY_GUARDS, *_REPOSITORY_CALLS)
-PLAN_STACK: MiddlewareStack = (*_REPOSITORY_GUARDS, *_REPOSITORY_CALLS)
+QA_STACK: MiddlewareStack = (*_REPOSITORY_GUARDS, *_CALLS)
+PLAN_STACK: MiddlewareStack = (*_REPOSITORY_GUARDS, *_CALLS)
 ORCHESTRATE_STACK: MiddlewareStack = (
-    *_REPOSITORY_GUARDS, DelegationGateMiddleware, *_REPOSITORY_CALLS,
+    *_REPOSITORY_GUARDS, DelegationGateMiddleware, *_CALLS,
 )
 SKILL_CREATOR_STACK: MiddlewareStack = (
-    *_BOUNDARY, ReadGuardMiddleware, DelegationGateMiddleware, *_CALLS, ModelRetryAdapter,
+    *_BOUNDARY, ReadGuardMiddleware, DelegationGateMiddleware, *_CALLS,
 )
 
 # Coding 和 Review 共用编排形态，权限由 profile.review_only 区分。

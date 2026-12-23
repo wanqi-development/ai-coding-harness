@@ -116,9 +116,9 @@
 | `HistoryRepairMiddleware` | 修复历史消息中的空 id、孤儿工具调用与畸形内容块 |
 | `PromptContextMiddleware` | 注入当前代码任务、PR 快照与澄清块 |
 | `CredentialPIIAdapter` / `RedactionMiddleware` / `ModelRedactionMiddleware` | 对输入、工具返回与模型输出脱敏 |
+| `RoleSkillsMiddleware` | 在压缩预算计算前注入当前角色的技能目录，主备模型复用同一份提示词 |
 | `HarnessSummarizationMiddleware` | 上下文压缩、按角色配置策略和历史 offload |
 | `FallbackMiddleware` / `ModelRetryAdapter` | 主模型可重试错误最多重试 3 次，耗尽后切换备用模型，整条重试链只计一次熔断失败 |
-| `RoleSkillsMiddleware` | 根据当前角色注入本轮分配的技能目录 |
 | `StreamUsageMiddleware` | 兼容不同网关的流式 token usage |
 | `ExecutionAuditMiddleware` / `ExecutionModelAuditMiddleware` | 保存工具调用和模型调用的诊断证据 |
 

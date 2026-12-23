@@ -37,6 +37,7 @@ from ai_coding_harness.agent.middleware.context_tokens import (
     context_token_counter,
 )
 from ai_coding_harness.agent.middleware.fallback import FallbackMiddleware
+from ai_coding_harness.agent.middleware.role_skills import RoleSkillsMiddleware
 from ai_coding_harness.agent.middleware.summarization import (
     COMPACTION_STATE_KEY,
     HarnessSummarizationMiddleware,
@@ -266,17 +267,26 @@ class TestPlacement:
         )
         return list(seen["middleware"])
 
-    def test_the_main_agent_puts_it_before_the_fallback(self, monkeypatch):
+    async def test_role_skills_are_budgeted_once_before_fallback(self, monkeypatch):
         stack = self._captured_stack(
             monkeypatch, settings=_settings(), fallback_model_for=lambda role, user_id: _model(),
         )
 
-        summary_and_fallback = [
-            type(middleware)
-            for middleware in stack
-            if isinstance(middleware, (HarnessSummarizationMiddleware, FallbackMiddleware))
-        ]
-        assert summary_and_fallback == [HarnessSummarizationMiddleware, FallbackMiddleware]
+        stages = (RoleSkillsMiddleware, HarnessSummarizationMiddleware, FallbackMiddleware)
+        selected = [mw for mw in stack if isinstance(mw, stages)]
+        assert tuple(map(type, selected)) == stages
+        skills, summary, _ = selected
+        request = _request([HumanMessage(content="hello")], state={"skills_metadata": [{
+            "name": "review", "description": "检查变更范围", "allowed_tools": [], "path": "/skills/review/SKILL.md",
+        }]}).override(system_message=SystemMessage(content="SYS"))
+        baseline = summary._budget(request)
+        send = AsyncMock(side_effect=_ok_handler)
+        result = await skills.awrap_model_call(request, lambda req: summary.awrap_model_call(req, send))
+        send.assert_awaited_once()
+        outbound = send.await_args.args[0]
+        assert outbound.system_message.text.count("检查变更范围") == 1
+        assert request.system_message.text == "SYS"
+        assert result.command.update[COMPACTION_STATE_KEY]["budget"] == summary._budget(outbound) < baseline
 
     def test_the_main_agent_list_carries_only_ours(self, monkeypatch):
         assert [type(mw) for mw in _summaries(self._captured_stack(monkeypatch, settings=_settings()))] == [
