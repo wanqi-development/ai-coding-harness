@@ -89,7 +89,14 @@ class TestPlan:
             assert re.search(r"\b(?:coding|coder|reviewer)\b|主控|子智能体", prompt, re.IGNORECASE) is None
         assert "最终回复直接写简短摘要" in PLANNER_PROMPT
         assert "本轮仓库只读" in PLAN_AGENT_PROMPT
-        assert "保存草稿或修正失败方案" in PLAN_AGENT_PROMPT
+
+    def test_plan_revision_keeps_identity_and_respects_replacement_consent(self) -> None:
+        for prompt in (PLAN_AGENT_PROMPT, PLANNER_PROMPT):
+            assert "create_plan(plan_id, ...)" in prompt
+            assert "executing" in prompt and "仍可重试" in prompt
+            assert "禁止自行新建或替代原方案" in prompt
+            assert "替代需要用户在弹窗确认" in prompt
+        assert "验收标准错误" in CODER_PROMPT and "requires_replan=true" in CODER_PROMPT
 
     def test_planner_and_plan_share_the_method(self) -> None:
         for prompt in (PLAN_AGENT_PROMPT, PLANNER_PROMPT):
@@ -179,7 +186,8 @@ class TestCoding:
         _, blockers = duties.split("- **处理实施阻塞**", 1)
         blockers = blockers.split("- **绑定本轮任务和工作区**", 1)[0]
         assert "confirmRevisedPlan" not in duties
-        assert "用 `create_plan` 修正原失败方案" in blockers
+        assert "用 `create_plan` 按原编号修正" in blockers
+        assert "修正后仍为 executing" in blockers
         assert "修正回到 pending 后" in blockers
         assert "沿用原编号和已有授权" in blockers
         assert "从实施入口绑定原工作区" in blockers
