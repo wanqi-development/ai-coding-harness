@@ -28,7 +28,7 @@
 
 ## 总体架构
 
-- **接口**：FastAPI + SSE。`POST /chat/{session_id}` 起一轮并订阅，`GET /chat/{session_id}/stream?after=<帧号>` 刷新后接回；运行与 HTTP 请求生命周期解耦，终止必须调用 cancel。
+- **接口**采用 FastAPI + SSE。`POST /chat/{session_id}` 起一轮并订阅。刷新后先通过 `GET /chat/{session_id}/snapshot?execution_id=...` 加载当前快照及 `last_seq`，再订阅 `GET /chat/{session_id}/stream?execution_id=...&after=<last_seq>`。断线按已应用帧号续读，游标裁剪后自动重取快照。运行与 HTTP 请求生命周期解耦，终止必须调用 cancel。
 - **模型路由**：按当前用户和智能体角色选择设置页里的模型行。主智能体不缓存，每轮现建，因此模型配置下一轮生效。
 - **意图判定**：分类模型综合本轮请求和最近对话返回意图。无法确定时由 QA 核对上下文，目标明确就交接，仍有歧义才提问。
 - **仓库记忆**：主索引只保留基本信息、语义目录、压缩架构图和记忆目录；功能流程图、时序图、
@@ -280,7 +280,8 @@ POST   /model-config/providers/reload
 POST   /chat/{id}
        {"message":"..."}
        {"message":"...", "clarification_id":"...", "choice":0}
-GET    /chat/{id}/stream?after=<frame>
+GET    /chat/{id}/snapshot?execution_id=<execution>
+GET    /chat/{id}/stream?execution_id=<execution>&after=<frame>
 
 GET    /health
 ```
