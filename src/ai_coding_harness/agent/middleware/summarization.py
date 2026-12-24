@@ -28,6 +28,7 @@ from langgraph.types import Command
 
 from ai_coding_harness.agent.compaction_prompts import role_summary_prompt
 from ai_coding_harness.agent.guard_state import TurnStop
+from ai_coding_harness.agent.middleware.compaction_boundary import completed_step_boundaries
 from ai_coding_harness.agent.middleware.compaction_controller import (
     CompactionPolicy,
     ContextCompactionController,
@@ -135,7 +136,7 @@ class HarnessSummarizationMiddleware(SummarizationMiddleware):
         budget: int,
         active: CompactionCounter | None = None,
     ) -> tuple[int, list[str]]:
-        """Retain a quarter of this request's input budget, respecting complete tool batches."""
+        """Prefer a completed Coder step, otherwise retain a quarter of the history budget."""
         # 同一个 Agent 可处理不同预算的请求。只修改本次切分用的副本，复用上游的工具批次保护。
         helper = copy(self._lc_helper)
         if active is not None:
@@ -143,10 +144,25 @@ class HarnessSummarizationMiddleware(SummarizationMiddleware):
             helper._partial_token_counter = active.history
         helper.keep = ("tokens", max(1, budget // 4))
         cutoff = min(helper._determine_cutoff_index(messages), max(0, len(messages) - 1))
-        if cutoff <= (1 if previous_event else 0) or isinstance(messages[cutoff], ToolMessage):
+        offset = int(bool(previous_event))
+        if self._agent == "coder":
+            count = active.history if active is not None else self.token_counter
+            for boundary in reversed(completed_step_boundaries(messages)):
+                if boundary <= offset:
+                    continue
+                candidate = count(messages[offset:boundary])
+                policy = self._controller.policy
+                # Old boundaries with no useful savings or an oversized remaining step fall back.
+                if (
+                    candidate - policy.summary_tokens >= policy.min_reclaimable_tokens
+                    and count(messages[boundary:]) + policy.summary_tokens < budget
+                ):
+                    cutoff = boundary
+                    break
+        # A completed final step can be represented entirely by its Working Context.
+        if cutoff <= offset or (cutoff < len(messages) and isinstance(messages[cutoff], ToolMessage)):
             return 0, []
         # The summary in position zero represents the already compacted prefix.
-        offset = int(bool(previous_event))
         first, last = messages[offset], messages[cutoff - 1]
         start = self._compute_state_cutoff(previous_event, offset)
         refs = [first.id or f"message:{start}", last.id or f"message:{start + cutoff - offset - 1}"]
