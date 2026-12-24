@@ -150,12 +150,14 @@ async def output_snapshot(
         execution = await db.get(ExecutionRun, execution_id)
     if execution is None or execution.session_id != session.db_id:
         raise HTTPException(410, "输出流已过期，请重新加载聊天记录")
+    terminal = execution.status not in ACTIVE
     try:
         snapshot = await state.runs.snapshot(session.public_id, execution_id)
         stream_exists = snapshot is None and await state.runs.has_run(session.public_id, execution_id)
     except RedisError:
-        raise HTTPException(503, "输出快照暂不可用，请稍后重试") from None
-    terminal = execution.status not in ACTIVE
+        if not terminal:
+            raise HTTPException(503, "输出快照暂不可用，请稍后重试") from None
+        snapshot, stream_exists = None, False
     if snapshot is None or terminal:
         record = await assistant_record(state.database, session.db_id, execution.run_id)
         extra = record.get("extra", {}) if record else {}
@@ -169,7 +171,9 @@ async def output_snapshot(
                 "last_seq": None if stream_exists or terminal or same_execution else 0,
             }
     events = snapshot["events"]
-    done = terminal and snapshot["last_seq"] is None
+    # The worker commits the terminal status after draining its output queue.
+    # A lost final done frame must not send the client into a resubscribe loop.
+    done = terminal
     converted = []
     for event in events:
         if event.get("type") == "done":

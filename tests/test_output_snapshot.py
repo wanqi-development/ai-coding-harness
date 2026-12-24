@@ -155,6 +155,28 @@ async def test_stream_transient_error_does_not_claim_permanent_expiration():
     ]
 
 
+async def test_terminal_execution_does_not_require_a_successfully_published_done(monkeypatch):
+    app, eid = await snapshot_client(monkeypatch, [{"type": "done"}])
+    async with app.state.database.session() as db:
+        execution = await db.get(chat.ExecutionRun, eid)
+        execution.status = "completed"
+    app.state.runs.snapshot = AsyncMock(return_value={
+        "record": None, "last_seq": 2100, "events": [{"type": "ai", "content": "delivered"}],
+    })
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+        response = await client.get("/chat/s-1/snapshot", params={"execution_id": eid})
+        assert response.json()["done"] is True
+        assert response.json()["last_seq"] == 2100
+        assert response.json()["events"] == [{"type": "ai", "content": "delivered"}]
+        app.state.runs.snapshot = AsyncMock(side_effect=RedisConnectionError("offline"))
+        record = {"content": "durable", "extra": {"execution_id": eid, "output_snapshot_status": "final"}}
+        monkeypatch.setattr(chat, "assistant_record", AsyncMock(return_value=record))
+        response = await client.get("/chat/s-1/snapshot", params={"execution_id": eid})
+        assert response.json()["done"] is True
+        assert response.json()["last_seq"] is None
+        assert response.json()["record"] == record
+
+
 @pytest.mark.parametrize("status", ["running", "completed", "paused"])
 async def test_durable_fallback_has_no_invented_cursor(route_database, status):
     from datetime import UTC, datetime
