@@ -22,7 +22,7 @@ from fastapi import FastAPI
 from ai_coding_harness.agent.turn_context import TurnContext, TurnRequest
 from ai_coding_harness.api.routes import sessions as sessions_route
 from ai_coding_harness.server.run_queue import ResumeJob
-from ai_coding_harness.server.run_store import RunInProgress
+from ai_coding_harness.server.run_store import RunInProgress, run_buffer_key
 from ai_coding_harness.server.worker_runs import RUN_ERROR_MESSAGE, WorkerRunHub
 from tests.memory_run_store import MemoryRunLock
 from tests.run_fakes import (
@@ -40,6 +40,34 @@ from tests.session_cache_fake import StubSessionCache
 
 async def _drain(hub: WorkerRunHub, session_id: str, after: int = 0) -> list[tuple[int, dict]]:
     return [(seq, frame) async for seq, frame in output_gateway_for(hub).subscribe(session_id, after)]
+
+
+async def test_resume_seed_failure_keeps_execution_but_invalidates_the_live_projection():
+    from unittest.mock import AsyncMock
+
+    class Service:
+        output_snapshot = AsyncMock(side_effect=RuntimeError("unavailable"))
+        resumed = False
+
+        async def resume_interrupt(self, session, interrupt_id, decision):
+            self.resumed = True
+            yield {"type": "ai", "content": "continued"}
+            yield {"type": "done"}
+
+    service = Service()
+    hub = build_test_run_hub(service)
+    finalized = AsyncMock()
+    await hub.execute_job(StubSession(), ResumeJob(
+        session_id="s", run_id="logical", execution_id="physical",
+        interrupt_id="approval", decision="allow",
+    ), finalize=finalized)
+    await hub.wait("s")
+    assert service.resumed
+    assert finalized.await_args.args[0] == "completed"
+    assert await hub._buffer.snapshot(run_buffer_key("s", "physical")) is None
+    frames = await hub._buffer.read(run_buffer_key("s", "physical"), 0)
+    assert [frame["type"] for _, frame in frames] == ["stream_reset", "done"]
+    await hub.shutdown()
 
 
 class _FlakyLock(MemoryRunLock):

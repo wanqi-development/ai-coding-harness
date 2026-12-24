@@ -156,6 +156,7 @@ class WorkerRunHub:
                     except Exception:
                         logger.warning("无法初始化恢复快照，保留数据库输出：%s", output_key, exc_info=True)
                         await output.abort()
+                        await writer.invalidate_snapshot()
             if isinstance(job, ResumeJob):
                 frames = self._service.resume_interrupt(session, job.interrupt_id, job.decision)
             else:

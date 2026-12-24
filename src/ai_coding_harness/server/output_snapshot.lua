@@ -26,7 +26,10 @@ if count > 0 and (kind == 'progress_text' or kind == 'reasoning' or kind == 'run
     if same and kind == 'run' then
         local left, right = previous.run, frame.run
         same = left and right and left.phase == 'delta' and right.phase == 'delta'
+            and left.node_kind == 'model'
             and left.run_id == right.run_id and left.node_kind == right.node_kind
+            and left.root_run_id == right.root_run_id and left.parent_run_id == right.parent_run_id
+            and left.agent == right.agent and left.name == right.name
             and (left.data or {}).part == (right.data or {}).part
         if same then left.content = (left.content or '') .. (right.content or '') end
     elseif same then

@@ -125,6 +125,7 @@ async def test_snapshot_route_returns_cursor_and_translates_approval(monkeypatch
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
         response = await client.get("/chat/s-1/snapshot", params={"execution_id": eid})
     assert response.status_code == 200
+    assert response.headers["cache-control"] == "no-store"
     value = response.json()
     assert value["last_seq"] == 3 and value["execution_id"] == eid and value["done"]
     assert value["events"][1]["type"] == "interrupt"
@@ -191,3 +192,41 @@ async def test_durable_fallback_has_no_invented_cursor(route_database, status):
     state = response.json()
     assert state["record"]["content"] == "durable output" and state["last_seq"] is None
     assert state["done"] == (status != "running")
+
+
+@pytest.mark.parametrize("field", ["parent_run_id", "root_run_id", "agent", "name", "part"])
+async def test_model_delta_projection_keeps_distinct_sources(redis_namespace, field):
+    redis, prefix = redis_namespace
+    output = RedisStreamRunBuffer(redis, prefix=prefix, ttl_seconds=30, max_frames=2)
+    key = run_buffer_key("session", "execution")
+    left = {"type": "run", "run": {
+        "run_id": "m", "node_kind": "model", "phase": "delta", "content": "a",
+        "parent_run_id": "p", "root_run_id": "r", "agent": "coder", "name": "model", "data": {"part": "text"},
+    }}
+    right = json.loads(json.dumps(left))
+    right["run"]["content"] = "b"
+    if field == "part":
+        right["run"]["data"]["part"] = "reasoning"
+    else:
+        right["run"][field] = "different"
+    await output.append(key, left)
+    await output.append(key, right)
+    assert (await output.snapshot(key))["events"] == [left, right]
+
+
+async def test_projection_merges_only_model_text_and_keeps_todo_updates(redis_namespace):
+    redis, prefix = redis_namespace
+    output = RedisStreamRunBuffer(redis, prefix=prefix, ttl_seconds=30, max_frames=2)
+    key = run_buffer_key("session", "execution")
+    delta = {"run_id": "m", "node_kind": "model", "phase": "delta", "content": "x", "data": {"part": "text"}}
+    todo = {"run_id": "t", "node_kind": "todos", "phase": "delta", "content": "", "data": {"items": [{"status": "pending"}]}}
+    frames = [
+        {"type": "run", "run": delta}, {"type": "run", "run": delta},
+        {"type": "run", "run": todo},
+        {"type": "run", "run": {**todo, "data": {"items": [{"status": "completed"}]}}},
+    ]
+    for frame in frames:
+        await output.append(key, frame)
+    state = await output.snapshot(key)
+    assert state["last_seq"] == 4
+    assert state["events"] == [{"type": "run", "run": {**delta, "content": "xx"}}, *frames[2:]]

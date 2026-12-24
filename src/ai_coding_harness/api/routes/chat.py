@@ -13,7 +13,7 @@ from contextlib import suppress
 from typing import Any
 from uuid import uuid4
 
-from fastapi import APIRouter, HTTPException, Request
+from fastapi import APIRouter, HTTPException, Request, Response
 from redis.exceptions import ConnectionError as RedisConnectionError
 from redis.exceptions import RedisError
 from redis.exceptions import TimeoutError as RedisTimeoutError
@@ -137,8 +137,11 @@ async def chat(
 
 
 @router.get("/{session_id}/snapshot")
-async def output_snapshot(session_id: str, request: Request, execution_id: str) -> dict[str, Any]:
+async def output_snapshot(
+    session_id: str, request: Request, execution_id: str, response: Response,
+) -> dict[str, Any]:
     """Return a coherent display snapshot and its exclusive SSE replay cursor."""
+    response.headers["Cache-Control"] = "no-store"
     session = await resolve_session(request, session_id, allow_admin_read=True)
     if not re.fullmatch(r"[0-9a-f]{32}", execution_id):
         raise HTTPException(400, "invalid execution_id")
