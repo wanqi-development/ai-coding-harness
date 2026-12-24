@@ -228,6 +228,84 @@ def test_text_delta_becomes_ai_part() -> None:
     assert tr.parts.has_todos is False
 
 
+def _block_event(
+    kind: str, value: str, *, index: int = 0, start: bool = False, **kwargs
+) -> dict:
+    return messages(
+        "content-block-start" if start else "content-block-finish",
+        index=index,
+        payload={"content": {"type": kind, kind: value}},
+        **kwargs,
+    )
+
+
+def test_text_finish_only_appends_missing_suffix_once_even_without_todos() -> None:
+    tr = V3Translator(allow_todos=False)
+    tr.feed(_block_event("text", "", start=True))
+    tr.feed(text_delta("我先"))
+    tr.feed(text_delta("核对仓"))
+    end = _block_event("text", "我先核对仓库。")
+    end.update(run_id="model", parent_ids=["root"])
+    assert tr.feed(end) == [
+        {"type": "ai", "content": "库。", "run_id": "model", "parent_run_id": "root"}
+    ]
+    assert tr.feed(end) == []
+    assert tr.parts.data == [{"kind": "text", "content": "我先核对仓库。"}]
+
+
+def test_finish_never_replays_complete_or_conflicting_text_and_resets_between_messages() -> None:
+    tr = V3Translator()
+    tr.feed(text_delta("已完整"))
+    assert tr.feed(_block_event("text", "已完整")) == []
+    tr.feed(message_start())
+    tr.feed(text_delta("已脱敏"))
+    assert tr.feed(_block_event("text", "不同的快照")) == []
+    tr.feed(message_start())
+    assert tr.feed(_block_event("text", "短句")) == [{"type": "ai", "content": "短句"}]
+
+
+def test_overlapping_text_blocks_keep_their_original_order() -> None:
+    tr = V3Translator()
+    events = [
+        _block_event("text", "", index=0, start=True),
+        text_delta("", index=0),
+        _block_event("text", "", index=1, start=True),
+        text_delta("第二", index=1),
+        _block_event("text", "第一段。", index=0),
+        _block_event("text", "第二段。", index=1),
+    ]
+    assert "".join(p["content"] for event in events for p in tr.feed(event)) == "第一段。第二段。"
+    assert tr.parts.data == [{"kind": "text", "content": "第一段。第二段。"}]
+
+
+def test_later_block_can_finish_first_even_without_start_frames() -> None:
+    tr = V3Translator()
+    assert tr.feed(text_delta("", index=0)) == []
+    assert tr.feed(text_delta("第二", index=1)) == []
+    assert tr.feed(_block_event("text", "第二段。", index=1)) == []
+    assert tr.feed(_block_event("text", "第一段。", index=0)) == [
+        {"type": "ai", "content": "第一段。第二段。"}
+    ]
+
+
+def test_finish_respects_agent_visibility_and_isolates_reasoning_by_namespace() -> None:
+    tr = V3Translator()
+    child = {"ns": SUB_NS, "agent": "coder"}
+    tr.feed(reasoning("主"))
+    tr.feed(message_start(**child))
+    tr.feed(reasoning("子", **child))
+    assert tr.feed(_block_event("reasoning", "子思考", **child)) == [
+        {"type": "reasoning", "content": "思考", "agent": "coder"}
+    ]
+    assert tr.feed(_block_event("reasoning", "主思考")) == [
+        {"type": "reasoning", "content": "思考", "agent": "main"}
+    ]
+    assert tr.feed(_block_event("text", "内部旁白", index=1, **child)) == []
+    assert tr.feed(_block_event("text", "摘要", internal=True)) == []
+    assert tr.feed(_block_event("reasoning", "嵌套", ns=("tools:a", "tools:b"))) == []
+    assert tr.parts.data == []
+
+
 def test_subagent_events_are_dropped() -> None:
     """子智能体的正文是内部编排；它的清单还没有落点（主清单都还没有）也一并丢掉。"""
     tr = V3Translator()

@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import json
 import re
+from collections import defaultdict
 from collections.abc import Mapping, Sequence
 from typing import Any
 
@@ -396,6 +397,51 @@ def _todo_text_key(text: str) -> str:
     return key.strip(_TRIM_CHARS)
 
 
+class _TextBlocks:
+    """同一条消息、同一种内容的块，按开始顺序输出。"""
+
+    def __init__(self) -> None:
+        self._chunks: dict[int, list[str]] = {}
+        self._finished: set[int] = set()
+
+    def start(self, index: int) -> None:
+        if index not in self._finished:
+            self._chunks.setdefault(index, [])
+
+    def delta(self, index: int, text: str) -> str:
+        if index in self._finished:
+            return ""
+        chunks = self._chunks.setdefault(index, [])
+        if not text:
+            return ""
+        chunks.append(text)
+        # LangChain 可能在所有分片之后才逐块发 finish，后块要等前块补齐尾部。
+        return text if index == next(iter(self._chunks)) else ""
+
+    def finish(self, index: int, full: str) -> str:
+        if index in self._finished:
+            return ""
+        self._finished.add(index)
+        chunks = self._chunks.setdefault(index, [])
+        if index != next(iter(self._chunks)):
+            # 后块还没有输出过，保留完整的脱敏快照，等前块结束。
+            self._chunks[index] = [full]
+            return ""
+
+        # PIIMiddleware 会暂存跨分片检测用的尾部。只补发能确认的缺失后缀，
+        # 不能按固定长度切割，也不能在快照不一致时重放整段。
+        sent = "".join(chunks)
+        output = [full[len(sent) :] if full.startswith(sent) else ""]
+        del self._chunks[index]
+        while self._chunks:
+            following = next(iter(self._chunks))
+            output.extend(self._chunks[following])
+            if following not in self._finished:
+                break
+            del self._chunks[following]
+        return "".join(output)
+
+
 class V3Translator:
     """把事件流翻译成前端事件，同时攒 ``parts``。
 
@@ -404,12 +450,12 @@ class V3Translator:
     主清单是当前进度快照：当前清单里找不到委派时的父项，说明主控已经取消了那一步，
     对应子清单也一并丢掉，不另造历史容器。
 
-    产出的正文是**未脱敏**的原文 —— 脱敏在出口做（SSE 与落库各一处），
-    免得同一份文本被过滤两遍、口径还不一致。
+    正文与思考沿用上游事件里的脱敏结果，SSE 与落库出口仍各自做脱敏。
     """
 
     def __init__(self, *, allow_todos: bool = True) -> None:
         self.parts = StreamParts()
+        self._text_blocks: dict[tuple[tuple[str, ...], str], _TextBlocks] = defaultdict(_TextBlocks)
         #: qa 没有 write_todos 工具。模型偶尔仍会伪造这个 tool-call，若照常翻译，
         #: 就会出现「查一下、答一下」的幽灵清单；不可用的工具事件必须在这里丢掉。
         self._allow_todos = allow_todos
@@ -458,8 +504,10 @@ class V3Translator:
         if not isinstance(payload, dict):
             return []
         name = payload.get("event")
-        if name == "message-start":
+        if name in ("message-start", "message-finish", "error"):
             # 下标是按消息编号的，换一条消息就重新数；只清这条通道自己的登记
+            for kind in ("text", "reasoning"):
+                self._text_blocks.pop((namespace, kind), None)
             self._todo_blocks = {k for k in self._todo_blocks if k[0] != namespace}
             return []
         if name == "content-block-start":
@@ -644,51 +692,50 @@ class V3Translator:
         return None
 
     def _on_block_start(self, namespace: tuple[str, ...], payload: dict) -> None:
-        if not self._allow_todos:
-            return
         block = payload.get("content")
         if not isinstance(block, dict):
+            return
+        kind = block.get("type")
+        index = payload.get("index")
+        if kind in ("text", "reasoning") and isinstance(index, int):
+            self._text_blocks[namespace, kind].start(index)
+            return
+        if not self._allow_todos:
             return
         if block.get("type") != "tool_call_chunk" or block.get("name") != TODO_TOOL:
             return
         self._todo_blocks.add((namespace, payload.get("index")))
 
+    def _on_text(
+        self, namespace: tuple[str, ...], index: Any, kind: str, value: Any, *, final: bool
+    ) -> list[dict]:
+        if not isinstance(value, str) or (kind == "text" and namespace):
+            return []
+        agent = self._reasoning_agent(namespace) if kind == "reasoning" else None
+        if kind == "reasoning" and not agent:
+            return []
+        if isinstance(index, int):
+            blocks = self._text_blocks[namespace, kind]
+            text = blocks.finish(index, value) if final else blocks.delta(index, value)
+        else:
+            # 没有块号时只能透传分片，不能安全匹配结束快照。
+            text = "" if final else value
+        if not text:
+            return []
+        if agent:
+            # 思考只供实时展示，不写入 parts。
+            return [{"type": "reasoning", "content": text, "agent": agent}]
+        self.parts.add_text(text)
+        return [{"type": "ai", "content": text}]
+
     def _on_block_delta(self, namespace: tuple[str, ...], payload: dict) -> list[dict]:
         delta = payload.get("delta")
         if not isinstance(delta, dict):
             return []
-        if delta.get("type") == "reasoning-delta":
-            # 思考内容单独下发，**不进 parts** —— 前端只展示，不落库。
-            # 主控与子智能体都发（2026-10-17 用户口径：先加上看效果）；
-            # 中间件内部调用在 feed 入口已经丢掉。
-            text = delta.get("reasoning")
-            if not isinstance(text, str) or not text:
-                return []
-            agent = self._reasoning_agent(namespace)
-            if not agent:
-                return []
-            return [
-                {
-                    "type": "reasoning",
-                    "content": text,
-                    "agent": agent,
-                }
-            ]
-        if delta.get("type") == "text-delta":
-            # 子智能体的旁白仍是内部编排
-            if namespace:
-                return []
-            text = delta.get("text")
-            if not isinstance(text, str) or not text:
-                return []
-            self.parts.add_text(text)
-            # if namespace:
-            #     print("sub text:", text)
-            # else:
-            #     print("main text:", text)
-
-            return [{"type": "ai", "content": text}]
         index = payload.get("index")
+        if delta.get("type") in ("text-delta", "reasoning-delta"):
+            kind = delta["type"].removesuffix("-delta")
+            return self._on_text(namespace, index, kind, delta.get(kind), final=False)
         if (
             not self._allow_todos
             or delta.get("type") != "block-delta"
@@ -716,6 +763,10 @@ class V3Translator:
         return self._names.get(call_id) or "subagent"
 
     def _on_block_finish(self, namespace: tuple[str, ...], payload: dict) -> list[dict]:
+        block = payload.get("content")
+        if isinstance(block, dict) and block.get("type") in ("text", "reasoning"):
+            kind = block["type"]
+            return self._on_text(namespace, payload.get("index"), kind, block.get(kind), final=True)
         if (
             not self._allow_todos
             or (namespace, payload.get("index")) not in self._todo_blocks
