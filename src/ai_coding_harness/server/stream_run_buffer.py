@@ -6,6 +6,7 @@ import asyncio
 import json
 import logging
 import uuid
+from pathlib import Path
 from typing import Any
 
 from redis.exceptions import AuthenticationError, AuthorizationError
@@ -38,8 +39,9 @@ redis.call('XADD', KEYS[1], 'MAXLEN', ARGV[1], seq .. '-0', 'frame', ARGV[2])
 redis.call('SET', KEYS[3], seq, 'EX', ARGV[5])
 redis.call('EXPIRE', KEYS[1], ARGV[3])
 redis.call('SET', KEYS[2], ARGV[4], 'EX', ARGV[3])
-return seq
 """
+_APPEND += Path(__file__).with_name("output_snapshot.lua").read_text(encoding="utf-8")
+_APPEND += "\nreturn seq\n"
 
 
 class RedisStreamRunBuffer:
@@ -72,8 +74,9 @@ class RedisStreamRunBuffer:
         session_id, run_id = resolved.split(":", 1)
         # A lost reply is ambiguous: repeat the exact same operation ID.
         args = (
-            _APPEND, 3, self._key(resolved, "frames"),
+            _APPEND, 4, self._key(resolved, "frames"),
             self._key(session_id, "latest"), self._key(resolved, f"append:{uuid.uuid4().hex}"),
+            self._key(resolved, "snapshot"),
             self._max, json.dumps(frame, ensure_ascii=False), self._ttl, run_id, _APPEND_DEDUP_TTL,
         )
         try:
@@ -94,6 +97,34 @@ class RedisStreamRunBuffer:
         if not seq:
             raise RunCursorExpired(resolved)
         return int(seq)
+
+    async def seed_snapshot(self, key: str, record: dict[str, Any] | None) -> None:
+        """Keep the preceding paused output as the immutable base of a resume."""
+        await self._redis.eval("""
+            if redis.call('EXISTS', KEYS[1]) == 0 then
+                redis.call('HSET', KEYS[1], 'base', ARGV[1], 'count', 0,
+                    'last_seq', 0, 'complete', 1)
+                redis.call('EXPIRE', KEYS[1], ARGV[2])
+            end
+        """, 1, self._key(key, "snapshot"), json.dumps(record, ensure_ascii=False), self._ttl)
+
+    async def snapshot(self, key: str) -> dict[str, Any] | None:
+        resolved = await self._resolve(key)
+        if resolved is None:
+            return None
+        # HGETALL is one atomic read, including the covered sequence.
+        raw = await self._redis.hgetall(self._key(resolved, "snapshot"))
+        values = {
+            k.decode() if isinstance(k, bytes) else k:
+            v.decode() if isinstance(v, bytes) else v for k, v in raw.items()
+        }
+        if not values or values.get("complete") != "1" or values.get("valid", "1") != "1":
+            return None
+        return {
+            "last_seq": int(values["last_seq"]),
+            "record": json.loads(values.get("base", "null")),
+            "events": [json.loads(values[f"event:{i}"]) for i in range(1, int(values["count"]) + 1)],
+        }
 
     async def _read(
         self, key: str, after: int, *, wait_ms: int | None = None

@@ -147,6 +147,16 @@ class WorkerRunHub:
             if run.cancel_requested:
                 raise asyncio.CancelledError
             if isinstance(job, ResumeJob):
+                snapshot_reader = getattr(self._service, "output_snapshot", None)
+                if snapshot_reader is not None:
+                    try:
+                        async with asyncio.timeout(5):
+                            base = await snapshot_reader(session, job.run_id)
+                            await self._buffer.seed_snapshot(output_key, base)
+                    except Exception:
+                        logger.warning("无法初始化恢复快照，保留数据库输出：%s", output_key, exc_info=True)
+                        await output.abort()
+            if isinstance(job, ResumeJob):
                 frames = self._service.resume_interrupt(session, job.interrupt_id, job.decision)
             else:
                 extra = {

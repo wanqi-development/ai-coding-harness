@@ -77,6 +77,11 @@ class TurnRecords:
     def __init__(self, *, database: Database) -> None:
         self._db = database
 
+    async def output_snapshot(self, session: Session, run_id: str) -> dict[str, Any] | None:
+        from ai_coding_harness.server.output_snapshot import assistant_record
+
+        return await assistant_record(self._db, session.db_id, run_id)
+
     async def record(
         self,
         session: Session,

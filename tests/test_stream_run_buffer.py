@@ -422,8 +422,8 @@ async def test_retry_reuses_append_id_after_redis_commits_and_reply_is_lost(monk
             self.frames = []
             self.calls = []
 
-        async def eval(self, script, numkeys, frames, latest, operation, limit, payload, ttl, run, dedup_ttl):
-            assert numkeys == 3 and all("{session}" in key for key in (frames, latest, operation))
+        async def eval(self, script, numkeys, frames, latest, operation, snapshot, limit, payload, ttl, run, dedup_ttl):
+            assert numkeys == 4 and all("{session}" in key for key in (frames, latest, operation, snapshot))
             self.calls.append(operation)
             if operation in self.dedup:
                 return self.dedup[operation]

@@ -1,0 +1,193 @@
+"""Snapshot/cursor consistency and Gateway recovery contracts."""
+
+import asyncio
+import json
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+
+import httpx
+import pytest
+from redis.exceptions import ConnectionError as RedisConnectionError
+
+from ai_coding_harness.api.routes import chat
+from ai_coding_harness.server.run_store import RunCursorExpired, run_buffer_key
+from ai_coding_harness.server.stream_run_buffer import RedisStreamRunBuffer
+from tests.run_fakes import ScriptedService
+from tests.test_chat_stream_route import _app, _Client
+from tests.test_chat_stream_route import route_database as _route_database
+from tests.test_stream_run_buffer import redis_namespace as _redis_namespace
+
+redis_namespace = _redis_namespace
+route_database = _route_database
+
+
+async def test_snapshot_survives_trimming_and_only_replays_the_suffix(redis_namespace):
+    redis, prefix = redis_namespace
+    output = RedisStreamRunBuffer(redis, prefix=prefix, ttl_seconds=30, max_frames=2)
+    key = run_buffer_key("session", "execution")
+    for i in range(2100):
+        await output.append(key, {"type": "progress_text", "content": str(i) + ",", "run_id": "model"})
+    snapshot = await output.snapshot(key)
+    assert snapshot["last_seq"] == 2100
+    assert len(snapshot["events"]) < 5
+    assert "".join(event["content"] for event in snapshot["events"]) == "".join(str(i) + "," for i in range(2100))
+    with pytest.raises(RunCursorExpired):
+        await output.read(key, 0)
+    await output.append(key, {"type": "progress_text", "content": "suffix", "run_id": "model"})
+    assert await output.read(key, snapshot["last_seq"]) == [
+        (2101, {"type": "progress_text", "content": "suffix", "run_id": "model"}),
+    ]
+
+
+async def test_snapshot_watermark_matches_content_during_concurrent_reads(redis_namespace):
+    redis, prefix = redis_namespace
+    output = RedisStreamRunBuffer(redis, prefix=prefix, ttl_seconds=30, max_frames=2)
+    key = run_buffer_key("session", "execution")
+
+    async def publish():
+        for _ in range(150):
+            await output.append(key, {"type": "progress_text", "content": "x"})
+
+    task = asyncio.create_task(publish())
+    while not task.done():
+        state = await output.snapshot(key)
+        if state:
+            assert len(state["events"][0]["content"]) == state["last_seq"]
+    await task
+    state = await output.snapshot(key)
+    assert len(state["events"][0]["content"]) == state["last_seq"] == 150
+
+
+async def test_snapshot_projects_latest_state_and_preserves_tool_boundaries(redis_namespace):
+    redis, prefix = redis_namespace
+    output = RedisStreamRunBuffer(redis, prefix=prefix, ttl_seconds=30, max_frames=2)
+    key = run_buffer_key("session", "execution")
+    base = {"content": "before pause"}
+    await output.seed_snapshot(key, base)
+    await output.seed_snapshot(key, {"content": "must not overwrite"})
+    trace = {"phase": "start", "node_kind": "tool", "run_id": "tool1", "content": "", "data": {"input": "read"}}
+    frames = [
+        {"type": "usage", "usage": {"calls": 1}},
+        {"type": "todos", "items": [{"status": "pending"}]},
+        {"type": "run", "run": trace},
+        {"type": "reasoning", "content": "a", "agent": "coder"},
+        {"type": "reasoning", "content": "b", "agent": "coder"},
+        {"type": "run", "run": {**trace, "phase": "finish", "content": "ok"}},
+        {"type": "todos", "items": [{"status": "completed"}]},
+        {"type": "usage", "usage": {"calls": 2}},
+        {"type": "done", "paused": True},
+    ]
+    for frame in frames:
+        await output.append(key, frame)
+    state = await output.snapshot(key)
+    assert state["record"] == base and state["last_seq"] == len(frames)
+    assert state["events"] == [frames[7], frames[6], frames[2], {**frames[3], "content": "ab"}, frames[5], frames[8]]
+    ttl = await redis.ttl(output._key(key, "snapshot"))
+    assert 0 < ttl <= 30
+    await output.append(run_buffer_key("session", "other"), {"type": "ai", "content": "independent"})
+    assert await output.snapshot(key) == state
+
+
+async def test_legacy_stream_without_a_complete_projection_never_claims_a_cursor(redis_namespace):
+    redis, prefix = redis_namespace
+    output = RedisStreamRunBuffer(redis, prefix=prefix, ttl_seconds=30, max_frames=2)
+    key = run_buffer_key("session", "old")
+    await redis.xadd(output._key(key, "frames"), {"frame": json.dumps({"type": "ai", "content": "old"})}, id="5-0")
+    await output.append(key, {"type": "progress_text", "content": "new"})
+    assert await output.snapshot(key) is None
+
+
+async def test_invalid_delivery_projection_stays_invalid_after_further_frames(redis_namespace):
+    redis, prefix = redis_namespace
+    output = RedisStreamRunBuffer(redis, prefix=prefix, ttl_seconds=30, max_frames=2)
+    key = run_buffer_key("session", "execution")
+    for frame in [{"type": "ai", "content": "partial"}, {"type": "stream_reset"}, {"type": "done"}]:
+        await output.append(key, frame)
+    assert await output.snapshot(key) is None
+
+
+async def snapshot_client(monkeypatch, frames):
+    app = _app(ScriptedService(frames))
+    first = _Client("POST", "/chat/s-1", body=b'{"message":"hi"}')
+    await first.run(app)
+    monkeypatch.setattr(chat, "assistant_record", AsyncMock(return_value=None))
+    return app, first.execution_id
+
+
+async def test_snapshot_route_returns_cursor_and_translates_approval(monkeypatch):
+    approval = {"approval_id": "i", "kind": "git_approval", "logical_run_id": "r", "execution_id": "e",
+                "command": "git reset", "request_hash": "hash", "created_at": "2026-12-24T00:00:00Z",
+                "options": [], "status": "pending", "expires_at": "2026-12-25T00:00:00Z"}
+    app, eid = await snapshot_client(monkeypatch, [
+        {"type": "progress_text", "content": "prefix"},
+        {"type": "approval", "approval": approval}, {"type": "done", "paused": True},
+    ])
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+        response = await client.get("/chat/s-1/snapshot", params={"execution_id": eid})
+    assert response.status_code == 200
+    value = response.json()
+    assert value["last_seq"] == 3 and value["execution_id"] == eid and value["done"]
+    assert value["events"][1]["type"] == "interrupt"
+    assert "approval" not in value["events"][1]
+
+
+async def test_snapshot_route_checks_ownership_and_retryable_redis_errors(monkeypatch):
+    app, eid = await snapshot_client(monkeypatch, [{"type": "done"}])
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+        assert (await client.get("/chat/s-1/snapshot", params={"execution_id": "invalid"})).status_code == 400
+        assert (await client.get("/chat/s-1/snapshot", params={"execution_id": "f" * 32})).status_code == 410
+        app.state.runs.snapshot = AsyncMock(side_effect=RedisConnectionError("private server information"))
+        response = await client.get("/chat/s-1/snapshot", params={"execution_id": eid})
+    assert response.status_code == 503 and "private" not in response.text
+
+
+async def test_stream_transient_error_does_not_claim_permanent_expiration():
+    runs = SimpleNamespace()
+
+    async def failing(*args, **kwargs):
+        raise RedisConnectionError("offline")
+        yield
+
+    runs.subscribe = failing
+    assert [event async for event in chat._stream(runs, "session", 10, "e")] == [
+        {"event": "stream_unavailable", "data": "{}"},
+    ]
+
+
+@pytest.mark.parametrize("status", ["running", "completed", "paused"])
+async def test_durable_fallback_has_no_invented_cursor(route_database, status):
+    from datetime import UTC, datetime
+    from uuid import uuid4
+
+    from ai_coding_harness.db.models import (
+        AgentSession,
+        ExecutionRun,
+        SessionRecord,
+        SessionRecordDetail,
+    )
+    from tests.session_cache_fake import StubSessionCache
+
+    eid, rid, sid = uuid4().hex, uuid4().hex, str(uuid4())
+    async with route_database.session() as db:
+        session = AgentSession(public_id=sid)
+        db.add(session)
+        await db.flush()
+        execution = ExecutionRun(id=eid, run_id=rid, session_id=session.id, thread_id=sid,
+                                 execution_type="chat", status=status, created_at=datetime.now(UTC))
+        record = SessionRecord(session_id=session.id, run_id=rid, type="assistant")
+        db.add_all([execution, record])
+        await db.flush()
+        db.add(SessionRecordDetail(record_id=record.id, content="durable output", extra={
+            "execution_id": eid, "output_snapshot_status": "paused" if status == "paused" else "final",
+        }))
+    app = _app(ScriptedService([]))
+    app.state.database = route_database
+    app.state.session_cache = StubSessionCache({sid: SimpleNamespace(
+        public_id=sid, db_id=session.id, user_id=None, status="active",
+    )})
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+        response = await client.get(f"/chat/{sid}/snapshot", params={"execution_id": eid})
+    assert response.status_code == 200
+    state = response.json()
+    assert state["record"]["content"] == "durable output" and state["last_seq"] is None
+    assert state["done"] == (status != "running")

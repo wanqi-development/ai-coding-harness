@@ -115,6 +115,9 @@ class HarnessService:
     async def pending_interrupt(self, session: Session) -> dict[str, Any] | None:
         return await self._approval_store.pending(session)
 
+    async def output_snapshot(self, session: Session, run_id: str) -> dict[str, Any] | None:
+        return await self._records.output_snapshot(session, run_id)
+
     async def pending_clarification(self, session: Session) -> dict[str, Any] | None:
         return await self._clarifications.pending_clarification(session)
 

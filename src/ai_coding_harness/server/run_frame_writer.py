@@ -9,7 +9,6 @@ from typing import Any
 from .run_store import RunBuffer
 from .text_batch import TextFrameBatcher
 
-
 logger = logging.getLogger(__name__)
 
 
@@ -40,7 +39,7 @@ class RunFrameWriter:
         async with self._lock:
             try:
                 await self._append(self._batcher.flush())
-            except Exception as exc:
+            except Exception as exc:  # noqa: BLE001 - propagate the timer error on push/flush
                 # Propagate the timer failure on the producer's next push/flush.
                 self._timer_error = exc
 
@@ -79,6 +78,13 @@ class RunFrameWriter:
             self._timer = None
         self._batcher.flush()
 
+    async def invalidate_snapshot(self) -> None:
+        """Notify subscribers that live delivery has a gap, without stopping the Agent."""
+        try:
+            await self._buffer.append(self._key, {"type": "stream_reset"})
+        except Exception:
+            logger.warning("无法标记输出快照缺帧：%s", self._key, exc_info=True)
+
 
 class QueuedRunOutput:
     """Best-effort live delivery: never backpressure the Agent on Redis I/O."""
@@ -87,6 +93,7 @@ class QueuedRunOutput:
         self._writer = writer
         self._queue: asyncio.Queue[dict[str, Any] | None] = asyncio.Queue(maxsize=capacity)
         self._task = asyncio.create_task(self._consume())
+        self._aborted = False
 
     def offer(self, frame: dict[str, Any]) -> None:
         if self._task.done() or self._task.cancelling():
@@ -99,14 +106,18 @@ class QueuedRunOutput:
             self._task.cancel()
 
     async def _consume(self) -> None:
+        complete = False
         try:
             while (frame := await self._queue.get()) is not None:
                 await self._writer.push(frame)
             await self._writer.flush()
+            complete = True
         except Exception:
             logger.exception("直播输出写入失败；会话继续执行并落库")
         finally:
             await self._writer.close()
+            if not complete and not self._aborted:
+                await self._writer.invalidate_snapshot()
 
     async def finish(self) -> None:
         """Drain only after execution has returned, and never wait indefinitely."""
@@ -121,5 +132,6 @@ class QueuedRunOutput:
         await asyncio.gather(self._task, return_exceptions=True)
 
     async def abort(self) -> None:
+        self._aborted = True
         self._task.cancel()
         await asyncio.gather(self._task, return_exceptions=True)
