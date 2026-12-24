@@ -11,6 +11,7 @@ from langgraph.graph.state import CompiledStateGraph
 from langgraph.types import Command, Interrupt
 
 from ai_coding_harness.agent.profiles import AgentProfile
+from ai_coding_harness.agent.target_scope import BindingError
 from ai_coding_harness.db import Database
 from ai_coding_harness.safety.redact import redact
 from ai_coding_harness.session.manager import SessionManager
@@ -150,15 +151,25 @@ class TurnGraphRunner:
         context = execution.context
         try:
             target = WorkTarget.model_validate(item.value)
+            context.target_scope.select(
+                task_id=target.task_id, plan_id=target.plan_id, pr_number=target.pr_number,
+                session_repo_id=target.session_repo_id, operation=target.operation,
+                message=context.request.message, relation=target.relation,
+            )
             session, runtime = await bind_work_target(
                 self._manager, self._database, self._records, context.session, context.runtime, target,
+                scope=context.target_scope,
             )
         except ValueError as exc:
-            result = "绑定工作区失败：" + redact(str(exc), execution.terms)
+            result = context.target_scope.error(
+                exc.code if isinstance(exc, BindingError) else "BINDING_FAILED",
+                "绑定工作区失败：" + redact(str(exc), execution.terms),
+            )
         except Exception:
             logger.exception("绑定任务工作区失败")
-            result = "无法安全准备目标工作区。"
+            result = context.target_scope.error("BINDING_FAILED", "无法安全准备目标工作区。")
         else:
+            context.target_scope.failure = None
             context.bind_workspace(session, runtime)
             if runtime.task.pull_request_id is not None:
                 context.pr.refs = {"head": runtime.task.branch, "base": runtime.task.base_ref}

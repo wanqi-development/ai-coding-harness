@@ -12,6 +12,7 @@ from ai_coding_harness.agent.handoff_state import HandoffState
 from ai_coding_harness.agent.plan_state import PlanState
 from ai_coding_harness.agent.pr_state import PrState
 from ai_coding_harness.agent.skill_snapshot import SkillSnapshot
+from ai_coding_harness.agent.target_scope import TargetScope
 from ai_coding_harness.backends.user_preferences import TurnPreferences
 
 if TYPE_CHECKING:
@@ -71,9 +72,21 @@ class TurnContext:
     """Opaque runtime resources, never recursively validated as tool arguments."""
 
     __slots__ = (
-        "binding_failed", "events", "guard", "handoff", "plan", "pr",
-        "preferences", "runtime", "session", "skills", "request",
-        "accounting", "execution_audit", "expired_credential_names",
+        "accounting",
+        "binding_failed",
+        "events",
+        "execution_audit",
+        "expired_credential_names",
+        "guard",
+        "handoff",
+        "plan",
+        "pr",
+        "preferences",
+        "request",
+        "runtime",
+        "session",
+        "skills",
+        "target_scope",
     )
 
     def __init__(
@@ -84,6 +97,7 @@ class TurnContext:
         self.accounting = accounting if accounting is not None else TurnAccounting()
         self.execution_audit: ExecutionRecorder | None = None
         self.expired_credential_names: dict[str, list[str]] = {}
+        self.target_scope = TargetScope()
         self.guard = GuardState()
         self.handoff = HandoffState()
         self.events = TurnEvents()

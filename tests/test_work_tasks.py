@@ -143,6 +143,10 @@ async def test_target_pr_rework_and_new_work_after_remote_completion(tmp_path, t
             runtime.sandbox.run.reset_mock()
             client.get_pull.reset_mock()
             args_new = {"requirement_summary": "开始无关的新需求", "relation": "new"}
+            assert "TARGET_MISMATCH" in await open_task.ainvoke(args_new)
+            # An unrelated requirement starts a fresh logical turn.
+            context = turn_context(session=db.owner)
+            var_child_runnable_config.set(tool_config(context))
             assert "当前工作区不能开始新的写代码任务" in await open_task.ainvoke(args_new)
             client.get_pull.assert_awaited_once_with(owner="owner", repo="repo", number=34)
             runtime.sandbox.run.assert_not_awaited()

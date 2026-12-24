@@ -155,11 +155,13 @@ def _apply_workspace(workspace, target, payload):
     return workspace.with_task(bound, payload)
 
 
-async def bind_work_target(manager, database, records, session, runtime, target: WorkTarget, *, saved=None):
+async def bind_work_target(manager, database, records, session, runtime, target: WorkTarget, *, saved=None, scope=None):
     """Prepare, validate and publish the workspace together before assembling its tools."""
     if session.user_id is None:
         raise ValueError("工作目标缺少所属用户，不能绑定任务。")
     restoring = saved is not None
+    if scope is not None and not any((target.task_id, target.plan_id, target.pr_number)):
+        scope.check_repository_fallback()
     target, pull_id = await _resolve_task(database, session, target, restoring=restoring)
     if isinstance(runtime, Workspace):
         if (target.task_id not in (None, runtime.task.task_id) and runtime.task.task_id is not None
@@ -187,7 +189,7 @@ async def bind_work_target(manager, database, records, session, runtime, target:
         if target.relation is not None and not restoring:
             ctx = WorkTaskContext(
                 database, scoped, pulls=manager.workspaces.pull_tracker(scoped),
-                workspace=workspace, bind_worktree=True,
+                workspace=workspace, bind_worktree=True, target_scope=scope,
             )
             payload = await open_repository_task(
                 ctx, None, relation=target.relation, requirement=target.requirement,

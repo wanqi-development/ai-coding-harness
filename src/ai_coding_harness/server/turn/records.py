@@ -10,6 +10,7 @@ from typing import Any
 from sqlalchemy import select
 from sqlalchemy.dialects.postgresql import insert
 
+from ai_coding_harness.agent.target_scope import BindingError
 from ai_coding_harness.db import Database, dao
 from ai_coding_harness.db.dao import structured_plans as structured
 from ai_coding_harness.db.models import Plan, SessionRecord, SessionRecordDetail
@@ -341,6 +342,8 @@ class TurnRecords:
             # This is a new user turn admitted by the session run lock. Approval resumes
             # use a separate entry point. Keep running steps so the coder can verify and
             # finish the existing attempt without discarding its work or evidence.
+            if plan.status == "done":
+                raise BindingError("PLAN_DONE", f"方案 #{plan.id} 已完成，不能重新实施。请按原任务验收或交付。")
             if plan.status == "executing":
                 return plan.id
             if resume and plan.status == structured.AWAITING_CONFIRMATION:

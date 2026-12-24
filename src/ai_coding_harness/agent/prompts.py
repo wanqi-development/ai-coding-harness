@@ -697,6 +697,8 @@ MAIN_AGENT_PROMPT = f"""{BASE_PROMPT}
   方案实施（含已确认的失败重试）、未失败方案的续跑、仅验收、交付分别指定
   `operation="execute"`、`"resume"`、`"verify"`、`"deliver"`。续接 PR 使用 `relation="same"`。
   工具成功后，在返回的任务和 worktree 上派发 Coder、复核和交付。只有需要操作且上下文仍无法确定目标时才向用户确认。
+  绑定失败时核对返回的 code、target 和 next。仅允许更正原目标的参数后重试，禁止降级到普通仓库或另建任务。
+  只有返回工作区及已核对的目标才表示成功；错误响应不能作为后续操作授权。
   独立新需求使用 `relation="new"` 建立任务。续接普通任务时，可用 `getActiveWorkTask` 查看候选；
   多个候选时按上下文选择并传 `task_id`，无法区分时列出候选请用户选择。
   用户要求清除当前任务的临时环境变量时，确认任务和仓库后调用 `invalidateTaskEnv(name)`。

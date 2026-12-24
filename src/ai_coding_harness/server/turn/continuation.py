@@ -11,6 +11,7 @@ from ai_coding_harness.agent.handoff_state import HandoffState
 from ai_coding_harness.agent.plan_state import PlanState
 from ai_coding_harness.agent.pr_state import PrState
 from ai_coding_harness.agent.skill_snapshot import SkillSnapshot
+from ai_coding_harness.agent.target_scope import TargetScope
 from ai_coding_harness.agent.turn_context import (
     TurnAccounting,
     TurnContext,
@@ -78,6 +79,7 @@ class TurnContinuation:
                     "expired_credential_names": context.expired_credential_names,
                     "awaiting_plan_confirmation_id": plan.awaiting_confirmation_id,
                     "work_target_binding_failed": context.binding_failed,
+                    "target_scope": context.target_scope.model_dump(exclude_none=True),
                     "validation_version": validation_version,
                     "skill_snapshot": context.skills.checkpoint(),
                 },
@@ -150,6 +152,10 @@ class TurnContinuation:
             key: list(names) for key, names in runtime_state.get("expired_credential_names", {}).items()
         }
         context.binding_failed = self.binding_failed
+        if "target_scope" in runtime_state:
+            context.target_scope = TargetScope.model_validate(runtime_state["target_scope"])
+        elif self.binding_failed:
+            context.target_scope = TargetScope(failure="UNKNOWN_TARGET")
         context.guard = GuardState.restore({
             **saved, "validation_version": runtime_state.get("validation_version", ""),
         })

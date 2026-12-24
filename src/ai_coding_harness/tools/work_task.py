@@ -11,6 +11,7 @@ from langgraph.types import interrupt
 from pydantic import BaseModel, Field
 
 from ai_coding_harness.agent.pr_state import PrState
+from ai_coding_harness.agent.target_scope import BindingError, TargetScope
 from ai_coding_harness.agent.turn_context import current_pr, current_task, current_turn
 from ai_coding_harness.db import Database, dao
 from ai_coding_harness.db.models import (
@@ -48,7 +49,14 @@ class WorkTaskContext:
     temporary_credentials: TemporaryCredentials | None = None
     bind_worktree: bool = False
     repository_only: bool = False
+    target_scope: TargetScope | None = None
     workspace: Workspace | None = None
+
+    def check_plain_task(self) -> None:
+        turn = current_turn()
+        scope = self.target_scope or (turn.target_scope if turn else None)
+        if scope:
+            scope.check_repository_fallback()
 
     @property
     def needs_repository(self) -> bool:
@@ -352,6 +360,8 @@ async def _create_and_bind_task(
             await db.get(Plan, ctx.plan_id, with_for_update=True)
         else:
             await db.get(SessionRepository, ctx.session_repo_id, with_for_update=True)
+        if ctx.plan_id is None and target is None:
+            ctx.check_plain_task()
         existing = await _repository_tasks(db, ctx)
         if len(existing) > 1:
             return _task_choices(existing)
@@ -473,6 +483,8 @@ async def open_repository_task(
     pr_number: int | None = None,
 ) -> dict | str:
     """Resolve a repository task once, outside the graph's interrupt replay."""
+    if ctx.plan_id is None and task_id is None and pr_number is None:
+        ctx.check_plain_task()
     tasks = await _candidates(ctx, pr_number=pr_number)
     selected_id = (
         task_id
@@ -641,6 +653,20 @@ def build_work_task_tools(ctx: WorkTaskContext) -> list[BaseTool]:
                 }
             )
             return result if isinstance(result, str) else _json(result)
+        turn = current_turn()
+        if turn:
+            # A retry without a PR number may only reuse the exact PR selected before sync failed.
+            if relation == "same" and task_id is None and plan_id is None and pr_number is None:
+                pr_number = turn.target_scope.pr_number
+            try:
+                turn.target_scope.select(
+                    task_id=task_id, plan_id=plan_id, pr_number=pr_number,
+                    session_repo_id=session_repo_id or ctx.session_repo_id, operation=operation,
+                    message=turn.request.message, relation=relation,
+                )
+            except BindingError as exc:
+                turn.binding_failed = True
+                return turn.target_scope.error(exc.code, str(exc))
         if session_repo_id is not None and session_repo_id != ctx.session_repo_id:
             return "目标仓库与本轮工作区不一致。"
         if plan_id is not None:
@@ -658,6 +684,11 @@ def build_work_task_tools(ctx: WorkTaskContext) -> list[BaseTool]:
             task_id=task_id,
             pr_number=pr_number,
         )
+        if turn and isinstance(result, str) and any((task_id, plan_id, pr_number)):
+            turn.binding_failed = True
+            return turn.target_scope.error("BINDING_FAILED", result)
+        if turn and not isinstance(result, str):
+            turn.target_scope.failure = None
         return result if isinstance(result, str) else _json(result)
 
     @tool(args_schema=RecordSubmissionArgs)
