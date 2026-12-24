@@ -1,34 +1,9 @@
-"""Per-agent policy for requesting a compacted conversation history."""
+"""Automatic turn-start and emergency compaction policy."""
 
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any, Literal
-
-from pydantic import BaseModel, Field
-
-
-class CompactionRequest(BaseModel):
-    candidate_message_ids: list[str] = Field(
-        default_factory=list,
-        max_length=2,
-        description=(
-            "Copy the two candidate message references offered by the system in order: "
-            "the first and last messages of the historical prefix, both inclusive. "
-            "Leave empty when no candidate range was offered."
-        ),
-    )
-    confidence: Literal["low", "medium", "high"] = Field(
-        description="Confidence that the selected history can be summarized without losing active work."
-    )
-    reason: list[str] = Field(
-        default_factory=list,
-        description="Brief reasons the selected history can be summarized at this point.",
-    )
-    phase_boundary: bool = Field(
-        default=False,
-        description="Whether the agent is between task phases or has just completed a task.",
-    )
+from typing import Any
 
 
 @dataclass(frozen=True)
@@ -52,27 +27,28 @@ class ContextCompactionController:
     def __init__(self, policy: CompactionPolicy) -> None:
         self.policy = policy
 
-    def can_request(self, snapshot: dict[str, Any]) -> bool:
-        """Only offer a range that would pass the same checks as a tool request."""
-        return self.decide(snapshot, snapshot["candidate_ids"])["decision"] == "approved"
-
     def decide(
         self,
         snapshot: dict[str, Any],
-        candidate_ids: list[str],
         *,
+        turn_start: bool,
+        batch_complete: bool,
         force_reason: str | None = None,
     ) -> dict[str, Any]:
         policy = self.policy
         usage = snapshot.get("usage_ratio", 0.0)
-        verified = bool(candidate_ids) and candidate_ids == snapshot.get("candidate_ids")
+        verified = batch_complete and snapshot.get("candidate_cutoff", 0) > 0
         candidate_tokens = snapshot.get("candidate_tokens", 0) if verified else 0
         reclaimable = max(0, candidate_tokens - policy.summary_tokens)
-        decision, trigger = "deferred", "agent_requested"
+        decision, trigger = "deferred", "turn_start"
         if not force_reason and snapshot.get("budget") == 0:
             force_reason = "no_input_budget"
         if force_reason or (policy.emergency_enabled and usage >= policy.emergency_threshold):
             decision, trigger, reason = "forced", "emergency", force_reason or "emergency_threshold"
+        elif not turn_start:
+            reason = "not_turn_start"
+        elif not batch_complete:
+            reason = "incomplete_tool_batch"
         elif usage < policy.usage_threshold:
             reason = "below_usage_threshold"
         elif not verified:

@@ -8,7 +8,7 @@ from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field
 from functools import lru_cache
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import Field, SecretStr
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -395,6 +395,10 @@ class Settings(BaseSettings):
     # 窗口读不到时的保守兜底（tokens）。原来写死在 ``FALLBACK_CONTEXT_WINDOW`` 常量里，
     # 2026-10-14 起可以在设置页改（常量仍留着当默认值与它的出处）。
     fallback_context_window: int = FALLBACK_CONTEXT_WINDOW
+    token_estimation_mode: Literal["legacy", "shadow", "active"] = "legacy"
+    token_estimation_active_report: Path | None = None
+    token_estimation_manifest: Path | None = None
+    token_estimation_encoding_dir: Path | None = None
 
     context_summary_enabled: bool = os.getenv("CONTEXT_SUMMARY_ENABLED", "true").strip().lower() in (
         "1",

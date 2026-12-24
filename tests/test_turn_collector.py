@@ -10,10 +10,22 @@ from ai_coding_harness.agent.plan_state import PlanState
 from ai_coding_harness.agent.pr_state import PrReviewTarget, PrState
 from ai_coding_harness.agent.turn_context import TurnRequest
 from ai_coding_harness.core.stream import RUN_EVENT_KIND
+from ai_coding_harness.safety.credential_pii import (
+    CREDENTIAL_REDACTION,
+    build_credential_middleware,
+)
 from ai_coding_harness.server.turn.collector import StreamSignal, ToolFinished, TurnStreamCollector
 from ai_coding_harness.server.turn.continuation import TurnContinuation
 from tests.turn_context import turn_context
-from tests.v3_events import message_finish, reasoning, text, tool_finish, tool_start
+from tests.v3_events import (
+    message_finish,
+    message_start,
+    messages,
+    reasoning,
+    text,
+    tool_finish,
+    tool_start,
+)
 
 
 def _collector(**kwargs) -> TurnStreamCollector:
@@ -88,6 +100,44 @@ def test_final_output_is_separate_from_progress_and_reasoning_is_not_persisted()
     assert result.record_parts(result.text, ()) == [
         {"kind": "progress_text", "content": "过程"},
         {"kind": "text", "content": "最终回复"},
+    ]
+
+
+@pytest.mark.parametrize("length", [74, 128, 133, 758, 7824])
+def test_pii_stream_completes_progress_and_does_not_save_partial_final_answer(length):
+    collector = _collector()
+    transformer = build_credential_middleware(("demo-value",)).transformers[0]()
+
+    def collect(kind, chunks):
+        delta = text if kind == "text" else reasoning
+        frames = [
+            message_start(),
+            messages("content-block-start", index=0, payload={"content": {"type": kind, kind: ""}}),
+            *(delta(chunk) for chunk in chunks),
+            messages(
+                "content-block-finish",
+                index=0,
+                payload={"content": {"type": kind, kind: "".join(chunks)}},
+            ),
+            message_finish(),
+        ]
+        output = []
+        for frame in frames:
+            transformer.process(frame)
+            output.extend(item for item in collector.feed(frame) if isinstance(item, dict))
+        return "".join(item["content"] for item in output)
+
+    assert collect("reasoning", ["思考", "过程"]) == "思考过程"
+    opening = "先核对" + "表" * (length - 4) + "。"
+    assert collect("text", [opening[:5], opening[5:]]) == opening
+    list(collector.feed(tool_start("read_file")))
+    prefix = "正文" * 100
+    answer = prefix + CREDENTIAL_REDACTION + "结束。"
+    assert collect("text", [prefix + "demo-", "value结束。"]) == answer
+    collector.finish({"messages": [AIMessage(answer)]})
+    assert collector.snapshot().record_parts(answer, ()) == [
+        {"kind": "progress_text", "content": opening},
+        {"kind": "text", "content": answer},
     ]
 
 

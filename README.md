@@ -17,7 +17,7 @@
   工作区同步水位持久化在 `pull_requests` 表。
 - 版本化审查：reviewer 的结论独立落库并绑定目标分支 + 工作区 diff 指纹；审查只向用户
   提供 P0-P3 与修改建议，不阻断创建 PR。
-- 上下文工程：中英混合 token 估算、在线校准、Agent 请求压缩、紧急摘要与完整历史 offload。
+- 上下文工程：中英混合 token 估算、在线校准、轮次自动压缩、紧急摘要与完整历史 offload。
 - 流式可观测：正文、reasoning、待办、工具、方案、token、文件 diff、handoff 内层 run 树。
 - QA 执行诊断：查询本会话历史轮次的统计、模型与工具事件，并按需从 LangGraph checkpoint 补充证据。
 - Markdown 图表：完整回复里的 Mermaid 流程图与状态图渲染为可缩放 SVG，支持源码、复制、
@@ -41,7 +41,7 @@
 - **代码平台**：Gitee（码云）与 GitHub。**平台由仓库地址判定**（`gitee.com` / `github.com`），PR 创建 / 评论 / 关闭走同一套 `create_pr` / `comment_pr` / `close_pr` 工具，内部按平台分流。令牌与 git 用户名按用户在设置页「代码平台」配置；建会话前先用当前用户凭据验证仓库访问权，失败不落会话。用户换令牌时会重写自己的活跃会话，并在下一轮把新凭据同步进沙箱。平台登录使用本地账号密码。
 - **认证与安全**：所有业务 API 先经过数据库-backed 登录认证，写请求校验 CSRF；业务会话按用户隔离。沙箱侧另有危险命令 denylist（`rm -rf /`、`mkfs`、`dd` 写盘、`shutdown` 等）+ 按角色的边界中间件（越界工具直接不给）+ 凭据脱敏覆盖四条出口（工具返回值、模型输出、SSE、落库与日志）。
 - **Git 中断审批**：`execute` 中的 Git 命令先规范化再分为 allow / approval / deny。普通开发命令直接执行；`reset --hard`、指定文件 restore/checkout、clean、history rewrite、force-with-lease 等暂停当前 run，前端弹出单项选择器；用户选择后同一 thread、同一 run 原地继续，不创建新的用户轮次。`filter-repo`、reflog expire、`gc --prune=now`、mirror push、受保护分支强推/删除等直接拒绝。审批前的 staged/unstaged patch、status、HEAD 和 clean dry-run 保存到 `.git/harness-recovery/`。
-- **可观测**：日志记录会话、沙箱和智能体生命周期。模型调用记录供应商输入与输出 Token。用 `CONTEXT_COMPACTION` 查阅上下文压缩的请求、决策、执行结果和实际节省量。
+- **可观测**：日志记录会话、沙箱和智能体生命周期。模型调用记录供应商输入与输出 Token。用 `CONTEXT_COMPACTION` 查阅上下文压缩的轮次、决策、执行结果和实际节省量。
 - **思考展示**：模型思考以 `reasoning` 帧单独下发，主控与子智能体按角色分段显示；它用于当轮前端与 RunHub 帧缓冲，**不进入后续模型请求，也不落业务表**。流式期间正文按纯文本显示，任务结束后一次性 Markdown 化。
 - **文件后端**：CompositeBackend 将普通文件、`/memories/`、`/conversation_history/`、`/large_tool_results/` 路由到沙箱或持久 StoreBackend。
 - **持久化**：PostgreSQL 保存业务数据与 LangGraph checkpoint/store；归档和产物保存在私有 MinIO 桶内。
@@ -116,9 +116,9 @@
 | `HistoryRepairMiddleware` | 修复历史消息中的空 id、孤儿工具调用与畸形内容块 |
 | `PromptContextMiddleware` | 注入当前代码任务、PR 快照与澄清块 |
 | `CredentialPIIAdapter` / `RedactionMiddleware` / `ModelRedactionMiddleware` | 对输入、工具返回与模型输出脱敏 |
+| `RoleSkillsMiddleware` | 在压缩预算计算前注入当前角色的技能目录，主备模型复用同一份提示词 |
 | `HarnessSummarizationMiddleware` | 上下文压缩、按角色配置策略和历史 offload |
 | `FallbackMiddleware` / `ModelRetryAdapter` | 主模型可重试错误最多重试 3 次，耗尽后切换备用模型，整条重试链只计一次熔断失败 |
-| `RoleSkillsMiddleware` | 根据当前角色注入本轮分配的技能目录 |
 | `StreamUsageMiddleware` | 兼容不同网关的流式 token usage |
 | `ExecutionAuditMiddleware` / `ExecutionModelAuditMiddleware` | 保存工具调用和模型调用的诊断证据 |
 
@@ -130,8 +130,8 @@
 - 每次真实模型调用后用供应商 usage 做在线 EMA 校准。
 - 每次模型调用前，中间件从模型窗口 `max_input_tokens` 中扣除系统提示、工具定义、输出预留和安全余量，得到可用输入预算。模型未声明窗口时使用服务端兜底值，默认 128,000 Token。压缩使用率等于有效历史消息的 Token 数除以可用输入预算。
 - 中间件按可用输入预算的 **25%** 保留最近的原始消息，并按完整消息和工具批次调整切分位置。例如预算为 230,000 Token 时，目标保留 57,500 Token，摘要另计。
-- **普通压缩**默认从 70% 开始评估。工具调用批次完整、候选范围有效且预计净回收至少 4,000 Token 时，中间件才提醒 Agent。按默认摘要估算 3,000 Token 计算，候选历史至少要有 7,000 Token。Agent 可调用 `request_context_compaction` 申请压缩。等同批工具全部返回后，中间件在下次模型调用前复核申请范围和收益。普通压缩失败或实际净回收量不足时，继续使用原上下文。
-- **强制压缩**默认在使用率达到 85% 时触发。输入预算耗尽或模型报告上下文溢出时也会触发。缺少安全切分点、工具批次未完成或强制压缩失败时，系统暂停执行并保留检查点。
+- **普通压缩**仅在每个逻辑轮次（`run_id`）首次调用主模型前检查一次。默认使用率达到 70%、工具批次完整且候选历史预计可净回收至少 4,000 Token 时自动压缩。按默认摘要估算 3,000 Token 计算，候选历史至少要有 7,000 Token。压缩失败或实际收益不足时沿用原上下文。同一轮的工具返回、重试、中断恢复和 Agent 交接不会重复触发普通压缩。
+- **强制压缩**在主智能体和子智能体每次调用模型前检查，默认在使用率达到 85% 时优先触发。输入预算耗尽或模型报告上下文溢出时也会触发。缺少安全切分点、工具批次未完成或强制压缩失败时，系统暂停执行并保留检查点。
 
 ### 摘要与恢复
 
@@ -455,6 +455,8 @@ AUTH_LOGIN_LOCK_SECONDS=60
 ### 启动配置与用户设置
 
 上下文告警线和意图澄清阈值由服务端 `Settings` 在启动时确定。压缩策略可在启动前通过 `CONTEXT_COMPACTION_POLICIES` 配置默认策略及角色覆盖项。单个模型的输入窗口在「模型配置」中设置。
+
+Token 估算支持影子采集、离线回放和按模型路由启用。配置及回退方式见 [Token 校准](docs/token-calibration.md)。
 
 代码缓存路径、默认分支和模型配置按用户独立存储。提供商目录由管理员维护，用户可在模型配置中选择提供商。
 

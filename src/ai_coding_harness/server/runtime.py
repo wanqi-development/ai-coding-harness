@@ -9,6 +9,7 @@ from dataclasses import dataclass
 from typing import Any, Generic, TypeVar
 
 from ai_coding_harness.agent.llm import build_fallback, build_model
+from ai_coding_harness.agent.tokens.persistence import open_shadow_calibration
 from ai_coding_harness.auth.service import AuthService
 from ai_coding_harness.auth.user_service import UserAdminService
 from ai_coding_harness.config import Settings
@@ -100,6 +101,8 @@ async def open_runtime(
         )
         runs = make_runs(service, database)
         if isinstance(runs, WorkerRunHub):
+            if settings.token_estimation_mode != "legacy":
+                await stack.enter_async_context(open_shadow_calibration(database))
             stack.push_async_callback(runs.shutdown)
         runtime = Runtime(
             settings=settings, database=database, store=store, checkpointer=checkpointer,

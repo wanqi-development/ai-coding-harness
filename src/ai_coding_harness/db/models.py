@@ -15,6 +15,7 @@ from sqlalchemy import (
     Boolean,
     CheckConstraint,
     DateTime,
+    Float,
     ForeignKey,
     ForeignKeyConstraint,
     Index,
@@ -40,6 +41,61 @@ from ai_coding_harness.db.base import Base
 
 _AUTO_BIGINT = BigInteger()
 _JSON = JSONB()
+
+
+class TokenUsageSample(Base):
+    __tablename__ = "token_usage_samples"
+    __table_args__ = (
+        CheckConstraint(
+            "NOT eligible OR (estimated_tokens >= 1000 AND actual_tokens IS NOT NULL AND actual_tokens > 0)",
+            name="ck_token_usage_eligible_counts",
+        ),
+        Index(
+            "ix_token_usage_calibration_window", "calibration_key",
+            text("completed_at DESC"), text("id DESC"), postgresql_where=text("eligible IS TRUE"),
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(_AUTO_BIGINT, primary_key=True, autoincrement=True)
+    attempt_id: Mapped[uuid.UUID] = mapped_column(Uuid, unique=True)
+    logical_call_id: Mapped[uuid.UUID] = mapped_column(Uuid)
+    calibration_key: Mapped[str] = mapped_column(String(64))
+    route_identity: Mapped[list[str]] = mapped_column(_JSON)
+    requested_model: Mapped[str] = mapped_column(Text)
+    resolved_model: Mapped[str | None] = mapped_column(Text)
+    started_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    completed_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    legacy_raw_tokens: Mapped[int] = mapped_column(BigInteger)
+    legacy_calibrated_tokens: Mapped[int] = mapped_column(BigInteger)
+    estimated_tokens: Mapped[int] = mapped_column(BigInteger)
+    calibrated_tokens: Mapped[int] = mapped_column(BigInteger)
+    conservative_tokens: Mapped[int] = mapped_column(BigInteger)
+    profile_version: Mapped[int] = mapped_column(BigInteger)
+    ratio: Mapped[float] = mapped_column(Float)
+    margin: Mapped[float] = mapped_column(Float)
+    actual_tokens: Mapped[int | None] = mapped_column(BigInteger)
+    output_tokens: Mapped[int | None] = mapped_column(BigInteger)
+    cached_input_tokens: Mapped[int | None] = mapped_column(BigInteger)
+    usage_source: Mapped[str | None] = mapped_column(String(32))
+    eligible: Mapped[bool] = mapped_column(Boolean, server_default=sa_false())
+    skip_reason: Mapped[str | None] = mapped_column(String(48))
+
+
+class TokenCalibrationProfile(Base):
+    __tablename__ = "token_calibration_profiles"
+    __table_args__ = (
+        CheckConstraint("sample_count BETWEEN 0 AND 50", name="ck_token_profile_window_size"),
+    )
+
+    calibration_key: Mapped[str] = mapped_column(String(64), primary_key=True)
+    version: Mapped[int] = mapped_column(BigInteger, server_default="0")
+    sample_count: Mapped[int] = mapped_column(Integer, server_default="0")
+    estimated_sum: Mapped[int] = mapped_column(BigInteger, server_default="0")
+    actual_sum: Mapped[int] = mapped_column(BigInteger, server_default="0")
+    ratio: Mapped[float] = mapped_column(Float, server_default="1")
+    p95: Mapped[float] = mapped_column(Float, server_default="0")
+    margin: Mapped[float] = mapped_column(Float, server_default="0.25")
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
 
 
 class PlatformSkill(Base):

@@ -157,29 +157,6 @@ class FileWriteAuditPolicy(DefaultAuditPolicy):
     def capture_metadata(self, output: Any) -> dict[str, Any]:
         return _read_metadata(output)
 
-class SummarizationAuditPolicy(DefaultAuditPolicy):
-    input_keys = (
-        "confidence",
-        "phase_boundary",
-        "reason"
-    )
-
-    def capture_metadata(self, output: Any) -> dict[str, Any]:
-        try:
-            data = json.loads(output)
-        except (TypeError, ValueError):
-            return _preview(output)
-
-        return _fields(
-            data,
-            "decision",
-            "trigger",
-            "usage_ratio",
-            "verified_candidate_tokens",
-            "reclaimable_tokens",
-            "reason",
-        )
-
 
 _DEFAULT = DefaultAuditPolicy()
 _READ = FileReadAuditPolicy()
@@ -197,7 +174,6 @@ _POLICIES: dict[str, ToolAuditPolicy] = {
     "execute": ExecuteAuditPolicy(),
     "write_file": _WRITE,
     "edit_file": _WRITE,
-    "request_context_compaction": SummarizationAuditPolicy(),
 }
 
 

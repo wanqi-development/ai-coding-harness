@@ -256,7 +256,8 @@ def _config_for(
 
 
 def _model_from(
-    cfg: ModelConfig, *, label: str, timeout_seconds: float | None = None,
+    cfg: ModelConfig, *, label: str, settings: Settings | None = None,
+    timeout_seconds: float | None = None,
     sdk_max_retries: int = 0,
 ) -> BaseChatModel:
     """按一份配置走协议 Adapter 建模型；``label`` 只用于报错时指认是谁。"""
@@ -272,6 +273,9 @@ def _model_from(
             stream_usage=True,
             timeout_seconds=timeout_seconds,
             sdk_max_retries=sdk_max_retries,
+            observe_token_usage=settings is not None and settings.token_estimation_mode != "legacy",
+            tokenizer_manifest=settings.token_estimation_manifest if settings is not None else None,
+            tokenizer_encoding_dir=settings.token_estimation_encoding_dir if settings is not None else None,
         ),
     )
 
@@ -285,6 +289,7 @@ def build_model(
     return _model_from(
         cfg,
         label=f"角色 {role!r}",
+        settings=settings,
         timeout_seconds=settings.model_primary_timeout_seconds,
         sdk_max_retries=cfg.max_retries if use_sdk_retries else 0,
     )
@@ -321,6 +326,7 @@ def build_fallback(
     return _model_from(
         _row_config(row, window=row.context_window),
         label="兜底模型（界面配置）",
+        settings=settings,
         timeout_seconds=settings.model_fallback_timeout_seconds,
     )
 
@@ -358,5 +364,8 @@ def build_classifier_model(
             stream_usage=False,
             max_tokens=_CLASSIFIER_MAX_TOKENS,
             temperature_override=temperature_for(cfg.model, 0),
+            observe_token_usage=settings.token_estimation_mode != "legacy",
+            tokenizer_manifest=settings.token_estimation_manifest,
+            tokenizer_encoding_dir=settings.token_estimation_encoding_dir,
         ),
     )

@@ -81,9 +81,9 @@
 
 | 参数 | 默认值 | 作用 |
 | --- | --- | --- |
-| `usage_threshold` | 0.70 | 达到此使用率且候选范围、预计收益和工具批次均符合条件时，提醒 Agent 申请压缩 |
+| `usage_threshold` | 0.70 | 每个 run_id 首次主模型调用前检查一次，达到阈值且候选范围、预计收益和工具批次均符合条件时自动压缩 |
 | `emergency_enabled` | true | 控制按使用率触发的强制压缩。输入预算耗尽和模型报告溢出时仍会启动保护 |
-| `emergency_threshold` | 0.85 | 达到此使用率时直接触发强制压缩 |
+| `emergency_threshold` | 0.85 | 主智能体和子智能体每次调用模型前检查，达到此使用率时优先强制压缩 |
 | `summary_tokens` | 3,000 | 从候选历史 Token 数中扣除的摘要估算量 |
 | `min_reclaimable_tokens` | 4,000 | 普通压缩的预计和实际净回收量下限 |
 | `output_reserve` | 4,096 | 与请求模型的 `max_tokens` 取较大值，预留给输出 |
