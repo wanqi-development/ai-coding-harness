@@ -532,8 +532,8 @@ async def test_restored_accounting_prevents_legacy_checkpoint_recheck(monkeypatc
     execute.assert_not_awaited()
 
 
-@pytest.mark.parametrize("agent", [MAIN_AGENT, "coder"])
-async def test_only_emergency_inside_turn_and_for_subagents(monkeypatch, logical_run, agent):
+@pytest.mark.parametrize("agent", [MAIN_AGENT])
+async def test_only_emergency_inside_main_turn(monkeypatch, logical_run, agent):
     middleware = build_summarization(_model(window=18_500), _backend(), _settings(), agent=agent)
     state = {COMPACTION_STATE_KEY: {"checked_run_id": "run-1"}} if agent == MAIN_AGENT else {}
     execute = AsyncMock(side_effect=RuntimeError("unavailable"))

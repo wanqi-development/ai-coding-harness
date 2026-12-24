@@ -58,6 +58,7 @@ from ai_coding_harness.tools.context import get_configurable
 logger = logging.getLogger(__name__)
 
 COMPACTION_STATE_KEY = "_context_compaction"
+PER_CALL_COMPACTION_AGENTS = frozenset({"coder", "planner", "reviewer"})
 
 
 SUMMARY_MUST_KEEP = """\
@@ -277,6 +278,7 @@ class HarnessSummarizationMiddleware(SummarizationMiddleware):
         messages = self._get_effective_messages(request)
         run_id = current_logical_run.get()
         turn_start = self._turn_start(state, run_id)
+        model_boundary = self._agent in PER_CALL_COMPACTION_AGENTS
         batch_complete = self._batch_complete(state.get("messages", []))
         active = prepare_compaction_counter(request.override(messages=messages), self._active_routes)
         try:
@@ -284,13 +286,18 @@ class HarnessSummarizationMiddleware(SummarizationMiddleware):
         except CompactionEstimateUnavailable:
             active = None
             snapshot = self._snapshot(request, messages, previous)
-        decision = self._controller.decide(snapshot, turn_start=turn_start, batch_complete=batch_complete)
+        decision = self._controller.decide(
+            snapshot, turn_start=turn_start, batch_complete=batch_complete,
+            model_boundary=model_boundary,
+        )
         compact_cutoff = snapshot["candidate_cutoff"]
-        if turn_start and decision["decision"] == "deferred":
+        if (turn_start or model_boundary) and decision["decision"] == "deferred":
             self._audit("decision", **decision)
         update: dict[str, Any] = {}
         policy = self._controller.policy
-        emergency_threshold = policy.emergency_threshold if policy.emergency_enabled else None
+        emergency_threshold = (
+            policy.emergency_threshold if policy.emergency_enabled and not model_boundary else None
+        )
         response = None
         if decision["decision"] == "deferred":
             try:
@@ -304,6 +311,7 @@ class HarnessSummarizationMiddleware(SummarizationMiddleware):
                 decision = self._controller.decide(
                     snapshot, turn_start=turn_start, batch_complete=batch_complete,
                     force_reason="provider_context_overflow",
+                    model_boundary=model_boundary,
                 )
 
         execution = None
@@ -326,6 +334,7 @@ class HarnessSummarizationMiddleware(SummarizationMiddleware):
                     legacy_decision = self._controller.decide(
                         before, turn_start=turn_start, batch_complete=batch_complete,
                         force_reason="provider_context_overflow" if overflow else None,
+                        model_boundary=model_boundary,
                     )
                     snapshot = before
                     decision = legacy_decision

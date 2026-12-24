@@ -1,4 +1,4 @@
-"""Automatic turn-start and emergency compaction policy."""
+"""Automatic turn-start, subagent model-boundary and overflow compaction policy."""
 
 from __future__ import annotations
 
@@ -34,18 +34,23 @@ class ContextCompactionController:
         turn_start: bool,
         batch_complete: bool,
         force_reason: str | None = None,
+        model_boundary: bool = False,
     ) -> dict[str, Any]:
         policy = self.policy
         usage = snapshot.get("usage_ratio", 0.0)
         verified = batch_complete and snapshot.get("candidate_cutoff", 0) > 0
         candidate_tokens = snapshot.get("candidate_tokens", 0) if verified else 0
         reclaimable = max(0, candidate_tokens - policy.summary_tokens)
-        decision, trigger = "deferred", "turn_start"
+        decision, trigger = "deferred", "model_call" if model_boundary else "turn_start"
         if not force_reason and snapshot.get("budget") == 0:
             force_reason = "no_input_budget"
-        if force_reason or (policy.emergency_enabled and usage >= policy.emergency_threshold):
+        if not force_reason and usage >= 1:
+            force_reason = "input_budget_exceeded"
+        if force_reason or (
+            not model_boundary and policy.emergency_enabled and usage >= policy.emergency_threshold
+        ):
             decision, trigger, reason = "forced", "emergency", force_reason or "emergency_threshold"
-        elif not turn_start:
+        elif not (turn_start or model_boundary):
             reason = "not_turn_start"
         elif not batch_complete:
             reason = "incomplete_tool_batch"
