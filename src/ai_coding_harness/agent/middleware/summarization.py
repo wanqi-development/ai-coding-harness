@@ -15,15 +15,6 @@ from deepagents.middleware.summarization import (
     SummarizationMiddleware,
     SummarizationState,
 )
-
-try:  # deepagents >= 0.6.12 的长名字
-    from deepagents.middleware.summarization import (
-        DEEPAGENTS_DEFAULT_SUMMARY_PROMPT as _DEFAULT_SUMMARY_PROMPT,
-    )
-except ImportError:  # deepagents 0.6.11：conda 里实际装的是这个
-    from deepagents.middleware.summarization import (
-        DEFAULT_SUMMARY_PROMPT as _DEFAULT_SUMMARY_PROMPT,
-    )
 from langchain.agents.middleware import (
     ExtendedModelResponse,
     ModelRequest,
@@ -35,20 +26,26 @@ from langchain_core.language_models.chat_models import BaseChatModel
 from langchain_core.messages import AIMessage, ToolMessage
 from langgraph.types import Command
 
+from ai_coding_harness.agent.compaction_prompts import role_summary_prompt
 from ai_coding_harness.agent.guard_state import TurnStop
 from ai_coding_harness.agent.middleware.compaction_controller import (
     CompactionPolicy,
     ContextCompactionController,
 )
 from ai_coding_harness.agent.middleware.context_calibration import CalibratedTokenCounter
-from ai_coding_harness.agent.reasoning_history import strip_reasoning_history
+from ai_coding_harness.agent.middleware.summary_context import load_summary_inputs
+from ai_coding_harness.agent.middleware.summary_input import (
+    WorkingContextSummarizer,
+    sanitize,
+    summary_inputs,
+)
 from ai_coding_harness.agent.tokens.compaction import (
     CompactionCounter,
     CompactionEstimateUnavailable,
     approved_routes,
     prepare_compaction_counter,
 )
-from ai_coding_harness.agent.tokens.recorder import logical_call, record_preflight
+from ai_coding_harness.agent.tokens.recorder import record_preflight
 from ai_coding_harness.agent.turn_context import current_task, current_turn
 from ai_coding_harness.config import Settings
 from ai_coding_harness.observability.logging import MAIN_AGENT
@@ -61,46 +58,7 @@ COMPACTION_STATE_KEY = "_context_compaction"
 PER_CALL_COMPACTION_AGENTS = frozenset({"coder", "planner", "reviewer"})
 
 
-SUMMARY_MUST_KEEP = """\
-## 必须保留（MUST KEEP）
-你只看到被逐出的旧消息；最近一段消息会原样保留，不在你的输入里。
-不要总结或复述最近消息；只保留理解它们所需的前情，以及旧消息里不可恢复的信息。
-
-P0（优先保留；宁可少写背景，也不要丢这些）：
-1. 用户显式约束/纠正：逐字引用关键短句（“不要做 X”“改成 Y”“路径是 Z”“必须先…”），
-   不要改写成概括。只引用约束所在的短句，不要抄整段对话；
-   若原话含 API key/token/密码/完整环境变量，必须打码，只写“已配置”。
-2. 精确标识符：文件路径、函数/类签名、命令串、错误码、版本号、配置键值；原样保留，
-   不要改写、缩写或“整理”。
-3. 当前状态：目标/意图、plan_id、PR 编号/链接/分支/base/head/commit、合并状态、
-   未完成步骤、todo 状态、下一步。
-4. 决策与取舍：已确认的方案、被否决的选项及原因。
-
-P1：
-5. 进度与失败：已完成的步骤、测试/命令结果、失败原因、阻塞/风险/待确认。
-6. 可恢复指针：被压缩的工具输出保留“工具名 + 目标 + tool_call_id（若有）”；
-   完整原文会落盘到会话历史文件（摘要消息里会给出路径）。
-
-P0 反向（MUST DROP，写了等于埋雷）：
-- 不要保留任何“能力 / 形态 / 工具可用性”的结论（如“这轮没有 task”“只能只读”
-  “工具清单里没有 X”）。它们逐轮都可能变，下一轮读摘要时会被当成现状；
-  只保留这一轮实际做了什么、还差什么。
-
-可以丢弃：完整文件内容、完整 diff、重复的工具输出、逐行日志、思考过程。
-长度：800~1200 字；P0 条目可以超出，先删背景叙述。
-"""
-
-
-def _build_summary_prompt() -> str:
-    """默认提示词 + 本项目必须保留清单；插在 ``<messages>`` 之前。"""
-    marker = "<messages>"
-    if marker in _DEFAULT_SUMMARY_PROMPT:
-        return _DEFAULT_SUMMARY_PROMPT.replace(marker, f"{SUMMARY_MUST_KEEP}\n\n{marker}", 1)
-    return f"{_DEFAULT_SUMMARY_PROMPT}\n\n{SUMMARY_MUST_KEEP}"
-
-
-#: 传给 ``SummarizationMiddleware`` 的完整摘要提示词。
-HARNESS_SUMMARY_PROMPT = _build_summary_prompt()
+HARNESS_SUMMARY_PROMPT = role_summary_prompt(MAIN_AGENT)
 
 
 class HarnessSummarizationState(SummarizationState):
@@ -121,6 +79,9 @@ class HarnessSummarizationMiddleware(SummarizationMiddleware):
         window: int,
         policy: CompactionPolicy,
         active_routes: frozenset[str] = frozenset(),
+        database: Any = None,
+        session: Any = None,
+        summary_output_tokens: int = 8_192,
         **kwargs: Any,
     ) -> None:
         super().__init__(*args, **kwargs)
@@ -128,6 +89,9 @@ class HarnessSummarizationMiddleware(SummarizationMiddleware):
         self._window = window
         self._controller = ContextCompactionController(policy)
         self._active_routes = active_routes
+        self._database = database
+        self._session = session
+        self._summary_output_tokens = summary_output_tokens
 
     def _audit(self, stage: str, **fields: Any) -> None:
         task = current_task()
@@ -255,17 +219,28 @@ class HarnessSummarizationMiddleware(SummarizationMiddleware):
         archived, failed_media = await self._aoffload_inline_media(backend, to_summarize)
         if failed_media:
             raise RuntimeError("Context compaction could not archive inline media")
-        summary = await self._acreate_summary(archived)
+        inputs = await load_summary_inputs(
+            request, agent=self._agent, database=self._database, session=self._session,
+        )
+        with summary_inputs(inputs):
+            summary = await self._acreate_summary(archived)
         if not summary or summary == "Previous conversation was too long to summarize.":
             raise RuntimeError("Context compaction did not produce a usable summary")
         file_path = await self._aoffload_to_backend(backend, archived)
         if not file_path:
             raise RuntimeError("Context compaction could not archive conversation history")
-        head = self._build_new_messages_with_path(summary, file_path)
+        original = sanitize(inputs.original_task)
+        working_context = (
+            "## Original Task（系统独立保留的原始任务）\n"
+            + original + "\n\n" + summary
+        ) if original else summary
+        head = self._build_new_messages_with_path(working_context, file_path)
         return [*head, *tail], {
             "cutoff_index": self._compute_state_cutoff(previous, cutoff),
             "summary_message": head[0],
             "file_path": file_path,
+            "original_task": original,
+            "working_context": summary,
         }
 
     async def awrap_model_call(
@@ -402,12 +377,20 @@ class HarnessSummarizationMiddleware(SummarizationMiddleware):
         return ExtendedModelResponse(model_response=response, command=Command(update=update))
 
     async def _acreate_summary(self, messages_to_summarize: list[Any]) -> str:
-        """Do not let historical reasoning leak through the summary request."""
-        cleaned = strip_reasoning_history(messages_to_summarize)
-        with logical_call("summary"):
-            return await super()._acreate_summary(
-                cleaned if cleaned is not None else messages_to_summarize
-            )
+        """Process every source fragment without requiring a trailing Human message."""
+        policy = self._controller.policy
+        # summary_tokens remains a savings estimate, independently of the generation cap.
+        output_tokens = self._summary_output_tokens
+        limit = min(
+            self._lc_helper.trim_tokens_to_summarize or self._window,
+            self._window - max(policy.output_reserve, output_tokens) - policy.safety_margin,
+        )
+        return await WorkingContextSummarizer(
+            model=self._lc_helper._summary_model,
+            prompt=self._lc_helper.summary_prompt,
+            counter=self.token_counter, input_limit=limit, output_tokens=output_tokens,
+            audit=self._audit,
+        ).summarize(messages_to_summarize)
 
     def _record_usage(self, response: Any, estimated: int) -> None:
         """把「这份消息的估算 vs 供应商真值」交给校准器；没有用量就什么也不做。"""
@@ -432,6 +415,8 @@ def build_summarization(
     *,
     agent: str = MAIN_AGENT,
     form: str | None = None,
+    database: Any = None,
+    session: Any = None,
 ) -> HarnessSummarizationMiddleware | None:
     """Build one independent compaction controller for each agent graph."""
     if not settings.context_summary_enabled:
@@ -450,12 +435,15 @@ def build_summarization(
         model,
         backend=backend,
         trigger=None,
-        summary_prompt=HARNESS_SUMMARY_PROMPT,
+        summary_prompt=role_summary_prompt(agent),
         token_counter=CalibratedTokenCounter(model, agent=agent),
         trim_tokens_to_summarize=settings.context_summary_input_tokens,
         agent=agent,
         window=profile_window(model) or settings.fallback_context_window,
         policy=policy,
+        database=database,
+        session=session,
+        summary_output_tokens=settings.context_summary_output_tokens,
         active_routes=approved_routes(settings.token_estimation_active_report)
         if settings.token_estimation_mode == "active" else frozenset(),
     )

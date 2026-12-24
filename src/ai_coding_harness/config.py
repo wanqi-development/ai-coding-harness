@@ -407,10 +407,12 @@ class Settings(BaseSettings):
     )
     # JSON policy overrides keyed by "default", agent role, or main-agent form.
     context_compaction_policies: str = os.getenv("CONTEXT_COMPACTION_POLICIES", "{}")
-    # 摘要调用读取的历史消息上限。原文另行归档，最近消息的保留范围按当次可用输入预算计算。
+    # 每次摘要请求的总输入预算，包含角色提示词、原任务和已有 Working Context。长历史分段处理。
     context_summary_input_tokens: int = int(
         os.getenv("CONTEXT_SUMMARY_INPUT_TOKENS", "40000")
     )
+    # 摘要生成上限，与 summary_tokens 的收益估算含义独立。
+    context_summary_output_tokens: int = Field(default=8_192, gt=0)
     # 单轮输入合计超过这条线记一条 WARNING（只告警，不改变执行）。
     turn_cost_warn_tokens: int = int(
         os.getenv("TURN_COST_WARN_TOKENS", "3000000")

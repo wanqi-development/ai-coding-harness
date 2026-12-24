@@ -62,6 +62,7 @@ class SummarizationAdapter(MiddlewareProvider):
         return build_summarization(
             context.model, context.runtime.backend, context.settings,
             agent=context.role, form=context.main_form,
+            database=context.services.database, session=context.session,
         )
 
 
