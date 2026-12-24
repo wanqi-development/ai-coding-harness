@@ -42,6 +42,13 @@ from ai_coding_harness.agent.middleware.compaction_controller import (
 )
 from ai_coding_harness.agent.middleware.context_calibration import CalibratedTokenCounter
 from ai_coding_harness.agent.reasoning_history import strip_reasoning_history
+from ai_coding_harness.agent.tokens.compaction import (
+    CompactionCounter,
+    CompactionEstimateUnavailable,
+    approved_routes,
+    prepare_compaction_counter,
+)
+from ai_coding_harness.agent.tokens.recorder import logical_call, record_preflight
 from ai_coding_harness.agent.turn_context import current_task, current_turn
 from ai_coding_harness.config import Settings
 from ai_coding_harness.observability.logging import MAIN_AGENT
@@ -112,12 +119,14 @@ class HarnessSummarizationMiddleware(SummarizationMiddleware):
         agent: str,
         window: int,
         policy: CompactionPolicy,
+        active_routes: frozenset[str] = frozenset(),
         **kwargs: Any,
     ) -> None:
         super().__init__(*args, **kwargs)
         self._agent = agent
         self._window = window
         self._controller = ContextCompactionController(policy)
+        self._active_routes = active_routes
 
     def _audit(self, stage: str, **fields: Any) -> None:
         task = current_task()
@@ -139,17 +148,19 @@ class HarnessSummarizationMiddleware(SummarizationMiddleware):
             extra={"agent": self._agent},
         )
 
-    def _budget(self, request: ModelRequest) -> int:
+    def _input_limit(self, request: ModelRequest) -> int:
         policy = self._controller.policy
         configured_output = getattr(request.model, "max_tokens", None) or 0
-        overhead = self._count_tokens([], request.system_message, request.tools)
         return max(
             0,
             self._window
-            - overhead
             - max(policy.output_reserve, configured_output)
             - policy.safety_margin,
         )
+
+    def _budget(self, request: ModelRequest) -> int:
+        overhead = self._count_tokens([], request.system_message, request.tools)
+        return max(0, self._input_limit(request) - overhead)
 
     def _candidate(
         self,
@@ -157,10 +168,14 @@ class HarnessSummarizationMiddleware(SummarizationMiddleware):
         previous_event: dict[str, Any] | None,
         *,
         budget: int,
+        active: CompactionCounter | None = None,
     ) -> tuple[int, list[str]]:
         """Retain a quarter of this request's input budget, respecting complete tool batches."""
         # 同一个 Agent 可处理不同预算的请求。只修改本次切分用的副本，复用上游的工具批次保护。
         helper = copy(self._lc_helper)
+        if active is not None:
+            helper.token_counter = active.history
+            helper._partial_token_counter = active.history
         helper.keep = ("tokens", max(1, budget // 4))
         cutoff = min(helper._determine_cutoff_index(messages), max(0, len(messages) - 1))
         if cutoff <= (1 if previous_event else 0) or isinstance(messages[cutoff], ToolMessage):
@@ -177,12 +192,18 @@ class HarnessSummarizationMiddleware(SummarizationMiddleware):
         request: ModelRequest,
         messages: list[Any],
         previous_event: dict[str, Any] | None,
+        *,
+        active: CompactionCounter | None = None,
     ) -> dict[str, Any]:
         # 纯上下文的token数量
-        history_tokens = self._count_tokens(messages, None, None)
-        # 可使用的总的token数，去除系统提示词，工具信息，输出。安全余量
-        budget = self._budget(request)
-        cutoff, refs = self._candidate(messages, previous_event, budget=budget)
+        if active is not None:
+            history_tokens, overhead = active.counts(request, messages)
+            budget = max(0, self._input_limit(request) - overhead)
+        else:
+            history_tokens = self._count_tokens(messages, None, None)
+            budget = self._budget(request)
+        cutoff, refs = self._candidate(messages, previous_event, budget=budget, active=active)
+        candidate = messages[int(bool(previous_event)) : cutoff]
         return {
             "usage_ratio": history_tokens / max(1, budget),
             "budget": budget,
@@ -190,8 +211,10 @@ class HarnessSummarizationMiddleware(SummarizationMiddleware):
             "candidate_ids": refs,
             "candidate_cutoff": cutoff,
             "candidate_tokens": (
-                self._count_tokens(messages[int(bool(previous_event)) : cutoff], None, None) if cutoff else 0
+                (active.history(candidate) if active is not None else self._count_tokens(candidate, None, None))
+                if cutoff else 0
             ),
+            **({"counter": "active", "profile_version": active.profile.version} if active is not None else {}),
         }
 
     @staticmethod
@@ -255,16 +278,28 @@ class HarnessSummarizationMiddleware(SummarizationMiddleware):
         run_id = current_logical_run.get()
         turn_start = self._turn_start(state, run_id)
         batch_complete = self._batch_complete(state.get("messages", []))
-        snapshot = self._snapshot(request, messages, previous)
+        active = prepare_compaction_counter(request.override(messages=messages), self._active_routes)
+        try:
+            snapshot = self._snapshot(request, messages, previous, active=active)
+        except CompactionEstimateUnavailable:
+            active = None
+            snapshot = self._snapshot(request, messages, previous)
         decision = self._controller.decide(snapshot, turn_start=turn_start, batch_complete=batch_complete)
         compact_cutoff = snapshot["candidate_cutoff"]
         if turn_start and decision["decision"] == "deferred":
             self._audit("decision", **decision)
         update: dict[str, Any] = {}
+        policy = self._controller.policy
+        emergency_threshold = policy.emergency_threshold if policy.emergency_enabled else None
         response = None
         if decision["decision"] == "deferred":
             try:
-                response = await handler(request.override(messages=messages))
+                outbound = request.override(messages=messages)
+                record_preflight(
+                    snapshot, compacted=False, request=outbound, input_limit=self._input_limit(outbound),
+                    emergency_threshold=emergency_threshold,
+                )
+                response = await handler(outbound)
             except ContextOverflowError:
                 decision = self._controller.decide(
                     snapshot, turn_start=turn_start, batch_complete=batch_complete,
@@ -280,10 +315,30 @@ class HarnessSummarizationMiddleware(SummarizationMiddleware):
             started = time.perf_counter()
             try:
                 compacted, event = await self._execute_compaction(request, messages, compact_cutoff)
-                after = self._count_tokens(compacted, None, None)
-                saved = snapshot["history_tokens"] - after
+                before = snapshot
+                try:
+                    after = self._snapshot(request, compacted, event, active=active)
+                except CompactionEstimateUnavailable:
+                    active = None
+                    overflow = decision["reason"] == "provider_context_overflow"
+                    before = self._snapshot(request, messages, previous)
+                    allowed = before["candidate_cutoff"]
+                    legacy_decision = self._controller.decide(
+                        before, turn_start=turn_start, batch_complete=batch_complete,
+                        force_reason="provider_context_overflow" if overflow else None,
+                    )
+                    snapshot = before
+                    decision = legacy_decision
+                    forced = decision["decision"] == "forced"
+                    if (
+                        decision["decision"] == "deferred" or compact_cutoff > allowed
+                        or (not forced and compact_cutoff != allowed)
+                    ):
+                        raise CompactionEstimateUnavailable() from None
+                    after = self._snapshot(request, compacted, event)
+                saved = before["history_tokens"] - after["history_tokens"]
                 min_saved = 1 if forced else max(1, self._controller.policy.min_reclaimable_tokens)
-                if saved < min_saved or after > self._budget(request):
+                if saved < min_saved or after["history_tokens"] > after["budget"]:
                     raise ContextOverflowError("Compaction did not reclaim enough context")
             except Exception:
                 logger.warning("Context compaction failed for %s", self._agent, exc_info=True)
@@ -293,7 +348,7 @@ class HarnessSummarizationMiddleware(SummarizationMiddleware):
             else:
                 messages = compacted
                 update["_summarization_event"] = event
-                snapshot = self._snapshot(request, messages, event)
+                snapshot = after
                 execution = {
                     "decision": decision["decision"],
                     "trigger": decision["trigger"],
@@ -306,7 +361,13 @@ class HarnessSummarizationMiddleware(SummarizationMiddleware):
 
         if response is None:
             try:
-                response = await handler(request.override(messages=messages))
+                outbound = request.override(messages=messages)
+                record_preflight(
+                    snapshot, compacted=execution is not None, request=outbound,
+                    input_limit=self._input_limit(outbound),
+                    emergency_threshold=emergency_threshold,
+                )
+                response = await handler(outbound)
             except ContextOverflowError:
                 self._pause("provider_context_overflow", snapshot)
         self._record_usage(response, self._count_tokens(messages, request.system_message, request.tools))
@@ -334,9 +395,10 @@ class HarnessSummarizationMiddleware(SummarizationMiddleware):
     async def _acreate_summary(self, messages_to_summarize: list[Any]) -> str:
         """Do not let historical reasoning leak through the summary request."""
         cleaned = strip_reasoning_history(messages_to_summarize)
-        return await super()._acreate_summary(
-            cleaned if cleaned is not None else messages_to_summarize
-        )
+        with logical_call("summary"):
+            return await super()._acreate_summary(
+                cleaned if cleaned is not None else messages_to_summarize
+            )
 
     def _record_usage(self, response: Any, estimated: int) -> None:
         """把「这份消息的估算 vs 供应商真值」交给校准器；没有用量就什么也不做。"""
@@ -385,4 +447,6 @@ def build_summarization(
         agent=agent,
         window=profile_window(model) or settings.fallback_context_window,
         policy=policy,
+        active_routes=approved_routes(settings.token_estimation_active_report)
+        if settings.token_estimation_mode == "active" else frozenset(),
     )

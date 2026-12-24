@@ -9,12 +9,17 @@ thinking parameters stay inside the adapter; callers only declare ``enabled`` or
 from __future__ import annotations
 
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, Literal, Protocol
 
 from langchain.chat_models import init_chat_model
 from langchain_core.language_models import BaseChatModel, ModelProfile
 
 from ai_coding_harness.agent.chat_model import ReasoningContentChatOpenAI
+from ai_coding_harness.agent.tokens.model_observation import (
+    ObservedChatAnthropic,
+    ObservedChatOpenAI,
+)
 from ai_coding_harness.config import (
     ANTHROPIC_PROTOCOL,
     DEFAULT_PROVIDER_PROTOCOL,
@@ -34,6 +39,9 @@ class ModelBuildOptions:
     temperature_override: float | None = None
     timeout_seconds: float | None = None
     sdk_max_retries: int | None = None
+    observe_token_usage: bool = False
+    tokenizer_manifest: Path | None = None
+    tokenizer_encoding_dir: Path | None = None
 
 
 class ChatModelAdapter(Protocol):
@@ -124,7 +132,8 @@ class OpenAICompatibleAdapter:
             )
         if options.max_tokens is not None:
             kwargs["max_tokens"] = options.max_tokens
-        return ReasoningContentChatOpenAI(**kwargs)
+        model_class = ObservedChatOpenAI if options.observe_token_usage else ReasoningContentChatOpenAI
+        return model_class(**kwargs)
 
 
 class AnthropicAdapter:
@@ -156,6 +165,8 @@ class AnthropicAdapter:
             kwargs["temperature"] = 1.0
             kwargs["thinking"] = {"type": "enabled", "budget_tokens": 4096}
 
+        if options.observe_token_usage:
+            return ObservedChatAnthropic(model=config.model, **kwargs)
         model = init_chat_model(
             config.model,
             model_provider="anthropic",
@@ -186,7 +197,12 @@ def build_chat_model(
         supported = " / ".join(sorted(_ADAPTERS))
         raise ValueError(f"不支持的模型协议 {config.protocol!r}；可选：{supported}")
 
-    model = adapter.build(config, options or ModelBuildOptions())
+    options = options or ModelBuildOptions()
+    model = adapter.build(config, options)
+    if isinstance(model, (ObservedChatOpenAI, ObservedChatAnthropic)):
+        model.configure_token_estimator(
+            config.provider, options.tokenizer_manifest, options.tokenizer_encoding_dir
+        )
     if config.context_window > 0:
         model.profile = ModelProfile(max_input_tokens=config.context_window)
     return model

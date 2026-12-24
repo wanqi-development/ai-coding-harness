@@ -2,10 +2,12 @@
 
 
 import logging
+from contextlib import nullcontext
 
 from langchain_core.language_models.chat_models import BaseChatModel
 
 from ai_coding_harness.agent.llm import build_classifier_model
+from ai_coding_harness.agent.tokens.recorder import logical_call
 from ai_coding_harness.agent.turn_context import TurnAccounting, TurnRequest
 from ai_coding_harness.config import Settings
 from ai_coding_harness.db import Database, dao
@@ -88,8 +90,13 @@ class TurnIntent:
         self, message: str, context: TurnRequest, *, user_id: int | None = None,
         accounting: TurnAccounting,
     ) -> IntentDecision:
-        return await detect_intent(
-            message, model=self._classifier_for(user_id),
-            timeout=self._settings.intent_timeout_seconds, usage=accounting.intent_usage,
-            previous_intent=context.previous_intent, dialogue=context.dialogue,
-        )
+        model = self._classifier_for(user_id)
+        scope = logical_call("classification") if callable(
+            getattr(model, "token_request_preview", None)
+        ) else nullcontext()
+        with scope:
+            return await detect_intent(
+                message, model=model,
+                timeout=self._settings.intent_timeout_seconds, usage=accounting.intent_usage,
+                previous_intent=context.previous_intent, dialogue=context.dialogue,
+            )

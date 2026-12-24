@@ -456,6 +456,8 @@ AUTH_LOGIN_LOCK_SECONDS=60
 
 上下文告警线和意图澄清阈值由服务端 `Settings` 在启动时确定。压缩策略可在启动前通过 `CONTEXT_COMPACTION_POLICIES` 配置默认策略及角色覆盖项。单个模型的输入窗口在「模型配置」中设置。
 
+Token 估算支持影子采集、离线回放和按模型路由启用。配置及回退方式见 [Token 校准](docs/token-calibration.md)。
+
 代码缓存路径、默认分支和模型配置按用户独立存储。提供商目录由管理员维护，用户可在模型配置中选择提供商。
 
 ### Multi Worker 配置

@@ -42,8 +42,19 @@ from ai_coding_harness.agent.profiles import (
     QA_FORM,
     SKILL_CREATOR_FORM,
 )
+from ai_coding_harness.agent.tokens.recorder import logical_call
 
 MiddlewareStack = tuple[type[MiddlewareProvider], ...]
+
+
+class TokenObservationMiddleware(AgentMiddleware, MiddlewareProvider):
+    @classmethod
+    def should_load(cls, context: MiddlewareContext) -> bool:
+        return context.settings.token_estimation_mode != "legacy"
+
+    async def awrap_model_call(self, request, handler):
+        with logical_call("agent"):
+            return await handler(request)
 
 # 先计入工具预算，再检查权限。读取和委派被拒绝时不计入重复调用。
 _BOUNDARY: MiddlewareStack = (
@@ -65,6 +76,7 @@ _CALLS: MiddlewareStack = (
     HistoryRepairMiddleware,
     # 先注入角色技能，让压缩预算与模型请求使用同一份系统提示词。
     RoleSkillsMiddleware,
+    TokenObservationMiddleware,
     # 备用模型复用已脱敏、已压缩的请求。
     SummarizationAdapter,
     FallbackMiddleware,
