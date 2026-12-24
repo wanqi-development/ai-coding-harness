@@ -15,7 +15,7 @@ from dataclasses import replace
 from typing import Any
 
 import httpx
-from langchain_core.tools import BaseTool, tool
+from langchain_core.tools import BaseTool, StructuredTool, tool
 from pydantic import BaseModel, Field
 
 from ai_coding_harness.agent.turn_context import current_pr, current_turn
@@ -103,9 +103,26 @@ class CreatePullRequestArgs(BaseModel):
     base: str = Field(default="", description="兼容参数，绑定任务后从任务读取目标分支。")
 
 
+class PullRequestNumberArgs(BaseModel):
+    number: int = Field(description="PR 编号。")
+
+
+class CommentPullRequestArgs(PullRequestNumberArgs):
+    body: str = Field(description="评论内容（审查结论与关键问题）。")
+
+
+class ClosePullRequestArgs(PullRequestNumberArgs):
+    comment: str = Field(default="", description="关闭原因，非空时先发布评论再关闭。")
+
+
+class GetPullRequestArgs(BaseModel):
+    source: str = Field(description="仓库地址、owner/repo 或 PR 链接。")
+    state: str = Field(default="all", description="仓库 PR 状态筛选，open / closed / merged / all。")
+
+
 def build_pr_tools(
     settings: Settings,
-    repo: RepoSpec,
+    repo: RepoSpec | None,
     *,
     database: Database | None = None,
     session_id: int | None = None,
@@ -114,6 +131,25 @@ def build_pr_tools(
     pull_tracker: PullTracker | None = None,
 ) -> list[BaseTool]:
     """Build the ``create_pr`` / ``comment_pr`` / ``list_pr_comments`` tools bound to a session repo."""
+    if repo is None:
+        from ai_coding_harness.agent.middleware.work_task_binding import binding_required
+
+        async def require_binding(**arguments: Any) -> str:
+            return binding_required(arguments)
+
+        return [
+            StructuredTool.from_function(
+                coroutine=require_binding, name=name, description=description,
+                args_schema=schema,
+            )
+            for name, description, schema in (
+                ("create_pr", "创建或复用 PR，先用 openWorkTask 绑定目标任务及工作区。", CreatePullRequestArgs),
+                ("comment_pr", "发布 PR 评论，先用 openWorkTask 绑定目标工作区。", CommentPullRequestArgs),
+                ("list_pr_comments", "读取 PR 评论，先用 openWorkTask 绑定目标工作区。", PullRequestNumberArgs),
+                ("get_pr_info", "查询 PR，先用 openWorkTask 绑定目标工作区。", GetPullRequestArgs),
+                ("close_pr", "按用户授权关闭 PR，先用 openWorkTask 绑定目标工作区。", ClosePullRequestArgs),
+            )
+        ]
     client = build_git_client(settings, repo)
     tracker = pull_tracker
     if tracker is None and database is not None and session_id is not None:
@@ -284,7 +320,7 @@ def build_pr_tools(
             + (f"\n{warning}" if warning else "")
         )
 
-    @tool
+    @tool(args_schema=CommentPullRequestArgs)
     async def comment_pr(number: int, body: str) -> str:
         """在指定 PR 上发布评论（用于代码审查结论）。
 
@@ -308,7 +344,7 @@ def build_pr_tools(
             return f"评论失败：{data['error']}"
         return f"评论已发布：{data.get('html_url')}"
 
-    @tool
+    @tool(args_schema=PullRequestNumberArgs)
     async def list_pr_comments(number: int) -> str:
         """读取指定 PR 上已有的评论（含审查结论与问题清单）。
 
@@ -326,7 +362,7 @@ def build_pr_tools(
             return f"获取 PR 评论失败：{data.get('error', '接口返回了非列表结果')}"
         return _format_pr_comments(data)
 
-    @tool
+    @tool(args_schema=GetPullRequestArgs)
     async def get_pr_info(source: str, state: str = "all") -> str:
         """查看仓库的 PR（输入可以是仓库，也可以是某个 PR 链接）。
 
@@ -382,7 +418,7 @@ def build_pr_tools(
             return f"{owner}/{name} 没有符合条件的 PR。"
         return _format_pr_list(owner, name, pulls)
 
-    @tool
+    @tool(args_schema=ClosePullRequestArgs)
     async def close_pr(number: int, comment: str = "") -> str:
         """关闭指定 PR（不合并）。
 

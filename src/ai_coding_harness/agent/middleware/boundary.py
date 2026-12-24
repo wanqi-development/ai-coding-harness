@@ -82,12 +82,16 @@ class BoundaryMiddleware(AgentMiddleware, MiddlewareProvider):
         if context.is_skill_creator:
             return cls(policy)
         if context.needs_repository:
+            business_tools = {
+                "getActiveWorkTask", "recordTaskSubmission", "updateWorkTask",
+                "get_pr_info", "list_pr_comments", "create_pr", "comment_pr", "close_pr",
+            } if context.is_main and context.profile.can_deliver else set()
             policy = replace(policy, writes_project=False, write_roots=(), hidden_tools=policy.hidden_tools | {
                 "execute", "ls", "read_file", "glob", "grep", "edit_file", "write_file",
                 "sync_repo_code", "getExecutionEnvironment", "read_repo_memory", "save_repo_memory",
                 "getActiveWorkTask", "recordTaskSubmission", "updateWorkTask",
                 "get_pr_info", "list_pr_comments", "create_pr", "comment_pr", "close_pr",
-            })
+            } - business_tools)
         approval = GitApprovalContext(
             database=context.services.database,
             session_id=session.db_id,

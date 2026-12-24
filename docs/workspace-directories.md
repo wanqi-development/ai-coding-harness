@@ -81,3 +81,14 @@ bubblewrap。因此项目代码在会话销毁后仍保留；同一会话重建�
 - `ai-coding-implementation`（coding）：写 `/ai_coding/project`，其余只读 —— 由主控编码形态与 `coder` 执行。
 - `repo-bootstrap-analysis`：project 只读，中间文件写 `/ai_coding/tmp`，**报告进回复、不落文件** —— 执行者（编码形态 / qa / `planner`）口径一致；`planner` 只跑其中的只读部分，产物并入方案。结论最终由 coding 收尾写回仓库记忆。
 - `code-review`：project 只读，写 `/ai_coding/review` + `/ai_coding/tmp` —— 由 `reviewer` 执行。
+
+
+## Coding 主控的任务绑定
+
+Coding 主控在每次模型调用前收到本轮工作区绑定状态、操作类型、目标约束及本会话最多 10 条活跃任务候选。候选查询按用户、会话和仓库绑定限定，只读查询保留现有任务状态。候选仅用于核对目标，绑定和授权仍由原任务流程校验。
+
+未绑定时，PR 查询、创建、评论、关闭及任务管理工具保持可见。调用返回 `WORKSPACE_REQUIRED` 和 `next_tool=openWorkTask`，模型核对目标后单独绑定，成功后重试原操作。PR 引导工具与绑定后的真实工具复用参数模型。创建 PR、登记提交和更新任务还要求绑定具体代码任务。
+
+仓库文件和命令工具随工作区绑定开放。QA、Plan、审查主控和子智能体沿用各自的工具边界。绑定失败后的原目标约束、关闭工具的独立调用要求及现有 Git 审批继续生效。纯问答和诊断结果解释允许直接回答。
+
+入口为 `agent/middleware/work_task_binding.py`、`tools/register.py`、`tools/git.py` 和 `agent/middleware/boundary.py`。

@@ -103,6 +103,21 @@ def _session_tasks(session: Session):
     )
 
 
+async def list_session_task_candidates(db: AsyncSession, *, session: Session) -> list[dict[str, Any]]:
+    """Read bounded candidates without refreshing PRs or changing task state."""
+    if session.user_id is None or not session.repositories:
+        return []
+    rows = await db.scalars(_session_tasks(session).where(
+        WorkTask.session_repo_id.in_(session.repositories),
+        WorkTask.status.in_(ACTIVE_TASK_STATUSES),
+    ).order_by(WorkTask.id.desc()).limit(10))
+    return [{
+        "task_id": row.id, "session_repo_id": row.session_repo_id,
+        "plan_id": row.plan_id, "status": row.status, "branch": row.branch,
+        "base_ref": row.base_ref,
+    } for row in rows]
+
+
 async def get_task_by_id(
     db: AsyncSession, *, session: Session, task_id: int, session_repo_id: int | None = None,
     lock: bool = False,

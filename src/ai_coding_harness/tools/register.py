@@ -206,7 +206,7 @@ def build_main_tools(
             review_only=review_only,
             pull_tracker=pulls,
         )
-    } if repo is not None else {}
+    } if repo is not None or form == ORCHESTRATE_FORM else {}
     memory_kinds = (
         QA_KINDS
         if form in (QA_FORM, PLAN_FORM)

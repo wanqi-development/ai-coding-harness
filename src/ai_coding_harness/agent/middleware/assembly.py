@@ -36,6 +36,7 @@ from ai_coding_harness.agent.middleware.tool_integrity import (
     HistoryRepairMiddleware,
     ToolCallIdMiddleware,
 )
+from ai_coding_harness.agent.middleware.work_task_binding import WorkTaskBindingMiddleware
 from ai_coding_harness.agent.profiles import (
     ORCHESTRATE_FORM,
     PLAN_FORM,
@@ -94,7 +95,7 @@ _REPOSITORY_GUARDS: MiddlewareStack = (*_BOUNDARY, MemoryAdapter, ReadGuardMiddl
 QA_STACK: MiddlewareStack = (*_REPOSITORY_GUARDS, *_CALLS)
 PLAN_STACK: MiddlewareStack = (*_REPOSITORY_GUARDS, *_CALLS)
 ORCHESTRATE_STACK: MiddlewareStack = (
-    *_REPOSITORY_GUARDS, DelegationGateMiddleware, *_CALLS,
+    *_REPOSITORY_GUARDS, WorkTaskBindingMiddleware, DelegationGateMiddleware, *_CALLS,
 )
 SKILL_CREATOR_STACK: MiddlewareStack = (
     *_BOUNDARY, ReadGuardMiddleware, DelegationGateMiddleware, *_CALLS,

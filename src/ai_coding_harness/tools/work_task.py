@@ -630,7 +630,7 @@ def build_work_task_tools(ctx: WorkTaskContext) -> list[BaseTool]:
         operation: TaskOperation = "verify",
         review_id: int | None = None,
     ) -> str:
-        """Bind this turn to a code task before dispatching coder.
+        """Bind this turn to its repository work target before PR operations, task updates or coder delegation.
 
         For an existing active task use ``same``. For a new request use ``new``;
         a linked PR is refreshed before deciding whether that task has ended.
