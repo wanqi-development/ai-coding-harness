@@ -3,6 +3,8 @@ import { computed, nextTick, onMounted, onUnmounted, ref, shallowRef, watch } fr
 import {
   cancelChat,
   consumeStream,
+  openExecutionStream,
+  type ExecutionSnapshot,
   createSession,
   bindSessionRepository,
   getSessionRepositories,
@@ -32,7 +34,6 @@ import {
   setUnauthorizedHandler,
   listSessions,
   postChat,
-  subscribeExecution,
   type ChatEvent,
   type ClarificationAnswer,
   type ClarificationInfo,
@@ -1805,7 +1806,29 @@ function attachStream(msg: Message, isCurrent: () => boolean) {
       append(`\n[错误] ${ev.error}`)
     }
   }
-  return { onEvent, flush, append, clearTemporary }
+  const replaceSnapshot = (snapshot: ExecutionSnapshot) => {
+    if (!isCurrent()) return
+    if (timer) clearTimeout(timer)
+    timer = 0
+    pending = []
+    msg.parts = []
+    msg.usage = undefined
+    msg.changes = undefined
+    msg.recordId = undefined
+    msg.at = ''
+    msg.elapsedMs = undefined
+    if (snapshot.record) {
+      Object.assign(msg, recordToMessage({ ...snapshot.record, type: 'assistant' }))
+    }
+    msg.runId = snapshot.run_id
+    if (!snapshot.done) {
+      msg.at = ''
+      msg.elapsedMs = undefined
+    }
+    for (const event of snapshot.events) onEvent(event)
+    flush()
+  }
+  return { onEvent, flush, append, clearTemporary, replaceSnapshot }
 }
 
 /**
@@ -1823,7 +1846,7 @@ async function runStream(
 ) {
   const isCurrent = () =>
     generation === streamGeneration && currentId.value === id
-  const { onEvent, flush, append, clearTemporary } = attachStream(msg, isCurrent)
+  const { onEvent, flush, append, clearTemporary, replaceSnapshot } = attachStream(msg, isCurrent)
   let completed = false
   let receivedCard = false
   let paused = false
@@ -1840,9 +1863,20 @@ async function runStream(
         if (ev.type === 'interrupt' && ev.interrupt) paused = true
         if (ev.type === 'error') failed = true
         if (ev.type === 'done') cancelled = ev.cancelled === true
+        if (ev.type === 'done' && ev.paused) paused = true
         onEvent(ev)
       },
       signal,
+      {
+        onSnapshot: async (snapshot) => {
+          if (!isCurrent()) return
+          receivedCard = false
+          paused = snapshot.status === 'paused' || snapshot.events.some((ev) => ev.type === 'interrupt')
+          failed = snapshot.events.some((ev) => ev.type === 'error')
+          cancelled = snapshot.status === 'cancelled'
+          replaceSnapshot(snapshot)
+        },
+      },
     )
   } catch (e: any) {
     // 用户点的终止：AbortError 不是故障，那行「错误」不发，收尾标记在下面补
@@ -1850,6 +1884,13 @@ async function runStream(
   } finally {
     cancelled ||= isCurrent() && stopping.value && signal?.aborted === true
     const pausedForApproval = paused && !cancelled && !failed
+    if (pausedForApproval && isCurrent() && !pendingInterrupt.value) {
+      const pending = await getPendingInterrupt(id).catch(() => null)
+      if (isCurrent()) {
+        pendingInterrupt.value = pending
+        pendingInterruptOpen.value = pending !== null
+      }
+    }
     const ended = !pausedForApproval && (completed || cancelled || failed)
     if (cancelled) append(`\n\n${TERMINATED}`)
     if (ended) clearTemporary()
@@ -2101,29 +2142,22 @@ async function attachRunning(id: string, executionId: string, expectedRunId?: st
   activity.value = '正在接续本轮'
   const current = () => currentId.value === id && generation === streamGeneration && streamAbort === controller
   let runId = expectedRunId
+  let msg: Message | undefined
   try {
-    const resp = await subscribeExecution(id, executionId, 0, controller.signal)
-    if (!current()) return
-    runId = resp.headers.get('X-Run-ID') ?? expectedRunId
-    if (!runId || (expectedRunId && runId !== expectedRunId)) {
-      controller.abort()
-      setNotice('无法确认消息所属轮次，请刷新会话。')
+    const resp = await openExecutionStream(id, executionId, (snapshot) => {
+      if (!current()) return
+      runId = snapshot.run_id
+      msg = ensureAssistant<Message>(messages.value, runId, () => ({ role: 'assistant', parts: [], at: '' }))
+      const lastUser = [...messages.value].reverse().find((item) => item.role === 'user')
+      const startedAt = lastUser ? Date.parse(lastUser.at) : NaN
+      msg.startedAt ??= Number.isFinite(startedAt) ? startedAt : Date.now()
+      attachStream(msg, current).replaceSnapshot(snapshot)
+    }, controller.signal, expectedRunId)
+    if (!current() || !msg) return
+    if (!resp) {
+      setNotice('本轮输出暂不可恢复，请重新加载聊天记录。')
       return
     }
-    // 该轮可能早于当前历史分页，也可能尚未写入首个快照。
-    const snapshot = assistantForRun(messages.value, runId)
-      ? undefined
-      : await getChatSnapshot(id, runId).catch(() => undefined)
-    if (!current()) return
-    const msg = ensureAssistant<Message>(messages.value, runId, () =>
-      (snapshot && recordToMessage(snapshot)) ?? { role: 'assistant', parts: [], at: '' },
-    )
-    const lastUser = [...messages.value].reverse().find((item) => item.role === 'user')
-    const startedAt = lastUser ? Date.parse(lastUser.at) : NaN
-    msg.startedAt ??= Number.isFinite(startedAt) ? startedAt : Date.now()
-    msg.at = ''
-    msg.elapsedMs = undefined
-    scrollToBottom()
     await runStream(id, resp, msg, generation, controller.signal)
   } catch {
     // 订阅之前流可能已过期，仍可按同一轮次读取数据库中的最终结果。
