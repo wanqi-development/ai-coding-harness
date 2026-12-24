@@ -15,12 +15,14 @@ from uuid import uuid4
 import httpx
 from deepagents.backends.protocol import BackendProtocol
 from langchain_core.tools import BaseTool, tool
+from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 
 from ai_coding_harness.agent.pr_state import PrReviewTarget, PrState
 from ai_coding_harness.agent.turn_context import current_plan, current_pr, current_task
 from ai_coding_harness.core.codeplatform import Platform
 from ai_coding_harness.db import Database, dao
+from ai_coding_harness.db.models import TaskSubmission, WorkTask
 from ai_coding_harness.server.pull_tracking import PullTracker
 from ai_coding_harness.tools.pr_client import PrClient, pull_state, pull_summary
 
@@ -404,6 +406,18 @@ def build_review_tools(ctx: ReviewContext) -> list[BaseTool]:
                         else None
                     ),
                 )
+                bound = current_task()
+                if stage == "local" and bound and bound.task_id and not version.dirty:
+                    review.submission_id = await db.scalar(
+                        select(TaskSubmission.id).join(WorkTask, WorkTask.id == TaskSubmission.task_id).where(
+                            WorkTask.id == bound.task_id, WorkTask.session_id == ctx.session_id,
+                            WorkTask.session_repo_id == bound.session_repo_id, WorkTask.plan_id == plan_id,
+                            WorkTask.latest_commit_sha == version.head_sha,
+                            TaskSubmission.commit_sha == version.head_sha,
+                        )
+                    )
+                    await db.flush()
+                    await db.refresh(review)
                 payload = dao.review_payload(review, items)
         except (TypeError, ValueError) as exc:
             return f"审查未保存：{exc}"

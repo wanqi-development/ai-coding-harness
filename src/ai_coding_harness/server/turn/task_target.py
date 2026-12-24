@@ -17,6 +17,7 @@ class WorkTarget(BaseModel):
     plan_id: int | None = Field(default=None, gt=0)
     pr_number: int | None = Field(default=None, gt=0)
     session_repo_id: int | None = Field(default=None, gt=0)
+    review_id: int | None = Field(default=None, gt=0)
     operation: TaskOperation = "verify"
     requirement: str
     relation: TASK_RELATION | None = None
@@ -29,6 +30,14 @@ class WorkTarget(BaseModel):
             raise ValueError("指定任务 ID 时请省略方案和 PR。")
         if self.plan_id is not None and self.pr_number is not None:
             raise ValueError("请选择一个方案或 PR。")
+        if self.operation == "repair":
+            if self.pr_number is not None or self.relation != "same":
+                raise ValueError("修复本地审查须续接原任务，远程 PR 请按 PR 绑定。")
+            if not (self.task_id or self.review_id or self.plan_id):
+                raise ValueError("请指定任务、审查或方案编号。")
+            return self
+        if self.review_id is not None:
+            raise ValueError("仅 repair 接受本地审查编号。")
         if self.task_id is None and self.plan_id is None and self.pr_number is None and self.session_repo_id is None:
             raise ValueError("请选择一个方案、PR 或会话仓库。")
         return self
@@ -155,10 +164,16 @@ def _apply_workspace(workspace, target, payload):
     return workspace.with_task(bound, payload)
 
 
-async def bind_work_target(manager, database, records, session, runtime, target: WorkTarget, *, saved=None, scope=None):
+async def bind_work_target(manager, database, records, session, runtime, target: WorkTarget, *, saved=None, scope=None, user_message=""):
     """Prepare, validate and publish the workspace together before assembling its tools."""
     if session.user_id is None:
         raise ValueError("工作目标缺少所属用户，不能绑定任务。")
+    if target.operation == "repair":
+        from .local_repair import bind_local_repair
+
+        return await bind_local_repair(manager, database, session, runtime, target, user_message, saved)
+    if isinstance(runtime, Workspace) and runtime.task.operation == "repair":
+        raise ValueError("本轮已绑定审查修复，不能切换到实施或交付。")
     restoring = saved is not None
     if scope is not None and not any((target.task_id, target.plan_id, target.pr_number)):
         scope.check_repository_fallback()
@@ -170,7 +185,7 @@ async def bind_work_target(manager, database, records, session, runtime, target:
             raise ValueError("本轮已绑定其他工作区，请沿用当前目标。")
         if (
             not restoring and target.plan_id is not None and target.operation in {"execute", "resume"}
-            and runtime.task.task_id is not None and not runtime.task.delivery_only
+            and runtime.task.task_id is not None and not runtime.task.plan_read_only
         ):
             # A planner repair or a failed step can change the plan between dispatches.
             # Reuse the verified checkout, but recheck the same task and start the plan again.

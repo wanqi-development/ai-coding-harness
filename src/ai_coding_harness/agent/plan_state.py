@@ -15,7 +15,9 @@ class PlanState:
 
     def bind(self, plan_id: int, *, delivery_only: bool = False) -> None:
         self.plan_id = plan_id
-        if not delivery_only:
+        if delivery_only:
+            self.confirmed_plan_id = None
+        else:
             self.confirmed_plan_id = plan_id
             if self.awaiting_confirmation_id == plan_id:
                 self.awaiting_confirmation_id = None

@@ -758,6 +758,9 @@ class Review(Base):
     """代码版本化审查记录；PR 只是发布渠道，不是 Review 的前置条件。"""
 
     __tablename__ = "reviews"
+    submission_id: Mapped[int | None] = mapped_column(
+        BigInteger, ForeignKey("task_submissions.id", name="reviews_submission_fk", ondelete="SET NULL"), nullable=True,
+    )
     __table_args__ = (
         Index("reviews_session_created_idx", "session_id", "created_at"),
         Index("reviews_pull_idx", "pull_request_id"),

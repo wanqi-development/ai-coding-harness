@@ -80,6 +80,7 @@ class ResumeTurn:
             target = WorkTarget(
                 task_id=task_id, session_repo_id=binding_id, requirement="",
                 operation=execution.get("operation") or "resume",
+                review_id=execution.get("review_id"), relation="same",
             ).model_copy(update={"plan_id": plan_id, "pr_number": pr_number})
             return await bind_work_target(
                 self._manager, self._db, self._records, session, runtime,

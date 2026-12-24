@@ -123,7 +123,7 @@ class TurnGraphRunner:
                     task = context.task
                     bound_id = task.plan_id if task else None
                     plan_bound = task is not None and bound_id is not None and (
-                        item.name == "create_pr" or (item.name == "openWorkTask" and not task.delivery_only)
+                        item.name == "create_pr" or (item.name == "openWorkTask" and not task.plan_read_only)
                     )
                     if item.name in _PLAN_TOOLS or plan_bound:
                         if item.name == "deletePlan":
@@ -153,12 +153,12 @@ class TurnGraphRunner:
             target = WorkTarget.model_validate(item.value)
             context.target_scope.select(
                 task_id=target.task_id, plan_id=target.plan_id, pr_number=target.pr_number,
-                session_repo_id=target.session_repo_id, operation=target.operation,
+                session_repo_id=target.session_repo_id, operation=target.operation, review_id=target.review_id,
                 message=context.request.message, relation=target.relation,
             )
             session, runtime = await bind_work_target(
                 self._manager, self._database, self._records, context.session, context.runtime, target,
-                scope=context.target_scope,
+                scope=context.target_scope, user_message=context.request.message,
             )
         except ValueError as exc:
             result = context.target_scope.error(
@@ -174,7 +174,7 @@ class TurnGraphRunner:
             if runtime.task.pull_request_id is not None:
                 context.pr.refs = {"head": runtime.task.branch, "base": runtime.task.base_ref}
             if runtime.task.plan_id is not None:
-                context.plan.bind(runtime.task.plan_id, delivery_only=runtime.task.delivery_only)
+                context.plan.bind(runtime.task.plan_id, delivery_only=runtime.task.plan_read_only)
             graph.config["configurable"]["project_id"] = session.repo.full_name
             graph.agent = self._manager.get_agent(runtime, session, graph.profile)
             result = {
@@ -200,10 +200,15 @@ class TurnGraphRunner:
             "command_environment",
         }:
             raise RuntimeError("Unsupported graph interrupt")
+        continuation = TurnContinuation.capture(execution.context, graph.collector, execution.terms)
+        if execution.context.task and execution.context.task.operation == "repair":
+            from .local_repair import capture_repair_progress
+
+            await capture_repair_progress(execution.context, continuation.state["task_context"])
         return await self._approvals.bind_interrupt(
             execution.context.session,
             payload["approval_id"],
             item.id,
             **approval_turn,
-            **TurnContinuation.capture(execution.context, graph.collector, execution.terms).to_details(),
+            **continuation.to_details(),
         )

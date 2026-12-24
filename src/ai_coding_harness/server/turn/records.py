@@ -343,7 +343,7 @@ class TurnRecords:
             # use a separate entry point. Keep running steps so the coder can verify and
             # finish the existing attempt without discarding its work or evidence.
             if plan.status == "done":
-                raise BindingError("PLAN_DONE", f"方案 #{plan.id} 已完成，不能重新实施。请按原任务验收或交付。")
+                raise BindingError("PLAN_DONE", f"方案 #{plan.id} 已完成，不能重新实施。修复本地审查用 repair，验收或交付用 verify 或 deliver。")
             if plan.status == "executing":
                 return plan.id
             if resume and plan.status == structured.AWAITING_CONFIRMATION:

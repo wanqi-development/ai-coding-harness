@@ -263,7 +263,7 @@ async def can_resume_step(
 ) -> bool:
     """Check the workspace and, when stored, the identity of the claiming task."""
     if (
-        bound is None or bound.delivery_only
+        bound is None or bound.plan_read_only
         or bound.session_id != session_id or bound.plan_id != step.plan_id
     ):
         return False
@@ -371,7 +371,7 @@ def build_structured_plan_tools(
                 repairing = plan.status != "draft"
                 bound = current_task()
                 if repairing and bound and (
-                    bound.delivery_only or bound.session_id != session.db_id or bound.plan_id not in (None, plan.id)
+                    bound.plan_read_only or bound.session_id != session.db_id or bound.plan_id not in (None, plan.id)
                 ):
                     raise ValueError("当前任务不允许修正该方案。")
                 if repairing and state is not None and state.confirmed_plan_id not in (None, plan.id):
@@ -595,7 +595,7 @@ def build_structured_plan_tools(
         bound = current_task()
         if bound and (bound.session_id != session.db_id or bound.plan_id not in (None, plan_id)):
             return "不能修改其他工作区的方案状态。"
-        if bound and bound.delivery_only:
+        if bound and bound.plan_read_only:
             return "本轮仅验证或交付，不能更改方案执行状态。"
         if state and state.confirmed_plan_id not in (None, plan_id):
             return "只能修改本轮已确认方案的状态。"
@@ -668,7 +668,7 @@ def build_structured_plan_tools(
     ) -> str:
         """仅在已绑定的实施任务中调整未开始步骤的技术依赖或读写范围。必须说明原因。"""
         bound = current_task()
-        if not bound or bound.delivery_only or bound.plan_id != plan_id or bound.session_id != session.db_id:
+        if not bound or bound.plan_read_only or bound.plan_id != plan_id or bound.session_id != session.db_id:
             return "只能调整当前绑定的实施方案。"
         state = current_plan()
         if state and state.confirmed_plan_id not in (None, plan_id):
@@ -719,7 +719,7 @@ def build_structured_plan_tools(
         bound = current_task()
         if requires_replan and status != "failed":
             return "只有 failed 可以声明需要修订方案。"
-        if bound and bound.delivery_only:
+        if bound and bound.plan_read_only:
             return "本轮仅交付现有改动，不修改方案步骤状态。"
         overlap = 0
         async with database.session() as db:

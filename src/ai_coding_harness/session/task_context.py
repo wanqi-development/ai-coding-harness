@@ -3,7 +3,7 @@
 from dataclasses import dataclass
 from typing import Literal
 
-TaskOperation = Literal["execute", "resume", "verify", "deliver"]
+TaskOperation = Literal["execute", "resume", "verify", "deliver", "repair"]
 
 
 @dataclass(frozen=True, slots=True)
@@ -19,6 +19,15 @@ class TaskContext:
     operation: TaskOperation | None = None
     # A PR checkout is distinct from a plan or ordinary task that later creates a PR.
     pr_number: int | None = None
+
+    review_id: int | None = None
+    submission_id: int | None = None
+    reviewed_sha: str | None = None
+    progress_sha: str | None = None
+
+    @property
+    def plan_read_only(self) -> bool:
+        return self.delivery_only or self.operation == "repair"
 
     @property
     def delivery_only(self) -> bool:
@@ -36,4 +45,8 @@ class TaskContext:
             "branch": self.branch,
             "base_ref": self.base_ref,
             "operation": self.operation,
+            **({
+                "review_id": self.review_id, "submission_id": self.submission_id,
+                "reviewed_sha": self.reviewed_sha, "progress_sha": self.progress_sha,
+            } if self.operation == "repair" else {}),
         }

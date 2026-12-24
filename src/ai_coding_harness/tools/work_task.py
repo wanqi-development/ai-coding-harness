@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import json
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any, Literal
 
 from langchain_core.tools import BaseTool, tool
@@ -25,7 +25,7 @@ from ai_coding_harness.infra.temporary_credentials import TemporaryCredentials
 from ai_coding_harness.server.pr_workspace import pull_head, pull_refs
 from ai_coding_harness.server.pull_tracking import PullTracker
 from ai_coding_harness.session.context import Session
-from ai_coding_harness.session.task_context import TaskContext
+from ai_coding_harness.session.task_context import TaskContext, TaskOperation
 from ai_coding_harness.tools.command_credentials import discard_task_credentials
 from ai_coding_harness.tools.pr_client import PrLookupError
 
@@ -209,6 +209,8 @@ def _set_task(ctx: WorkTaskContext, payload: dict) -> None:
         base_ref=payload["base_ref"] or None, operation=previous.operation if previous else None,
         pr_number=previous.pr_number if previous else payload.get("pr_number"),
     )
+    if previous and previous.operation == "repair":
+        task = replace(previous, progress_sha=payload["latest_commit_sha"])
     workspace = context.workspace or Workspace(context.runtime.sandbox, context.runtime.backend, task)
     context.bind_workspace(ctx.session, workspace.with_task(task, payload))
 
@@ -434,11 +436,12 @@ class OpenWorkTaskArgs(BaseModel):
         default=None, gt=0,
         description="目标会话仓库绑定 ID。只指定 PR 编号或绑定普通仓库任务时必填；方案或任务 ID 已能确定仓库时可省略。",
     )
-    operation: Literal["execute", "resume", "verify", "deliver"] = Field(
+    review_id: int | None = Field(default=None, gt=0, description="本地审查编号，修复已完成方案时使用。")
+    operation: TaskOperation = Field(
         default="verify",
         description=(
             "首次实施或用户已确认重试 failed 方案用 execute，按 task_id 续接也一样。"
-            "resume 仅续跑未失败的方案。仅验收用 verify，交付用 deliver。"
+            "resume 仅续跑未失败的方案。仅验收用 verify，交付用 deliver。已完成方案的本地审查修复用 repair，沿用原任务。"
         ),
     )
 
@@ -597,7 +600,8 @@ def build_work_task_tools(ctx: WorkTaskContext) -> list[BaseTool]:
         pr_number: int | None = None,
         plan_id: int | None = None,
         session_repo_id: int | None = None,
-        operation: Literal["execute", "resume", "verify", "deliver"] = "verify",
+        operation: TaskOperation = "verify",
+        review_id: int | None = None,
     ) -> str:
         """Bind this turn to a code task before dispatching coder.
 
@@ -611,6 +615,10 @@ def build_work_task_tools(ctx: WorkTaskContext) -> list[BaseTool]:
         if not requirement:
             return "创建/绑定任务失败：requirement_summary 不能为空。"
         state = current_pr()
+        if (operation == "repair" or review_id is not None) and (
+            not ctx.bind_worktree or ctx.repository_only or operation != "repair" or relation != "same" or pr_number
+        ):
+            return "本地修复须在主控中用 relation=same、operation=repair 绑定原审查任务。"
         if task_id is not None and (
             relation != "same" or plan_id is not None or pr_number is not None
         ):
@@ -623,7 +631,7 @@ def build_work_task_tools(ctx: WorkTaskContext) -> list[BaseTool]:
         ):
             return "请只指定本轮要查看的会话仓库 ID。"
         if ctx.needs_repository and all(
-            value is None for value in (plan_id, pr_number, session_repo_id, task_id)
+            value is None for value in (plan_id, pr_number, session_repo_id, task_id, review_id)
         ):
             return "请明确指定本轮的方案、PR 或会话仓库 ID。"
         # Consume the same interrupt on replay, even when the rebuilt agent is already scoped.
@@ -641,6 +649,7 @@ def build_work_task_tools(ctx: WorkTaskContext) -> list[BaseTool]:
             result = interrupt(
                 {
                     "kind": WORK_TARGET_INTERRUPT,
+                    **({"review_id": review_id} if review_id is not None else {}),
                     "plan_id": plan_id,
                     "pr_number": pr_number,
                     "task_id": task_id,
