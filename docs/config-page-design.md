@@ -75,21 +75,27 @@
 
 `CONTEXT_SUMMARY_ENABLED` 默认开启。每个 Agent 按自己的模型窗口和本次请求开销计算可用输入预算。
 最近原始消息的保留目标为该预算的 25%，切分位置会避开工具调用批次。具体流程见 [上下文工程](../README.md#上下文工程)。
+Coder 存在可用的步骤完成回执时，优先在该完整批次之后切分并保留后续步骤原文。
+该规则只选择压缩范围，阈值仍然在每次模型调用前检查。
 
 `CONTEXT_COMPACTION_POLICIES` 接受 JSON 对象。主 Agent 按 `default`、角色、形态的顺序逐字段覆盖，
 子 Agent 只应用 `default` 和自身角色。以下参数均可按此顺序覆盖。
 
 | 参数 | 默认值 | 作用 |
 | --- | --- | --- |
-| `usage_threshold` | 0.70 | 每个 run_id 首次主模型调用前检查一次，达到阈值且候选范围、预计收益和工具批次均符合条件时自动压缩 |
-| `emergency_enabled` | true | 控制按使用率触发的强制压缩。输入预算耗尽和模型报告溢出时仍会启动保护 |
-| `emergency_threshold` | 0.85 | 主智能体和子智能体每次调用模型前检查，达到此使用率时优先强制压缩 |
+| `usage_threshold` | 0.70 | 主控每个 run_id 首次模型调用前检查，三个子智能体每次调用前检查，候选范围、预计收益和工具批次均满足时压缩 |
+| `emergency_enabled` | true | 控制主控按使用率触发的强制压缩，三个子智能体不采用独立应急使用率阈值。所有角色仍有预算耗尽和供应商溢出保护 |
+| `emergency_threshold` | 0.85 | 主控每次调用模型前检查的强制阈值 |
 | `summary_tokens` | 3,000 | 从候选历史 Token 数中扣除的摘要估算量 |
 | `min_reclaimable_tokens` | 4,000 | 普通压缩的预计和实际净回收量下限 |
 | `output_reserve` | 4,096 | 与请求模型的 `max_tokens` 取较大值，预留给输出 |
 | `safety_margin` | 1,024 | 计算可用输入预算时额外扣除的 Token 数 |
 
-生成摘要时读取的历史消息量由 `CONTEXT_SUMMARY_INPUT_TOKENS` 单独控制，默认上限为 40,000 Token。
+`CONTEXT_SUMMARY_INPUT_TOKENS` 默认 40,000 Token，限制每次摘要请求的总输入，包含角色提示词、
+原始任务、旧 Working Context 和当前源片段。超预算历史按顺序分段并增量合并，全部源内容都参与摘要。
+该预算还受模型窗口、输出预留和安全余量约束。
+`CONTEXT_SUMMARY_OUTPUT_TOKENS` 默认 8,192，单独限制摘要生成量，截断响应按失败处理。
+四角色使用独立提示词及任务快照，已有压缩事件继续兼容。子智能体每次调用前都会重新判断普通压缩条件。
 升级时可移除环境变量 `CONTEXT_SUMMARY_KEEP_TOKENS` 和策略中的 `redundancy_threshold`、
 `min_new_tokens`、`min_calls`。服务会忽略这些旧配置，已有检查点中的摘要仍可用于恢复。
 
