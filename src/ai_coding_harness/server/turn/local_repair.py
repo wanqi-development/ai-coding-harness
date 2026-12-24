@@ -36,9 +36,10 @@ class RepairCandidate:
 
 
 def _authorized_review(message: str, requested: int | None) -> int | None:
-    if not re.search(r"修复|修正|整改|解决|改掉|改一下|\b(?:fix|repair|address)\b", message, re.IGNORECASE) or re.search(
-        r"[?？]|不要|不用|无需|不必|先不|别|禁止|暂缓|只(?:看|读|分析|解释)|如何|怎么|是否|能否|"
-        r"为什么|可以吗|不修改|\b(?:not|don't|explain|how|without)\b", message, re.IGNORECASE,
+    action = r"(?:修复|修正|整改|解决|改掉|改一下|\b(?:fix|repair|address)\b)"
+    if not re.search(action, message, re.IGNORECASE) or re.search(
+        rf"(?:不要|不用|无需|不必|先不|别|禁止|暂缓|not|don't)\s*{action}|"
+        r"只(?:看|读|分析|解释)|如何|怎么|是否|能否|为什么|可以吗|不修改|\b(?:explain|how)\b", message, re.IGNORECASE,
     ):
         raise BindingError("REPAIR_NOT_AUTHORIZED", "请用户明确授权修复本地审查，询问或查看请使用 verify。")
     ids = {int(n) for n in re.findall(r"(?:审查|review)\s*[#＃]\s*(\d+)", message, re.IGNORECASE)}

@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import logging
+import re
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any, Literal
 
@@ -22,6 +24,7 @@ from ai_coding_harness.db.models import (
     WorkTask,
 )
 from ai_coding_harness.infra.temporary_credentials import TemporaryCredentials
+from ai_coding_harness.server.output_run_context import current_execution_id
 from ai_coding_harness.server.pr_workspace import pull_head, pull_refs
 from ai_coding_harness.server.pull_tracking import PullTracker
 from ai_coding_harness.session.context import Session
@@ -38,6 +41,7 @@ TASK_RELATION = Literal["same", "new", "unclear"]
 _CurrentTask = tuple[WorkTask, list[TaskSubmission]]
 _PullTarget = tuple[dict, PullRequest]
 _TERMINAL_PULL_STATES = {"merged", "closed"}
+logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -474,6 +478,29 @@ class UpdateWorkTaskArgs(BaseModel):
     )
 
 
+class CloseWorkTaskArgs(BaseModel):
+    task_id: int = Field(gt=0, description="用户明确要求关闭的本会话任务编号。")
+    reason: str = Field(min_length=1, max_length=1000, description="关闭原因，记录用户授权和关闭目的。")
+
+
+async def _settle_closed_task(ctx: WorkTaskContext, task: WorkTask, payload: dict) -> bool:
+    """Revoke this turn's bound task and retry only that task's credential cleanup."""
+    turn = current_turn()
+    if turn and turn.task and turn.task.task_id == task.id:
+        _set_task(ctx, payload)
+        turn.binding_failed = True
+        turn.plan.confirmed_plan_id = None
+        turn.pr.refs = None
+    if ctx.temporary_credentials is None:
+        return True
+    try:
+        await discard_task_credentials(ctx.temporary_credentials, ctx.database, task)
+    except Exception:  # noqa: BLE001 - cleanup failure must preserve the committed terminal state
+        logger.warning("Task credential cleanup deferred: task_id=%s", task.id)
+        return False
+    return True
+
+
 async def open_repository_task(
     ctx: WorkTaskContext,
     state: PrState | None,
@@ -773,26 +800,71 @@ def build_work_task_tools(ctx: WorkTaskContext) -> list[BaseTool]:
         allowed = {"active", "pr_open", "merged", "closed", "cancelled"}
         if status is not None and status not in allowed:
             return "任务未更新：status 只能是 active / pr_open / merged / closed / cancelled。"
-        async with ctx.database.session() as db:
-            task = await dao.update_work_task(
-                db,
-                session=ctx.session,
-                session_repo_id=ctx.session_repo_id,
-                plan_id=ctx.plan_id,
-                task_id=task_id,
-                current_summary=current_summary,
-                title=title,
-                status=status,
-            )
-            if task is None:
-                return f"任务未更新：当前仓库没有任务 #{task_id}。"
-            payload = dao.work_task_payload(task, await dao.submissions_for(db, task.id))
-        if status in {"merged", "closed", "cancelled"} and ctx.temporary_credentials is not None:
-            await discard_task_credentials(ctx.temporary_credentials, ctx.database, task)
-        _set_task(ctx, payload)
+        try:
+            async with ctx.database.session() as db:
+                task = await dao.update_work_task(
+                    db,
+                    session=ctx.session,
+                    session_repo_id=ctx.session_repo_id,
+                    plan_id=ctx.plan_id,
+                    task_id=task_id,
+                    current_summary=current_summary,
+                    title=title,
+                    status=status,
+                    execution_id=current_execution_id.get(),
+                )
+                if task is None:
+                    return f"任务未更新：当前仓库没有任务 #{task_id}。"
+                payload = dao.work_task_payload(task, await dao.submissions_for(db, task.id))
+        except ValueError as exc:
+            return _json({"ok": False, "code": "TASK_STATE_BLOCKED", "reason": str(exc), "task_id": task_id})
+        if task.status not in dao.ACTIVE_TASK_STATUSES:
+            payload["credentials_cleanup_requested"] = await _settle_closed_task(ctx, task, payload)
+        else:
+            _set_task(ctx, payload)
         return _json(payload)
 
-    return [getActiveWorkTask, openWorkTask, recordTaskSubmission, updateWorkTask]
+    @tool(args_schema=CloseWorkTaskArgs)
+    async def closeWorkTask(task_id: int, reason: str) -> str:
+        """Close the user's explicitly numbered task without binding a code workspace.
+
+        Call alone after the user authorizes closure. Preserve its plan, PR and files.
+        """
+        turn = current_turn()
+        message = turn.request.message if turn else ""
+        ids = {int(n) for n in re.findall(r"(?:任务|work[ _]?task)\s*[#＃]?\s*(\d+)", message, re.IGNORECASE)}
+        if (
+            ctx.repository_only or ids != {task_id} or not reason.strip()
+            or not re.search(r"关闭|取消|结束|终止|\b(?:close|cancel)\b", message, re.IGNORECASE)
+            or re.search(
+                r"(?:不要|不用|不必|先不|暂不|别|not|don't)\s*(?:关闭|取消|结束|终止|close|cancel)|"
+                r"如何|怎么|为什么|是否|能否|\b(?:how|explain)\b", message, re.IGNORECASE,
+            )
+        ):
+            return _json({"ok": False, "code": "CLOSE_NOT_AUTHORIZED", "reason": "请用户明确授权关闭唯一编号的任务。"})
+        try:
+            async with ctx.database.session() as db:
+                task = await dao.close_work_task(
+                    db, session=ctx.session, task_id=task_id, execution_id=current_execution_id.get(),
+                )
+                if task is None:
+                    raise ValueError("当前用户及会话下未找到该任务。")
+            # Confirm the committed result before reporting closure or revoking the binding.
+            async with ctx.database.session() as db:
+                task = await dao.get_task_by_id(db, session=ctx.session, task_id=task_id)
+                if task is None or task.status in dao.ACTIVE_TASK_STATUSES or task.finished_at is None:
+                    raise ValueError("未能确认任务终态，请重新查询。")
+                payload = dao.work_task_payload(task, await dao.submissions_for(db, task.id))
+        except ValueError as exc:
+            return _json({"ok": False, "code": "TASK_STATE_BLOCKED", "reason": str(exc), "task_id": task_id})
+        cleanup = await _settle_closed_task(ctx, task, payload)
+        return _json({
+            "ok": True, **payload, "reason": reason.strip(),
+            "actor_user_id": ctx.session.request_actor_id or ctx.session.user_id,
+            "credentials_cleanup_requested": cleanup,
+        })
+
+    return [getActiveWorkTask, openWorkTask, recordTaskSubmission, updateWorkTask, closeWorkTask]
 
 
 __all__ = ["WorkTaskContext", "build_work_task_tools"]

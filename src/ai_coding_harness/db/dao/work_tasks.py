@@ -10,12 +10,14 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from ai_coding_harness.db.models import (
     AgentSession,
+    ExecutionRun,
     Plan,
     PlanRepository,
     PullRequest,
     RepositoryIdentity,
     SessionRepository,
     TaskSubmission,
+    TurnInterrupt,
     WorkTask,
 )
 
@@ -103,17 +105,67 @@ def _session_tasks(session: Session):
 
 async def get_task_by_id(
     db: AsyncSession, *, session: Session, task_id: int, session_repo_id: int | None = None,
+    lock: bool = False,
 ) -> WorkTask | None:
     """An explicit ID may refer to a plan task, a PR task or a direct task."""
     query = _session_tasks(session).where(WorkTask.id == task_id)
     if session_repo_id is not None:
         query = query.where(WorkTask.session_repo_id == session_repo_id)
+    if lock:
+        query = query.with_for_update(of=WorkTask).execution_options(populate_existing=True)
     return await db.scalar(query)
+
+
+async def _finish_task(db: AsyncSession, task: WorkTask, status: str, execution_id: str | None) -> None:
+    """Validate a terminal transition while the caller holds the task row lock."""
+    if task.plan_id is not None:
+        plan = await db.get(Plan, task.plan_id, with_for_update=True)
+        if plan is None or plan.session_id != task.session_id or plan.status not in {"done", "failed", "closed"}:
+            raise ValueError("关联方案尚未结束，请先处理该方案。")
+    pull = await db.get(PullRequest, task.pull_request_id, with_for_update=True) if task.pull_request_id else None
+    if task.pull_request_id and (pull is None or pull.state not in {"merged", "closed"}):
+        raise ValueError("关联 PR 尚未关闭或合并，请先处理该 PR。")
+    if status == "merged" and (pull is None or pull.state != "merged"):
+        raise ValueError("只有关联 PR 已合并的任务才能标记 merged。")
+    executions = select(ExecutionRun.id).where(
+        ExecutionRun.session_id == task.session_id,
+        ExecutionRun.status.in_(("queuing", "queued", "running")),
+    )
+    if execution_id:
+        executions = executions.where(ExecutionRun.id != execution_id)
+    if await db.scalar(executions.limit(1)):
+        raise ValueError("会话还有待执行或执行中的请求，请结束后再关闭任务。")
+    approvals = select(TurnInterrupt.id).where(
+        TurnInterrupt.session_id == task.session_id,
+        TurnInterrupt.status.in_(("pending", "submitted", "resuming")),
+        TurnInterrupt.expires_at > datetime.now(UTC),
+    )
+    if execution_id:
+        approvals = approvals.where(or_(
+            TurnInterrupt.resume_execution_id.is_(None), TurnInterrupt.resume_execution_id != execution_id,
+        ))
+    if await db.scalar(approvals.limit(1)):
+        raise ValueError("会话有挂起或待恢复的审批，请先处理审批。")
+    task.status = status
+    task.finished_at = datetime.now(UTC)
+
+
+async def close_work_task(
+    db: AsyncSession, *, session: Session, task_id: int, execution_id: str | None = None,
+) -> WorkTask | None:
+    task = await get_task_by_id(db, session=session, task_id=task_id, lock=True)
+    if task is None:
+        return None
+    return await update_work_task(
+        db, session=session, task_id=task_id, session_repo_id=task.session_repo_id,
+        plan_id=task.plan_id, status="closed", execution_id=execution_id,
+    )
 
 
 async def _live_tasks(db: AsyncSession, query) -> list[WorkTask]:
     """Reconcile terminal PR states without choosing a task by recency."""
-    tasks = await db.scalars(query.where(WorkTask.status.in_(ACTIVE_TASK_STATUSES)).order_by(WorkTask.id))
+    tasks = await db.scalars(query.where(WorkTask.status.in_(ACTIVE_TASK_STATUSES)).order_by(WorkTask.id)
+                             .with_for_update(of=WorkTask).execution_options(populate_existing=True))
     live = []
     for task in tasks:
         pull = await db.get(PullRequest, task.pull_request_id) if task.pull_request_id is not None else None
@@ -234,10 +286,20 @@ async def update_work_task(
     branch: str | None = None,
     base_ref: str | None = None,
     pull_request_id: int | None = None,
+    execution_id: str | None = None,
 ) -> WorkTask | None:
-    task = await get_task_by_id(db, session=session, session_repo_id=session_repo_id, task_id=task_id)
+    task = await get_task_by_id(db, session=session, session_repo_id=session_repo_id, task_id=task_id, lock=True)
     if task is None or task.plan_id != plan_id:
         return None
+    if status is not None and status not in {*ACTIVE_TASK_STATUSES, "merged", "closed", "cancelled"}:
+        raise ValueError("任务状态无效。")
+    if task.status not in ACTIVE_TASK_STATUSES:
+        if status in ACTIVE_TASK_STATUSES or pull_request_id is not None or branch is not None or base_ref is not None:
+            raise ValueError("已结束任务不能重新激活或修改工作目标。")
+        if status is not None:
+            return task
+    if status in {"merged", "closed", "cancelled"}:
+        await _finish_task(db, task, status, execution_id)
     if current_summary is not None:
         task.current_summary = current_summary
     if title is not None:
@@ -249,11 +311,8 @@ async def update_work_task(
     if pull_request_id is not None:
         await _validate_pull(db, pull_request_id, task.git_platform, task.owner, task.repo)
         task.pull_request_id = pull_request_id
-    if status is not None:
+    if status in ACTIVE_TASK_STATUSES:
         task.status = status
-        task.finished_at = (
-            datetime.now(UTC) if status in {"merged", "closed", "cancelled"} else None
-        )
     await db.flush()
     await db.refresh(task)
     return task
@@ -275,9 +334,11 @@ async def append_task_submission(
     changed_files: list[Any] | None = None,
     verification: list[Any] | None = None,
 ) -> tuple[WorkTask, TaskSubmission] | None:
-    task = await get_task_by_id(db, session=session, session_repo_id=session_repo_id, task_id=task_id)
+    task = await get_task_by_id(db, session=session, session_repo_id=session_repo_id, task_id=task_id, lock=True)
     if task is None or task.plan_id != plan_id:
         return None
+    if task.status not in ACTIVE_TASK_STATUSES:
+        raise ValueError("已结束任务不能登记新提交。")
     branch = branch.strip()
     base_ref = base_ref.strip()
     if not branch or not base_ref:
@@ -347,7 +408,7 @@ async def link_work_task_pull(
 
 
 __all__ = [
-    "ACTIVE_TASK_STATUSES", "append_task_submission", "create_work_task", "get_task_by_id",
+    "ACTIVE_TASK_STATUSES", "append_task_submission", "close_work_task", "create_work_task", "get_task_by_id",
     "get_task_by_plan", "get_task_by_pr", "link_work_task_pull", "list_repository_tasks",
     "submissions_for", "update_work_task", "work_task_candidates", "work_task_payload",
 ]

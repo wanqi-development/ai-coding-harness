@@ -84,6 +84,7 @@ _FORM_TOOLS: dict[str, tuple[str, ...]] = {
         "openWorkTask",
         "recordTaskSubmission",
         "updateWorkTask",
+        "closeWorkTask",
     ),
 }
 

@@ -101,6 +101,23 @@ class TaskAuditPolicy(DefaultAuditPolicy):
         return _preview(output)
 
 
+class WorkTaskAuditPolicy(DefaultAuditPolicy):
+    keep_full = True
+    input_keys = ("task_id", "plan_id", "review_id", "pr_number", "session_repo_id", "operation", "relation", "reason", "status")
+
+    def capture_metadata(self, output: Any) -> dict[str, Any]:
+        try:
+            payload = json.loads(output) if isinstance(output, str) else output
+        except ValueError:
+            return _preview(output)
+        return _fields(payload, "ok", "code", "reason", "target", "task_id", "worktree", "status", "actor_user_id", "credentials_cleanup_requested")
+
+    def classify(self, output: Any, metadata: dict[str, Any]) -> str:
+        if metadata.get("ok") is False:
+            return "rejected"
+        return "success" if metadata.get("task_id") or metadata.get("worktree") else "rejected"
+
+
 class PlanStepAuditPolicy(DefaultAuditPolicy):
     keep_full = True
     input_keys = ("plan_id", "step_id")
@@ -162,6 +179,7 @@ _DEFAULT = DefaultAuditPolicy()
 _READ = FileReadAuditPolicy()
 _SEARCH = SearchAuditPolicy()
 _WRITE = FileWriteAuditPolicy()
+_WORK_TASK = WorkTaskAuditPolicy()
 _POLICIES: dict[str, ToolAuditPolicy] = {
     "task": TaskAuditPolicy(),
     "get_plan": PlanStepAuditPolicy(),
@@ -174,6 +192,10 @@ _POLICIES: dict[str, ToolAuditPolicy] = {
     "execute": ExecuteAuditPolicy(),
     "write_file": _WRITE,
     "edit_file": _WRITE,
+    "openWorkTask": _WORK_TASK,
+    "closeWorkTask": _WORK_TASK,
+    "updateWorkTask": _WORK_TASK,
+    "recordTaskSubmission": _WORK_TASK,
 }
 
 

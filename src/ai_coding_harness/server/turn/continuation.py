@@ -117,7 +117,7 @@ class TurnContinuation:
         runtime = self.state.get("runtime_state") or {}
         payload = self.state.get("work_task_payload") or {}
         if not isinstance(runtime, dict) or not isinstance(payload, dict):
-            raise ValueError("审批任务信息无效。")
+            raise ValueError("审批任务信息无效。")  # noqa: TRY004 - invalid persisted approval uses the validation error path
         result = {key: payload[key] for key in (
             "session_id", "session_repo_id", "task_id", "plan_id", "pull_request_id", "branch", "base_ref",
         ) if key in payload}

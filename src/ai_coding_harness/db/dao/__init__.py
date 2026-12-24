@@ -102,6 +102,7 @@ from .sessions import (
 from .work_tasks import (
     ACTIVE_TASK_STATUSES,
     append_task_submission,
+    close_work_task,
     create_work_task,
     get_task_by_id,
     get_task_by_plan,
@@ -124,6 +125,7 @@ __all__ = [
     "add_record",
     "append_task_submission",
     "claim_unowned_sessions",
+    "close_work_task",
     "count_active_admins",
     "count_model_providers",
     "count_users",

@@ -132,6 +132,8 @@ class BoundaryMiddleware(AgentMiddleware, MiddlewareProvider):
                       if isinstance(message, AIMessage)
                       and any(item.get("id") == call.get("id") for item in message.tool_calls)), ())
         bindings = [item for item in batch if item["name"] == "openWorkTask"]
+        if any(item["name"] == "closeWorkTask" for item in batch) and len(batch) != 1:
+            return self._tool_error(request, "请单独调用 closeWorkTask，关闭完成后再执行其他工具。")
         if self._policy.name != "qa" and bindings and (len(bindings) != 1 or bindings[0].get("id") != call.get("id")):
             return self._tool_error(request, "请先单独调用 openWorkTask 绑定工作区，再执行其他工具。")
         turn = current_turn()

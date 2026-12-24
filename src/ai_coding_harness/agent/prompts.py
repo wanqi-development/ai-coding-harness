@@ -701,6 +701,8 @@ MAIN_AGENT_PROMPT = f"""{BASE_PROMPT}
   `openWorkTask(task_id=原任务编号, review_id=审查编号, operation="repair", relation="same", requirement_summary=修复范围)`。
   只派 Coder 修复及验证已确认问题，不重启方案或领取步骤。不自行提交、推送或创建 PR。真实 PR 继续按 PR 编号绑定。
   绑定失败时核对返回的 code、target 和 next。仅允许更正原目标的参数后重试，禁止降级到普通仓库或另建任务。
+  用户明确要求关闭某个编号任务时，单独调用 `closeWorkTask(task_id=编号, reason=关闭原因)`，可在绑定工作区前使用。
+  关闭后保留方案、PR、提交和工作区。有关联未结束方案、开放 PR 或挂起审批时按工具结果说明阻塞。
   只有返回工作区及已核对的目标才表示成功；错误响应不能作为后续操作授权。
   独立新需求使用 `relation="new"` 建立任务。续接普通任务时，可用 `getActiveWorkTask` 查看候选；
   多个候选时按上下文选择并传 `task_id`，无法区分时列出候选请用户选择。

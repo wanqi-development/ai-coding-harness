@@ -121,6 +121,7 @@ async def test_local_repair_reuses_checkout_without_reopening_done_plan(tmp_path
                 await bind(message=message)
         prepare.assert_not_called()
         _, result = await bind()
+        await bind(message="修复审查 #11，注意不要提交其他需求的修改")
         assert result.task.task_id == task_id and result.task.review_id == 11
         assert result.task.submission_id == submission_id and result.task.plan_read_only
         assert result.task.repo_dir == "/verified" and prepare.await_args.kwargs["delivery_only"]
