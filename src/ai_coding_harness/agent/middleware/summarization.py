@@ -30,26 +30,23 @@ from langchain.agents.middleware import (
     ModelResponse,
 )
 from langchain.agents.middleware.types import PrivateStateAttr
-from langchain.tools import ToolRuntime, tool
 from langchain_core.exceptions import ContextOverflowError
 from langchain_core.language_models.chat_models import BaseChatModel
-from langchain_core.messages import AIMessage, SystemMessage, ToolMessage
-from langchain_core.tools import BaseTool
+from langchain_core.messages import AIMessage, ToolMessage
 from langgraph.types import Command
 
 from ai_coding_harness.agent.guard_state import TurnStop
 from ai_coding_harness.agent.middleware.compaction_controller import (
     CompactionPolicy,
-    CompactionRequest,
     ContextCompactionController,
 )
 from ai_coding_harness.agent.middleware.context_calibration import CalibratedTokenCounter
 from ai_coding_harness.agent.reasoning_history import strip_reasoning_history
-from ai_coding_harness.agent.turn_context import current_task
+from ai_coding_harness.agent.turn_context import current_task, current_turn
 from ai_coding_harness.config import Settings
 from ai_coding_harness.observability.logging import MAIN_AGENT
-from ai_coding_harness.safety.redact import redact
-from ai_coding_harness.tools.context import get_configurable, get_redact_terms
+from ai_coding_harness.server.output_run_context import current_logical_run
+from ai_coding_harness.tools.context import get_configurable
 
 logger = logging.getLogger(__name__)
 
@@ -121,35 +118,6 @@ class HarnessSummarizationMiddleware(SummarizationMiddleware):
         self._agent = agent
         self._window = window
         self._controller = ContextCompactionController(policy)
-        self.tools = [self._build_request_tool()]
-
-    def _build_request_tool(self) -> BaseTool:
-        @tool(args_schema=CompactionRequest, response_format="content_and_artifact")
-        async def request_context_compaction(
-            runtime: ToolRuntime,
-            confidence: str,
-            candidate_message_ids: list[str] | None = None,
-            reason: list[str] | None = None,
-            phase_boundary: bool = False,
-        ) -> tuple[str, dict[str, Any]]:
-            """Request compaction of historical context at a completed task or phase boundary."""
-            snapshot = runtime.state.get(COMPACTION_STATE_KEY) or {}
-            candidate_ids = candidate_message_ids or []
-            decision = self._controller.decide(snapshot, candidate_ids)
-            self._audit(
-                "request",
-                **decision,
-                confidence=confidence,
-                phase_boundary=phase_boundary,
-                request_reason=[redact(item, get_redact_terms()) for item in reason or []],
-                tool_call_id=runtime.tool_call_id,
-            )
-            return json.dumps(decision), {
-                "decision": decision["decision"],
-                "candidate_ids": candidate_ids,
-            }
-
-        return request_context_compaction
 
     def _audit(self, stage: str, **fields: Any) -> None:
         task = current_task()
@@ -162,6 +130,7 @@ class HarnessSummarizationMiddleware(SummarizationMiddleware):
                     "session_id": get_configurable("session_id") or get_configurable("thread_id"),
                     "task_id": task.task_id if task else None,
                     "agent_name": self._agent,
+                    "run_id": current_logical_run.get(),
                     **fields,
                 },
                 ensure_ascii=False,
@@ -188,17 +157,12 @@ class HarnessSummarizationMiddleware(SummarizationMiddleware):
         previous_event: dict[str, Any] | None,
         *,
         budget: int,
-        limit: int | None = None,
     ) -> tuple[int, list[str]]:
         """Retain a quarter of this request's input budget, respecting complete tool batches."""
         # 同一个 Agent 可处理不同预算的请求。只修改本次切分用的副本，复用上游的工具批次保护。
         helper = copy(self._lc_helper)
         helper.keep = ("tokens", max(1, budget // 4))
         cutoff = min(helper._determine_cutoff_index(messages), max(0, len(messages) - 1))
-        if limit is not None:
-            if not 0 < limit <= cutoff or isinstance(messages[limit], ToolMessage):
-                return 0, []
-            cutoff = limit
         if cutoff <= (1 if previous_event else 0) or isinstance(messages[cutoff], ToolMessage):
             return 0, []
         # The summary in position zero represents the already compacted prefix.
@@ -213,14 +177,12 @@ class HarnessSummarizationMiddleware(SummarizationMiddleware):
         request: ModelRequest,
         messages: list[Any],
         previous_event: dict[str, Any] | None,
-        *,
-        limit: int | None = None,
     ) -> dict[str, Any]:
         # 纯上下文的token数量
         history_tokens = self._count_tokens(messages, None, None)
         # 可使用的总的token数，去除系统提示词，工具信息，输出。安全余量
         budget = self._budget(request)
-        cutoff, refs = self._candidate(messages, previous_event, budget=budget, limit=limit)
+        cutoff, refs = self._candidate(messages, previous_event, budget=budget)
         return {
             "usage_ratio": history_tokens / max(1, budget),
             "budget": budget,
@@ -233,40 +195,25 @@ class HarnessSummarizationMiddleware(SummarizationMiddleware):
         }
 
     @staticmethod
-    def _completed_batch(messages: list[Any]) -> list[ToolMessage] | None:
-        results: list[ToolMessage] = []
+    def _batch_complete(messages: list[Any]) -> bool:
+        results = set()
         for message in reversed(messages):
             if isinstance(message, ToolMessage):
-                results.append(message)
+                results.add(message.tool_call_id)
                 continue
             if isinstance(message, AIMessage) and message.tool_calls:
-                expected = {call["id"] for call in message.tool_calls}
-                if expected != {result.tool_call_id for result in results}:
-                    return None
+                return {call["id"] for call in message.tool_calls} == results
             break
-        return results
+        return not results
 
-    def _notice(
-        self, request: ModelRequest, snapshot: dict[str, Any], messages: list[Any]
-    ) -> ModelRequest:
-        cutoff = snapshot["candidate_cutoff"]
-        base = request.system_message
-        note = (
-            "Context is above the compaction review threshold. Consider whether the "
-            f"historical prefix ({cutoff} messages, ending with a {messages[cutoff - 1].type} "
-            "message) can be summarized without losing active work. If so, request "
-            "`request_context_compaction` with "
-            f"candidate_message_ids={json.dumps(snapshot['candidate_ids'])}."
-        )
-        if base is None:
-            system = SystemMessage(content=note)
-        elif isinstance(base.content, str):
-            system = base.model_copy(update={"content": f"{base.content}\n\n{note}"})
-        else:
-            system = base.model_copy(
-                update={"content": [*base.content, {"type": "text", "text": note}]}
-            )
-        return request.override(system_message=system)
+    def _turn_start(self, state: dict[str, Any], run_id: str | None) -> bool:
+        if self._agent != MAIN_AGENT or not run_id:
+            return False
+        if (state.get(COMPACTION_STATE_KEY) or {}).get("checked_run_id") == run_id:
+            return False
+        # 交接、审批恢复或旧检查点可能没有本轮标记，沿用本轮已记录的主模型调用数。
+        turn = current_turn()
+        return turn is None or turn.accounting.calls_by_role.get(MAIN_AGENT, (0, 0))[0] == 0
 
     def _pause(self, reason: str, snapshot: dict[str, Any]) -> NoReturn:
         self._audit("paused", reason=reason, usage_before=snapshot["usage_ratio"])
@@ -303,53 +250,32 @@ class HarnessSummarizationMiddleware(SummarizationMiddleware):
         handler: Callable[[ModelRequest], Awaitable[ModelResponse]],
     ) -> ModelResponse | ExtendedModelResponse:
         state = request.state
-        raw_history = state.get("messages", [])
         previous = state.get("_summarization_event")
         messages = self._get_effective_messages(request)
-        stored = state.get(COMPACTION_STATE_KEY) or {}
+        run_id = current_logical_run.get()
+        turn_start = self._turn_start(state, run_id)
+        batch_complete = self._batch_complete(state.get("messages", []))
         snapshot = self._snapshot(request, messages, previous)
-        batch = self._completed_batch(raw_history)
-        approved = next(
-            (
-                item.artifact
-                for item in batch or []
-                if item.name == "request_context_compaction"
-                and isinstance(item.artifact, dict)
-                and item.artifact.get("decision") in {"approved", "forced"}
-            ),
-            None,
-        )
-        decision = self._controller.decide(snapshot, [])
+        decision = self._controller.decide(snapshot, turn_start=turn_start, batch_complete=batch_complete)
         compact_cutoff = snapshot["candidate_cutoff"]
-        if approved is not None and decision["decision"] != "forced":
-            checked = self._snapshot(request, messages, previous, limit=stored.get("candidate_cutoff"))
-            decision = self._controller.decide(checked, approved["candidate_ids"])
-            if decision["decision"] == "approved":
-                compact_cutoff = checked["candidate_cutoff"]
-            self._audit("revalidated", **decision)
+        if turn_start and decision["decision"] == "deferred":
+            self._audit("decision", **decision)
         update: dict[str, Any] = {}
-        sent = request
-        if decision["decision"] == "deferred" and batch is not None and self._controller.can_request(snapshot):
-            sent = self._notice(request, snapshot, messages)
-            # 提醒也占用输入预算，重新检查紧急阈值，同时保留已告知 Agent 的候选范围。
-            budget = self._budget(sent)
-            snapshot.update(budget=budget, usage_ratio=snapshot["history_tokens"] / max(1, budget))
-            decision = self._controller.decide(snapshot, [])
         response = None
         if decision["decision"] == "deferred":
             try:
-                response = await handler(sent.override(messages=messages))
+                response = await handler(request.override(messages=messages))
             except ContextOverflowError:
                 decision = self._controller.decide(
-                    snapshot, snapshot["candidate_ids"], force_reason="provider_context_overflow"
+                    snapshot, turn_start=turn_start, batch_complete=batch_complete,
+                    force_reason="provider_context_overflow",
                 )
 
         execution = None
         if decision["decision"] != "deferred":
             forced = decision["decision"] == "forced"
-            if forced:
-                self._audit("decision", **decision)
-            if batch is None or not compact_cutoff:
+            self._audit("decision", **decision)
+            if not batch_complete or not compact_cutoff:
                 self._pause("no_safe_cutoff", snapshot)
             started = time.perf_counter()
             try:
@@ -364,12 +290,10 @@ class HarnessSummarizationMiddleware(SummarizationMiddleware):
                 self._audit("failed", decision="forced" if forced else "approved")
                 if forced:
                     self._pause("compaction_failed", snapshot)
-                sent = request
             else:
-                sent = request
                 messages = compacted
                 update["_summarization_event"] = event
-                snapshot = self._snapshot(sent, messages, event)
+                snapshot = self._snapshot(request, messages, event)
                 execution = {
                     "decision": decision["decision"],
                     "trigger": decision["trigger"],
@@ -382,12 +306,14 @@ class HarnessSummarizationMiddleware(SummarizationMiddleware):
 
         if response is None:
             try:
-                response = await handler(sent.override(messages=messages))
+                response = await handler(request.override(messages=messages))
             except ContextOverflowError:
                 self._pause("provider_context_overflow", snapshot)
-        self._record_usage(response, self._count_tokens(messages, sent.system_message, sent.tools))
+        self._record_usage(response, self._count_tokens(messages, request.system_message, request.tools))
         if execution is not None:
             self._audit("executed", **execution)
+        if self._agent == MAIN_AGENT and run_id:
+            snapshot["checked_run_id"] = run_id
         update[COMPACTION_STATE_KEY] = snapshot
         return self._with_state(response, update)
 
