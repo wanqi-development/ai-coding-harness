@@ -1523,9 +1523,12 @@ export async function openExecutionStream(
       const headers = new Headers({ 'X-Run-ID': snapshot.run_id, 'X-Execution-ID': executionId,
         'X-Stream-After': String(snapshot.last_seq ?? 0) })
       if (snapshot.done) {
-        const paused = snapshot.status === 'paused' || snapshot.events.some((event) => event.type === 'interrupt')
+        const paused = snapshot.status === 'paused' || snapshot.events.some((event) =>
+          event.type === 'interrupt' || (event.type === 'done' && event.paused))
+        const cancelled = snapshot.status === 'cancelled' ||
+          snapshot.events.some((event) => event.type === 'done' && event.cancelled)
         return new Response(`data: ${JSON.stringify({ type: 'done', paused,
-          cancelled: snapshot.status === 'cancelled' })}\n\n`, { headers })
+          cancelled })}\n\n`, { headers })
       }
       if (snapshot.last_seq === null) {
         await streamDelay(Math.max(retryMilliseconds, 2000), signal)

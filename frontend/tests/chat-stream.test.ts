@@ -194,6 +194,19 @@ test('cancelling during retries stops all subsequent requests', async (t) => {
   assert.equal(fetch.mock.callCount(), 1)
 })
 
+test('a snapshot keeps paused and cancelled flags even if the status read preceded the final frame', async (t) => {
+  let flag = 'paused'
+  t.mock.method(globalThis, 'fetch', async () => snapshotResponse(snapshot({
+    done: true, status: 'running', events: [{ type: 'done', [flag]: true }],
+  })))
+  for (flag of ['paused', 'cancelled']) {
+    const response = await openExecutionStream('session', executionId, () => {})
+    const events: ChatEvent[] = []
+    assert.equal(await consumeStream('session', response!, (event) => events.push(event)), true)
+    assert.deepEqual(events, [{ type: 'done', paused: flag === 'paused', cancelled: flag === 'cancelled' }])
+  }
+})
+
 test('switching sessions cancels an idle response reader', async () => {
   const controller = new AbortController()
   let cancelled = false

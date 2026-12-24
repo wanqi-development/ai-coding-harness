@@ -2,7 +2,7 @@ import { getAssistantSnapshot, getRecords, type RecordItem } from './api.ts'
 
 export type ChatRecord = RecordItem & { type: 'user' | 'assistant' }
 
-function chatRecords(record: RecordItem): ChatRecord[] {
+export function chatRecords(record: RecordItem): ChatRecord[] {
   const { type, extra } = record
   if (type !== 'user' && type !== 'assistant') return []
 

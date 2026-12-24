@@ -47,7 +47,7 @@ import {
   type AuthUser,
   type MyProfile,
 } from './lib/api'
-import { getChatPage, getChatSnapshot, type ChatRecord } from './lib/chatHistory'
+import { chatRecords, getChatPage, getChatSnapshot, type ChatRecord } from './lib/chatHistory'
 import { renderMarkdown } from './lib/markdown'
 import MarkdownContent from './components/MarkdownContent.vue'
 import MemoryPanel from './components/panels/MemoryPanel.vue'
@@ -1817,9 +1817,8 @@ function attachStream(msg: Message, isCurrent: () => boolean) {
     msg.recordId = undefined
     msg.at = ''
     msg.elapsedMs = undefined
-    if (snapshot.record) {
-      Object.assign(msg, recordToMessage({ ...snapshot.record, type: 'assistant' }))
-    }
+    const base = snapshot.record && chatRecords(snapshot.record)[0]
+    if (base?.type === 'assistant') Object.assign(msg, recordToMessage(base))
     msg.runId = snapshot.run_id
     if (!snapshot.done) {
       msg.at = ''
@@ -2153,15 +2152,16 @@ async function attachRunning(id: string, executionId: string, expectedRunId?: st
       msg.startedAt ??= Number.isFinite(startedAt) ? startedAt : Date.now()
       attachStream(msg, current).replaceSnapshot(snapshot)
     }, controller.signal, expectedRunId)
-    if (!current() || !msg) return
-    if (!resp) {
-      setNotice('本轮输出暂不可恢复，请重新加载聊天记录。')
-      return
-    }
+    if (!current()) return
+    if (!resp || !msg) throw new Error('本轮输出暂不可恢复')
     await runStream(id, resp, msg, generation, controller.signal)
   } catch {
     // 订阅之前流可能已过期，仍可按同一轮次读取数据库中的最终结果。
-    if (!current() || !runId) return
+    if (!current()) return
+    if (!runId) {
+      setNotice('暂时无法接回本轮，请刷新会话。')
+      return
+    }
     const snapshot = await getChatSnapshot(id, runId).catch(() => undefined)
     if (!current()) return
     const saved = snapshot && recordToMessage(snapshot)
@@ -2175,6 +2175,7 @@ async function attachRunning(id: string, executionId: string, expectedRunId?: st
     if (current()) {
       streamAbort = null
       streamSessionId = ''
+      stopping.value = false
       loading.value = false
       activity.value = ''
     }
