@@ -692,6 +692,8 @@ body.resizing {
   flex: 1;
   min-height: 0;
   overflow-y: auto;
+  /* 避免透明滚动层在滚动时反复栅格化文字。 */
+  background-color: var(--page-bg);
 }
 
 /* 消息保留上下留白，吸顶标题贴齐滚动区上沿。 */
