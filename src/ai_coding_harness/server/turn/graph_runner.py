@@ -11,7 +11,7 @@ from langgraph.graph.state import CompiledStateGraph
 from langgraph.types import Command, Interrupt
 
 from ai_coding_harness.agent.profiles import AgentProfile
-from ai_coding_harness.agent.target_scope import BindingError, select_target
+from ai_coding_harness.agent.target_scope import BindingError
 from ai_coding_harness.db import Database
 from ai_coding_harness.safety.redact import redact
 from ai_coding_harness.session.manager import SessionManager
@@ -19,6 +19,7 @@ from ai_coding_harness.tools.review import SAVE_REVIEW_TOOL
 from ai_coding_harness.tools.work_task import WORK_TARGET_INTERRUPT
 
 from .approvals import ApprovalStore
+from .binding_service import WorkspaceBindingService
 from .collector import StreamSignal, ToolFinished, TurnStreamCollector, redact_run_payload
 from .common import _PLAN_TOOLS
 from .continuation import TurnContinuation
@@ -55,6 +56,9 @@ class TurnGraphRunner:
         self._records = records
         self._usage = usage
         self._database = database
+        self._binding = WorkspaceBindingService(
+            manager=manager, database=database, records=records, bind_fn=bind_work_target,
+        )
 
     async def run(
         self,
@@ -151,27 +155,7 @@ class TurnGraphRunner:
         context = execution.context
         try:
             target = WorkTarget.model_validate(item.value)
-            if context.plan.awaiting_confirmation_id is not None and target.operation in {"execute", "resume"}:
-                raise BindingError(
-                    "PLAN_AWAITING_CONFIRMATION",
-                    f"方案 #{context.plan.awaiting_confirmation_id} 等待用户确认，本轮不能开始实施。",
-                )
-            await select_target(
-                self._database, context.session, context.target_scope,
-                task_id=target.task_id, plan_id=target.plan_id, pr_number=target.pr_number,
-                session_repo_id=target.session_repo_id, operation=target.operation, review_id=target.review_id,
-            )
-            if target.task_id is None and context.target_scope.task_id is not None:
-                target = target.model_copy(update={
-                    "task_id": context.target_scope.task_id, "plan_id": None, "pr_number": None,
-                    "relation": "same",
-                })
-            if target.operation == "repair" and target.review_id is None and context.target_scope.review_id is not None:
-                target = target.model_copy(update={"review_id": context.target_scope.review_id})
-            session, runtime = await bind_work_target(
-                self._manager, self._database, self._records, context.session, context.runtime, target,
-                scope=context.target_scope,
-            )
+            bound = await self._binding.bind(context, target, terms=execution.terms)
         except ValueError as exc:
             result = context.target_scope.error(
                 exc.code if isinstance(exc, BindingError) else "BINDING_FAILED",
@@ -181,19 +165,9 @@ class TurnGraphRunner:
             logger.exception("绑定任务工作区失败")
             result = context.target_scope.error("BINDING_FAILED", "无法安全准备目标工作区。")
         else:
-            context.target_scope.failure = None
-            context.bind_workspace(session, runtime)
-            if runtime.task.pull_request_id is not None:
-                context.pr.refs = {"head": runtime.task.branch, "base": runtime.task.base_ref}
-            if runtime.task.plan_id is not None:
-                context.plan.bind(runtime.task.plan_id, delivery_only=runtime.task.plan_read_only)
-            graph.config["configurable"]["project_id"] = session.repo.full_name
-            graph.agent = self._manager.get_agent(runtime, session, graph.profile)
-            result = {
-                **(runtime.task_payload() or {}),
-                "worktree": runtime.task.repo_dir,
-                "session_repo_id": runtime.task.session_repo_id,
-            }
+            graph.config["configurable"]["project_id"] = bound.session.repo.full_name
+            graph.agent = self._manager.get_agent(bound.runtime, bound.session, graph.profile)
+            result = bound.payload
         context.binding_failed = isinstance(result, str)
         graph.graph_input = Command(resume={item.id: result})
 

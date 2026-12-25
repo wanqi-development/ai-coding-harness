@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING, Any, Literal
 
 from langchain_core.tools import BaseTool, tool
 from langgraph.types import interrupt
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from ai_coding_harness.agent.pr_state import PrState
 from ai_coding_harness.agent.target_scope import BindingError, TargetScope, select_target
@@ -38,6 +38,9 @@ WORK_TARGET_INTERRUPT = "bind_work_target"
 
 TASK_RELATION = Literal["same", "new", "unclear"]
 ChangeKind = Literal["code", "documentation", "git"]
+WorkAction = Literal[
+    "execute", "resume", "retry", "verify", "deliver", "repair", "fix_pr", "document"
+]
 PLAN_REQUIRED_MESSAGE = "新功能或独立新 Bug 修复须先由 Plan 规划并确认，再指定 plan_id 实施。纯文档或 Git 操作请明确 change_kind。"
 _CurrentTask = tuple[WorkTask, list[TaskSubmission]]
 _PullTarget = tuple[dict, PullRequest]
@@ -410,54 +413,75 @@ async def _resume_pull_without_task(
     )
 
 
+class OpenWorkTaskTarget(BaseModel):
+    """The business object selected by ``openWorkTask``."""
+
+    task_id: int | None = Field(default=None, gt=0, description="已有工作任务编号。")
+    plan_id: int | None = Field(default=None, gt=0, description="方案编号。")
+    pr_number: int | None = Field(default=None, gt=0, description="PR 编号。")
+    session_repo_id: int | None = Field(default=None, gt=0, description="会话仓库绑定 ID。")
+    review_id: int | None = Field(default=None, gt=0, description="本地审查编号。")
+    title: str = Field(default="", description="新建任务标题，可省略。")
+    base_ref: str = Field(default="", description="明确指定的新任务基线分支，可省略。")
+
+    @model_validator(mode="after")
+    def validate_target(self) -> OpenWorkTaskTarget:
+        if self.task_id is not None and (self.plan_id is not None or self.pr_number is not None):
+            raise ValueError("指定 task_id 时不能同时指定 plan_id 或 pr_number。")
+        if self.plan_id is not None and self.pr_number is not None:
+            raise ValueError("target 只能指定一个 plan_id 或 pr_number。")
+        return self
+
+
 class OpenWorkTaskArgs(BaseModel):
-    requirement_summary: str = Field(description="本轮需求摘要，说明要做的工作、范围和授权边界。")
-    relation: TASK_RELATION = Field(
-        description="same 续接当前任务或指定 PR，new 开始新任务。有活跃任务且关系不明时用 unclear。",
-    )
-    task_id: int | None = Field(
+    model_config = ConfigDict(extra="allow")
+
+    target: OpenWorkTaskTarget
+    action: WorkAction = Field(description="对目标执行的操作。")
+    requirement: str = Field(default="", description="新建或修复任务的需求范围，可按需提供。")
+    # Deprecated compatibility input for old graph calls. New callers should use action=document.
+    change_kind: ChangeKind | None = Field(
         default=None,
-        gt=0,
-        description="续接本会话指定的活跃任务 ID，使用 relation=same。",
+        description="兼容旧调用的改动类型，新调用请通过 action 表达文档任务。",
+        deprecated=True,
     )
-    title: str = Field(
-        default="", description="新建任务的简短标题，可省略。续接已有任务时沿用原标题。"
-    )
-    base_ref: str = Field(
-        default="",
-        description="任务的基准分支，也是 PR 的合并目标分支，如 main 或 master。"
-        "新建任务时填写已确认的分支，省略则留空。续接已有 PR 时采用平台返回的 base.ref。",
-    )
-    pr_number: int | None = Field(
+    operation: TaskOperation | None = Field(
         default=None,
-        description="要续接的本仓库 PR 编号，为正整数，仅与 relation=same 一起使用。"
-        "有活跃任务且该任务已绑定 PR 时可以省略。",
-    )
-    plan_id: int | None = Field(
-        default=None,
-        description="本轮要实施、续跑、验收或交付的方案编号；与 PR 二选一。",
-    )
-    session_repo_id: int | None = Field(
-        default=None, gt=0,
-        description="目标会话仓库绑定 ID。只指定 PR 编号或绑定普通仓库任务时必填；方案或任务 ID 已能确定仓库时可省略。",
-    )
-    review_id: int | None = Field(
-        default=None, gt=0,
-        description="要修复的问题对应的已完成审查编号。与 task_id 一起使用时沿用该任务工作区。",
-    )
-    operation: TaskOperation = Field(
-        default="verify",
         description=(
             "首次实施或用户已确认重试 failed 方案用 execute，按 task_id 续接也一样。"
             "resume 仅续跑未失败的方案。仅验收用 verify，交付用 deliver。修复已完成审查用 repair，沿用 task_id 对应的原工作区。"
+            "新调用请通过 action 表达。"
         ),
+        deprecated=True,
     )
-    change_kind: ChangeKind = Field(
-        default="code",
-        description="改动类型。code 为代码或配置实现，新任务须指定已确认方案。"
-        "documentation 为明确的纯文档修改，git 为纯 Git 操作，二者可新建无方案任务。"
-        "仅诊断使用 operation=verify，只绑定仓库，不新建普通任务。不得把代码改动标成文档或 Git。",
-    )
+
+    @model_validator(mode="before")
+    @classmethod
+    def migrate_legacy_arguments(cls, values: Any) -> Any:
+        """Accept old checkpoints and direct callers while exposing only the new schema."""
+        if not isinstance(values, dict) or "target" in values:
+            return values
+        legacy = dict(values)
+        target = {
+            key: legacy.pop(key)
+            for key in ("task_id", "plan_id", "pr_number", "session_repo_id", "review_id", "title", "base_ref")
+            if key in legacy and legacy[key] is not None
+        }
+        operation = legacy.pop("operation", "verify")
+        relation = legacy.pop("relation", None)
+        change_kind = legacy.pop("change_kind", "code")
+        action = operation
+        if operation == "execute" and change_kind == "documentation":
+            action = "document"
+        if operation == "execute" and target.get("pr_number") is not None:
+            action = "fix_pr"
+        legacy["target"] = target
+        legacy["action"] = action
+        legacy["requirement"] = legacy.pop("requirement_summary", legacy.pop("requirement", ""))
+        legacy["relation"] = relation
+        legacy["change_kind"] = change_kind
+        legacy["operation"] = operation
+        return legacy
 
 
 class RecordSubmissionArgs(BaseModel):
@@ -632,17 +656,10 @@ def build_work_task_tools(ctx: WorkTaskContext) -> list[BaseTool]:
 
     @tool(args_schema=OpenWorkTaskArgs)
     async def openWorkTask(
-        requirement_summary: str,
-        relation: TASK_RELATION,
-        task_id: int | None = None,
-        title: str = "",
-        base_ref: str = "",
-        pr_number: int | None = None,
-        plan_id: int | None = None,
-        session_repo_id: int | None = None,
-        operation: TaskOperation = "verify",
-        review_id: int | None = None,
-        change_kind: ChangeKind = "code",
+        target: OpenWorkTaskTarget,
+        action: WorkAction,
+        requirement: str = "",
+        **_legacy: Any,
     ) -> str:
         """Bind this turn to its repository work target before PR operations, task updates or coder delegation.
 
@@ -652,9 +669,25 @@ def build_work_task_tools(ctx: WorkTaskContext) -> list[BaseTool]:
         ``same``. For a bound PR, ``pr_head_sha`` is the verified remote head and
         ``local_head_sha`` is the checked-out commit, which may be ahead.
         """
-        requirement = requirement_summary.strip()
-        if not requirement:
-            return "创建/绑定任务失败：requirement_summary 不能为空。"
+        requirement = requirement.strip()
+        task_id = target.task_id
+        plan_id = target.plan_id
+        pr_number = target.pr_number
+        session_repo_id = target.session_repo_id
+        review_id = target.review_id
+        title = target.title
+        base_ref = target.base_ref
+        operation: TaskOperation = "execute" if action in {"execute", "retry", "fix_pr", "document"} else action
+        relation: TASK_RELATION = "same" if any((task_id, plan_id, pr_number, review_id)) else "new"
+        change_kind: ChangeKind = "documentation" if action == "document" else "code"
+        if action == "repair":
+            relation = "same"
+        if action in {"execute", "retry"} and plan_id is not None:
+            relation = "same"
+        if action == "verify" and not requirement:
+            requirement = "核验当前目标工作区"
+        if action == "document" and not requirement:
+            return "创建文档任务失败：requirement 不能为空。"
         state = current_pr()
         if (operation == "repair" or review_id is not None) and (
             not ctx.bind_worktree or ctx.repository_only or operation != "repair" or relation != "same" or pr_number
@@ -714,6 +747,7 @@ def build_work_task_tools(ctx: WorkTaskContext) -> list[BaseTool]:
                     "title": title,
                     "base_ref": base_ref.strip(),
                     "change_kind": change_kind,
+                    "action": action,
                 }
             )
             return result if isinstance(result, str) else _json(result)

@@ -690,6 +690,7 @@ MAIN_AGENT_PROMPT = f"""{BASE_PROMPT}
   用户对提交、推送或 PR 的授权有变化时，派发前核对与已确认的交付限制是否一致。
   用 `getPlanReference` 核对方案编号、标题和状态。
   - **重试原方案**：用户确认重试 failed 方案时，调用 `openWorkTask`，传原 `plan_id` 与 `operation="execute"`。
+    新接口优先使用 `openWorkTask(target={{"plan_id": 原方案编号}}, action="retry")`，旧 operation 形式仅用于兼容历史调用。
     上轮已明确唯一的失败方案、阻塞项及解除后要重试的步骤，用户针对该请求回复「允许，继续」即确认按原范围重试。
     用原 `task_id` 续接时也要传 `operation="execute"`，不要同时传 `plan_id`。只有授权或目标不清楚时才追问。
     若误用 resume 收到方案已失败，已有重试授权就本轮改用 execute 重新绑定，不用 updatePlanStatus 代替重试。
@@ -722,9 +723,13 @@ MAIN_AGENT_PROMPT = f"""{BASE_PROMPT}
 - **绑定本轮任务和工作区**：结合用户当前消息、历史对话及上一轮选项理解本轮请求。「选 A」「继续」等短回复
   可以承接上文已经明确的动作和目标。解释已有结果时直接查阅记录。
   需要验证、实施或交付已有方案或 PR 时，先单独调用 `openWorkTask`，传入方案 `plan_id` 或 PR `pr_number`。
+  新调用使用 `target`、`action` 和按需 `requirement` 三个顶层参数。方案实施使用
+  `target={{"plan_id": 编号}}, action="execute"`，未失败方案续跑使用 `action="resume"`，
+  已授权失败重试使用 `action="retry"`，PR 修复使用 `target={{"session_repo_id": 仓库ID, "pr_number": PR编号}}, action="fix_pr"`。
   PR 或普通仓库任务须提供会话仓库绑定 ID `session_repo_id`，可用 `listPlanRepositories` 查询；方案或已有任务可按其绑定确定。
   方案实施（含已确认的失败重试）、未失败方案的续跑、仅验收、交付分别指定
   `operation="execute"`、`"resume"`、`"verify"`、`"deliver"`。续接 PR 使用 `relation="same"`。
+  新接口对应的 action 是 `execute`、`resume`、`retry`、`verify`、`deliver` 和 `fix_pr`。
   只诊断普通仓库时用 `operation="verify"`，只绑定仓库，不新建代码任务，也不派 Coder。
   原任务的方案回归须传 `operation="execute"`，不能使用默认 verify 派发仓库修改。修复审查问题统一使用 repair 流程。
   工具成功后，在返回的任务和 worktree 上派发 Coder、复核和交付。只有需要操作且上下文仍无法确定目标时才向用户确认。

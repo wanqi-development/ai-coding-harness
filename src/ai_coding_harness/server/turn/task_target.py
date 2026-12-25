@@ -1,6 +1,7 @@
 """Bind model-supplied identifiers to the current turn's execution resources."""
 
 from dataclasses import replace
+from typing import Literal
 
 from pydantic import BaseModel, Field, model_validator
 
@@ -31,6 +32,9 @@ class WorkTarget(BaseModel):
     title: str = ''
     base_ref: str = ''
     change_kind: ChangeKind = "code"
+    action: Literal[
+        "execute", "resume", "retry", "verify", "deliver", "repair", "fix_pr", "document"
+    ] | None = None
 
     @model_validator(mode="after")
     def validate_target(self):
