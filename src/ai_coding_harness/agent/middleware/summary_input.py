@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-from bisect import bisect_right
 from collections.abc import Callable
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -14,6 +13,7 @@ from langchain.agents.middleware.internal_call_transformer import internal_call_
 from langchain_core.exceptions import ContextOverflowError
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
 
+from ai_coding_harness.agent.middleware.summary_fragments import SourceDocument
 from ai_coding_harness.agent.reasoning_history import strip_reasoning_history
 from ai_coding_harness.agent.tokens.recorder import logical_call
 from ai_coding_harness.safety.redact import REDACTED, redact
@@ -101,7 +101,10 @@ class WorkingContextSummarizer:
         self.output_tokens = output_tokens
         self.audit = audit
 
-    def _messages(self, task: str, previous: str, fragment: str, start: int, end: int) -> list:
+    def _messages(
+        self, task: str, previous: str, fragment: str, start: int, end: int,
+        document: SourceDocument | None = None,
+    ) -> list:
         return [
             SystemMessage(content=self.prompt),
             HumanMessage(content=json.dumps({
@@ -110,23 +113,30 @@ class WorkingContextSummarizer:
                 "Source Fragment": fragment,
                 "fragment_start": start,
                 "fragment_end": end,
+                "Fragment Context": document.context(start, end) if document else {},
             }, ensure_ascii=False)),
         ]
 
-    def _fit_end(self, source: str, start: int, task: str, previous: str, boundaries: list[int]) -> int:
+    def _fit_end(self, document: SourceDocument, start: int, task: str, previous: str) -> int:
         # Bound counting work on very long logs. Complete records are preferred when they fit.
+        source = document.text
         low, high = start, min(len(source), start + max(1024, self.input_limit * 16))
         while low < high:
             end = (low + high + 1) // 2
-            messages = self._messages(task, previous, source[start:end], start, end)
+            messages = self._messages(task, previous, source[start:end], start, end, document)
             if self.counter(messages) <= self.input_limit:
                 low = end
             else:
                 high = end - 1
         if low == start:
             raise ValueError("Summary task, previous context and prompt leave no source input budget")
-        index = bisect_right(boundaries, low) - 1
-        return boundaries[index] if index >= 0 and boundaries[index] > start else low
+        end = document.preferred_end(start, low)
+        # Metadata can change at record edges. Always verify the selected request.
+        while self.counter(self._messages(task, previous, source[start:end], start, end, document)) > self.input_limit:
+            end = document.preferred_end(start, end - 1)
+            if end <= start:
+                raise ValueError("Summary task, previous context and prompt leave no source input budget")
+        return end
 
     async def summarize(self, messages: list[Any]) -> str:
         cleaned = strip_reasoning_history(messages)
@@ -134,11 +144,9 @@ class WorkingContextSummarizer:
         if not messages:
             raise ValueError("No history to compact")
         inputs = _inputs.get() or SummaryInputs(original_task=original_task(messages))
+        messages = [m for m in messages if m.additional_kwargs.get("lc_source") != "summarization"]
         records = []
         for message in messages:
-            # Old summaries are supplied separately. Do not duplicate their archive wrappers.
-            if message.additional_kwargs.get("lc_source") == "summarization":
-                continue
             record = {
                 "source": "Execution History", "role": message.type,
                 "message_id": message.id, "name": message.name, "content": message.content,
@@ -147,22 +155,19 @@ class WorkingContextSummarizer:
                 record["tool_calls"] = message.tool_calls
             if getattr(message, "tool_call_id", None):
                 record["tool_call_id"] = message.tool_call_id
+                record["status"] = message.status
             records.append(record)
         records.extend(inputs.records)
-        serialized = [json.dumps(sanitize(record), ensure_ascii=False, default=str) + "\n" for record in records]
-        source = "".join(serialized)
-        boundaries, offset = [], 0
-        for record in serialized:
-            offset += len(record)
-            boundaries.append(offset)
+        document = SourceDocument.build(messages, [sanitize(record) for record in records])
+        source = document.text
         if not source:
             raise ValueError("No new source information to compact")
         task, previous = sanitize(inputs.original_task), sanitize(inputs.previous_working_context)
         start, chunks = 0, 0
         while start < len(source):
-            end = self._fit_end(source, start, task, previous, boundaries)
+            end = self._fit_end(document, start, task, previous)
             for attempt in range(2):
-                outbound = self._messages(task, previous, source[start:end], start, end)
+                outbound = self._messages(task, previous, source[start:end], start, end, document)
                 try:
                     with logical_call("summary"):
                         response = await self.model.ainvoke(
@@ -175,7 +180,7 @@ class WorkingContextSummarizer:
                     if attempt or end - start <= 1:
                         raise
                     # Reprocess the same prefix with less source, without skipping any characters.
-                    end = start + (end - start) // 2
+                    end = document.preferred_end(start, start + (end - start) // 2)
             result = sanitize(response.text.strip())
             metadata = response.response_metadata or {}
             finish = metadata.get("finish_reason") or metadata.get("stop_reason")
