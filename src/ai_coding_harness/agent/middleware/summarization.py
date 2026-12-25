@@ -83,6 +83,7 @@ class HarnessSummarizationMiddleware(SummarizationMiddleware):
         database: Any = None,
         session: Any = None,
         summary_output_tokens: int = 8_192,
+        summary_concurrency: int = 2,
         **kwargs: Any,
     ) -> None:
         super().__init__(*args, **kwargs)
@@ -93,6 +94,7 @@ class HarnessSummarizationMiddleware(SummarizationMiddleware):
         self._database = database
         self._session = session
         self._summary_output_tokens = summary_output_tokens
+        self._summary_concurrency = summary_concurrency
 
     def _audit(self, stage: str, **fields: Any) -> None:
         task = current_task()
@@ -405,7 +407,7 @@ class HarnessSummarizationMiddleware(SummarizationMiddleware):
             model=self._lc_helper._summary_model,
             prompt=self._lc_helper.summary_prompt,
             counter=self.token_counter, input_limit=limit, output_tokens=output_tokens,
-            audit=self._audit,
+            audit=self._audit, concurrency=self._summary_concurrency,
         ).summarize(messages_to_summarize)
 
     def _record_usage(self, response: Any, estimated: int) -> None:
@@ -460,6 +462,7 @@ def build_summarization(
         database=database,
         session=session,
         summary_output_tokens=settings.context_summary_output_tokens,
+        summary_concurrency=settings.context_summary_concurrency,
         active_routes=approved_routes(settings.token_estimation_active_report)
         if settings.token_estimation_mode == "active" else frozenset(),
     )

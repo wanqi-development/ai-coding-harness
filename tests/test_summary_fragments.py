@@ -110,3 +110,10 @@ def test_unfinished_turns_and_snapshot_provenance_are_preserved():
     doc = SourceDocument.build(history, records)
     assert doc.turns == doc.record_ends
     assert doc.context(doc.record_ends[-2], len(doc.text))["records"][0]["source"] == "Persistence Snapshot"
+
+
+def test_batch_is_kept_for_next_fragment_before_splitting_its_records():
+    doc = document([HumanMessage(content="task"), *batch("execute", {}, "x" * 1000)])
+    maximum = doc.record_ends[1] + 100
+    assert doc.preferred_end(0, maximum) == doc.record_ends[0]
+    assert doc.preferred_end(doc.record_ends[0], maximum) == doc.record_ends[1]

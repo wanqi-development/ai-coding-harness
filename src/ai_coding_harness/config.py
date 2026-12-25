@@ -413,6 +413,8 @@ class Settings(BaseSettings):
     )
     # 摘要生成上限，与 summary_tokens 的收益估算含义独立。
     context_summary_output_tokens: int = Field(default=8_192, gt=0)
+    # 单次压缩中，同一层最多同时进行的摘要请求数。
+    context_summary_concurrency: int = Field(default=2, ge=1, le=16)
     # 单轮输入合计超过这条线记一条 WARNING（只告警，不改变执行）。
     turn_cost_warn_tokens: int = int(
         os.getenv("TURN_COST_WARN_TOKENS", "3000000")

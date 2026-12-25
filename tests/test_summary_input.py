@@ -1,4 +1,4 @@
-"""Real summary-input construction, incremental merging and failure protection."""
+"""Real summary-input construction, hierarchical merging and failure protection."""
 
 import asyncio
 import json
@@ -65,7 +65,7 @@ def _payloads(model):
 
 
 def _joined_source(model):
-    payloads = _payloads(model)
+    payloads = sorted((p for p in _payloads(model) if p["Source Fragment"]), key=lambda p: p["fragment_start"])
     position = 0
     for payload in payloads:
         assert payload["fragment_start"] == position
@@ -95,8 +95,11 @@ async def test_all_roles_summarize_long_tool_only_suffixes_without_dropping_hist
         assert middleware.token_counter(messages) <= 40_000
         assert kwargs["config"]["metadata"]["lc_source"] == "summarization"
         assert kwargs["max_tokens"] == 8192
-    for i, payload in enumerate(_payloads(model)[1:], start=1):
-        assert payload["Previous Working Context"] == f"Working Context {i}"
+    payloads = _payloads(model)
+    assert all(not p["Previous Working Context"] for p in payloads)
+    assert all(p["output_kind"] == "partial_evidence" for p in payloads[:-1])
+    assert payloads[-1]["output_kind"] == "working_context"
+    assert len(payloads[-1]["Partial Summaries"]) == len(payloads) - 1
 
 
 async def test_no_human_and_oversized_single_tool_result_are_processed_completely():
@@ -109,7 +112,7 @@ async def test_no_human_and_oversized_single_tool_result_are_processed_completel
     assert all(sum(len(m.text) for m in ms) <= 4500 for ms, _ in model.calls)
 
 
-async def test_previous_context_and_persistence_evidence_are_passed_to_incremental_requests():
+async def test_previous_context_is_merged_once_with_all_new_evidence():
     model = RecordingSummaryModel()
     inputs = SummaryInputs(
         original_task="Keep the original constraints", previous_working_context="PREVIOUS_STATE",
@@ -120,7 +123,8 @@ async def test_previous_context_and_persistence_evidence_are_passed_to_increment
         await _summarizer(model).summarize([old_wrapper, AIMessage(content="new finding " * 1000)])
     first = _payloads(model)[0]
     assert first["Original Task"] == inputs.original_task
-    assert first["Previous Working Context"] == "PREVIOUS_STATE"
+    assert not first["Previous Working Context"]
+    assert _payloads(model)[-1]["Previous Working Context"] == "PREVIOUS_STATE"
     assert '"id": 84' in _joined_source(model)
     assert "do not repeat archive wrapper" not in _joined_source(model)
 
@@ -131,7 +135,7 @@ async def test_concurrent_summaries_keep_tasks_and_previous_context_isolated():
         with summary_inputs(SummaryInputs(original_task=name, previous_working_context=name + " old")):
             await _summarizer(model).summarize([AIMessage(content=name * 2000)])
         assert all(p["Original Task"] == name for p in _payloads(model))
-        assert _payloads(model)[0]["Previous Working Context"] == name + " old"
+        assert _payloads(model)[-1]["Previous Working Context"] == name + " old"
 
     await asyncio.gather(run("coder"), run("planner"), run("reviewer"))
 
@@ -205,7 +209,8 @@ async def test_real_middleware_archives_and_inherits_context_on_second_compactio
     first_calls = len(model.calls)
     expanded = [*history, *_tool_steps(18)]
     await middleware.awrap_model_call(_request(expanded, state=first.command.update), handler)
-    assert _payloads(model)[first_calls]["Previous Working Context"] == event["working_context"]
+    assert len(model.calls) > first_calls
+    assert _payloads(model)[-1]["Previous Working Context"] == event["working_context"]
     assert archive.await_count == 2
     assert history[0].text == "Original task, do not alter other changes"
 
@@ -362,7 +367,7 @@ async def test_checkpoint_resume_keeps_original_history_and_compacts_after_tool_
     assert result["messages"][-1].text == "finished after resume"
     assert restored["messages"][0].id == "original"
     assert restored["_summarization_event"]["cutoff_index"] > event["cutoff_index"]
-    assert _payloads(summary_model)[first_calls]["Previous Working Context"] == event["working_context"]
+    assert _payloads(summary_model)[-1]["Previous Working Context"] == event["working_context"]
     assert archive.await_count == 2
     assert "NEW_EVIDENCE" in "".join(p["Source Fragment"] for p in _payloads(summary_model)[first_calls:])
 

@@ -95,6 +95,7 @@ class SourceDocument:
     stages: list[int]
     phases: list[int]
     batches: list[int]
+    batch_starts: list[int]
 
     @classmethod
     def build(cls, messages: list, records: list[dict]) -> SourceDocument:
@@ -104,12 +105,14 @@ class SourceDocument:
             offset += len(record)
             ends.append(offset)
         turns, stages, phases, batches = [], [], [], []
+        batch_starts, batch_start = [], 0
         calls, results, stage, phase = {}, set(), False, False
         completed = set(completed_step_boundaries(messages))
         for i, message in enumerate(messages):
             if isinstance(message, HumanMessage) and i:
                 turns.append(ends[i - 1])  # Preserve an unfinished previous turn as such.
             if isinstance(message, AIMessage):
+                batch_start = ends[i - 1] if i else 0
                 calls = {c["id"]: c for c in message.tool_calls}
                 results, stage, phase = set(), False, False
                 if not calls:
@@ -123,6 +126,7 @@ class SourceDocument:
                 phase = phase or _phase_change(calls[message.tool_call_id], message)
                 if results == calls.keys():
                     batches.append(ends[i])
+                    batch_starts.append(batch_start)
                     if stage or i + 1 in completed:
                         stages.append(ends[i])
                     elif phase:
@@ -133,13 +137,21 @@ class SourceDocument:
             turns.append(ends[len(messages) - 1])
         # Snapshots have their own provenance and must never masquerade as messages.
         turns.extend(ends[len(messages):])
-        return cls("".join(serialized), records, ends, sorted(set(turns)), stages, phases, batches)
+        return cls("".join(serialized), records, ends, sorted(set(turns)), stages, phases, batches, batch_starts)
 
     def preferred_end(self, start: int, maximum: int) -> int:
-        for boundaries in (self.turns, self.stages, self.phases, self.batches, self.record_ends):
+        for boundaries in (self.turns, self.stages, self.phases, self.batches):
             i = bisect_right(boundaries, maximum) - 1
             if i >= 0 and boundaries[i] > start:
                 return boundaries[i]
+        # Leave a fitting tool batch for the next fragment. Split its records
+        # only when the batch itself cannot fit from the current source start.
+        for left, right in zip(self.batch_starts, self.batches, strict=True):
+            if start < left < maximum < right:
+                return left
+        i = bisect_right(self.record_ends, maximum) - 1
+        if i >= 0 and self.record_ends[i] > start:
+            return self.record_ends[i]
         return maximum
 
     def context(self, start: int, end: int) -> dict:
