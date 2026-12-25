@@ -95,7 +95,8 @@ async def test_creating_task_does_not_query_unrelated_open_pull_requests(tmp_pat
             WorkTaskContext(db, db.owner, pulls=tracker, repo_dir="/repo"),
         ) if t.name == "openWorkTask")
         assert '"task_id"' in await open_task.ainvoke({
-            "requirement_summary": "另一个需求", "relation": relation,
+            "requirement_summary": "更新启动文档", "relation": relation,
+            "change_kind": "documentation", "operation": "execute",
         })
         client.get_pull.assert_not_awaited()
 
@@ -142,7 +143,8 @@ async def test_target_pr_rework_and_new_work_after_remote_completion(tmp_path, t
             assert context.pr.refs == {"base": "main", "head": "feature/topic"}
             runtime.sandbox.run.reset_mock()
             client.get_pull.reset_mock()
-            args_new = {"requirement_summary": "开始无关的新需求", "relation": "new"}
+            args_new = {"requirement_summary": "更新无关的部署文档", "relation": "new",
+                        "change_kind": "documentation", "operation": "execute"}
             assert "TARGET_MISMATCH" in await open_task.ainvoke(args_new)
             # An unrelated requirement starts a fresh logical turn.
             context = turn_context(session=db.owner)
@@ -177,16 +179,18 @@ async def test_open_task_and_reject_a_new_task_until_current_is_finished(
         try:
             opened = await _tool(db, user_id, "openWorkTask").ainvoke(
                 {
-                    "requirement_summary": "实现模型协议适配",
+                    "requirement_summary": "更新模型协议适配文档",
                     "relation": "new",
-                    "title": "模型协议适配",
+                    "change_kind": "documentation", "operation": "execute",
+                    "title": "模型协议适配文档",
                     "base_ref": "main",
                 }
             )
             rejected = await _tool(db, user_id, "openWorkTask").ainvoke(
                 {
-                    "requirement_summary": "顺手再做一个无关功能",
+                    "requirement_summary": "更新无关的部署文档",
                     "relation": "new",
+                    "change_kind": "documentation", "operation": "execute",
                 }
             )
         finally:
@@ -210,9 +214,10 @@ async def test_same_relation_binds_existing_task_and_submissions_accumulate(
         try:
             opened = await _tool(db, user_id, "openWorkTask").ainvoke(
                 {
-                    "requirement_summary": "实现接口",
+                    "requirement_summary": "补充接口文档",
                     "relation": "new",
-                    "title": "接口",
+                    "change_kind": "documentation", "operation": "execute",
+                    "title": "接口文档",
                     "base_ref": "main",
                 }
             )
@@ -230,7 +235,7 @@ async def test_same_relation_binds_existing_task_and_submissions_accumulate(
         try:
             rebound = await _tool(db, user_id, "openWorkTask").ainvoke(
                 {
-                    "requirement_summary": "补上同一接口的边界处理",
+                    "requirement_summary": "补充同一接口的边界说明",
                     "relation": "same",
                 }
             )
@@ -285,8 +290,9 @@ async def test_submission_requires_pushed_same_head(tmp_path: Path) -> None:
         try:
             await _tool(db, user_id, "openWorkTask").ainvoke(
                 {
-                    "requirement_summary": "实现接口",
+                    "requirement_summary": "补充接口文档",
                     "relation": "new",
+                    "change_kind": "documentation", "operation": "execute",
                     "base_ref": "main",
                 }
             )
@@ -323,8 +329,9 @@ async def test_submission_repairs_a_task_that_saved_head_as_base(
         try:
             await _tool(db, user_id, "openWorkTask").ainvoke(
                 {
-                    "requirement_summary": "实现检索契约",
+                    "requirement_summary": "补充检索契约文档",
                     "relation": "new",
+                    "change_kind": "documentation", "operation": "execute",
                     "base_ref": "feature/retrieval-result-contract",
                 }
             )
@@ -362,8 +369,9 @@ async def test_same_relation_repairs_legacy_invalid_base_from_submission(
         try:
             await _tool(db, user_id, "openWorkTask").ainvoke(
                 {
-                    "requirement_summary": "实现检索契约",
+                    "requirement_summary": "补充检索契约文档",
                     "relation": "new",
+                    "change_kind": "documentation", "operation": "execute",
                     "base_ref": "main",
                 }
             )

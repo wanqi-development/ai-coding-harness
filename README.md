@@ -62,8 +62,12 @@
 约束：
 
 - 分类阶段始终看全部真实意图，不按 PR 状态收窄候选。`qa` 在任何 PR 状态下都能执行。
-- 写代码前必须由主控调用 `openWorkTask(relation=same|new|unclear)`。已有 active task 时，
-  同一需求用 `same`；明显的新需求用 `new`，工具会拒绝并提示先完成当前任务、创建并合并 PR。
+- 写代码前必须由主控调用 `openWorkTask` 绑定目标。新功能和独立新 Bug 修复须先确认方案，
+  再提供 `plan_id` 和 `operation="execute"`。原任务范围内的回归用 `same` 续接，PR 修复和
+  本地审查修复沿用各自入口。无方案的新任务只接受明确的纯文档或纯 Git 操作，分别填写
+  `change_kind="documentation"` 或 `"git"`。未结束任务的冲突检查继续生效。
+- 只诊断普通仓库时，`operation="verify"` 只绑定仓库，不创建普通代码任务，也不能派 Coder。
+  主控保留读取、测试和构建能力，直接仓库写入和 Git 写命令由角色边界拦截并交给 Coder。
 - 非本 Harness 登记的 open PR 不自动阻塞编码；它们只作为仓库快照提示。真正是否冲突看当前
   work task 与用户这轮需求。
 - `review` 意图复用 `orchestrate` 主形态，只挂 reviewer，按只读审查权限运行。
@@ -87,12 +91,18 @@
   再做一次 `stage=pr` 审查。合并仍由用户手工完成。
 - **纯文档直做**：任务只新增 / 修改 `AGENTS.md`、README、`docs/` 或其他 `.md` / `.mdx` /
   `.rst` / `.adoc`，且不涉及源码、测试、配置、依赖或构建文件时，coding 主控只维护任务清单并
-  直接派 coder；不查询或创建方案，不派 planner，但仍派 reviewer 保存本地审查。
+  以 `change_kind="documentation"`、`operation="execute"` 绑定任务后派 coder；不查询或创建
+  方案，不派 planner，但仍派 reviewer 保存本地审查。
 - coder 从 `docs/<主题>` 分支修改文档，校验链接、路径、命令与仓库事实；主控按当前交付目标
   决定是否创建 PR。
   若文档必须依赖代码改动才能成立，则停止直做并回到普通 coding 流程。
 
 QA 和 Coding 主控可通过 `handoffTask` 指定职责匹配的目标意图，传递原始请求、最近对话和证据及授权说明。接手方仍须核对真实任务状态。独立 Plan 保留规划边界，不提供交接工具。
+
+需求澄清 Skill 默认分配给 `planner`，独立 Plan 和子 Planner 共用。已有平台绑定通过迁移
+`74c13bd92a60` 从 QA 转到 Planner，支持记录迁移前状态后回退，保留其他角色及已发布版本。
+暂停轮次继续使用原技能快照，新轮次加载更新后的绑定。升级与边界说明见
+[意图路由与角色职责](docs/intent-routing.md)。
 
 ### 意图澄清弹窗
 

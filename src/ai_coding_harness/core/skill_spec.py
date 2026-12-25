@@ -14,7 +14,7 @@ from pydantic import BaseModel, ConfigDict, Field
 SkillRole = Literal["qa", "planner", "coder", "reviewer", "orchestrate"]
 DEFAULT_BUILTINS = {
     "repo-bootstrap-analysis": {"qa", "planner", "orchestrate"},
-    "requirement-clarifier": {"qa"},
+    "requirement-clarifier": {"planner"},
     "code-tracing-analysis": {"qa"},
     "ai-coding-implementation": {"coder"},
     "code-review": {"reviewer", "orchestrate"},

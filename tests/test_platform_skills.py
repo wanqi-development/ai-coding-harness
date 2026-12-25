@@ -1033,6 +1033,53 @@ async def test_role_loading_refreshes_from_database_after_assignment_and_delete(
     assert "release-notes" not in {item["name"] for item in (await new_turn()).catalog.get("coder", [])}
 
 
+@pytest.mark.parametrize("migrated", [False, True])
+async def test_requirement_clarifier_is_loaded_by_plan_and_planner_only(skill_env, migrated):
+    from ai_coding_harness.agent.middleware.base import MiddlewareContext
+    from ai_coding_harness.core.skill_spec import DEFAULT_BUILTINS
+    from tests.agent_middleware import middleware_context
+    from tests.turn_context import turn_context
+
+    database, sandbox, _ = skill_env
+    assert DEFAULT_BUILTINS["requirement-clarifier"] == {"planner"}
+    if migrated:
+        from alembic.migration import MigrationContext
+        from alembic.operations import Operations
+
+        from tests.test_requirement_clarifier_migration import MIGRATION
+
+        def migrate(connection):
+            from sqlalchemy import MetaData, Table
+
+            metadata = MetaData()
+            catalog = Table("platform_skills", metadata, autoload_with=connection)
+            roles = Table("platform_skill_roles", metadata, autoload_with=connection)
+            skill_id = connection.scalar(select(catalog.c.id).where(catalog.c.name == "requirement-clarifier"))
+            version_id = connection.scalar(select(catalog.c.current_version_id).where(catalog.c.id == skill_id))
+            connection.execute(roles.delete().where(roles.c.skill_id == skill_id))
+            connection.execute(roles.insert().values(skill_id=skill_id, role="qa"))
+            with Operations.context(MigrationContext.configure(connection)):
+                MIGRATION["upgrade"]()
+                MIGRATION["upgrade"]()
+            assert connection.scalar(select(catalog.c.current_version_id).where(catalog.c.id == skill_id)) == version_id
+
+        async with database._engine.begin() as connection:
+            await connection.run_sync(migrate)
+    turn = turn_context()
+    turn.skills = await sync_skill_workspace(
+        database, sandbox, SimpleNamespace(), None, published_root="/skills", include_drafts=False,
+    )
+    runtime = SimpleNamespace(context=turn)
+    for intent, role, expected in (("qa", "main", False), ("plan", "main", True),
+                                   ("coding", "planner", True), ("coding", "coder", False)):
+        context: MiddlewareContext = middleware_context(role, SimpleNamespace(), intent=intent, backend=SimpleNamespace())
+        middleware = role_skills.RoleSkillsMiddleware.build(context)
+        stale = {"skills_metadata": [{"name": "requirement-clarifier", "path": "/old/SKILL.md"}]}
+        state = await middleware.abefore_agent(stale, runtime, {})
+        assert ("requirement-clarifier" in {item["name"] for item in state["skills_metadata"]}) == expected
+        assert ((middleware._role, "requirement-clarifier") in turn.skills.versions) == expected
+
+
 async def test_turn_skill_snapshot_reuses_all_publications_across_roles(monkeypatch):
     from ai_coding_harness.server.turn.continuation import TurnContinuation
     from tests.turn_context import turn_context

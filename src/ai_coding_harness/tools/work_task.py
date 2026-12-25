@@ -38,6 +38,8 @@ if TYPE_CHECKING:
 WORK_TARGET_INTERRUPT = "bind_work_target"
 
 TASK_RELATION = Literal["same", "new", "unclear"]
+ChangeKind = Literal["code", "documentation", "git"]
+PLAN_REQUIRED_MESSAGE = "新功能或独立新 Bug 修复须先由 Plan 规划并确认，再指定 plan_id 实施。纯文档或 Git 操作请明确 change_kind。"
 _CurrentTask = tuple[WorkTask, list[TaskSubmission]]
 _PullTarget = tuple[dict, PullRequest]
 _TERMINAL_PULL_STATES = {"merged", "closed"}
@@ -448,6 +450,12 @@ class OpenWorkTaskArgs(BaseModel):
             "resume 仅续跑未失败的方案。仅验收用 verify，交付用 deliver。已完成方案的本地审查修复用 repair，沿用原任务。"
         ),
     )
+    change_kind: ChangeKind = Field(
+        default="code",
+        description="改动类型。code 为代码或配置实现，新任务须指定已确认方案。"
+        "documentation 为明确的纯文档修改，git 为纯 Git 操作，二者可新建无方案任务。"
+        "仅诊断使用 operation=verify，只绑定仓库，不新建普通任务。不得把代码改动标成文档或 Git。",
+    )
 
 
 class RecordSubmissionArgs(BaseModel):
@@ -511,10 +519,13 @@ async def open_repository_task(
     base_ref: str,
     task_id: int | None = None,
     pr_number: int | None = None,
+    change_kind: ChangeKind = "code",
 ) -> dict | str:
     """Resolve a repository task once, outside the graph's interrupt replay."""
     if ctx.plan_id is None and task_id is None and pr_number is None:
         ctx.check_plain_task()
+        if relation != "same" and change_kind == "code":
+            return PLAN_REQUIRED_MESSAGE
     tasks = await _candidates(ctx, pr_number=pr_number)
     selected_id = (
         task_id
@@ -629,6 +640,7 @@ def build_work_task_tools(ctx: WorkTaskContext) -> list[BaseTool]:
         session_repo_id: int | None = None,
         operation: TaskOperation = "verify",
         review_id: int | None = None,
+        change_kind: ChangeKind = "code",
     ) -> str:
         """Bind this turn to its repository work target before PR operations, task updates or coder delegation.
 
@@ -661,6 +673,19 @@ def build_work_task_tools(ctx: WorkTaskContext) -> list[BaseTool]:
             value is None for value in (plan_id, pr_number, session_repo_id, task_id, review_id)
         ):
             return "请明确指定本轮的方案、PR 或会话仓库 ID。"
+        turn = current_turn()
+        if turn and turn.plan.awaiting_confirmation_id is not None and operation in {"execute", "resume"}:
+            turn.binding_failed = True
+            return turn.target_scope.error(
+                "PLAN_AWAITING_CONFIRMATION",
+                f"方案 #{turn.plan.awaiting_confirmation_id} 等待用户确认，本轮不能通过重新绑定开始实施。",
+            )
+        if (not ctx.repository_only and not any((task_id, plan_id, pr_number, review_id))
+                and relation != "same" and operation != "verify" and change_kind == "code"):
+            if turn:
+                turn.binding_failed = True
+                return turn.target_scope.error("PLAN_REQUIRED", PLAN_REQUIRED_MESSAGE)
+            return PLAN_REQUIRED_MESSAGE
         # Consume the same interrupt on replay, even when the rebuilt agent is already scoped.
         if ctx.bind_worktree:
             if pr_number is not None and session_repo_id is None and ctx.task is None:
@@ -686,6 +711,7 @@ def build_work_task_tools(ctx: WorkTaskContext) -> list[BaseTool]:
                     "relation": None if ctx.repository_only else relation,
                     "title": title,
                     "base_ref": base_ref.strip(),
+                    "change_kind": change_kind,
                 }
             )
             return result if isinstance(result, str) else _json(result)
@@ -719,6 +745,7 @@ def build_work_task_tools(ctx: WorkTaskContext) -> list[BaseTool]:
             base_ref=base_ref,
             task_id=task_id,
             pr_number=pr_number,
+            change_kind=change_kind,
         )
         if turn and isinstance(result, str) and any((task_id, plan_id, pr_number)):
             turn.binding_failed = True

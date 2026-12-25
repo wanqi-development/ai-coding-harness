@@ -20,6 +20,7 @@ from ai_coding_harness.agent.middleware import (
     DelegationGateMiddleware,
     LoopGuardMiddleware,
 )
+from ai_coding_harness.session.task_context import TaskContext
 from tests.turn_context import tool_config, turn_context
 
 
@@ -98,7 +99,7 @@ async def _run(
 async def test_coder_waits_for_planning_and_confirmation(use_state, waiting):
     coder = {"name": "task", "args": {"subagent_type": "coder"}, "id": "coder"}
     calls = [coder]
-    context = turn_context()
+    context = turn_context(task=TaskContext(1, 1, "/repo", task_id=16, operation="execute"))
     if waiting:
         context.plan.awaiting_confirmation_id = 42
     else:
@@ -113,6 +114,32 @@ async def test_coder_waits_for_planning_and_confirmation(use_state, waiting):
     assert handler.calls == 0
     assert result.status == "error"
     assert ("#42 等待用户确认" if waiting else "规划与实施不能在同一次委派") in result.content
+
+
+@pytest.mark.parametrize("messages_available", [True, False])
+@pytest.mark.parametrize("condition", ["unbound", "verify", "failed", "scope-failed", "unconfirmed", "execute", "repair", "deliver"])
+async def test_coder_delegation_uses_verified_turn_binding(use_state, messages_available, condition):
+    task = None if condition == "unbound" else TaskContext(
+        1, 1, "/repo", task_id=16,
+        operation=condition if condition in {"verify", "repair", "deliver"} else "execute",
+    )
+    context = turn_context(task=task)
+    context.binding_failed = condition == "failed"
+    if condition == "scope-failed":
+        context.target_scope.failure = "TARGET_MISMATCH"
+    if condition == "unconfirmed":
+        context.plan.awaiting_confirmation_id = 42
+    var_child_runnable_config.set(tool_config(context))
+    call = {"name": "task", "args": {"subagent_type": "coder"}, "id": "coder"}
+    request = ToolCallRequest(
+        tool_call=call, tool=None, runtime=None,
+        state={"messages": [_human(), _todo(), AIMessage(content="", tool_calls=[call])]} if messages_available else None,
+    )
+    handler = _Handler()
+    result = await DelegationGateMiddleware().awrap_tool_call(request, handler)
+    allowed = condition in {"execute", "repair", "deliver"}
+    assert handler.calls == int(allowed)
+    assert (result.status != "error") == allowed
 
 
 class TestFirstDelegation:

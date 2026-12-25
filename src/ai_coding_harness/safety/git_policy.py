@@ -490,7 +490,7 @@ def _quote_paths(paths: tuple[str, ...]) -> str:
 
 
 def _workspace_inspection(parsed: _ParsedGit, root: str, cwd: str) -> bool:
-    """QA may inspect any checkout in this session, including linked worktrees."""
+    """Allow Git inspection within the role's workspace root, including linked worktrees."""
     options = iter(parsed.argv[1 : -1 - len(parsed.args)])
     for option in options:
         if option in {"--no-pager", "--no-optional-locks"}:
@@ -576,7 +576,7 @@ def evaluate_git_command(
                     )
                 continue
             if workspace_inspection and not _workspace_inspection(parsed, root, current_root):
-                return _deny("QA 只允许在当前会话工作区执行只读 Git 查询", action=parsed.subcommand)
+                return _deny("当前角色只允许在绑定工作区执行只读 Git 查询", action=parsed.subcommand)
             if read_only:
                 allowed = {"status", "diff", "log", "show", "rev-parse", "ls-files", "diff-tree"}
                 # The scheduler owns refs and config. Allow only inspections from the bound cwd.

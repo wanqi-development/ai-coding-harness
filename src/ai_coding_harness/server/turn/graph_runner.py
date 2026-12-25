@@ -151,6 +151,11 @@ class TurnGraphRunner:
         context = execution.context
         try:
             target = WorkTarget.model_validate(item.value)
+            if context.plan.awaiting_confirmation_id is not None and target.operation in {"execute", "resume"}:
+                raise BindingError(
+                    "PLAN_AWAITING_CONFIRMATION",
+                    f"方案 #{context.plan.awaiting_confirmation_id} 等待用户确认，本轮不能开始实施。",
+                )
             context.target_scope.select(
                 task_id=target.task_id, plan_id=target.plan_id, pr_number=target.pr_number,
                 session_repo_id=target.session_repo_id, operation=target.operation, review_id=target.review_id,

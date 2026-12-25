@@ -41,7 +41,7 @@ from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from langgraph.types import Command
 
 from ai_coding_harness.agent.middleware.base import MiddlewareContext, MiddlewareProvider
-from ai_coding_harness.agent.turn_context import current_plan, current_task
+from ai_coding_harness.agent.turn_context import current_plan, current_task, current_turn
 from ai_coding_harness.core.stream import TASK_TOOL, TODO_TOOL, subagent_name
 from ai_coding_harness.observability.logging import MAIN_AGENT
 
@@ -65,6 +65,12 @@ class DelegationGateMiddleware(AgentMiddleware, MiddlewareProvider):
         if name != TASK_TOOL:
             return await handler(request)
 
+        role = subagent_name(call.get("args"))
+        if role == "coder" and (reason := _coder_binding_error()):
+            return ToolMessage(
+                content=reason, name=name, tool_call_id=call.get("id") or "", status="error",
+            )
+
         messages = _messages(request.state)
         if not messages:
             logger.debug("委派闸门：拿不到消息历史，按直通处理（只应出现在脚本/单测）")
@@ -86,16 +92,7 @@ class DelegationGateMiddleware(AgentMiddleware, MiddlewareProvider):
                 status="error",
             )
 
-        role = subagent_name(call.get("args"))
-        state = current_plan()
         if role == "coder":
-            if state is not None and state.awaiting_confirmation_id is not None:
-                return ToolMessage(
-                    content=f"方案 #{state.awaiting_confirmation_id} 等待用户确认，本轮未派发 coder。",
-                    name=name,
-                    tool_call_id=call.get("id") or "",
-                    status="error",
-                )
             current_call_id = str(call.get("id") or "")
             if any(
                 isinstance(message, AIMessage)
@@ -112,24 +109,22 @@ class DelegationGateMiddleware(AgentMiddleware, MiddlewareProvider):
                     tool_call_id=current_call_id,
                     status="error",
                 )
-            task = current_task()
-            if task is None or task.task_id is None:
-                logger.warning(
-                    "委派闸门拦下 coder：本轮尚未绑定代码任务",
-                    extra={"agent": MAIN_AGENT},
-                )
-                return ToolMessage(
-                    content=(
-                        "派 coder 前必须先调用 `openWorkTask` 绑定当前代码任务。"
-                        "如果已有未完成任务，本次需求属于新任务时不要继续写代码；"
-                        "先向用户说明需要完成当前任务并合并 PR。"
-                    ),
-                    name=name,
-                    tool_call_id=call.get("id") or "",
-                    status="error",
-                )
-
         return await handler(request)
+
+
+def _coder_binding_error() -> str | None:
+    turn = current_turn()
+    if turn and (turn.binding_failed or turn.target_scope.failure):
+        return "目标工作区绑定失败，请先用 openWorkTask 核对原目标并重新绑定，本轮未派发 coder。"
+    state = current_plan()
+    if state is not None and state.awaiting_confirmation_id is not None:
+        return f"方案 #{state.awaiting_confirmation_id} 等待用户确认，本轮未派发 coder。"
+    task = current_task()
+    if task is None or task.task_id is None:
+        return "派 coder 前必须先调用 `openWorkTask` 绑定当前代码任务，绑定成功后再派发。"
+    if task.operation == "verify":
+        return "当前仅授权 verify 验证，由主控分析和验证，本轮未派发 coder。实施须获用户授权并重新绑定。"
+    return None
 
 
 def _messages(state: Any) -> list[Any]:

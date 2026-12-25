@@ -161,7 +161,7 @@ class BoundaryMiddleware(AgentMiddleware, MiddlewareProvider):
                             else self._policy.project_root
                         ),
                         protected_branches=configured_protected_branches(),
-                        workspace_inspection=self._policy.name == "qa",
+                        workspace_inspection=self._policy.name in {"qa", "orchestrate"},
                     )
                     if git.level == "deny":
                         reason = git.reason

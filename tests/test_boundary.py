@@ -52,7 +52,6 @@ class TestPolicyTable:
             (
                 ORCHESTRATE_FORM,
                 (
-                    "/ai_coding/project",
                     "/ai_coding/tmp",
                     "/ai_coding/review",
                 ),
@@ -207,6 +206,17 @@ class TestVerificationCommands:
         policy = policy_for("coder")
         assert policy.check_tool("execute", {"command": "git commit -m x"}) is None
         assert policy.check_tool("execute", {"command": "npm install"}) is None
+
+    @pytest.mark.parametrize("command", ["git add -A", "git commit -m fix", "git push origin feature/x",
+                                         "sed -i s/a/b/ app.py", "echo changed > app.py", "touch app.py"])
+    def test_orchestrator_cannot_write_repository_through_execute(self, command):
+        policy = policy_for(ORCHESTRATE_FORM, project_root_override="/repo")
+        assert not policy.writes_project
+        assert policy.check_tool("execute", {"command": command}) is not None
+
+    @pytest.mark.parametrize("command", ["git status --short", "git diff", "pytest -q", "npm test", "mvn test"])
+    def test_orchestrator_keeps_diagnostic_commands(self, command):
+        assert policy_for(ORCHESTRATE_FORM, project_root_override="/repo").check_tool("execute", {"command": command}) is None
 
 
 class TestProtectedPaths:
@@ -592,7 +602,7 @@ class TestGlobalFloor:
         ],
     )
     async def test_floor_rules_are_enforced_at_the_middleware(self, command):
-        """最宽的那个形态（可写 project/tmp/review）也拦得住 —— 与角色无关。"""
+        """主控命令同时受全局危险命令规则约束。"""
         middleware = BoundaryMiddleware(policy_for(ORCHESTRATE_FORM), CommandSafety())
         out = await _through_tool_boundary(middleware, "execute", {"command": command})
         assert isinstance(out, ToolMessage) and out.status == "error"
@@ -694,3 +704,29 @@ class TestPolicyObject:
         assert isinstance(policy, AgentPolicy)
         with pytest.raises(FrozenInstanceError):
             policy.name = "别改"  # type: ignore[misc]
+
+
+@pytest.mark.parametrize("command", [
+    "git fetch origin",
+    "git branch feature/new",
+    "git worktree add /tmp/new",
+    "git update-ref refs/heads/topic HEAD",
+    "git -C /ai_coding/project/repo fetch origin",
+    "sh -c 'git branch feature/new'",
+])
+async def test_orchestrator_git_writes_require_coder(command):
+    result = await _through_tool_boundary(
+        BoundaryMiddleware(policy_for(ORCHESTRATE_FORM)), "execute", {"command": command},
+    )
+    assert result.status == "error"
+
+
+@pytest.mark.parametrize("command", [
+    "git branch --show-current", "git worktree list --porcelain", "git blame src/file.py",
+    "git -C /ai_coding/project/repo status --short", "cd /tmp/verify && pytest -q",
+])
+async def test_orchestrator_preserves_inspection_and_temporary_verification(command):
+    result = await _through_tool_boundary(
+        BoundaryMiddleware(policy_for(ORCHESTRATE_FORM)), "execute", {"command": command},
+    )
+    assert result.status != "error", result.content

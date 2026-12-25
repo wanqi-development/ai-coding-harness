@@ -58,7 +58,8 @@ async def test_failed_resume_pins_task_across_restore_and_new_round(tmp_path):
             refused = await _attempt(db, restored, session_repo_id=db.binding_id, relation=relation)
             assert refused["code"] == "TARGET_MISMATCH"
         direct = _tool(db, user, "openWorkTask")
-        args = {"relation": "new", "requirement_summary": "unrelated"}
+        args = {"relation": "new", "requirement_summary": "更新独立文档",
+                "change_kind": "documentation", "operation": "execute"}
         assert "TARGET_MISMATCH" in await direct.ainvoke(args, config=tool_config(restored))
         async with db.session() as sql:
             assert list(await sql.scalars(select(WorkTask.id))) == [task.id]

@@ -4,12 +4,19 @@ from dataclasses import replace
 
 from pydantic import BaseModel, Field, model_validator
 
+from ai_coding_harness.agent.target_scope import BindingError
 from ai_coding_harness.db import dao
 from ai_coding_harness.db.dao.structured_plans import STRUCTURED_FORMAT
 from ai_coding_harness.db.models import PullRequest
 from ai_coding_harness.session.task_context import TaskOperation
 from ai_coding_harness.session.workspace import Workspace
-from ai_coding_harness.tools.work_task import TASK_RELATION, WorkTaskContext, open_repository_task
+from ai_coding_harness.tools.work_task import (
+    PLAN_REQUIRED_MESSAGE,
+    TASK_RELATION,
+    ChangeKind,
+    WorkTaskContext,
+    open_repository_task,
+)
 
 
 class WorkTarget(BaseModel):
@@ -23,6 +30,7 @@ class WorkTarget(BaseModel):
     relation: TASK_RELATION | None = None
     title: str = ''
     base_ref: str = ''
+    change_kind: ChangeKind = "code"
 
     @model_validator(mode="after")
     def validate_target(self):
@@ -159,7 +167,7 @@ def _apply_workspace(workspace, target, payload):
         pull_request_id=payload["pull_request_id"] if payload else None,
         branch=prepared.branch or (payload["branch"] if payload else None) or None,
         base_ref=prepared.base_ref or (payload["base_ref"] if payload else None) or None,
-        operation=target.operation if plan_id is not None or pr_number is not None else None,
+        operation=target.operation,
     )
     return workspace.with_task(bound, payload)
 
@@ -175,6 +183,9 @@ async def bind_work_target(manager, database, records, session, runtime, target:
     if isinstance(runtime, Workspace) and runtime.task.operation == "repair":
         raise ValueError("本轮已绑定审查修复，不能切换到实施或交付。")
     restoring = saved is not None
+    if (not restoring and not any((target.task_id, target.plan_id, target.pr_number, target.review_id))
+            and target.relation not in {None, "same"} and target.operation != "verify" and target.change_kind == "code"):
+        raise BindingError("PLAN_REQUIRED", PLAN_REQUIRED_MESSAGE)
     if scope is not None and not any((target.task_id, target.plan_id, target.pr_number)):
         scope.check_repository_fallback()
     target, pull_id = await _resolve_task(database, session, target, restoring=restoring)
@@ -183,25 +194,30 @@ async def bind_work_target(manager, database, records, session, runtime, target:
                 or target.plan_id != runtime.task.plan_id or target.pr_number != runtime.task.pr_number
                 or target.session_repo_id not in (None, runtime.task.session_repo_id)):
             raise ValueError("本轮已绑定其他工作区，请沿用当前目标。")
-        if (
-            not restoring and target.plan_id is not None and target.operation in {"execute", "resume"}
-            and runtime.task.task_id is not None and not runtime.task.plan_read_only
-        ):
+        if not restoring and target.plan_id is not None and target.operation in {"execute", "resume"}:
             # A planner repair or a failed step can change the plan between dispatches.
             # Reuse the verified checkout, but recheck the same task and start the plan again.
+            if runtime.task.plan_read_only:
+                # Verification may select a completed repository stage. Recheck the
+                # executable stage and plan state before promoting its operation.
+                scoped, workspace = await _prepare(manager, records, session, runtime, target, restoring=False)
+            else:
+                await records.confirm_plan_target(session, target.plan_id, resume=target.operation == "resume")
+                scoped, workspace = session, runtime
+        elif runtime.task.task_id is not None and runtime.task.operation == target.operation:
+            return session, runtime
+        else:
+            scoped, workspace = session, runtime
+        if runtime.task.task_id is not None:
             target = target.model_copy(update={"task_id": runtime.task.task_id})
             pull_id = runtime.task.pull_request_id
-            await records.confirm_plan_target(session, target.plan_id, resume=target.operation == "resume")
-        elif runtime.task.task_id is not None or (target.task_id is None and target.relation is None):
-            return session, runtime
-        scoped, workspace = session, runtime
     else:
         scoped, workspace = await _prepare(manager, records, session, runtime, target, restoring=restoring)
     if target.session_repo_id not in (None, workspace.task.session_repo_id):
         raise ValueError("目标仓库与工作区不一致。")
     if target.task_id is None and target.plan_id is None and target.pr_number is None:
         payload = None
-        if target.relation is not None and not restoring:
+        if target.relation is not None and not restoring and target.operation != "verify":
             ctx = WorkTaskContext(
                 database, scoped, pulls=manager.workspaces.pull_tracker(scoped),
                 workspace=workspace, bind_worktree=True, target_scope=scope,
@@ -209,6 +225,7 @@ async def bind_work_target(manager, database, records, session, runtime, target:
             payload = await open_repository_task(
                 ctx, None, relation=target.relation, requirement=target.requirement,
                 title=target.title, base_ref=target.base_ref,
+                change_kind=target.change_kind,
             )
             if isinstance(payload, str):
                 raise ValueError(payload)

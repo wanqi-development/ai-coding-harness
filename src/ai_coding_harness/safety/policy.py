@@ -336,8 +336,8 @@ def policy_for(
 # 一回事」。
 _ROOTS: dict[str, tuple[tuple[str, ...], frozenset[str]]] = {
     # 主控（多智能体形态）：写码一律派 coder，主控不给 edit_file / write_file；
-    # project / tmp / review 三个写根留给 execute（git 操作、临时产物）与审查原文。
-    "orchestrate": (("project", "tmp", "review"), frozenset({"edit_file", "write_file"})),
+    # execute 只用于主控诊断和验证，仓库与 Git 写操作由 coder 执行。
+    "orchestrate": (("tmp", "review"), frozenset({"edit_file", "write_file"})),
     # 规划能力的代码访问通过只读工具完成。
     "planning": ((), frozenset({"edit_file", "write_file", "execute"})),
     # 问答：产出只进回复，**一个文件都不落**（与 planner 同形：写根置空 + 撤掉写工具）。

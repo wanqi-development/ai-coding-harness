@@ -409,7 +409,9 @@ async def test_direct_repository_target_scopes_runtime_without_mutating_session(
         selected_session, selected_runtime = await bind_work_target(
             manager, database, None, session, runtime, target,
         )
-        assert selected_runtime.task == TaskContext(session.db_id, frontend.id, selected_runtime.task.repo_dir)
+        assert selected_runtime.task == TaskContext(
+            session.db_id, frontend.id, selected_runtime.task.repo_dir, operation="verify",
+        )
         assert TaskContext(**json.loads(json.dumps(asdict(selected_runtime.task)))) == selected_runtime.task
         assert selected_session.repo.repo == "frontend"
         assert selected_runtime.task.session_repo_id == frontend.id
@@ -438,7 +440,8 @@ async def test_direct_repository_target_scopes_runtime_without_mutating_session(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("multi", [False, True], ids=["explicit-single", "explicit-second"])
-async def test_plain_task_is_bound_once_and_reopened_by_exact_id(tmp_path, multi):
+@pytest.mark.parametrize("change_kind", ["documentation", "git"])
+async def test_plain_task_is_bound_once_and_reopened_by_exact_id(tmp_path, multi, change_kind):
     import json
     from dataclasses import replace
 
@@ -481,7 +484,8 @@ async def test_plain_task_is_bound_once_and_reopened_by_exact_id(tmp_path, multi
             return (StateGraph(MessagesState).add_node("tools", ToolNode(tools))
                     .add_edge(START, "tools").compile(checkpointer=saver))
 
-        args = {"requirement_summary": "implement", "relation": "new", "title": "example", "base_ref": "main"}
+        args = {"requirement_summary": "document or deliver", "relation": "new", "title": "example", "base_ref": "main",
+                "operation": "execute", "change_kind": change_kind}
         if not multi:
             [open_task] = [item for item in build_work_task_tools(
                 WorkTaskContext(database, session, bind_worktree=True),
@@ -513,9 +517,17 @@ async def test_plain_task_is_bound_once_and_reopened_by_exact_id(tmp_path, multi
         assert restored.task_payload()["current_summary"] == "updated"
         _, resumed = await bind_work_target(
             manager, database, None, session, runtime,
-            WorkTarget(session_repo_id=binding.id, relation="same", requirement="continue"),
+            WorkTarget(session_repo_id=binding.id, relation="same", requirement="continue", operation="execute"),
         )
         assert resumed.task.task_id == task.id
+        for operation in ("verify", "execute"):
+            _, resumed = await bind_work_target(
+                manager, database, None, session, resumed,
+                WorkTarget(task_id=task.id, relation="same", requirement="原任务诊断后继续", operation=operation),
+            )
+            assert resumed.task.task_id == task.id
+            assert resumed.task.operation == operation
+            assert resumed.task.repo_dir == workspace.task.repo_dir
         with pytest.raises(ValueError, match="工作区"):
             await flow._restore_workspace(replace(session, db_id=session.db_id + 1), runtime, execution)
         with pytest.raises(ValueError, match="工作区"):

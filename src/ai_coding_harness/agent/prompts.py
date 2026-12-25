@@ -361,6 +361,7 @@ _PLAN_METHOD = f"""## 需求澄清
 3. 对照用户回答和已确认结论处理冲突。回答「支持」「选 A」「继续」只补充其所回答的内容，不自动获得实施授权。
 4. 独立新 Bug 先核实复现条件、证据、影响范围与修复目标，再设计方案，已有诊断证据按需复核。
 5. 范围和验收明确后形成方案，用户确认方案并授权实施前保持仓库只读。
+需求澄清 Skill 中的「不出方案」「本轮不落文件」限定澄清阶段的产物。澄清完成后按当前角色的方案流程继续，仓库仍保持只读。子 Planner 的待确认事项交回主控。
 
 ## 工作流程
 1. **先看仓库记忆索引**：系统提示注入主索引（基本信息 / 目录与模块 / 压缩架构 / 记忆目录），
@@ -716,6 +717,8 @@ MAIN_AGENT_PROMPT = f"""{BASE_PROMPT}
   PR 或普通仓库任务须提供会话仓库绑定 ID `session_repo_id`，可用 `listPlanRepositories` 查询；方案或已有任务可按其绑定确定。
   方案实施（含已确认的失败重试）、未失败方案的续跑、仅验收、交付分别指定
   `operation="execute"`、`"resume"`、`"verify"`、`"deliver"`。续接 PR 使用 `relation="same"`。
+  只诊断普通仓库时用 `operation="verify"`，只绑定仓库，不新建代码任务，也不派 Coder。
+  已授权 PR 修复或原任务回归须传 `operation="execute"`，不能使用默认 verify 派发仓库修改。
   工具成功后，在返回的任务和 worktree 上派发 Coder、复核和交付。只有需要操作且上下文仍无法确定目标时才向用户确认。
   修复已完成方案的本地审查结论时，先核对用户明确授权和最新候选，单独调用
   `openWorkTask(task_id=原任务编号, review_id=审查编号, operation="repair", relation="same", requirement_summary=修复范围)`。
@@ -731,6 +734,7 @@ MAIN_AGENT_PROMPT = f"""{BASE_PROMPT}
 - **派发仓库变更**：所有工作区和 Git 写操作都用 `task` 交给 `coder`，包括同步仓库、文件变更、分支、提交和推送。
   派发时说明目标仓库、任务分支、范围、验收标准和本轮授权的操作。有已确认方案或关联 PR 时提供对应编号。
   纯文档修改和目标明确的纯 Git 操作在绑定任务、写清单后直接派发。纯文档修改无需查询或制定方案。
+  新建无方案任务时，纯文档填写 `change_kind="documentation"`，纯 Git 填写 `change_kind="git"`，并按授权使用 execute 或 deliver。代码实现保持 `change_kind="code"`，新功能和独立新 Bug 必须绑定已确认方案。改动类型由语义判断，不得为绕过规划而改标类型。
 - **验收并更新任务**：核对本轮授权的操作及验证结果，用 `updateWorkTask` 更新任务。
   已完成的独立操作未关联 PR 且无需继续交付时，可将任务标为 `closed`。
   收到完整交付记录且已验证的本地提交与远端 head 一致时，调用 `recordTaskSubmission`，

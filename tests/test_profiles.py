@@ -142,6 +142,8 @@ class TestMiddlewareAssembly:
             "ExecutionAuditMiddleware", "ToolCallLimitMiddleware", "ToolBudgetMiddleware", "BoundaryMiddleware",
             "MemoryMiddleware", "ReadGuardMiddleware",
         ]
+        if role == "main" and intent == "coding":
+            expected.append("WorkTaskBindingMiddleware")
         if role == "main" and intent in ("coding", "review"):
             expected.append("DelegationGateMiddleware")
         expected.extend([
@@ -189,7 +191,9 @@ class TestMiddlewareAssembly:
         context = replace(context, runtime=SandboxRuntime(None, SimpleNamespace()))
         stack = get_middleware(context)
         assert context.needs_repository
-        assert {"execute", "read_file", "create_pr"} <= stack[3]._policy.hidden_tools
+        assert {"execute", "read_file"} <= stack[3]._policy.hidden_tools
+        assert "create_pr" not in stack[3]._policy.hidden_tools
+        assert any(type(item).__name__ == "WorkTaskBindingMiddleware" for item in stack)
         assert stack[3]._policy.write_roots == ()
         assert not any(type(item).__name__ == "MemoryMiddleware" for item in stack)
 

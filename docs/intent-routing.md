@@ -2,9 +2,9 @@
 
 ## 实施范围
 
-本次完成四步计划的第一步，统一分类器、角色提示词和交接上下文。意图类型、历史轮数、工具权限、任务绑定及数据库结构保持现有实现。
+目前完成四步计划的前两步，统一分类器、角色提示词和交接上下文，并落实技能角色迁移、任务绑定与 Coder 派发约束。意图类型和历史轮数保持现有实现。
 
-需求澄清的提示词流程迁入 Plan 与 Planner。`requirement-clarifier` 在已发布技能配置中的角色绑定迁移属于第二步，本步不修改平台配置或业务数据。稳定待办 ID、父子树关联和恢复属于第三、四步。
+需求澄清的提示词流程、默认 Skill 绑定及已有配置迁移归于 Plan 与 Planner。迁移仅在隔离测试库验证，未修改业务平台配置或业务数据。稳定待办 ID、父子树关联和恢复属于第三、四步，尚未实施。
 
 ## 角色职责
 
@@ -18,7 +18,7 @@
 | Reviewer | 只读审查代码并保存结论 |
 | Skill Manager | 技能设计、依赖准备、管理和验证 |
 
-Coding 使用统一主控，直接分析、验证、验收和汇报。仓库及 Git 写操作交 Coder。保持现有沙箱、角色工具和授权约束。
+Coding 使用统一主控，直接分析、验证、验收和汇报。仓库及 Git 写操作交 Coder。主控的角色策略保留临时目录和审查产物写根，移除项目写根。Git 命令复用已有的工作区只读查询校验，阻止 fetch、新建分支和工作树等写操作，保留 status、diff、blame 和分支查询。其余命令继续使用现有检查及沙箱。
 
 ## 路由边界
 
@@ -61,4 +61,45 @@ QA 和 Coding 的提示词按职责选择 `handoffTask` 的目标意图。独立
 - `tests/test_prompts.py` 核对角色边界、澄清归属和交接说明。
 - `tests/test_handoff_tool.py` 核对真实交接函数在普通与流式路径下的上下文传递及任务状态。
 
-自动化测试中的预设模型结果用于验证调用链路。真实模型的分类准确率、是否主动遵循授权提示，以及真实 OpenSandbox 链路，需要另外回放。第二步还将核对角色能力及派发约束，本步未新增语义授权门禁。
+## 任务绑定与委派
+
+`openWorkTask` 的 `change_kind` 使用显式枚举，由模型结合用户要求判断。
+
+| 场景 | 参数与处理 |
+| --- | --- |
+| 新功能、独立新 Bug 修复 | 默认 `change_kind="code"`，须先形成并确认方案，再提供 `plan_id` 和 `operation="execute"` |
+| 原任务范围内回归 | `relation="same"`、明确的任务目标和 `operation="execute"`，继续核对活跃状态及工作区 |
+| PR 修复 | `pr_number`、`session_repo_id`、`relation="same"`、`operation="execute"` |
+| 本地审查修复 | 沿用 `task_id`、`review_id`、`relation="same"`、`operation="repair"` 的既有契约 |
+| 纯文档新任务 | `change_kind="documentation"`、`relation="new"`、`operation="execute"` 及目标仓库 |
+| 纯 Git 新任务 | `change_kind="git"`、`relation="new"` 及目标仓库，按用户授权选择 execute 或 deliver |
+| 普通仓库诊断 | `operation="verify"` 只绑定仓库，由主控诊断，不创建普通代码任务 |
+
+新建无方案代码任务在工具入口和实际工作区绑定入口均被拒绝。原任务冲突、方案与 PR 归属、固定工作区和 Git 审批继续按已有规则验证。
+
+Coder 委派要求真实绑定的任务，绑定失败、目标范围校验失败、方案等待用户确认或当前仅为 verify 时均被拒绝。此检查覆盖缺少消息历史的调用。当前轮次刚发布待确认方案时，工具调用及中断重放也不能通过重新绑定 execute/resume 开始实施。
+
+已有任务重新绑定时保留请求的 operation。方案工作区从 verify/deliver 改为实施时，重新检查方案状态和可执行仓库阶段，完成方案仍不能重新实施。
+
+`change_kind`、`relation`、`operation` 和确认方案的选择仍依赖模型理解语义与授权。结构检查无法独立证明用户的自然语言授权，也无法识别模型把代码误标为文档的所有情况。命令边界沿用既有静态分析，间接执行和动态路径仍有已知局限。
+
+## 需求澄清 Skill 升级与回退
+
+源码默认绑定将 `requirement-clarifier` 分配给 `planner`。独立 Plan 的技能角色映射本来就是 planner，因此两者共用同一份 Skill。子 Planner 的待确认事项交给主控，独立 Plan 直接向用户澄清，澄清完成后继续按角色流程制定方案。
+
+已有安装通过 Alembic revision `74c13bd92a60` 迁移，前序为 `b104efe8c319`。
+
+- 仅迁移仍含 QA 绑定的该 Skill，移除 QA，并在缺少时新增 planner。保留其他角色、已有 planner 和主动取消分配的状态。
+- 专用表 `requirement_clarifier_role_backup` 保存实际迁移的 Skill ID 及本次新增的 planner 绑定 ID，用于幂等检查和回退。
+- 回退恢复原 QA，仅删除迁移新增且 ID 仍匹配的 planner，保留后来重新分配的 planner，最后删除备份表。
+- 不改写已发布 Skill 的正文、版本、文件或用户自定义内容。提示词兼容旧正文中的澄清阶段约束。
+
+部署升级应先停止旧服务，再应用迁移并启动新版服务。已暂停轮次按现有逻辑保留原技能版本和角色快照，恢复时沿用原配置，新轮次加载迁移后的绑定。若需回退，应配合应用版本回退至前序迁移，不手动删除备份表。
+
+## 验证范围
+
+`test_requirement_clarifier_migration.py` 覆盖迁移、重复执行、回退、自定义角色和重新分配。`test_platform_skills.py` 验证默认配置及旧 QA 绑定迁移后，独立 Plan 和子 Planner 均可加载，QA 与 Coder 不加载默认需求澄清 Skill。
+
+`test_role_task_capabilities.py`、`test_task_target_binding.py`、`test_delegation_gate.py` 和 `test_boundary.py` 覆盖普通代码任务拦截、合法直达入口、诊断绑定、待确认方案重放、重新绑定及主控命令边界。原有任务、方案、审查、Git 审批、交接和检查点回归继续验证。
+
+自动化测试中的预设模型结果用于验证调用链路。业务数据库未升级，真实模型的分类准确率、语义授权遵循及真实 OpenSandbox 链路尚未验证。
