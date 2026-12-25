@@ -32,6 +32,7 @@ from ai_coding_harness.agent.middleware.role_skills import RoleSkillsMiddleware
 from ai_coding_harness.agent.middleware.skill_sync import SkillSyncMiddleware
 from ai_coding_harness.agent.middleware.skill_validation import SkillToolValidationMiddleware
 from ai_coding_harness.agent.middleware.stream_usage import StreamUsageMiddleware
+from ai_coding_harness.agent.middleware.todo_binding import TodoBindingMiddleware
 from ai_coding_harness.agent.middleware.tool_integrity import (
     HistoryRepairMiddleware,
     ToolCallIdMiddleware,
@@ -75,6 +76,8 @@ _CALLS: MiddlewareStack = (
     ModelRedactionMiddleware,
     SkillSyncMiddleware,
     HistoryRepairMiddleware,
+    # 权限过滤后扩展原生工具，确保压缩预检与实际请求使用相同 schema。
+    TodoBindingMiddleware,
     # 先注入角色技能，让压缩预算与模型请求使用同一份系统提示词。
     RoleSkillsMiddleware,
     TokenObservationMiddleware,

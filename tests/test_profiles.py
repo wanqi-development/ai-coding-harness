@@ -150,7 +150,9 @@ class TestMiddlewareAssembly:
             "LoopGuardMiddleware", "ToolCallIdMiddleware", "PromptContextMiddleware",
             "PIIMiddleware", "RedactionMiddleware", "SkillToolValidationMiddleware", "ModelRedactionMiddleware",
             *(["SkillSyncMiddleware"] if role == "main" else []),
-            "HistoryRepairMiddleware", "RoleSkillsMiddleware",
+            "HistoryRepairMiddleware",
+            *(["TodoBindingMiddleware"] if role == "main" else []),
+            "RoleSkillsMiddleware",
             "ReasoningHistoryMiddleware", "StreamUsageMiddleware", "ExecutionModelAuditMiddleware",
             "LoggingMiddleware", "ModelRetryMiddleware",
         ])
@@ -215,7 +217,8 @@ class TestMiddlewareAssembly:
             "BoundaryMiddleware", "ReadGuardMiddleware", "DelegationGateMiddleware",
             "LoopGuardMiddleware", "ToolCallIdMiddleware", "PromptContextMiddleware",
             "PIIMiddleware", "RedactionMiddleware", "SkillToolValidationMiddleware",
-            "ModelRedactionMiddleware", "SkillSyncMiddleware", "HistoryRepairMiddleware", "ReasoningHistoryMiddleware",
+            "ModelRedactionMiddleware", "SkillSyncMiddleware", "HistoryRepairMiddleware",
+            "TodoBindingMiddleware", "ReasoningHistoryMiddleware",
             "StreamUsageMiddleware", "ExecutionModelAuditMiddleware", "LoggingMiddleware",
             "ModelRetryMiddleware",
         ]
