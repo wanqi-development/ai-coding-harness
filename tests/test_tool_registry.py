@@ -102,7 +102,10 @@ def test_registry_uses_bound_workspace_for_task_roles_only(monkeypatch):
     runtime = Workspace(None, _fake_backend(), task)  # type: ignore[arg-type]
     args = (Settings(_env_file=None), _fake("search"), _fake("fetch"), session, runtime)
     env, reviews, contexts = [], [], []
-    monkeypatch.setattr(register, "build_environment_tools", lambda backend, cwd: env.append((backend, cwd)) or [])
+    monkeypatch.setattr(
+        register, "build_environment_tools",
+        lambda backend, cwd, **kwargs: env.append((backend, cwd)) or [],
+    )
     monkeypatch.setattr(register, "build_review_tools", lambda ctx: reviews.append(ctx) or [])
     monkeypatch.setattr(register, "build_work_task_tools", lambda ctx: contexts.append(ctx) or [])
     qa = build_main_tools(*args, database=object(), form=QA_FORM, handoff=_handoff(QA_FORM))
@@ -112,7 +115,7 @@ def test_registry_uses_bound_workspace_for_task_roles_only(monkeypatch):
         build_main_tools(*args, database=object(), form=form)
     for role in ("coder", "planner", "reviewer"):
         build_subagent_tools(role, *args, database=object())
-    assert env == [(runtime.backend, task.repo_dir)] * 3
+    assert env == [(runtime.backend, task.repo_dir)] * 4
     assert reviews and all(r.plan_id == 79 and r.repo_dir == task.repo_dir and r.backend is runtime.backend for r in reviews)
     assert contexts and all(c.session is session and c.task is task for c in contexts)
 
@@ -166,6 +169,7 @@ def test_reviewer_can_read_pr_comments_and_returns_review_to_main():
         "get_pr_info",
         "save_review",
         "latestReview",
+        "prepare_pr_review",
         "read_repo_memory",
     ]
     assert _subagent("reviewer", review_only=True) == [

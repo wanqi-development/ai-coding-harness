@@ -197,7 +197,8 @@ class TestMiddlewareAssembly:
         assert "create_pr" not in stack[3]._policy.hidden_tools
         assert any(type(item).__name__ == "WorkTaskBindingMiddleware" for item in stack)
         assert stack[3]._policy.write_roots == ()
-        assert not any(type(item).__name__ == "MemoryMiddleware" for item in stack)
+        memory = next(item for item in stack if type(item).__name__ == "MemoryMiddleware")
+        assert memory._dynamic is True
 
     def test_skill_creator_without_workspace_only_uses_session_skill_paths(self):
         context = middleware_context(
@@ -248,7 +249,10 @@ class TestMiddlewareAssembly:
             settings=Settings(_env_file=None, context_summary_enabled=False),
         )
         get_middleware(replace(context, runtime=SandboxRuntime(None, SimpleNamespace())))
-        memory.assert_not_called()
+        if intent == "coding":
+            memory.assert_called_once()
+        else:
+            memory.assert_not_called()
         summary.assert_not_called()
 
     def test_adapters_preserve_limits_retry_behavior_and_role_logging(self):
@@ -320,7 +324,14 @@ class TestMiddlewareAssembly:
         assert session.target_binding == (first if from_coding else None)
 
     async def test_manager_uses_one_independent_skill_catalog_per_role(self, monkeypatch):
+        import deepagents.middleware.skills as skills_module
+
         from tests.turn_context import turn_context
+
+        async def no_filesystem_skills(_backend, _source_path):
+            return [], None
+
+        monkeypatch.setattr(skills_module, "_alist_skills_with_errors", no_filesystem_skills)
 
         monkeypatch.setattr(manager_module, "build_agent", lambda **kwargs: kwargs)
         settings = Settings(

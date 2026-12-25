@@ -13,7 +13,7 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from ai_coding_harness.agent.pr_state import PrState
 from ai_coding_harness.agent.target_scope import BindingError, TargetScope, select_target
-from ai_coding_harness.agent.turn_context import current_pr, current_task, current_turn
+from ai_coding_harness.agent.turn_context import TurnContext, current_pr, current_task, current_turn
 from ai_coding_harness.db import Database, dao
 from ai_coding_harness.db.models import (
     Plan,
@@ -59,6 +59,38 @@ class WorkTaskContext:
     repository_only: bool = False
     target_scope: TargetScope | None = None
     workspace: Workspace | None = None
+    settings: Any = None
+
+    def active(self) -> WorkTaskContext | None:
+        turn = current_turn()
+        if not isinstance(turn, TurnContext):
+            return None if self.settings is not None else self
+        if turn.session.db_id != self.session.db_id:
+            return None
+        if (self.session.user_id is not None
+                and turn.session.user_id != self.session.user_id):
+            return None
+        if turn.workspace is None or turn.session.repo is None:
+            if self.bind_worktree and turn.workspace is None:
+                return replace(self, session=turn.session, workspace=None, target_scope=turn.target_scope)
+            if self.settings is None and not self.bind_worktree:
+                return self
+            return None
+        task = turn.task
+        from ai_coding_harness.server.pull_tracking import PullTracker
+        from ai_coding_harness.tools.git import build_git_client
+
+        client = build_git_client(self.settings, turn.session.repo) if self.settings is not None else None
+        pulls = self.pulls
+        if client is not None:
+            pulls = PullTracker(
+                self.settings, self.database, turn.session.repo, turn.session.db_id, client,
+                runtime=turn.runtime, repo_url=f"{turn.session.repo.web_url}.git", repo_dir=task.repo_dir,
+            )
+        return replace(
+            self, session=turn.session, workspace=turn.workspace,
+            repo_dir=task.repo_dir, target_scope=turn.target_scope, pulls=pulls,
+        )
 
     def check_plain_task(self) -> None:
         turn = current_turn()
@@ -641,18 +673,24 @@ async def open_repository_task(
 
 
 def build_work_task_tools(ctx: WorkTaskContext) -> list[BaseTool]:
+    def snapshot() -> WorkTaskContext | None:
+        return ctx.active()
+
     @tool
     async def getActiveWorkTask() -> str:
         """Read the active task or list candidates when the current repository has several."""
-        if ctx.needs_repository:
+        active = snapshot()
+        if active is None:
+            return "当前轮次未绑定目标仓库，无法读取工作任务。"
+        if active.needs_repository:
             return "请先指定会话仓库。"
-        tasks = await _candidates(ctx)
-        tasks = [task for task in tasks if ctx.matches(task.id)]
+        tasks = await _candidates(active)
+        tasks = [task for task in tasks if active.matches(task.id)]
         if not tasks:
             return "当前没有进行中的代码任务。"
         if len(tasks) > 1:
             return _task_choices(tasks)
-        return _json(_task_payload(await _with_submissions(ctx, tasks[0])))
+        return _json(_task_payload(await _with_submissions(active, tasks[0])))
 
     @tool(args_schema=OpenWorkTaskArgs)
     async def openWorkTask(
@@ -669,6 +707,10 @@ def build_work_task_tools(ctx: WorkTaskContext) -> list[BaseTool]:
         ``same``. For a bound PR, ``pr_head_sha`` is the verified remote head and
         ``local_head_sha`` is the checked-out commit, which may be ahead.
         """
+        active = snapshot()
+        if active is None:
+            return "当前轮次未绑定目标仓库，无法打开工作任务。"
+        ctx = active
         requirement = requirement.strip()
         task_id = target.task_id
         plan_id = target.plan_id
@@ -803,6 +845,10 @@ def build_work_task_tools(ctx: WorkTaskContext) -> list[BaseTool]:
         verification: list[str] | None = None,
     ) -> str:
         """Persist coder's commit/push result and update the cumulative task summary."""
+        active = snapshot()
+        if active is None:
+            return "提交记录未保存：当前轮次未绑定目标仓库。"
+        ctx = active
         if not ctx.matches(task_id):
             return "提交记录未保存：任务与本轮绑定不一致。"
         values = {
@@ -853,6 +899,10 @@ def build_work_task_tools(ctx: WorkTaskContext) -> list[BaseTool]:
         status: str | None = None,
     ) -> str:
         """Update the main-owned task summary, title, or lifecycle status."""
+        active = snapshot()
+        if active is None:
+            return "任务未更新：当前轮次未绑定目标仓库。"
+        ctx = active
         if not ctx.matches(task_id):
             return "任务未更新：任务与本轮绑定不一致。"
         allowed = {"active", "pr_open", "merged", "closed", "cancelled"}
@@ -890,6 +940,10 @@ def build_work_task_tools(ctx: WorkTaskContext) -> list[BaseTool]:
         Interpret authorization from the conversation before calling this tool.
         The tool checks persisted ownership and lifecycle state.
         """
+        active = snapshot()
+        if active is None:
+            return _json({"ok": False, "code": "TASK_STATE_BLOCKED", "reason": "当前轮次会话不匹配。"})
+        ctx = active
         if ctx.repository_only:
             return _json({"ok": False, "code": "TASK_STATE_BLOCKED", "reason": "当前形态不能关闭工作任务。"})
         if not reason.strip():

@@ -19,12 +19,14 @@ _CREDENTIAL_FORMAT = re.compile(
 CREDENTIAL_REDACTION = "[REDACTED_CREDENTIAL]"
 
 
-def credential_detector(terms: tuple[str, ...]) -> Callable[[str], list[PIIMatch]]:
-    patterns = [_CREDENTIAL_FORMAT]
-    patterns.extend(re.compile(re.escape(term)) for term in dict.fromkeys(terms) if term)
-
+def credential_detector(terms: tuple[str, ...] | Callable[[], tuple[str, ...]]) -> Callable[[str], list[PIIMatch]]:
     def detect(text: str) -> list[PIIMatch]:
-        spans = sorted(match.span() for pattern in patterns for match in pattern.finditer(text))
+        current = terms() if callable(terms) else terms
+        active = [_CREDENTIAL_FORMAT]
+        for term in dict.fromkeys(current):
+            if term:
+                active.append(re.compile(re.escape(term)))
+        spans = sorted(match.span() for pattern in active for match in pattern.finditer(text))
         matches: list[PIIMatch] = []
         for start, end in spans:
             if matches and start < matches[-1]["end"]:
@@ -52,7 +54,7 @@ def credential_terms(settings, repo=None) -> tuple[str, ...]:
     )
 
 
-def build_credential_middleware(terms: tuple[str, ...]) -> PIIMiddleware:
+def build_credential_middleware(terms: tuple[str, ...] | Callable[[], tuple[str, ...]]) -> PIIMiddleware:
     return PIIMiddleware(
         "credential", detector=credential_detector(terms), strategy="redact",
         apply_to_input=True, apply_to_tool_results=True,

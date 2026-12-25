@@ -19,6 +19,7 @@ clarification block.
 
 from __future__ import annotations
 
+import json
 from collections.abc import Awaitable, Callable, Mapping
 from datetime import datetime
 from typing import Any
@@ -30,7 +31,7 @@ from langchain_core.messages import SystemMessage
 from ai_coding_harness.agent.clarification import CLARIFY_CLOSE, CLARIFY_INTENTS, CLARIFY_OPEN
 from ai_coding_harness.agent.middleware.base import MiddlewareContext, MiddlewareProvider
 from ai_coding_harness.agent.profiles import QA_FORM
-from ai_coding_harness.agent.turn_context import TurnContext
+from ai_coding_harness.agent.turn_context import TurnContext, current_turn
 from ai_coding_harness.tools.context import (
     get_clarification,
 )
@@ -131,7 +132,9 @@ class PromptContextMiddleware(AgentMiddleware, MiddlewareProvider):
         request: ModelRequest,
         handler: Callable[[ModelRequest], Awaitable[ModelResponse]],
     ) -> ModelResponse:
-        context = request.runtime.context
+        context = getattr(request.runtime, "context", None)
+        if not isinstance(context, TurnContext):
+            context = current_turn()
         preferences = None
         if isinstance(context, TurnContext):
             preferences = await context.preferences.load(
@@ -140,10 +143,14 @@ class PromptContextMiddleware(AgentMiddleware, MiddlewareProvider):
         blocks = []
         if preferences is not None:
             blocks.extend((_USER_PREFERENCE_RULES, preferences))
-        if self._is_main and self._include_task:
-            if isinstance(context, TurnContext) and context.workspace:
-                blocks.append(work_task_block(context.workspace.task_payload()))
-            confirmed_plan_id = context.plan.confirmed_plan_id if isinstance(context, TurnContext) else None
+        if self._is_main and self._include_task and isinstance(context, TurnContext):
+            workspace = context.workspace
+            if workspace:
+                payload = workspace.task_payload() or {
+                    **workspace.task.checkpoint(), "worktree": workspace.task.repo_dir,
+                }
+                blocks.append("## 当前工作区\n" + json.dumps(payload, ensure_ascii=False))
+            confirmed_plan_id = context.plan.confirmed_plan_id
             if confirmed_plan_id is not None:
                 blocks.append(
                     f"## 本轮已确认实施方案\n本轮已获授权实施 plan_id={confirmed_plan_id}。"

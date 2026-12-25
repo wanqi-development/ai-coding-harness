@@ -104,6 +104,7 @@ def build_execute_tool(
     session_repo_id: int | None,
     cwd: str,
     temporary_credentials: TemporaryCredentials | None = None,
+    qa_read_only: bool = False,
 ) -> BaseTool:
     @tool("execute", args_schema=ExecuteInput)
     async def execute(
@@ -115,14 +116,40 @@ def build_execute_tool(
         def error(message: str) -> ToolMessage:
             return ToolMessage(content=message, name="execute", tool_call_id=runtime.tool_call_id, status="error")
 
+        turn = getattr(runtime, "context", None)
+        active_task = getattr(turn, "task", None) if turn is not None and not qa_read_only else None
+        active_backend = getattr(getattr(turn, "runtime", None), "backend", None) or backend
+        active_cwd = active_task.repo_dir if active_task is not None else cwd
+        active_repo_id = active_task.session_repo_id if active_task is not None else session_repo_id
+        if turn is not None and not qa_read_only and active_task is None:
+            return error("当前轮次尚未绑定工作区，命令未执行。")
+        if turn is not None and not qa_read_only:
+            active_session = getattr(turn, "session", None)
+            active_user_id = getattr(active_session, "user_id", None)
+            if (active_session is None or active_session.db_id != session_id
+                    or (active_user_id is not None and active_user_id != user_id)):
+                return error("当前工作区会话身份与命令工具不一致，命令未执行。")
+        elif qa_read_only:
+            active_session = getattr(turn, "session", None)
+            if active_session is not None and active_session.db_id != session_id:
+                return error("当前只读工作区会话身份与命令工具不一致，命令未执行。")
+
         if not required_env:
-            result = await backend.aexecute(command, **({"timeout": timeout} if timeout is not None else {}))
+            options = {"timeout": timeout} if timeout is not None else {}
+            if qa_read_only:
+                active_sandbox_backend = getattr(active_backend, "default", None) or sandbox_backend
+                if not isinstance(active_sandbox_backend, OpenSandboxBackend):
+                    return error("QA 当前会话只读工作区不可用，命令未执行。")
+                result = await active_sandbox_backend.aexecute(command, cwd=active_cwd, **options)
+            else:
+                result = await active_backend.aexecute(command, **options)
             return _reply(result, runtime.tool_call_id)
 
         names = tuple(dict.fromkeys(required_env))
         async with database.session() as db:
             target = await command_variables(
-                db, user_id=user_id, session_id=session_id, session_repo_id=session_repo_id, names=names,
+                db, user_id=user_id, session_id=session_id,
+                session_repo_id=active_repo_id if not qa_read_only else None, names=names,
             )
         if target is None:
             return error("无法核验本轮命令的仓库工作区或会话权限，命令未执行。")
@@ -154,12 +181,17 @@ def build_execute_tool(
             ]
             if missing:
                 return error(f"缺少环境变量：{'、'.join(missing)}。请先在仓库或会话设置中配置，命令未执行。")
-            return await run_with_variables(command, timeout, runtime.tool_call_id, repository_id, stored, temporary)
+            return await run_with_variables(
+                command, timeout, runtime.tool_call_id, repository_id, stored, temporary,
+                active_backend=active_backend, active_cwd=active_cwd,
+            )
         finally:
             if submission_key is not None and temporary_credentials is not None:
                 await temporary_credentials.discard(submission_key)
 
-    async def run_with_variables(command, timeout, tool_call_id, repository_id, stored, temporary) -> ToolMessage:
+    async def run_with_variables(
+        command, timeout, tool_call_id, repository_id, stored, temporary, *, active_backend, active_cwd,
+    ) -> ToolMessage:
         try:
             cipher = environment_cipher(settings) if stored else None
             envs = {
@@ -179,7 +211,13 @@ def build_execute_tool(
                     {name: "temporary" if name in temporary else
                      "session_repository" if stored[name][0].session_repository_id is not None else
                      "repository" if stored[name][0].repository_id is not None else "session" for name in envs})
-        result = await sandbox_backend.aexecute(command, timeout=timeout, envs=envs, cwd=cwd)
+        active_sandbox_backend = getattr(active_backend, "default", None) or sandbox_backend
+        if not isinstance(active_sandbox_backend, OpenSandboxBackend):
+            return ToolMessage(
+                content="当前工作区不支持安全的凭证注入，命令未执行。",
+                name="execute", tool_call_id=tool_call_id, status="error",
+            )
+        result = await active_sandbox_backend.aexecute(command, timeout=timeout, envs=envs, cwd=active_cwd)
         return _reply(result, tool_call_id)
 
     return execute

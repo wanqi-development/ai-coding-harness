@@ -46,13 +46,25 @@ class RoleSkillsMiddleware(SkillsMiddleware, MiddlewareProvider):
     def build(cls, context: MiddlewareContext) -> RoleSkillsMiddleware:
         role = context.skill_role
         assert role is not None
-        return cls(context.runtime.backend, context.settings.sandbox_skills_dir, role)
+        return cls(
+            context.runtime.backend, context.settings.sandbox_skills_dir, role,
+            database=context.services.database,
+        )
 
     def __init__(
-        self, backend: BackendProtocol, root: str, role: str
+        self, backend: BackendProtocol, root: str, role: str, *, database: Database,
     ) -> None:
         super().__init__(backend=backend, sources=[root], system_prompt=_SKILL_PROMPT)
         self._role = role
+        self._database = database
+
+    def _get_backend(self, state, runtime, config):
+        turn = getattr(runtime, "context", None)
+        if not isinstance(turn, TurnContext):
+            turn = current_turn()
+        if isinstance(turn, TurnContext):
+            return turn.runtime.backend
+        return super()._get_backend(state, runtime, config)
 
     def _format_skills_locations(self) -> str:
         return ""
@@ -61,13 +73,17 @@ class RoleSkillsMiddleware(SkillsMiddleware, MiddlewareProvider):
         return super()._format_skills_list(skills) if skills else "当前没有可用技能。"
 
     async def abefore_agent(self, state, runtime, config) -> SkillsStateUpdate:
-        context = getattr(runtime, "context", None) or current_turn()
-        managed = context.skills.catalog.get(self._role, []) if isinstance(context, TurnContext) else []
+        turn = getattr(runtime, "context", None)
+        if not isinstance(turn, TurnContext):
+            turn = current_turn()
+        managed = turn.skills.catalog.get(self._role, []) if isinstance(turn, TurnContext) else []
         return SkillsStateUpdate(skills_metadata=managed, skills_load_errors=[])
 
     def modify_request(self, request):
         # 恢复可能跳过 abefore_agent，不能继续展示 checkpoint 内已失效的技能。
-        turn = getattr(request.runtime, "context", None) or current_turn()
+        turn = getattr(request.runtime, "context", None)
+        if not isinstance(turn, TurnContext):
+            turn = current_turn()
         if isinstance(turn, TurnContext) and turn.skills.initialized:
             managed = turn.skills.catalog.get(self._role, [])
             if request.state.get("skills_metadata") != managed:

@@ -34,7 +34,7 @@ from langchain_core.messages import AIMessage, ToolMessage
 from langgraph.types import Command, interrupt
 
 from ai_coding_harness.agent.middleware.base import MiddlewareContext, MiddlewareProvider
-from ai_coding_harness.agent.turn_context import current_turn
+from ai_coding_harness.agent.turn_context import TurnContext, current_turn
 from ai_coding_harness.constants.paths import draft_root, import_root
 from ai_coding_harness.safety.git_approval import (
     GitApprovalContext,
@@ -98,24 +98,84 @@ class BoundaryMiddleware(AgentMiddleware, MiddlewareProvider):
             repo_dir=policy.execution_cwd or workspace_directory(context.settings, session, runtime),
             backend=runtime.backend,
         )
-        return cls(policy, context.services.safety, approval)
+        return cls(
+            policy, context.services.safety, approval,
+            settings=context.settings,
+            policy_role="planning" if context.planning_policy else context.model_role,
+            database=context.services.database,
+            is_main=context.is_main,
+            can_deliver=context.profile.can_deliver,
+            is_skill_creator=context.is_skill_creator,
+        )
 
     def __init__(
         self,
         policy: AgentPolicy,
         safety: CommandSafety | None = None,
         approval: GitApprovalContext | None = None,
+        *,
+        settings: Any = None,
+        policy_role: str | None = None,
+        database: Any = None,
+        is_main: bool = False,
+        can_deliver: bool = False,
+        is_skill_creator: bool = False,
     ) -> None:
         self._policy = policy
         self._safety = safety
         self._approval = approval
+        self._settings = settings
+        self._policy_role = policy_role or policy.name
+        self._database = database or (approval.database if approval is not None else None)
+        self._is_main = is_main
+        self._can_deliver = can_deliver
+        self._is_skill_creator = is_skill_creator
+
+    def _resolve_turn(self, turn: Any) -> tuple[AgentPolicy, GitApprovalContext | None]:
+        """Build this call's boundary from its current TurnContext snapshot."""
+        if turn is None or self._settings is None or self._is_skill_creator:
+            return self._policy, self._approval
+        session, runtime = turn.session, turn.runtime
+        task = workspace_task(runtime)
+        policy = policy_for(
+            self._policy_role,
+            self._settings,
+            project_root_override=task.repo_dir if task else None,
+        )
+        needs_repository = self._policy_role != "qa" and (
+            task is None or task.session_repo_id is None or turn.binding_failed
+        )
+        if needs_repository:
+            business_tools = {
+                "getActiveWorkTask", "recordTaskSubmission", "updateWorkTask",
+                "get_pr_info", "list_pr_comments", "create_pr", "comment_pr", "close_pr",
+            } if self._is_main and self._can_deliver else set()
+            policy = replace(policy, writes_project=False, write_roots=(), hidden_tools=policy.hidden_tools | {
+                "execute", "ls", "read_file", "glob", "grep", "edit_file", "write_file",
+                "sync_repo_code", "getExecutionEnvironment", "read_repo_memory", "save_repo_memory",
+                "getActiveWorkTask", "recordTaskSubmission", "updateWorkTask",
+                "get_pr_info", "list_pr_comments", "create_pr", "comment_pr", "close_pr",
+            } - business_tools)
+        approval = None
+        if self._database is not None and runtime.backend is not None:
+            approval = GitApprovalContext(
+                database=self._database,
+                session_id=session.db_id,
+                repo_dir=policy.execution_cwd or workspace_directory(self._settings, session, runtime),
+                backend=runtime.backend,
+            )
+        return policy, approval
 
     async def awrap_model_call(
         self,
         request: ModelRequest,
         handler: Callable[[ModelRequest], Awaitable[ModelResponse]],
     ) -> ModelResponse | ExtendedModelResponse:
-        hidden = self._policy.hidden_tools
+        turn = getattr(request.runtime, "context", None)
+        if not isinstance(turn, TurnContext):
+            turn = current_turn()
+        policy, _approval = self._resolve_turn(turn)
+        hidden = policy.hidden_tools
         if hidden:
             kept = [tool for tool in request.tools if _tool_name(tool) not in hidden]
             if len(kept) != len(request.tools):
@@ -138,15 +198,18 @@ class BoundaryMiddleware(AgentMiddleware, MiddlewareProvider):
         bindings = [item for item in batch if item["name"] == "openWorkTask"]
         if any(item["name"] == "closeWorkTask" for item in batch) and len(batch) != 1:
             return self._tool_error(request, "请单独调用 closeWorkTask，关闭完成后再执行其他工具。")
-        if self._policy.name != "qa" and bindings and (len(bindings) != 1 or bindings[0].get("id") != call.get("id")):
+        turn = getattr(request.runtime, "context", None)
+        if not isinstance(turn, TurnContext):
+            turn = current_turn()
+        policy, approval = self._resolve_turn(turn)
+        if policy.name != "qa" and bindings and (len(bindings) != 1 or bindings[0].get("id") != call.get("id")):
             return self._tool_error(request, "请先单独调用 openWorkTask 绑定工作区，再执行其他工具。")
-        turn = current_turn()
-        if turn and turn.binding_failed and self._policy.name != "qa" and name in {
+        if turn and turn.binding_failed and policy.name != "qa" and name in {
             "task", "execute", "write_file", "edit_file", "create_pr", "comment_pr",
             "close_pr", "recordTaskSubmission", "updateWorkTask", "invalidateTaskEnv",
         }:
             return self._tool_error(request, "目标工作区绑定失败，请先用 openWorkTask 重新绑定。")
-        reason = self._policy.check_tool(name, args)
+        reason = policy.check_tool(name, args)
         if reason is None:
             command = args.get("command") if name == "execute" else None
             if isinstance(command, str):
@@ -156,12 +219,10 @@ class BoundaryMiddleware(AgentMiddleware, MiddlewareProvider):
                     git = evaluate_git_command(
                         command,
                         repo_root=(
-                            self._approval.repo_dir
-                            if self._approval is not None
-                            else self._policy.project_root
+                            approval.repo_dir if approval is not None else policy.project_root
                         ),
                         protected_branches=configured_protected_branches(),
-                        workspace_inspection=self._policy.name in {"qa", "orchestrate"},
+                        workspace_inspection=policy.name in {"qa", "orchestrate"},
                     )
                     if git.level == "deny":
                         reason = git.reason
@@ -169,6 +230,7 @@ class BoundaryMiddleware(AgentMiddleware, MiddlewareProvider):
                         return await self._approval_result(
                             request,
                             handler,
+                            approval=approval,
                             command=command,
                             reason=git.reason,
                         )
@@ -186,24 +248,25 @@ class BoundaryMiddleware(AgentMiddleware, MiddlewareProvider):
         request: ToolCallRequest,
         handler: Callable[[ToolCallRequest], Awaitable[ToolMessage | Command[Any]]],
         *,
+        approval: GitApprovalContext | None,
         command: str,
         reason: str,
     ) -> ToolMessage | Command[Any]:
-        if self._approval is None:
+        if approval is None:
             return self._tool_error(
                 request,
                 "该命令需要人工审批，但当前运行没有审批上下文",
             )
         decision = evaluate_git_command(
             command,
-            repo_root=self._approval.repo_dir,
+            repo_root=approval.repo_dir,
             protected_branches=configured_protected_branches(),
         )
         thread_id = str(get_configurable("thread_id") or "")
         call_id = str(request.tool_call.get("id") or "")
         try:
             row = await create_git_approval(
-                self._approval,
+                approval,
                 command=command,
                 tool_call_id=call_id,
                 thread_id=thread_id,
@@ -225,12 +288,12 @@ class BoundaryMiddleware(AgentMiddleware, MiddlewareProvider):
                 f"{reason}。用户拒绝执行，请换一种安全做法。",
             )
         try:
-            fingerprint = await workspace_fingerprint(self._approval, decision.risk)
+            fingerprint = await workspace_fingerprint(approval, decision.risk)
         except Exception:  # noqa: BLE001 - fingerprint failure must fail closed
             return self._tool_error(request, "无法复核 Git 工作区，命令未执行。")
         if fingerprint != interrupts.details_for(row).get("fingerprint"):
             return self._tool_error(request, "Git 工作区已变化，命令未执行，请重新发起审批。")
-        async with self._approval.database.session() as db:
+        async with approval.database.session() as db:
             consumed = await interrupts.consume_decision(db, row=row, decision="allow")
         if not consumed:
             return self._tool_error(

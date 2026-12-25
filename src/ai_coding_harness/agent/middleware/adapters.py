@@ -5,12 +5,17 @@ from __future__ import annotations
 from langchain.agents.middleware import ModelRetryMiddleware, PIIMiddleware, ToolCallLimitMiddleware
 
 from ai_coding_harness.agent.middleware.base import MiddlewareContext, MiddlewareProvider
-from ai_coding_harness.agent.middleware.memory import MemoryMiddleware, build_memory_middleware
+from ai_coding_harness.agent.middleware.memory import (
+    MemoryMiddleware,
+    build_memory_middleware,
+    memory_sections_for,
+)
 from ai_coding_harness.agent.middleware.summarization import (
     HarnessSummarizationMiddleware,
     build_summarization,
 )
 from ai_coding_harness.agent.model_errors import is_retryable_model_error
+from ai_coding_harness.agent.turn_context import current_turn
 from ai_coding_harness.safety.credential_pii import build_credential_middleware, credential_terms
 
 
@@ -25,16 +30,24 @@ class ToolCallLimitAdapter(MiddlewareProvider):
 class MemoryAdapter(MiddlewareProvider):
     @classmethod
     def should_load(cls, context: MiddlewareContext) -> bool:
-        return (
-            not context.needs_repository
-            and context.runtime.backend is not None
-            and context.session.target_binding is not None
-        )
+        return context.runtime.backend is not None
 
     @classmethod
     def build(cls, context: MiddlewareContext) -> MemoryMiddleware:
         repo = context.session.repo
-        assert repo is not None
+        if repo is None:
+            return MemoryMiddleware(
+                backend=context.runtime.backend,
+                path="",
+                owner="",
+                repo="",
+                platform=None,
+                sections=memory_sections_for(form=context.main_form, role=None if context.is_main else context.role),
+                persist_migration=not context.planning_policy,
+                dynamic=True,
+                prefix=context.settings.memories_prefix,
+                settings=context.settings,
+            )
         return build_memory_middleware(
             context.settings,
             repo,
@@ -42,14 +55,24 @@ class MemoryAdapter(MiddlewareProvider):
             form=context.main_form,
             role=None if context.is_main else context.role,
             persist_migration=not context.planning_policy,
+            dynamic=True,
         )
 
 
 class CredentialPIIAdapter(MiddlewareProvider):
     @classmethod
     def build(cls, context: MiddlewareContext) -> PIIMiddleware:
-        repo = None if context.is_skill_creator else context.session.repo
-        return build_credential_middleware(credential_terms(context.settings, repo))
+        settings = context.settings
+        if context.is_skill_creator:
+            return build_credential_middleware(credential_terms(settings, None))
+
+        def active_terms():
+            turn = current_turn()
+            if turn is None:
+                return credential_terms(settings, context.session.repo)
+            return turn.redact_terms(settings)
+
+        return build_credential_middleware(active_terms)
 
 
 class SummarizationAdapter(MiddlewareProvider):

@@ -502,6 +502,67 @@ class TestHideTools:
         )
         assert seen[0] is original
 
+    async def test_one_middleware_refreshes_tool_visibility_after_binding(self):
+        from types import SimpleNamespace
+
+        from ai_coding_harness.agent.turn_context import TurnContext, TurnRequest
+        from ai_coding_harness.session.task_context import TaskContext
+        from ai_coding_harness.session.workspace import Workspace
+
+        session = SimpleNamespace(db_id=1, public_id="session", target_binding=None)
+        backend = SimpleNamespace()
+        turn = TurnContext(session, SimpleNamespace(backend=backend, sandbox=None), TurnRequest())
+        middleware = BoundaryMiddleware(
+            policy_for("coder"), settings=Settings(), policy_role="coder",
+        )
+
+        async def inspect(context):
+            original = _model_request([{"name": "write_file"}])
+            original = original.override(runtime=SimpleNamespace(context=context))
+            seen = []
+
+            async def handler(request):
+                seen.extend(request.tools)
+                return request
+
+            await middleware.awrap_model_call(original, handler)
+            return [tool["name"] for tool in seen]
+
+        assert await inspect(turn) == []
+        scoped = SimpleNamespace(db_id=1, public_id="session", target_binding=object())
+        task = TaskContext(1, 7, "/ai_coding/project/repos/repo-7", task_id=19)
+        turn.bind_workspace(scoped, Workspace(None, backend, task))
+        assert await inspect(turn) == ["write_file"]
+
+    async def test_one_middleware_rechecks_file_write_against_current_workspace(self):
+        from types import SimpleNamespace
+
+        from ai_coding_harness.agent.turn_context import TurnContext, TurnRequest
+        from ai_coding_harness.session.task_context import TaskContext
+        from ai_coding_harness.session.workspace import Workspace
+
+        session = SimpleNamespace(db_id=1, public_id="session", target_binding=None)
+        backend = SimpleNamespace()
+        turn = TurnContext(session, SimpleNamespace(backend=backend, sandbox=None), TurnRequest())
+        middleware = BoundaryMiddleware(
+            policy_for("coder"), settings=Settings(), policy_role="coder",
+        )
+        request = ToolCallRequest(
+            tool_call={"name": "write_file", "args": {"file_path": "/ai_coding/project/repos/repo-7/new.py"}, "id": "call-1"},
+            tool=None, state=None, runtime=SimpleNamespace(context=turn),
+        )
+
+        async def handler(_request):
+            return ToolMessage(content="written", name="write_file", tool_call_id="call-1")
+
+        assert (await middleware.awrap_tool_call(request, handler)).status == "error"
+        scoped = SimpleNamespace(db_id=1, public_id="session", target_binding=object())
+        turn.bind_workspace(
+            scoped,
+            Workspace(None, backend, TaskContext(1, 7, "/ai_coding/project/repos/repo-7", task_id=19)),
+        )
+        assert (await middleware.awrap_tool_call(request, handler)).status != "error"
+
 
 @pytest.mark.parametrize("args", [{"plan_id": 79}, {"task_id": 9}, {"session_repo_id": 2}, {"relation": "new"}])
 async def test_workspace_binding_blocks_parallel_execution(args):

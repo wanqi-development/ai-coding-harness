@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from types import SimpleNamespace
 from typing import Any
 
 from langchain.agents.middleware import AgentMiddleware
@@ -106,7 +107,7 @@ class TestPromptContextMiddleware:
 
         store = InMemoryStore()
         await UserPreferenceStore(store, 1).save("git.branch", "功能分支用 feature/ 前缀。")
-        context = turn_context(session=SimpleNamespace(user_id=1))
+        context = turn_context(session=SimpleNamespace(user_id=1, repo=None))
         text = _first_system_text(await _run(context=context, store=store))
 
         assert "当轮用户明确要求优先" in text
@@ -118,6 +119,7 @@ class TestPromptContextMiddleware:
         from tests.turn_context import turn_context
 
         context = turn_context(
+            session=SimpleNamespace(repo=None),
             task=TaskContext(1, 1, "/repo", task_id=7, branch="feat/model-adapter", base_ref="main"),
             details={
                 "task_id": 7,
@@ -135,8 +137,8 @@ class TestPromptContextMiddleware:
 
         text = _first_system_text(await _run(context=context))
 
-        assert "## 当前代码任务" in text
-        assert "task_id：7" in text
+        assert "## 当前工作区" in text
+        assert '"task_id": 7' in text
         assert "feat/model-adapter" in text
         assert "实现模型协议适配" in text
 
@@ -144,7 +146,7 @@ class TestPromptContextMiddleware:
         from ai_coding_harness.session.task_context import TaskContext
         from tests.turn_context import turn_context
 
-        context = turn_context(task=TaskContext(1, 1, "/repo", task_id=7, branch="feat/model-adapter"))
+        context = turn_context(session=SimpleNamespace(repo=None), task=TaskContext(1, 1, "/repo", task_id=7, branch="feat/model-adapter"))
         context.plan.confirmed_plan_id = 84
         text = _first_system_text(await _run(intent="qa", context=context, clarification={"reason": "核对"}))
         assert "feat/model-adapter" not in text

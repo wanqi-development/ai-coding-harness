@@ -65,7 +65,15 @@ class WorkTaskBindingMiddleware(AgentMiddleware, MiddlewareProvider):
         bound = task is not None and task.session_repo_id is not None and not turn.binding_failed
         lines = ["## 当前工作区绑定状态"]
         if bound:
-            lines.append(json.dumps(task.checkpoint(), ensure_ascii=False))
+            workspace = turn.workspace
+            lines.append(json.dumps({
+                **task.checkpoint(),
+                "worktree": task.repo_dir,
+                "repository": (getattr(turn.session, "repo", None).full_name
+                               if getattr(turn.session, "repo", None) else None),
+                "workspace_details": workspace.details if workspace else None,
+                "pr_state": turn.pr.checkpoint(),
+            }, ensure_ascii=False))
             if task.task_id is None:
                 lines.append("当前仅绑定仓库，创建 PR、登记提交和更新任务前仍须用 openWorkTask 绑定代码任务。")
         else:

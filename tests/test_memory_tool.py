@@ -6,14 +6,18 @@ from types import SimpleNamespace
 
 import pytest
 
-from tests.session_factory import single_repo_session
 from ai_coding_harness.agent.profiles import ORCHESTRATE_FORM, PLAN_FORM, QA_FORM
+from ai_coding_harness.agent.turn_context import TurnContext, TurnRequest
 from ai_coding_harness.backends.composite import memory_path
 from ai_coding_harness.config import Settings
 from ai_coding_harness.session.sandbox_runtime import SandboxRuntime
+from ai_coding_harness.session.task_context import TaskContext
+from ai_coding_harness.session.workspace import Workspace
 from ai_coding_harness.tools import memory as memory_mod
 from ai_coding_harness.tools.git import GiteeRepo
 from ai_coding_harness.tools.register import build_main_tools, build_subagent_tools
+from tests.session_factory import single_repo_session
+from tests.turn_context import tool_config
 
 REPO = GiteeRepo(owner="acme", repo="demo", token="test-token")
 INDEX = "/memories/gitee/acme/demo/index.md"
@@ -93,6 +97,18 @@ def _tool(backend: _FakeBackend, name: str, form: str = ORCHESTRATE_FORM):
     return next(tool for tool in _tools(backend, form) if tool.name == name)
 
 
+def _context(backend: _FakeBackend) -> TurnContext:
+    session = single_repo_session("s", 1, REPO)
+    binding = session.target_binding
+    assert binding is not None
+    task = TaskContext(session.db_id, binding.id, "/project")
+    return TurnContext(session, Workspace(None, backend, task), TurnRequest())
+
+
+async def _invoke(tool, backend: _FakeBackend, args: dict) -> str:
+    return await tool.ainvoke(args, config=tool_config(_context(backend)))
+
+
 def _planning_tools(backend: _FakeBackend, role: str):
     available = (
         _tools(backend, PLAN_FORM)
@@ -107,7 +123,7 @@ def _planning_tools(backend: _FakeBackend, role: str):
 
 
 async def _save(backend: _FakeBackend, form: str = ORCHESTRATE_FORM, **payload) -> str:
-    return await _tool(backend, "save_repo_memory", form).ainvoke(payload)
+    return await _invoke(_tool(backend, "save_repo_memory", form), backend, payload)
 
 
 async def test_profile_updates_the_small_main_index(clock):
@@ -227,17 +243,35 @@ async def test_read_tool_loads_one_document_from_the_index():
         domain="payment",
     )
 
-    text = await _tool(backend, "read_repo_memory").ainvoke({"path": "features/payment-refund.md"})
-    missing = await _tool(backend, "read_repo_memory").ainvoke({"path": "features/not-found.md"})
+    text = await _invoke(_tool(backend, "read_repo_memory"), backend, {"path": "features/payment-refund.md"})
+    missing = await _invoke(_tool(backend, "read_repo_memory"), backend, {"path": "features/not-found.md"})
 
     assert "sequenceDiagram" in text
     assert "文档不存在" in missing
 
 
+async def test_dynamic_memory_tool_uses_the_current_repository_and_fails_without_context():
+    first = _FakeBackend()
+    second = _FakeBackend()
+    first.files[INDEX] = "first repository memory"
+    second_index = memory_path("gitee", "acme", "second")
+    second.files[second_index] = "second repository memory"
+    tool = _tool(first, "read_repo_memory")
+    session = single_repo_session("s", 1, GiteeRepo(owner="acme", repo="second"))
+    task = TaskContext(session.db_id, 1, "/project/second")
+    turn = TurnContext(session, Workspace(None, second, task), TurnRequest())
+
+    output = await tool.ainvoke({"path": "index"}, config=tool_config(turn))
+    no_context = await tool.ainvoke({"path": "index"})
+
+    assert output.startswith("second repository memory")
+    assert no_context.startswith("仓库记忆不可用")
+
+
 async def test_new_memory_pack_creates_gaps_and_risks_skeletons(clock):
     backend = _FakeBackend()
 
-    index = await _tool(backend, "read_repo_memory").ainvoke({"path": "index"})
+    index = await _invoke(_tool(backend, "read_repo_memory"), backend, {"path": "index"})
 
     assert "`working/gaps.md`" in index
     assert "`working/risks.md`" in index
@@ -316,17 +350,17 @@ async def test_planning_read_does_not_migrate_and_explicit_write_is_limited(cloc
 """
     backend.files[INDEX] = legacy
     tools = _planning_tools(backend, role)
-    text = await tools["read_repo_memory"].ainvoke({"path": "index"})
+    text = await _invoke(tools["read_repo_memory"], backend, {"path": "index"})
 
     assert "## 二、目录与模块" in text
     assert backend.files[INDEX] == legacy
     assert backend.writes == []
     assert backend.edits == []
-    denied = await tools["save_repo_memory"].ainvoke({
+    denied = await _invoke(tools["save_repo_memory"], backend, {
         "kind": "decision", "content": "不在规划阶段写的长期决策",
     })
     assert "当前角色不能写 kind=decision" in denied
-    saved = await tools["save_repo_memory"].ainvoke({
+    saved = await _invoke(tools["save_repo_memory"], backend, {
         "kind": "gaps", "content": "- **支付**：退款未实现。",
         "source_paths": ["src/payment/refund.py"],
     })
@@ -339,13 +373,13 @@ async def test_first_plan_can_create_repo_memory(role):
     tools = _planning_tools(backend, role)
     save = tools["save_repo_memory"]
 
-    await save.ainvoke({"kind": "profile", "content": "- **技术栈**：Python"})
-    await save.ainvoke({"kind": "directory", "content": "`src/` 存放业务代码。"})
-    await save.ainvoke({
+    await _invoke(save, backend, {"kind": "profile", "content": "- **技术栈**：Python"})
+    await _invoke(save, backend, {"kind": "directory", "content": "`src/` 存放业务代码。"})
+    await _invoke(save, backend, {
         "kind": "architecture", "slug": "overview", "content": "服务层编排业务流程。",
     })
 
-    index = await tools["read_repo_memory"].ainvoke({"path": "index"})
+    index = await _invoke(tools["read_repo_memory"], backend, {"path": "index"})
     assert "**技术栈**：Python" in index
     assert "`src/` 存放业务代码。" in index
     assert "服务层编排业务流程。" in index

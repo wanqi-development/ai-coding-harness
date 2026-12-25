@@ -27,6 +27,7 @@ from ai_coding_harness.agent.middleware.repo_memory_pack import ensure_memory_pa
 from ai_coding_harness.agent.profiles import (
     QA_FORM,
 )
+from ai_coding_harness.agent.turn_context import TurnContext, current_turn
 from ai_coding_harness.backends.composite import memory_path
 from ai_coding_harness.config import Settings
 from ai_coding_harness.core.codeplatform import platform_label
@@ -80,6 +81,9 @@ class MemoryMiddleware(AgentMiddleware):
         platform: object = None,
         sections: tuple[str, ...] | None = None,
         persist_migration: bool = True,
+        dynamic: bool = False,
+        prefix: str = "/memories/",
+        settings: Settings | None = None,
     ) -> None:
         self._backend = backend
         self._path = path
@@ -94,33 +98,24 @@ class MemoryMiddleware(AgentMiddleware):
         #: 其余 ＝ 只注入这几节（见 ``memory_sections.digest``）。
         self._sections = sections
         self._persist_migration = persist_migration
+        self._dynamic = dynamic
+        self._prefix = prefix
+        self._settings = settings
         #: 本轮要注入的记忆块；``abefore_agent`` 每轮覆盖一次，``None`` ＝ 没得注入。
         self._memory: str | None = None
 
     async def abefore_agent(self, state: Any, runtime: Any) -> dict[str, Any] | None:
         """读一次盘上的记忆，留给 ``awrap_model_call`` 注入。"""
-        if self._sections == ():
-            self._memory = None
-            return None
-        text, _changed = await ensure_memory_pack(
-            self._backend,
-            index_path=self._path,
-            owner=self._owner,
-            repo=self._repo,
-            now=now_stamp(),
-            persist=self._persist_migration,
-        )
-        self._memory = self._block(text)
         return None
 
-    def _block(self, text: str | None) -> str | None:
+    def _block(self, text: str | None, *, path: str | None = None) -> str | None:
         """按 ``sections`` 决定注入全文、节选，还是不注入。"""
         if text is None:
             return None
         if self._sections is None:
-            return _memory_block(self._path, text)
+            return _memory_block(path or self._path, text)
         part = digest(text, self._sections)
-        return None if not part else _digest_block(self._path, part)
+        return None if not part else _digest_block(path or self._path, part)
 
     async def awrap_model_call(
         self,
@@ -128,10 +123,25 @@ class MemoryMiddleware(AgentMiddleware):
         handler: Callable[[ModelRequest], Awaitable[ModelResponse]],
     ) -> ModelResponse:
         """把记忆块追加到本次模型调用的系统消息，不写进对话历史或 checkpoint。"""
-        if self._memory is None:
+        memory = self._memory
+        if self._dynamic:
+            turn = getattr(request.runtime, "context", None)
+            if not isinstance(turn, TurnContext):
+                turn = current_turn()
+            if not isinstance(turn, TurnContext) or turn.workspace is None or turn.session.repo is None:
+                memory = None
+            else:
+                repo = turn.session.repo
+                path = memory_path(repo.platform.value, repo.owner, repo.repo, self._prefix)
+                text, _changed = await ensure_memory_pack(
+                    turn.runtime.backend, index_path=path, owner=repo.owner, repo=repo.repo,
+                    now=now_stamp(), persist=self._persist_migration,
+                )
+                memory = self._block(text, path=path)
+        if memory is None:
             return await handler(request)
         base = request.system_message
-        parts = (base.text if base else "", self._memory)
+        parts = (base.text if base else "", memory)
         text = "\n\n".join(part for part in parts if part)
         return await handler(request.override(system_message=SystemMessage(content=text)))
 
@@ -160,6 +170,8 @@ def build_memory_middleware(
     form: str | None = None,
     role: str | None = None,
     persist_migration: bool = True,
+    *,
+    dynamic: bool = False,
 ) -> MemoryMiddleware:
     """为已绑定工作区的智能体创建仓库记忆中间件，按形态和角色选择记忆章节。"""
     path = memory_path(
@@ -174,4 +186,7 @@ def build_memory_middleware(
         platform=repo,
         sections=sections,
         persist_migration=persist_migration and role != "planner",
+        prefix=settings.memories_prefix,
+        settings=settings,
+        dynamic=dynamic,
     )

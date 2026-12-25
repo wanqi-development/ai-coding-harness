@@ -37,6 +37,7 @@ from ai_coding_harness.agent.middleware.repo_memory_pack import (
     upsert_catalog,
     write_text,
 )
+from ai_coding_harness.agent.turn_context import TurnContext, current_turn
 from ai_coding_harness.backends.composite import (
     memory_document_path,
     memory_path,
@@ -95,6 +96,9 @@ class MemoryContext:
     prefix: str = "/memories/"
     allowed_kinds: frozenset[str] | None = None
     persist_migration: bool = True
+    dynamic: bool = False
+    session_id: int | None = None
+    user_id: int | None = None
 
 
 def _checked(value: object, *, limit: int, what: str) -> tuple[str, str | None]:
@@ -117,33 +121,55 @@ def _mirror_excerpt(content: str, *, path: str, summary: str, limit: int) -> str
 
 def build_memory_tools(ctx: MemoryContext) -> list[BaseTool]:
     """构建仓库记忆工具：读取一份文档，或按文档写入记忆。"""
-    index_path = memory_path(ctx.platform, ctx.owner, ctx.repo, ctx.prefix)
-    root_path = memory_root(ctx.platform, ctx.owner, ctx.repo, ctx.prefix)
     allowed = SAVE_KINDS if ctx.allowed_kinds is None else ctx.allowed_kinds
 
-    async def ensure_index(*, persist: bool) -> tuple[str, str | None]:
+    def active_context() -> MemoryContext | None:
+        turn = current_turn()
+        if ctx.dynamic:
+            if turn is None:
+                return None
+            if not isinstance(turn, TurnContext) or turn.workspace is None or turn.session.repo is None:
+                return None
+            if (ctx.session_id is not None and turn.session.db_id != ctx.session_id
+                    or ctx.user_id is not None and turn.session.user_id != ctx.user_id):
+                return None
+            repo = turn.session.repo
+            return MemoryContext(
+                platform=repo.platform.value, owner=repo.owner, repo=repo.repo,
+                backend=turn.runtime.backend, prefix=ctx.prefix,
+                allowed_kinds=ctx.allowed_kinds, persist_migration=ctx.persist_migration,
+            )
+        return ctx
+
+    def paths(active: MemoryContext) -> tuple[str, str]:
+        return (
+            memory_path(active.platform, active.owner, active.repo, active.prefix),
+            memory_root(active.platform, active.owner, active.repo, active.prefix),
+        )
+
+    async def ensure_index(active: MemoryContext, index_path: str, root_path: str, *, persist: bool) -> tuple[str, str | None]:
         view, _changed = await ensure_memory_pack(
-            ctx.backend,
+            active.backend,
             index_path=index_path,
-            owner=ctx.owner,
-            repo=ctx.repo,
+            owner=active.owner,
+            repo=active.repo,
             now=now_stamp(),
             persist=persist,
         )
         if not persist and view is not None:
             return view, view
-        current = await read_text(ctx.backend, index_path)
+        current = await read_text(active.backend, index_path)
         if current is not None:
             return current, current
         if not persist:
-            return empty_index_with_catalog(ctx.owner, ctx.repo), None
-        created = restamp(empty_index_with_catalog(ctx.owner, ctx.repo), now=now_stamp())
-        await write_text(ctx.backend, index_path, None, created)
+            return empty_index_with_catalog(active.owner, active.repo), None
+        created = restamp(empty_index_with_catalog(active.owner, active.repo), now=now_stamp())
+        await write_text(active.backend, index_path, None, created)
         await create_default_documents(
-            ctx.backend,
+            active.backend,
             root_path=root_path,
-            owner=ctx.owner,
-            repo=ctx.repo,
+            owner=active.owner,
+            repo=active.repo,
         )
         return created, None
 
@@ -169,14 +195,18 @@ def build_memory_tools(ctx: MemoryContext) -> list[BaseTool]:
         `architecture/overview.md`。本工具一次只读一份，不做搜索。
         """
         raw = str(path or "").strip()
+        active = active_context()
+        if active is None:
+            return "仓库记忆不可用：当前轮次没有已绑定的目标仓库。"
+        index_path, root_path = paths(active)
         if not raw:
             return "path 不能为空。"
         try:
             if raw in {"index", "index.md"} or raw == index_path:
-                text, _ = await ensure_index(persist=ctx.persist_migration)
+                text, _ = await ensure_index(active, index_path, root_path, persist=active.persist_migration)
                 return text
             target = document_path_for_access(root_path, raw)
-            text = await read_text(ctx.backend, target)
+            text = await read_text(active.backend, target)
         except RuntimeError as exc:
             return f"读取仓库记忆失败：{exc}"
         return text if text is not None else f"仓库记忆文档不存在：`{raw}`"
@@ -215,6 +245,10 @@ def build_memory_tools(ctx: MemoryContext) -> list[BaseTool]:
         gaps / risks 至少提供一项证据：`source_paths` 写仓库相对的代码依据，
         `verified_commit` 写真实提交 SHA。
         """
+        active = active_context()
+        if active is None:
+            return "仓库记忆不可写：当前轮次没有已绑定的目标仓库。"
+        index_path, root_path = paths(active)
         if kind not in allowed:
             return f"当前角色不能写 kind={kind}。允许的类型：" + " / ".join(sorted(allowed))
         body, problem = _checked(content, limit=MAX_DOCUMENT, what="content")
@@ -226,7 +260,7 @@ def build_memory_tools(ctx: MemoryContext) -> list[BaseTool]:
         if problem:
             return problem
         try:
-            index_text, _index_old = await ensure_index(persist=True)
+            index_text, _index_old = await ensure_index(active, index_path, root_path, persist=True)
         except RuntimeError as exc:
             return f"写入仓库记忆失败：{exc}"
         now = now_stamp()
@@ -254,10 +288,10 @@ def build_memory_tools(ctx: MemoryContext) -> list[BaseTool]:
             problems = validate_index(doc, rendered)
             if problems:
                 return "仓库记忆未写入：超出上限（" + "、".join(problems) + "）。"
-            current = await read_text(ctx.backend, index_path)
+            current = await read_text(active.backend, index_path)
             if current is None or not same_except_stamp(current, rendered):
                 try:
-                    await write_text(ctx.backend, index_path, current, rendered)
+                    await write_text(active.backend, index_path, current, rendered)
                 except RuntimeError as exc:
                     return f"写入仓库记忆失败：{exc}"
             return f"仓库基本信息已更新（{len(rendered)} 字）。"
@@ -303,8 +337,8 @@ def build_memory_tools(ctx: MemoryContext) -> list[BaseTool]:
             domain=clean_domain,
             related_domains=clean_related,
         )
-        doc_path = memory_document_path(ctx.platform, ctx.owner, ctx.repo, relative, ctx.prefix)
-        old_doc = await read_text(ctx.backend, doc_path)
+        doc_path = memory_document_path(active.platform, active.owner, active.repo, relative, active.prefix)
+        old_doc = await read_text(active.backend, doc_path)
 
         updated_index = upsert_catalog(
             index_text,
@@ -347,13 +381,13 @@ def build_memory_tools(ctx: MemoryContext) -> list[BaseTool]:
                 except ValueError as exc:
                     return str(exc)
                 domain_path = memory_document_path(
-                    ctx.platform,
-                    ctx.owner,
-                    ctx.repo,
+                    active.platform,
+                    active.owner,
+                    active.repo,
                     domain_relative,
-                    ctx.prefix,
+                    active.prefix,
                 )
-                domain_old = await read_text(ctx.backend, domain_path)
+                domain_old = await read_text(active.backend, domain_path)
                 domain_text = domain_old or (
                     f"# {domain_slug} 领域\n\n## 领域职责\n\n## 领域边界\n\n## 共享规则\n\n"
                 )
@@ -387,18 +421,18 @@ def build_memory_tools(ctx: MemoryContext) -> list[BaseTool]:
             )
         try:
             if old_doc != rendered_doc:
-                await write_text(ctx.backend, doc_path, old_doc, rendered_doc)
+                await write_text(active.backend, doc_path, old_doc, rendered_doc)
             for domain_path, domain_old, domain_text in domain_writes:
                 if domain_old != domain_text:
                     await write_text(
-                        ctx.backend,
+                        active.backend,
                         domain_path,
                         domain_old,
                         domain_text,
                     )
             if updated_index != index_text:
-                current_index = await read_text(ctx.backend, index_path)
-                await write_text(ctx.backend, index_path, current_index, updated_index)
+                current_index = await read_text(active.backend, index_path)
+                await write_text(active.backend, index_path, current_index, updated_index)
         except RuntimeError as exc:
             return f"写入仓库记忆失败：{exc}"
         return f"仓库记忆已更新：`{relative}`（{len(rendered_doc)} 字），主索引和领域索引已同步。"

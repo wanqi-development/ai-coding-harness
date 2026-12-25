@@ -30,6 +30,7 @@ from ai_coding_harness.db.models import (
     User,
 )
 from ai_coding_harness.session.context import Session
+from ai_coding_harness.session.task_context import TaskContext
 from ai_coding_harness.tools import git as git_mod
 from ai_coding_harness.tools import review as review_mod
 from ai_coding_harness.tools.git import GiteeRepo, build_pr_tools
@@ -42,6 +43,7 @@ from ai_coding_harness.tools.review import (
 )
 from ai_coding_harness.tools.work_task import WorkTaskContext
 from tests.postgres_database import postgres_url
+from tests.session_factory import single_repo_session
 from tests.turn_context import tool_config, turn_context
 
 
@@ -93,6 +95,28 @@ def _version(revision: str = "a" * 64) -> CodeVersion:
         code_revision=revision,
         dirty=True,
     )
+
+
+async def test_dynamic_pr_tool_resolves_repository_from_current_turn(monkeypatch):
+    resolved = []
+
+    class Client:
+        async def list_pulls(self, *, owner, repo, state):
+            resolved.append((owner, repo, state))
+            return []
+
+    monkeypatch.setattr(git_mod, "build_git_client", lambda _settings, repo: (resolved.append(repo.full_name) or Client()))
+    session = single_repo_session("s", 1, GiteeRepo(owner="new-owner", repo="new-repo"), user_id=7)
+    task = TaskContext(session_id=1, session_repo_id=1, repo_dir="/project/new")
+    turn = turn_context(session=session, task=task)
+    tools = build_pr_tools(Settings(_env_file=None), None, session_id=1, dynamic=True, user_id=7)
+    get_info = next(item for item in tools if item.name == "get_pr_info")
+
+    result = await get_info.ainvoke({"source": "new-owner/new-repo"}, config=tool_config(turn))
+
+    assert "new-owner/new-repo 没有符合条件的 PR" in result
+    assert resolved[0] == "new-owner/new-repo"
+    assert resolved[-1] == ("new-owner", "new-repo", "all")
 
 
 async def _store(

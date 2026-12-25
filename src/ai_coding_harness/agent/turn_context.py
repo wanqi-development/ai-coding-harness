@@ -118,6 +118,12 @@ class TurnContext:
         self.runtime = workspace
         self.binding_failed = False
 
+    def redact_terms(self, settings: object) -> tuple[str, ...]:
+        """Resolve secrets from the current workspace snapshot without retaining them."""
+        from ai_coding_harness.safety.credential_pii import credential_terms
+
+        return credential_terms(settings, getattr(self.session, "repo", None))
+
     @property
     def workspace(self) -> Workspace | None:
         from ai_coding_harness.session.workspace import Workspace

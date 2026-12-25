@@ -403,6 +403,7 @@ class SessionManager:
                     settings.sandbox_project_dir if profile.form == QA_FORM
                     else workspace_directory(settings, session, runtime)
                 ),
+                qa_read_only=profile.form == QA_FORM,
             ))
             if temporary_credentials is not None and profile.form == ORCHESTRATE_FORM and not profile.review_only:
                 main_tools.append(build_invalidate_task_env_tool(

@@ -47,7 +47,7 @@ from ai_coding_harness.agent.tokens.compaction import (
     prepare_compaction_counter,
 )
 from ai_coding_harness.agent.tokens.recorder import record_preflight
-from ai_coding_harness.agent.turn_context import current_task, current_turn
+from ai_coding_harness.agent.turn_context import TurnContext, current_task, current_turn
 from ai_coding_harness.config import Settings
 from ai_coding_harness.observability.logging import MAIN_AGENT
 from ai_coding_harness.server.output_run_context import current_logical_run
@@ -84,6 +84,7 @@ class HarnessSummarizationMiddleware(SummarizationMiddleware):
         session: Any = None,
         summary_output_tokens: int = 8_192,
         summary_concurrency: int = 2,
+        dynamic_backend: bool = False,
         **kwargs: Any,
     ) -> None:
         super().__init__(*args, **kwargs)
@@ -95,6 +96,15 @@ class HarnessSummarizationMiddleware(SummarizationMiddleware):
         self._session = session
         self._summary_output_tokens = summary_output_tokens
         self._summary_concurrency = summary_concurrency
+        self._dynamic_backend = dynamic_backend
+
+    def _get_backend(self, state: Any, runtime: Any):
+        turn = getattr(runtime, "context", None)
+        if not isinstance(turn, TurnContext):
+            turn = current_turn()
+        if self._dynamic_backend and isinstance(turn, TurnContext):
+            return turn.runtime.backend
+        return super()._get_backend(state, runtime)
 
     def _audit(self, stage: str, **fields: Any) -> None:
         task = current_task()
@@ -465,4 +475,5 @@ def build_summarization(
         summary_concurrency=settings.context_summary_concurrency,
         active_routes=approved_routes(settings.token_estimation_active_report)
         if settings.token_estimation_mode == "active" else frozenset(),
+        dynamic_backend=True,
     )

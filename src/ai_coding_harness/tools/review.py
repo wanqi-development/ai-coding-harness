@@ -8,7 +8,7 @@ from __future__ import annotations
 import hashlib
 import re
 import shlex
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 from uuid import uuid4
 
@@ -19,7 +19,14 @@ from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 
 from ai_coding_harness.agent.pr_state import PrReviewTarget, PrState
-from ai_coding_harness.agent.turn_context import current_plan, current_pr, current_task
+from ai_coding_harness.agent.turn_context import (
+    TurnContext,
+    current_plan,
+    current_pr,
+    current_task,
+    current_turn,
+)
+from ai_coding_harness.config import Settings
 from ai_coding_harness.core.codeplatform import Platform
 from ai_coding_harness.db import Database, dao
 from ai_coding_harness.db.models import TaskSubmission, WorkTask
@@ -50,6 +57,9 @@ class ReviewContext:
     plan_id: int | None = None
     pr_client: PrClient | None = None
     pull_tracker: PullTracker | None = None
+    dynamic: bool = False
+    settings: Settings | None = None
+    user_id: int | None = None
 
 
 @dataclass(frozen=True)
@@ -280,20 +290,49 @@ def _review_summary(
 
 
 def build_review_tools(ctx: ReviewContext) -> list[BaseTool]:
+    def active_context() -> ReviewContext | None:
+        turn = current_turn()
+        if ctx.dynamic:
+            if turn is None:
+                return None
+            if (not isinstance(turn, TurnContext) or turn.session.db_id != ctx.session_id
+                    or turn.workspace is None or turn.session.repo is None
+                    or (ctx.user_id is not None and turn.session.user_id != ctx.user_id)):
+                return None
+            repo = turn.session.repo
+            from ai_coding_harness.tools.git import build_git_client
+
+            client = build_git_client(ctx.settings, repo) if ctx.settings is not None else None
+            tracker = PullTracker(
+                ctx.settings, ctx.database, repo, turn.session.db_id, client,
+                runtime=turn.runtime, repo_url=f"{repo.web_url}.git", repo_dir=turn.task.repo_dir,
+            ) if ctx.settings is not None and client is not None else None
+            return replace(
+                ctx, session_id=turn.session.db_id, platform=repo.platform.value,
+                owner=repo.owner, repo=repo.repo, repo_dir=turn.task.repo_dir,
+                backend=turn.runtime.backend, plan_id=turn.task.plan_id,
+                pr_client=client,
+                pull_tracker=tracker, dynamic=False,
+            )
+        if isinstance(turn, TurnContext) and turn.session.db_id != ctx.session_id:
+            return None
+        return ctx
+
     @tool
     async def prepare_pr_review(number: int) -> str:
         """固定本会话仓库中指定 PR 的 base/head SHA，并准备只读 Git 对象快照。
 
         PR 审查开始时调用。用返回的 git -C 路径读取指定提交，审查后以同一 PR 编号保存。
         """
+        active = active_context()
         state = current_pr()
-        if number <= 0 or ctx.pr_client is None or state is None:
+        if active is None or number <= 0 or active.pr_client is None or state is None:
             return "无法准备 PR 审查：请在审查轮传入有效的 PR 编号。"
         async with state.review_lock:
             target = state.review_targets.get(number)
             if target is None:
                 try:
-                    target = await _prepare_review_target(ctx, state, number, ctx.pr_client)
+                    target = await _prepare_review_target(active, state, number, active.pr_client)
                 except ReviewTargetError as exc:
                     return str(exc)
                 state.review_targets[number] = target
@@ -325,13 +364,16 @@ def build_review_tools(ctx: ReviewContext) -> list[BaseTool]:
         """
         if stage not in {"local", "pr"}:
             return "审查未保存：stage 必须是 local 或 pr。"
+        active = active_context()
+        if active is None:
+            return "审查未保存：当前轮次没有匹配的工作区。"
         state = current_pr()
         target = None
-        if stage == "local" and ctx.pr_client is not None and (
+        if stage == "local" and active.pr_client is not None and (
             pull_request_id is not None or pull_request_number is not None
         ):
             return "审查未保存：指定 PR 时请按 stage=pr 和对应 PR 编号保存。"
-        if stage == "pr" and ctx.pr_client is not None:
+        if stage == "pr" and active.pr_client is not None:
             target = (
                 state.review_targets.get(pull_request_number)
                 if state is not None and pull_request_number is not None
@@ -348,12 +390,12 @@ def build_review_tools(ctx: ReviewContext) -> list[BaseTool]:
                     "审查未保存：PR 阶段审查必须提供 pull_request_id "
                     "或 pull_request_number。"
                 )
-            async with ctx.database.session() as db:
+            async with active.database.session() as db:
                 pull = await dao.get_pull_request(
                     db,
-                    platform=ctx.platform,
-                    owner=ctx.owner,
-                    repo=ctx.repo,
+                    platform=active.platform,
+                    owner=active.owner,
+                    repo=active.repo,
                     number=int(pull_request_number),
                 )
             if pull is None:
@@ -364,7 +406,7 @@ def build_review_tools(ctx: ReviewContext) -> list[BaseTool]:
             pull_request_id = pull.id
         if not report_markdown.strip():
             return "审查未保存：report_markdown 不能为空。"
-        plan_id = ctx.plan_id
+        plan_id = active.plan_id
         if state is not None:
             if bound := current_task():
                 plan_id = bound.plan_id
@@ -373,7 +415,7 @@ def build_review_tools(ctx: ReviewContext) -> list[BaseTool]:
         try:
             if target is None:
                 version = await current_code_version(
-                    ctx.backend, ctx.repo_dir, base_ref=base_ref, head_ref=head_ref,
+                    active.backend, active.repo_dir, base_ref=base_ref, head_ref=head_ref,
                 )
             else:
                 version = CodeVersion(
@@ -381,10 +423,10 @@ def build_review_tools(ctx: ReviewContext) -> list[BaseTool]:
                     hashlib.sha256(f"{target.base_sha}\n{target.head_sha}".encode()).hexdigest(),
                     dirty=False,
                 )
-            async with ctx.database.session() as db:
+            async with active.database.session() as db:
                 review, items = await dao.store_review(
                     db,
-                    session_id=ctx.session_id,
+                    session_id=active.session_id,
                     plan_id=plan_id,
                     pull_request_id=pull_request_id,
                     stage=stage,
@@ -399,10 +441,10 @@ def build_review_tools(ctx: ReviewContext) -> list[BaseTool]:
                     reviewer_agent="reviewer",
                     provider=provider,
                     model_name=model_name,
-                    scope_to_target=ctx.pr_client is not None,
+                    scope_to_target=active.pr_client is not None,
                     next_action=(
                         "审查结论已保存。需要修改代码时，请由用户确认修复范围。"
-                        if ctx.pr_client is not None
+                        if active.pr_client is not None
                         else None
                     ),
                 )
@@ -410,7 +452,7 @@ def build_review_tools(ctx: ReviewContext) -> list[BaseTool]:
                 if stage == "local" and bound and bound.task_id and not version.dirty:
                     review.submission_id = await db.scalar(
                         select(TaskSubmission.id).join(WorkTask, WorkTask.id == TaskSubmission.task_id).where(
-                            WorkTask.id == bound.task_id, WorkTask.session_id == ctx.session_id,
+                            WorkTask.id == bound.task_id, WorkTask.session_id == active.session_id,
                             WorkTask.session_repo_id == bound.session_repo_id, WorkTask.plan_id == plan_id,
                             WorkTask.latest_commit_sha == version.head_sha,
                             TaskSubmission.commit_sha == version.head_sha,
@@ -431,7 +473,7 @@ def build_review_tools(ctx: ReviewContext) -> list[BaseTool]:
             ],
             stage=stage,
         )
-        if ctx.pr_client is not None:
+        if active.pr_client is not None:
             reminder = ""
         return (
             f"审查已保存：review_id={review.id}，{text}，"
@@ -441,8 +483,11 @@ def build_review_tools(ctx: ReviewContext) -> list[BaseTool]:
     @tool
     async def latestReview() -> str:
         """Read the latest persisted review summary for this session."""
-        async with ctx.database.session() as db:
-            latest = await dao.latest_review(db, session_id=ctx.session_id)
+        active = active_context()
+        if active is None:
+            return "当前轮次没有匹配的工作区。"
+        async with active.database.session() as db:
+            latest = await dao.latest_review(db, session_id=active.session_id)
         if latest is None:
             return "本会话还没有审查记录。"
         review, findings = latest
@@ -459,7 +504,7 @@ def build_review_tools(ctx: ReviewContext) -> list[BaseTool]:
         )
 
     tools = [save_review, latestReview]
-    if ctx.pr_client is not None:
+    if ctx.pr_client is not None or ctx.dynamic:
         tools.append(prepare_pr_review)
     return tools
 

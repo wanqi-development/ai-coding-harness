@@ -34,9 +34,7 @@ from ai_coding_harness.config import (
     DEFAULT_TURN_TOOL_CALL_WARNING,
     Settings,
 )
-from ai_coding_harness.observability.execution_audit import current_recorder
 from ai_coding_harness.observability.logging import MAIN_AGENT
-from ai_coding_harness.observability.tool_audit_policy import tool_failure_evidence
 from ai_coding_harness.safety.redact import redact
 from ai_coding_harness.tools.context import get_redact_terms
 
@@ -177,11 +175,12 @@ class LoopGuardMiddleware(AgentMiddleware, MiddlewareProvider):
         if isinstance(command, str):
             from ai_coding_harness.session.workspace import default_repo_dir
 
-            backend = context.runtime.backend
-            if context.task:
-                directory = context.task.repo_dir
+            call_turn = getattr(request.runtime, "context", None) or context
+            backend = call_turn.runtime.backend
+            if call_turn.task:
+                directory = call_turn.task.repo_dir
             elif self._settings:
-                directory = default_repo_dir(self._settings, context.session)
+                directory = default_repo_dir(self._settings, call_turn.session)
         validation = isinstance(command, str) and is_validation_command(command, directory)
         version = ""
         if self._repeats > 0 and validation and backend and directory:

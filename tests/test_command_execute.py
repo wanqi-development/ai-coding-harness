@@ -163,6 +163,46 @@ async def test_coder_execute_resolves_bound_repository_and_redacts_sdk_output(tm
 
 
 @pytest.mark.asyncio
+async def test_same_execute_tool_uses_backend_from_current_turn_context():
+    from ai_coding_harness.agent.turn_context import TurnContext, TurnRequest
+    from ai_coding_harness.session.task_context import TaskContext
+    from ai_coding_harness.session.workspace import Workspace
+
+    initial_backend = SimpleNamespace(aexecute=AsyncMock(
+        return_value=SimpleNamespace(output="stale", exit_code=0, truncated=False),
+    ))
+    bound_backend = SimpleNamespace(aexecute=AsyncMock(
+        return_value=SimpleNamespace(output="current workspace", exit_code=0, truncated=False),
+    ))
+    session = SimpleNamespace(db_id=1, public_id="dynamic-execute", target_binding=None)
+    turn = TurnContext(session, SimpleNamespace(backend=initial_backend, sandbox=None), TurnRequest())
+    tool = build_execute_tool(
+        backend=initial_backend, sandbox_backend=initial_backend, database=None,
+        settings=Settings(_env_file=None), session_id=1, user_id=1,
+        session_repo_id=None, cwd="/ai_coding/project",
+    )
+    graph = StateGraph(MessagesState).add_node("tools", ToolNode([tool])).add_edge(START, "tools").compile()
+
+    async def invoke():
+        result = await graph.ainvoke({"messages": [AIMessage(content="", tool_calls=[{
+            "name": "execute", "id": "dynamic-call", "args": {"command": "pwd"},
+        }])]}, context=turn)
+        return result["messages"][-1]
+
+    refused = await invoke()
+    assert refused.status == "error" and "尚未绑定" in refused.content
+    scoped = SimpleNamespace(db_id=1, public_id="dynamic-execute", target_binding=object())
+    turn.bind_workspace(
+        scoped,
+        Workspace(None, bound_backend, TaskContext(1, 8, "/ai_coding/project/repos/repo-8", task_id=31)),
+    )
+    result = await invoke()
+    assert "current workspace" in result.content
+    initial_backend.aexecute.assert_not_awaited()
+    bound_backend.aexecute.assert_awaited_once_with("pwd")
+
+
+@pytest.mark.asyncio
 async def test_invalidate_task_env_is_scoped_idempotent_and_preserves_ttl(tmp_path):
     settings = Settings(
         _env_file=None, command_env_encryption_key="23" * 32, task_credential_ttl_seconds=60,
@@ -209,8 +249,10 @@ async def test_invalidate_task_env_is_scoped_idempotent_and_preserves_ttl(tmp_pa
         backend = OpenSandboxBackend(sandbox, cwd="/worktree/web")
 
         def graph(session_repo_id):
-            scope = dict(database=database, session_id=session.id, user_id=1,
-                         session_repo_id=session_repo_id, temporary_credentials=credentials)
+            scope = {
+                "database": database, "session_id": session.id, "user_id": 1,
+                "session_repo_id": session_repo_id, "temporary_credentials": credentials,
+            }
             tools = [
                 build_invalidate_task_env_tool(**scope),
                 build_execute_tool(**scope, settings=settings, backend=backend,

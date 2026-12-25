@@ -169,6 +169,9 @@ def build_main_tools(
             repo_dir=repo_dir,
             backend=backend,
             plan_id=task.plan_id if task else None,
+            settings=settings,
+            dynamic=True,
+            user_id=user_id,
         )
         if form != QA_FORM and database is not None and repo is not None
         else None
@@ -190,6 +193,7 @@ def build_main_tools(
             temporary_credentials=temporary_credentials,
             bind_worktree=needs_repository or handoff is not None,
             repository_only=form != ORCHESTRATE_FORM or review_only,
+            settings=settings,
         )
         if form != QA_FORM and database is not None and user_id is not None
         else None
@@ -205,6 +209,8 @@ def build_main_tools(
             work_task_ctx=work_task_ctx,
             review_only=review_only,
             pull_tracker=pulls,
+            dynamic=True,
+            user_id=user_id,
         )
     } if repo is not None or form == ORCHESTRATE_FORM else {}
     memory_kinds = (
@@ -216,15 +222,18 @@ def build_main_tools(
     )
     memory_tools = build_memory_tools(
         MemoryContext(
-            platform=repo.platform.value,
-            owner=repo.owner,
-            repo=repo.repo,
+            platform=repo.platform.value if repo is not None else "",
+            owner=repo.owner if repo is not None else "",
+            repo=repo.repo if repo is not None else "",
             backend=backend,
             prefix=settings.memories_prefix,
             allowed_kinds=memory_kinds,
             persist_migration=form != PLAN_FORM and not review_only,
+            dynamic=True,
+            session_id=session.db_id,
+            user_id=user_id,
         )
-    ) if repo is not None else []
+    ) if backend is not None and (repo is not None or form == ORCHESTRATE_FORM) else []
     pool.update({tool.name: tool for tool in memory_tools})
     if form in (ORCHESTRATE_FORM, PLAN_FORM):
         reader = "planner" if form == PLAN_FORM else "coding"
@@ -232,8 +241,11 @@ def build_main_tools(
     if "listPlanRepositories" in wanted and "listPlanRepositories" not in pool:
         tool = build_list_plan_repositories_tool(session)
         pool[tool.name] = tool
-    if form == PLAN_FORM:
-        pool.update({t.name: t for t in build_environment_tools(backend, repo_dir)})
+    if form == PLAN_FORM or form == QA_FORM:
+        pool.update({t.name: t for t in build_environment_tools(
+            backend, repo_dir, dynamic=True, qa_read_only=form == QA_FORM,
+            session_id=session.db_id, user_id=user_id,
+        )})
     if review_ctx is not None:
         pool.update({t.name: t for t in build_review_tools(review_ctx)})
     if work_task_ctx is not None:
@@ -292,7 +304,9 @@ def build_subagent_tools(
         database=database,
         session_id=session.db_id,
         pull_tracker=pulls,
-    ) if repo is not None else []
+        dynamic=True,
+        user_id=session.user_id,
+    )
     plan_tools = (build_plan_tools(database, session, settings, reader="coder" if role == "coder" else "planner")
                   if database is not None else [])
     review_tools = (
@@ -300,37 +314,45 @@ def build_subagent_tools(
             ReviewContext(
                 database=database,
                 session_id=session.db_id,
-                platform=repo.platform.value,
-                owner=repo.owner,
-                repo=repo.repo,
+                platform=repo.platform.value if repo is not None else "",
+                owner=repo.owner if repo is not None else "",
+                repo=repo.repo if repo is not None else "",
                 repo_dir=repo_dir,
                 backend=backend,
                 plan_id=task.plan_id if task else None,
-                pr_client=build_git_client(settings, repo) if review_only else None,
+                pr_client=build_git_client(settings, repo) if review_only and repo is not None else None,
                 pull_tracker=pulls,
+                settings=settings,
+                dynamic=True,
+                user_id=session.user_id,
             )
         )
-        if repo is not None and database is not None and backend is not None and role == "reviewer"
+        if database is not None and backend is not None and role == "reviewer"
         else []
     )
     memory_tools = (
         build_memory_tools(
             MemoryContext(
-                platform=repo.platform.value,
-                owner=repo.owner,
-                repo=repo.repo,
+                platform=repo.platform.value if repo is not None else "",
+                owner=repo.owner if repo is not None else "",
+                repo=repo.repo if repo is not None else "",
                 backend=backend,
                 prefix=settings.memories_prefix,
                 allowed_kinds=QA_KINDS if role == "planner" else frozenset(),
                 persist_migration=False,
+                dynamic=True,
+                session_id=session.db_id,
+                user_id=session.user_id,
             )
         )
-        if backend is not None and repo is not None
+        if backend is not None
         else []
     )
     memory_reads = _by_name(memory_tools, "read_repo_memory")
     environment_tools = (
-        build_environment_tools(backend, repo_dir)
+        build_environment_tools(
+            backend, repo_dir, dynamic=True, session_id=session.db_id, user_id=session.user_id,
+        )
         if backend is not None and role in {"planner", "coder"}
         else []
     )
