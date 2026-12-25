@@ -252,3 +252,24 @@ async def test_projection_merges_only_model_text_and_keeps_todo_updates(redis_na
     state = await output.snapshot(key)
     assert state["last_seq"] == 4
     assert state["events"] == [{"type": "run", "run": {**delta, "content": "xx"}}, *frames[2:]]
+
+async def test_confirmed_todo_ids_survive_redis_projection_and_refresh(redis_namespace):
+    from tests.test_todo_binding_stream import bind, child, collector, event, feed
+
+    redis, prefix = redis_namespace
+    output = RedisStreamRunBuffer(redis, prefix=prefix, ttl_seconds=30, max_frames=2)
+    key = run_buffer_key("session", "todo-execution")
+    sink = collector()
+    for frame in feed(sink, bind(), child()):
+        await output.append(key, frame)
+    for index in range(100):
+        await output.append(key, {"type": "progress_text", "content": str(index)})
+    items = list(reversed(sink.todo_checkpoint()["main"]))
+    items[0]["content"] = "已改名"
+    for frame in feed(sink, event("main", todos=items)):
+        await output.append(key, frame)
+    snapshot = await output.snapshot(key)
+    latest = next(frame for frame in snapshot["events"] if frame["type"] == "todos")
+    assert latest["items"] == sink.snapshot().record_parts("", ())[-1]["items"]
+    assert latest["items"][0]["id"] == "t2"
+    assert latest["items"][0]["children"][0]["id"] == "call-a.0"

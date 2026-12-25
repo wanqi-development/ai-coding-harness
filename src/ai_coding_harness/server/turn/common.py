@@ -173,15 +173,18 @@ def _pr_refs(raw: Any) -> dict[str, str] | None:
 def _redacted_todos(items: list[dict], terms: tuple[str, ...]) -> list[dict]:
     """待办树脱敏：主项和它的 children 都得过，漏一层等于没做。
 
-    子项只保留 content / status 两个键（树只有两级，children 不再往下递归）。
+    子项只保留 id / content / status 三个键（树只有两级，children 不再往下递归）。
     """
     safe: list[dict] = []
     for item in items:
         clean: dict[str, Any] = {"content": redact(item["content"], terms), "status": item["status"]}
+        if isinstance(item.get("id"), str):
+            clean["id"] = item["id"]
         children = item.get("children")
         if children:
             clean["children"] = [
-                {"content": redact(kid["content"], terms), "status": kid["status"]}
+                {"content": redact(kid["content"], terms), "status": kid["status"],
+                 **({"id": kid["id"]} if isinstance(kid.get("id"), str) else {})}
                 for kid in children
             ]
         safe.append(clean)

@@ -469,6 +469,7 @@ export interface PullList {
 
 /** 一条待办：文本 + 状态（pending | in_progress | completed）。 */
 export interface TodoItem {
+  id?: string
   content: string
   status: string
   /** 子任务（子智能体自己那份清单），只有主项才有 */

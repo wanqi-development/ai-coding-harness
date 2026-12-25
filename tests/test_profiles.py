@@ -151,7 +151,7 @@ class TestMiddlewareAssembly:
             "PIIMiddleware", "RedactionMiddleware", "SkillToolValidationMiddleware", "ModelRedactionMiddleware",
             *(["SkillSyncMiddleware"] if role == "main" else []),
             "HistoryRepairMiddleware",
-            *(["TodoBindingMiddleware"] if role == "main" else []),
+            *(["TodoBindingMiddleware"] if role == "main" else ["TodoUpdatesMiddleware"]),
             "RoleSkillsMiddleware",
             "ReasoningHistoryMiddleware", "StreamUsageMiddleware", "ExecutionModelAuditMiddleware",
             "LoggingMiddleware", "ModelRetryMiddleware",

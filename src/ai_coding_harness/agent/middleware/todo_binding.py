@@ -19,14 +19,18 @@ from langchain.agents.middleware import (
 from langchain.agents.middleware.types import PrivateStateAttr
 from langchain_core.messages import AIMessage, SystemMessage, ToolMessage
 from langchain_core.tools import BaseTool
+from langgraph.stream.transformers import CustomTransformer
 from langgraph.types import Command
 from pydantic import BaseModel, Field, ValidationError, create_model
 
 from ai_coding_harness.agent.middleware.base import MiddlewareContext, MiddlewareProvider
-from ai_coding_harness.core.stream import TASK_TOOL, TODO_TOOL
+from ai_coding_harness.agent.todo_state import merge_delegations
+from ai_coding_harness.agent.turn_context import TurnContext
+from ai_coding_harness.core.stream import TASK_TOOL, TODO_EVENT_KIND, TODO_TOOL
 from ai_coding_harness.server.output_run_context import current_logical_run
 
 TODO_BINDING_KEY = "_todo_binding"
+TODO_DELEGATIONS_KEY = "_todo_delegations"
 _ID = r"^[A-Za-z0-9][A-Za-z0-9_.-]*$"
 _GUIDANCE = """## 主控待办关联
 本轮 write_todos 的每项都必须填写唯一、稳定的 id，例如 t1、t2。
@@ -41,6 +45,7 @@ class TodoBindingState(AgentState):
     """Confirmed native writes only. Never forward this state to subagents."""
 
     _todo_binding: Annotated[NotRequired[dict[str, Any]], PrivateStateAttr]
+    _todo_delegations: Annotated[NotRequired[dict[str, Any]], PrivateStateAttr, merge_delegations]
 
 
 def _id_field(description: str):
@@ -102,8 +107,41 @@ def _error(request: ToolCallRequest, text: str) -> ToolMessage:
                        tool_call_id=request.tool_call.get("id") or "", status="error")
 
 
+def _acknowledged(result: Any, call_id: str) -> bool:
+    messages = result.update.get("messages", []) if isinstance(result, Command) and isinstance(result.update, dict) else [result]
+    return (any(isinstance(message, ToolMessage) and message.tool_call_id == call_id
+                and message.status != "error" for message in messages)
+            and not any(isinstance(message, ToolMessage) and message.status == "error" for message in messages))
+
+
+def _publish(request: ToolCallRequest, **data: Any) -> None:
+    runtime = request.runtime
+    if runtime is not None and callable(getattr(runtime, "stream_writer", None)):
+        runtime.stream_writer({"kind": TODO_EVENT_KIND, "run_id": current_logical_run.get(), **data})
+
+
+class TodoUpdatesMiddleware(AgentMiddleware, MiddlewareProvider):
+    """Confirm native child lists after execution, without changing their tool schema."""
+
+    transformers = (CustomTransformer,)
+
+    @classmethod
+    def should_load(cls, context: MiddlewareContext) -> bool:
+        return not context.is_main
+
+    async def awrap_tool_call(self, request, handler):
+        result = await handler(request)
+        if (request.tool_call["name"] == TODO_TOOL and isinstance(result, Command)
+                and isinstance(result.update, dict)
+                and _acknowledged(result, request.tool_call.get("id") or "")
+                and result.update.get("todos") == request.tool_call["args"].get("todos")):
+            _publish(request, op="child", todos=result.update["todos"])
+        return result
+
+
 class TodoBindingMiddleware(AgentMiddleware, MiddlewareProvider):
     state_schema = TodoBindingState
+    transformers = (CustomTransformer,)
 
     @classmethod
     def should_load(cls, context: MiddlewareContext) -> bool:
@@ -175,7 +213,24 @@ class TodoBindingMiddleware(AgentMiddleware, MiddlewareProvider):
             if parent is None or parent["status"] != "in_progress":
                 return _error(request, "parent_todo_id 必须指向本轮主清单中 in_progress 的待办，请先更新清单。")
             arguments.pop("parent_todo_id")
-            return await handler(request.override(tool_call={**request.tool_call, "args": arguments}))
+            call_id = request.tool_call["id"]
+            role = str(arguments.get("subagent_type") or "")
+            task_id = str(getattr(getattr(request.runtime, "execution_info", None), "task_id", "") or "")
+            context = getattr(request.runtime, "context", None)
+            if isinstance(context, TurnContext):
+                context.todo_bindings.bind(run_id, task_id, call_id, parsed.parent_todo_id, role)
+            # Register before native execution, including every resumed invocation.
+            _publish(request, op="bind", task_id=task_id, call_id=call_id,
+                     parent_todo_id=parsed.parent_todo_id, role=role, todos=binding["todos"])
+            result = await handler(request.override(tool_call={**request.tool_call, "args": arguments}))
+            if _acknowledged(result, call_id):
+                update = {TODO_DELEGATIONS_KEY: {"run_id": run_id, "calls": {
+                    call_id: {"parent_todo_id": parsed.parent_todo_id, "role": role},
+                }}}
+                if isinstance(result, Command) and isinstance(result.update, dict):
+                    return replace(result, update={**result.update, **update})
+                return Command(update={"messages": [result], **update})
+            return result
 
         todos = parsed.model_dump()["todos"]
         if len({todo["id"] for todo in todos}) != len(todos):
@@ -194,6 +249,7 @@ class TodoBindingMiddleware(AgentMiddleware, MiddlewareProvider):
             failed = any(isinstance(message, ToolMessage) and message.status == "error"
                          for message in messages)
             if acknowledged and not failed and result.update.get("todos") == arguments["todos"]:
+                _publish(request, op="main", todos=todos)
                 return replace(result, update={**result.update, TODO_BINDING_KEY: {
                     "run_id": run_id, "todos": todos, "write_call_id": request.tool_call["id"],
                 }})

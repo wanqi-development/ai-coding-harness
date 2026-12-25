@@ -70,7 +70,7 @@ import { usePanelWidth } from './lib/splitter'
 import { splitLongText } from './lib/streamblocks'
 import { CREDENTIAL_INPUT_NOTICE, clarificationAnswerLabels, clarificationSteps } from './lib/clarification'
 import { applyRunTrace, createRunTree, handoffNarration, type RunTree } from './lib/runs'
-import { shouldShowTodos } from './lib/todos'
+import { normalizeTodos, shouldShowTodos, todoIdentity } from './lib/todos'
 import { readView, watchView, writeView, type AppView, type SettingsPanel } from './lib/viewState'
 import { draftFor, withDraft, type SessionDrafts } from './lib/sessionDrafts'
 import { selectedRepositoryId, repositoryResource, sessionResourceLink, resourceKey, resourceTitle, type ResourceLink } from './lib/resourceLinks'
@@ -438,19 +438,8 @@ function groupText(group: TextPart[]): string {
   return group.map((p) => p.content ?? '').join('')
 }
 
-/** 历史里的待办归一化：新记录是 `{content, status, children?}`，老记录只有字符串。 */
-function todoItems(raw: any): TodoItem[] {
-  return (raw ?? []).map((t: any): TodoItem => {
-    if (typeof t === 'string') return { content: t, status: 'pending' }
-    const item: TodoItem = {
-      content: String(t?.content ?? ''),
-      status: String(t?.status ?? 'pending'),
-    }
-    const children = todoItems(t?.children)
-    if (children.length) item.children = children
-    return item
-  })
-}
+/** 历史里的待办归一化，保留稳定 ID。新记录是 `{content, status, children?}`，老记录只有字符串。 */
+const todoItems = normalizeTodos
 
 /**
  * 子任务折叠态：key 认的是「哪条消息里的哪一项」，不是条目文本。
@@ -464,13 +453,9 @@ function todoItems(raw: any): TodoItem[] {
  */
 const todoOpen = ref<Record<string, boolean>>({})
 
-/** 树内一项的折叠 key：消息下标 + 文本 + 「同文本第几次出现」。 */
+/** 折叠状态按消息身份和待办 ID 保存，旧记录兼容文本及同名序号。 */
 function todoKey(m: Message, k: number, msgIndex: number): string {
-  const items = todosPart(m)
-  const item = items[k]
-  let nth = 0
-  for (let i = 0; i < k; i++) if (items[i]?.content === item?.content) nth++
-  return `${msgIndex}:${item?.content ?? ''}#${nth}`
+  return String(m.runId ?? m.recordId ?? msgIndex) + ':' + todoIdentity(todosPart(m), k)
 }
 
 function isTodoOpen(m: Message, k: number, msgIndex: number): boolean {
@@ -2548,7 +2533,7 @@ onUnmounted(() => {
                  整棵全完成、且这一轮已收尾就不画（见 showsTodos）—— 那份全绿清单只是噪音，
                  没做完才要留着；空列表是「参数还没流完」的中间态，也不占位 -->
             <ul v-if="showsTodos(m)" class="ai-part todos">
-              <li v-for="(t, k) in todosPart(m)" :key="k" :class="statusClass(t.status)">
+              <li v-for="(t, k) in todosPart(m)" :key="todoIdentity(todosPart(m), k)" :class="statusClass(t.status)">
                 <div class="todo-row">
                   <span class="todo-mark"></span>
                   <span class="todo-text">{{ t.content }}</span>
@@ -2564,7 +2549,7 @@ onUnmounted(() => {
                 </div>
                 <!-- 子任务：子智能体自己那份 write_todos -->
                 <ul v-if="t.children?.length && isTodoOpen(m, k, hiddenCount + i)" class="todo-children">
-                  <li v-for="(c, n) in t.children" :key="n" :class="statusClass(c.status)">
+                  <li v-for="(c, n) in t.children" :key="c.id ?? n" :class="statusClass(c.status)">
                     <span class="todo-mark"></span>
                     <span class="todo-text">{{ c.content }}</span>
                   </li>

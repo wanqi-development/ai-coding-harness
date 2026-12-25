@@ -15,7 +15,10 @@ import json
 import re
 from collections import defaultdict
 from collections.abc import Mapping, Sequence
+from copy import deepcopy
 from typing import Any
+
+from ai_coding_harness.safety.redact import redact
 
 # deepagents 内置的待办工具
 TODO_TOOL = "write_todos"
@@ -36,8 +39,9 @@ INTERNAL_CALL_KEY = "lc_internal_call"
 
 #: 自定义 run trace 的通道与 kind。handoff 内层用 ``stream_writer`` 发它。
 RUN_EVENT_KIND = "harness-run"
+TODO_EVENT_KIND = "harness-todos"
 
-# 子智能体的事件 namespace：``("tools:<task 的 tool_call_id>",)``
+# 子智能体的事件 namespace：``("tools:<框架 task_id>",)``
 _NS_PREFIX = "tools:"
 
 # deepagents 的待办状态取值（`langchain/agents/middleware/todo.py` 的 Todo.status）
@@ -74,7 +78,7 @@ def namespace_of(event: dict) -> tuple[str, ...]:
 def delegation_id(namespace: tuple[str, ...]) -> str:
     """子智能体 namespace 里那次 ``task`` 调用的 id；不是一级子智能体就给空串。
 
-    形如 ``("tools:<tool_call_id>",)``。两级以上（子智能体自己又委派）没有对应的
+    形如 ``("tools:<framework_task_id>",)``。两级以上（子智能体自己又委派）没有对应的
     清单位置，返回空串让调用方丢掉它。
     """
     if len(namespace) != 1 or not namespace[0].startswith(_NS_PREFIX):
@@ -445,15 +449,20 @@ class _TextBlocks:
 class V3Translator:
     """把事件流翻译成前端事件，同时攒 ``parts``。
 
-    子智能体的**正文**一律丢掉（内部编排），但它的 ``write_todos`` 挂进主清单那一项
-    下当子任务 —— 委派到哪一项，靠 ``note_delegation`` 在 ``task`` 开始时记下来。
-    主清单是当前进度快照：当前清单里找不到委派时的父项，说明主控已经取消了那一步，
-    对应子清单也一并丢掉，不另造历史容器。
+    子智能体正文不展示，已确认的子清单按主项 ID 挂载。当前主清单移除父项后，
+    对应子树隐藏，同一模型委派调用只保存最新一份子清单。
 
+    指定逻辑 run_id 时，待办只接受中间件确认事件并按稳定 ID 组树。
+    未指定 run_id 的历史事件回放保留原文字关联路径，实时执行始终指定 run_id。
     正文与思考沿用上游事件里的脱敏结果，SSE 与落库出口仍各自做脱敏。
     """
 
-    def __init__(self, *, allow_todos: bool = True) -> None:
+    def __init__(self, *, allow_todos: bool = True, run_id: str = "") -> None:
+        self._logical_run_id = run_id
+        self._confirmed_todos = bool(run_id)
+        self._id_calls: dict[str, dict[str, str]] = {}
+        self._id_aliases: dict[str, str] = {}
+        self._id_items: dict[str, list[dict]] = {}
         self.parts = StreamParts()
         self._text_blocks: dict[tuple[tuple[str, ...], str], _TextBlocks] = defaultdict(_TextBlocks)
         #: qa 没有 write_todos 工具。模型偶尔仍会伪造这个 tool-call，若照常翻译，
@@ -481,8 +490,75 @@ class V3Translator:
         # 父项被追加说明、做等价改写时可继续认；完全认不出就按「已取消」丢掉。
         self._anchors: dict[str, tuple[str, int]] = {}
 
+    def checkpoint(self, *, terms: tuple[str, ...] = ()) -> dict:
+        """Save logical identities and confirmed lists. Runtime aliases are transient."""
+        if not self._confirmed_todos:
+            return {}
+        state = deepcopy({"run_id": self._logical_run_id, "main": self._main,
+                          "main_set": self._main_set, "calls": self._id_calls, "items": self._id_items})
+        for items in (state["main"], *state["items"].values()):
+            for item in items:
+                item["content"] = redact(item["content"], terms)
+        return state
+
+    def restore(self, saved: Mapping[str, Any]) -> None:
+        if not saved or (self._logical_run_id and saved.get("run_id") != self._logical_run_id):
+            return
+        self._logical_run_id = str(saved.get("run_id") or "")
+        self._confirmed_todos = True
+        self._main = list(saved.get("main", []))
+        self._main_set = bool(saved.get("main_set"))
+        self._id_calls = {key: dict(value) for key, value in saved.get("calls", {}).items()}
+        self._id_items = {key: list(value) for key, value in saved.get("items", {}).items()}
+        # Until a new list is confirmed, retain any legacy tree loaded from parts.
+        if self._main_set:
+            self.parts.set_todos(self.tree())
+
+    def confirmed(self, event: dict) -> list[dict]:
+        """Only middleware confirmations can change the ID-based tree."""
+        payload = payload_of(event)
+        if not self._allow_todos or not isinstance(payload, dict) or payload.get("kind") != TODO_EVENT_KIND:
+            return []
+        run_id = payload.get("run_id")
+        if not run_id or (self._logical_run_id and run_id != self._logical_run_id):
+            return []
+        self._logical_run_id = run_id
+        self._confirmed_todos = True
+        op = payload.get("op")
+        namespace = namespace_of(event)
+        if op in {"main", "bind"} and not namespace:
+            todos = payload.get("todos")
+            if not isinstance(todos, list):
+                return []
+            self._main, self._main_set = [dict(item) for item in todos], True
+            if op == "bind":
+                call_id, task_id = payload.get("call_id"), payload.get("task_id")
+                parent = payload.get("parent_todo_id")
+                if not call_id or not any(item.get("id") == parent for item in self._main):
+                    return []
+                self._id_calls[call_id] = {"parent_todo_id": parent, "role": payload.get("role") or ""}
+                self._id_aliases = {key: value for key, value in self._id_aliases.items() if value != call_id}
+                if task_id:
+                    self._id_aliases[task_id] = call_id
+        elif op == "child":
+            call_id = self._id_aliases.get(delegation_id(namespace))
+            if not call_id or not isinstance(payload.get("todos"), list):
+                return []
+            self._id_items[call_id] = [
+                {"id": f"{call_id}.{index}", "content": str(item.get("content") or ""),
+                 "status": _status(item.get("status"))}
+                for index, item in enumerate(payload["todos"]) if isinstance(item, dict)
+            ]
+        else:
+            return []
+        tree = self.tree()
+        self.parts.set_todos(tree)
+        return [{"type": "todos", "items": tree}]
+
     def feed(self, event: dict) -> list[dict]:
         """吃一条 v3 事件，吐出要下发的 SSE 事件（可能为空）。"""
+        if method_of(event) == "custom":
+            return self.confirmed(event)
         if method_of(event) != "messages":
             return []
         trace: dict[str, str] = {}
@@ -535,6 +611,8 @@ class V3Translator:
         「确认 plan_id=44 处于待执行状态」底下）。三条都认不出（清单还没出来、或已全部
         完成）记 ``None``，那份子清单就不进树。
         """
+        if self._confirmed_todos:
+            return
         if method_of(event) != "tools" or namespace_of(event):
             return
         payload = payload_of(event)
@@ -569,6 +647,8 @@ class V3Translator:
             self._names.setdefault(call_id, name)
         if call_id in self._claimed:
             return
+        if self._confirmed_todos:
+            return
         index = self._pending_index(name)
         if index is None:
             return
@@ -595,6 +675,14 @@ class V3Translator:
         找不到当前父项的子清单直接丢弃：``write_todos`` 只展示当前进度，不做历史归档。
         同一父项重新委派时，后一次清单覆盖前一次，保留最新进度。
         """
+        if self._confirmed_todos:
+            tree = []
+            for item in self._main:
+                children = [child for call_id in sorted(self._id_calls)
+                            if self._id_calls[call_id]["parent_todo_id"] == item.get("id")
+                            for child in self._id_items.get(call_id, [])]
+                tree.append({**item, "children": children} if children else dict(item))
+            return tree
         texts = [item["content"] for item in self._main]
         kids_at: dict[int, list[dict[str, str]]] = {}
         for call_id, items in self._sub_items.items():
@@ -700,7 +788,7 @@ class V3Translator:
         if kind in ("text", "reasoning") and isinstance(index, int):
             self._text_blocks[namespace, kind].start(index)
             return
-        if not self._allow_todos:
+        if not self._allow_todos or self._confirmed_todos:
             return
         if block.get("type") != "tool_call_chunk" or block.get("name") != TODO_TOOL:
             return
@@ -772,7 +860,11 @@ class V3Translator:
             or (namespace, payload.get("index")) not in self._todo_blocks
         ):
             return []
-        items = finished_items(payload.get("content"))
+        block = payload.get("content") or {}
+        raw = (block.get("args") or {}).get("todos", []) if isinstance(block, dict) else []
+        if not namespace and any(isinstance(item, dict) and "id" in item for item in raw):
+            return []
+        items = finished_items(block)
         if items is None:
             return []
         return self._apply(namespace, items)

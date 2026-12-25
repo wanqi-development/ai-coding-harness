@@ -213,7 +213,11 @@ async def test_valid_coder_delegation_preserves_existing_gate_and_native_return(
     async def binding(inner):
         return await TodoBindingMiddleware().awrap_tool_call(inner, handler)
 
-    assert await DelegationGateMiddleware().awrap_tool_call(req, binding) is native
+    result = await DelegationGateMiddleware().awrap_tool_call(req, binding)
+    assert isinstance(result, Command)
+    assert result.update["messages"] == native.update["messages"]
+    assert result.graph == native.graph and result.goto == native.goto and result.resume == native.resume
+    assert result.update["_todo_delegations"]["calls"]["call"]["parent_todo_id"] == "t2"
     assert handler.call_args.args[0].tool_call["args"] == {"description": "实施", "subagent_type": "coder"}
     assert "parent_todo_id" in req.tool_call["args"]
 
@@ -279,7 +283,8 @@ async def test_binding_completion_requires_confirmed_progress_update_before_code
     allowed = await DelegationGateMiddleware().awrap_tool_call(
         request(native_tools["task"], args, call_id="coder", state=updated), binding,
     )
-    assert allowed.status != "error"
+    assert isinstance(allowed, Command)
+    assert allowed.update["messages"][0].status != "error"
     handler.assert_awaited_once()
 
 
@@ -337,6 +342,8 @@ async def test_real_native_write_task_graph_retry_and_private_checkpoint(native_
     assert snapshot.values[TODO_BINDING_KEY]["todos"] == todos()
     assert len(child_inputs) == 1
     assert TODO_BINDING_KEY not in child_inputs[0]
+    assert "_todo_delegations" not in child_inputs[0]
+    assert snapshot.values["_todo_delegations"]["calls"]["task"]["parent_todo_id"] == "t2"
     assert all("id" not in item for item in snapshot.values["todos"])
 
 

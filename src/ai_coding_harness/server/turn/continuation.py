@@ -12,6 +12,7 @@ from ai_coding_harness.agent.plan_state import PlanState
 from ai_coding_harness.agent.pr_state import PrState
 from ai_coding_harness.agent.skill_snapshot import SkillSnapshot
 from ai_coding_harness.agent.target_scope import TargetScope
+from ai_coding_harness.agent.todo_state import TodoBindings
 from ai_coding_harness.agent.turn_context import (
     TurnAccounting,
     TurnContext,
@@ -42,7 +43,7 @@ class TurnContinuation:
             pr_refs=details.get("pr_refs"),
             stream={
                 name: details[name]
-                for name in ("text", "parts", "run_events", "usage")
+                for name in ("text", "parts", "run_events", "usage", "todo_state")
                 if name in details
             },
         )
@@ -82,6 +83,7 @@ class TurnContinuation:
                     "target_scope": context.target_scope.model_dump(exclude_none=True),
                     "validation_version": validation_version,
                     "skill_snapshot": context.skills.checkpoint(),
+                    "todo_bindings": context.todo_bindings.checkpoint(),
                 },
             },
             pr_refs=pr.refs,
@@ -90,6 +92,7 @@ class TurnContinuation:
                 "parts": _redacted_parts(result.parts, terms),
                 "run_events": result.run_events,
                 "usage": collector.run_log.usage_snapshot(),
+                "todo_state": getattr(collector, "todo_checkpoint", dict)(),
             },
         )
 
@@ -163,4 +166,5 @@ class TurnContinuation:
         context.plan = PlanState.restore(saved)
         context.pr = PrState.restore(saved, self.pr_refs)
         context.skills = SkillSnapshot.restore(runtime_state.get("skill_snapshot"))
+        context.todo_bindings = TodoBindings.restore(runtime_state.get("todo_bindings"))
         return context

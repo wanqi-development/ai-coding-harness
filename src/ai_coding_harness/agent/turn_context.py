@@ -13,6 +13,7 @@ from ai_coding_harness.agent.plan_state import PlanState
 from ai_coding_harness.agent.pr_state import PrState
 from ai_coding_harness.agent.skill_snapshot import SkillSnapshot
 from ai_coding_harness.agent.target_scope import TargetScope
+from ai_coding_harness.agent.todo_state import TodoBindings
 from ai_coding_harness.backends.user_preferences import TurnPreferences
 
 if TYPE_CHECKING:
@@ -87,6 +88,7 @@ class TurnContext:
         "session",
         "skills",
         "target_scope",
+        "todo_bindings",
     )
 
     def __init__(
@@ -98,6 +100,7 @@ class TurnContext:
         self.execution_audit: ExecutionRecorder | None = None
         self.expired_credential_names: dict[str, list[str]] = {}
         self.target_scope = TargetScope()
+        self.todo_bindings = TodoBindings()
         self.guard = GuardState()
         self.handoff = HandoffState()
         self.events = TurnEvents()

@@ -24,6 +24,7 @@ from ai_coding_harness.agent.profiles import TASK_TYPES, IntentKind, profile_for
 from ai_coding_harness.agent.turn_context import TurnContext, current_turn
 from ai_coding_harness.core.stream import (
     RUN_EVENT_KIND,
+    TODO_EVENT_KIND,
     ToolNames,
     V3Translator,
     call_id_of,
@@ -36,6 +37,7 @@ from ai_coding_harness.core.stream import (
     run_id_of,
 )
 from ai_coding_harness.observability.run_log import AgentRunLog
+from ai_coding_harness.server.output_run_context import current_logical_run
 from ai_coding_harness.tools.context import (
     get_configurable,
     get_redact_terms,
@@ -276,7 +278,9 @@ def build_handoff_tools(ctx: HandoffContext) -> list[BaseTool]:
             thread,
         )
         result: Any = None
-        trace = V3Translator()
+        trace = V3Translator(run_id=current_logical_run.get() or "")
+        if pending:
+            trace.restore(pending.get("todo_state") or {})
         model_runs: dict[tuple[str, ...], str] = {}
         trace_seq = 0
         try:
@@ -341,6 +345,10 @@ def build_handoff_tools(ctx: HandoffContext) -> list[BaseTool]:
                                 agent=agent,
                                 status="done",
                             )
+                    elif method == "custom" and (payload_of(event) or {}).get("kind") == TODO_EVENT_KIND:
+                        for part in trace.feed(event):
+                            emit("todos", "delta", run_id=handoff_run, parent_run_id=outer_run,
+                                 data={"items": part.get("items") or []})
                     elif method == "tools":
                         kind = event_name(event)
                         call_id = call_id_of(event) or f"{handoff_run}:tool:{trace_seq}"
@@ -376,6 +384,7 @@ def build_handoff_tools(ctx: HandoffContext) -> list[BaseTool]:
                         "intent": target_intent,
                         "payload": item.value,
                         "interrupt_id": item.id,
+                        "todo_state": trace.checkpoint(terms=get_redact_terms()),
                         "previous": ([*pending.get("previous", []), pending["payload"]] if resume_input is not None else []),
                     }
                     # Restore the outer graph context before propagating its interrupt.

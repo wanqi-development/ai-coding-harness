@@ -18,6 +18,7 @@ from ai_coding_harness.config import Settings
 from ai_coding_harness.db import Database
 from ai_coding_harness.observability.execution_audit import AUDIT_RUN_METADATA_KEY
 from ai_coding_harness.observability.logging import MAIN_AGENT
+from ai_coding_harness.server.output_run_context import current_logical_run
 from ai_coding_harness.session.manager import SessionManager
 
 from .approvals import ApprovalStore
@@ -161,6 +162,7 @@ class TurnExecutor:
             terms=terms,
             allow_todos=profile.form != QA_FORM,
             show_progress=clarification is None,
+            run_id=current_logical_run.get() or "",
             saved=continuation.stream if continuation is not None else None,
         )
         # Handoff's isolated stream contributes usage to the same turn.

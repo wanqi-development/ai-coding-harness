@@ -565,3 +565,32 @@ async def test_role_handoff_preserves_context_and_does_not_grant_task_binding(
     assert context.task is None and inner.context.task is None
     assert inner.context.request is request
     assert context.handoff.count == 1
+
+async def test_handoff_restores_confirmed_todo_tree_and_rebuilds_runtime_aliases(ambient, monkeypatch):
+    from ai_coding_harness.core.stream import V3Translator
+    from ai_coding_harness.server.output_run_context import current_logical_run
+    from tests.test_todo_binding_stream import bind, child, feed
+
+    context = ambient(TurnRequest(message="继续"))
+    token = current_logical_run.set("run-1")
+    try:
+        trace = V3Translator(run_id="run-1")
+        feed(trace, bind(), child(text="先前委派"))
+        context.handoff.count = 1
+        context.handoff.approval = {
+            "tool_call_id": "handoff-call", "ordinal": 1, "intent": "coding",
+            "payload": {"approval_id": "first"}, "interrupt_id": "interrupt-1",
+            "todo_state": trace.checkpoint(),
+        }
+        monkeypatch.setattr("ai_coding_harness.tools.handoff.interrupt", lambda payload: "approved")
+        inner = _StreamingInner([AIMessage("已完成")], [
+            bind("call-b", "resumed-runtime"), child("resumed-runtime", "后续委派", "completed"),
+        ])
+        events = []
+        await _call(build_handoff_tools(_context(inner))[0], runtime=_runtime(events))
+        trees = [item["data"]["items"] for item in events if item["node_kind"] == "todos"]
+        kids = trees[-1][1]["children"]
+        assert [item["content"] for item in kids] == ["先前委派", "后续委派"]
+        assert len({item["id"] for item in kids}) == 2
+    finally:
+        current_logical_run.reset(token)
