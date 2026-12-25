@@ -40,12 +40,12 @@ class WorkTarget(BaseModel):
             raise ValueError("请选择一个方案或 PR。")
         if self.operation == "repair":
             if self.pr_number is not None or self.relation != "same":
-                raise ValueError("修复本地审查须续接原任务，远程 PR 请按 PR 绑定。")
+                raise ValueError("修复审查问题须续接原任务，不要传 PR 编号或切换任务关系。")
             if not (self.task_id or self.review_id or self.plan_id):
                 raise ValueError("请指定任务、审查或方案编号。")
             return self
         if self.review_id is not None:
-            raise ValueError("仅 repair 接受本地审查编号。")
+            raise ValueError("仅 repair 操作接受审查编号。")
         if self.task_id is None and self.plan_id is None and self.pr_number is None and self.session_repo_id is None:
             raise ValueError("请选择一个方案、PR 或会话仓库。")
         return self
@@ -172,14 +172,14 @@ def _apply_workspace(workspace, target, payload):
     return workspace.with_task(bound, payload)
 
 
-async def bind_work_target(manager, database, records, session, runtime, target: WorkTarget, *, saved=None, scope=None, user_message=""):
+async def bind_work_target(manager, database, records, session, runtime, target: WorkTarget, *, saved=None, scope=None):
     """Prepare, validate and publish the workspace together before assembling its tools."""
     if session.user_id is None:
         raise ValueError("工作目标缺少所属用户，不能绑定任务。")
     if target.operation == "repair":
         from .local_repair import bind_local_repair
 
-        return await bind_local_repair(manager, database, session, runtime, target, user_message, saved)
+        return await bind_local_repair(manager, database, session, runtime, target, saved)
     if isinstance(runtime, Workspace) and runtime.task.operation == "repair":
         raise ValueError("本轮已绑定审查修复，不能切换到实施或交付。")
     restoring = saved is not None

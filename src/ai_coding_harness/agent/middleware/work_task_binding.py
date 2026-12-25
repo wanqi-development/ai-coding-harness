@@ -37,7 +37,7 @@ def binding_required(arguments: Mapping[str, Any], turn: TurnContext | None = No
         "error": "WORKSPACE_REQUIRED", "message": "当前操作需要先绑定工作任务及目标仓库。",
         "next_tool": "openWorkTask", "target": target,
         "guidance": "核对用户授权和目标后单独调用 openWorkTask，成功后重试原操作。"
-        "已有任务使用 relation=same；交付使用 operation=deliver，审查修复使用 repair。"
+        "已有任务使用 relation=same；交付使用 operation=deliver。修复审查问题时同时指定 task_id 和 review_id，使用 operation=repair，系统沿用任务工作区。"
         "目标不明确时先查询方案或仓库并向用户澄清，禁止猜测编号或默认新建任务。",
     }, ensure_ascii=False)
 

@@ -37,11 +37,6 @@ from .common import (
 )
 
 _FENCE = re.compile(r"^```(?:json)?\s*|\s*```$", re.IGNORECASE)
-_CONFIRM_PLAN = re.compile(
-    r"(?:确认实施|开始实施|按方案实施|按方案执行|(?P<resume>继续实施|续跑方案))"
-    r"(?:[ \t]*#(?P<plan_id>[1-9][0-9]{0,17}))?"
-    r"(?:[,，][ \t]*重试步骤[ \t]+[A-Za-z][A-Za-z0-9_-]{0,31})?[。！!]?"
-)
 
 
 def _parse_pr_summaries(text: str) -> dict[int, PrMemorySummary]:
@@ -300,14 +295,6 @@ class TurnRecords:
             logger.exception("读方案失败（不影响主流程）")
             return None
 
-    async def confirm_requested_plan(self, session: Session, message: str) -> int | None:
-        """Only an explicit user message can authorize a published structured plan."""
-        match = _CONFIRM_PLAN.fullmatch(message.strip())
-        if match is None:
-            return None
-        requested = int(match["plan_id"]) if match["plan_id"] else None
-        return await self.confirm_plan_target(session, requested, resume=bool(match["resume"]))
-
     async def confirm_plan_target(
         self,
         session: Session,
@@ -333,9 +320,8 @@ class TurnRecords:
                 ).all()
                 if len(candidates) > 1:
                     ids = "、".join(f"#{candidate.id}" for candidate in candidates)
-                    command = "续跑方案" if resume else "确认实施"
                     raise ValueError(
-                        f"本会话有多个未结束的方案（例如 {ids}），请回复「{command} #方案编号」。"
+                        f"本会话有多个未结束的方案（例如 {ids}），请核对目标后显式提供 plan_id。"
                     )
                 plan = candidates[0] if candidates else None
             else:
@@ -348,11 +334,13 @@ class TurnRecords:
             # use a separate entry point. Keep running steps so the coder can verify and
             # finish the existing attempt without discarding its work or evidence.
             if plan.status == "done":
-                raise BindingError("PLAN_DONE", f"方案 #{plan.id} 已完成，不能重新实施。修复本地审查用 repair，验收或交付用 verify 或 deliver。")
+                raise BindingError("PLAN_DONE", f"方案 #{plan.id} 已完成，不能重新实施。修复已完成审查用 repair，验收或交付用 verify 或 deliver。")
             if plan.status == "executing":
                 return plan.id
             if resume and plan.status == structured.AWAITING_CONFIRMATION:
-                raise ValueError(f"方案 #{plan.id} 正在等待确认，请回复「确认实施 #{plan.id}」。")
+                raise ValueError(
+                    f"方案 #{plan.id} 正在等待确认，核对用户实施授权后用 operation=execute 绑定该方案。"
+                )
             if getattr(plan, "format_version", 1) != structured.STRUCTURED_FORMAT:
                 if requested is None:
                     return None

@@ -324,6 +324,12 @@ class TestIntentDirectives:
         assert "需求讨论、仓库问答或通用解释用" not in duties
         assert "不设置诊断模式、执行模式或模式切换状态" in MAIN_AGENT_PROMPT
 
+    def test_review_repair_reuses_the_task_workspace_even_after_pr_creation(self) -> None:
+        assert 'operation="repair"' in MAIN_AGENT_PROMPT
+        assert "由系统根据 task_id 复用任务已有工作区" in MAIN_AGENT_PROMPT
+        assert "PR 关联不改变任务的工作区归属" in MAIN_AGENT_PROMPT
+        assert "真实 PR 继续按 PR 编号绑定" not in MAIN_AGENT_PROMPT
+
     def test_memory_rules_are_split_between_stable_rules_and_turn_payload(self) -> None:
         assert "save_repo_memory(kind=...)" in CODING_PROMPT
         assert 'kind="gaps"' in CODING_PROMPT

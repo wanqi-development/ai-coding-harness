@@ -11,7 +11,7 @@ from langgraph.graph.state import CompiledStateGraph
 from langgraph.types import Command, Interrupt
 
 from ai_coding_harness.agent.profiles import AgentProfile
-from ai_coding_harness.agent.target_scope import BindingError
+from ai_coding_harness.agent.target_scope import BindingError, select_target
 from ai_coding_harness.db import Database
 from ai_coding_harness.safety.redact import redact
 from ai_coding_harness.session.manager import SessionManager
@@ -156,14 +156,21 @@ class TurnGraphRunner:
                     "PLAN_AWAITING_CONFIRMATION",
                     f"方案 #{context.plan.awaiting_confirmation_id} 等待用户确认，本轮不能开始实施。",
                 )
-            context.target_scope.select(
+            await select_target(
+                self._database, context.session, context.target_scope,
                 task_id=target.task_id, plan_id=target.plan_id, pr_number=target.pr_number,
                 session_repo_id=target.session_repo_id, operation=target.operation, review_id=target.review_id,
-                message=context.request.message, relation=target.relation,
             )
+            if target.task_id is None and context.target_scope.task_id is not None:
+                target = target.model_copy(update={
+                    "task_id": context.target_scope.task_id, "plan_id": None, "pr_number": None,
+                    "relation": "same",
+                })
+            if target.operation == "repair" and target.review_id is None and context.target_scope.review_id is not None:
+                target = target.model_copy(update={"review_id": context.target_scope.review_id})
             session, runtime = await bind_work_target(
                 self._manager, self._database, self._records, context.session, context.runtime, target,
-                scope=context.target_scope, user_message=context.request.message,
+                scope=context.target_scope,
             )
         except ValueError as exc:
             result = context.target_scope.error(

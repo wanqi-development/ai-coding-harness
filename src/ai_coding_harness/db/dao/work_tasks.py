@@ -378,8 +378,16 @@ async def append_task_submission(
         TaskSubmission.task_id == task.id, TaskSubmission.commit_sha == commit_sha,
     ))
     if existing is not None:
-        if task.latest_commit_sha != commit_sha or existing.head_sha != head_sha:
-            raise ValueError("该提交已登记为历史候选，请继续使用最新候选提交。")
+        # Retrying a receipt must not roll the task back to a historical commit.
+        # A later push can enrich the same submission without creating a duplicate.
+        if head_sha and (existing.head_sha != commit_sha or head_sha == commit_sha):
+            existing.head_sha = head_sha
+        if task.latest_commit_sha == commit_sha:
+            if head_sha and (task.latest_head_sha != commit_sha or head_sha == commit_sha):
+                task.latest_head_sha = head_sha
+            task.current_summary = merged_summary or summary
+        await db.flush()
+        await db.refresh(task)
         return task, existing
     submission = TaskSubmission(
         task_id=task.id,
@@ -395,7 +403,8 @@ async def append_task_submission(
     task.branch = task_branch
     task.base_ref = base_ref
     task.latest_commit_sha = commit_sha
-    task.latest_head_sha = head_sha
+    if head_sha:
+        task.latest_head_sha = head_sha
     task.current_summary = merged_summary or summary
     await db.flush()
     # ``updated_at`` uses a server-side onupdate. Refresh while still inside

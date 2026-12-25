@@ -41,9 +41,7 @@ def sync_command(
 ) -> str:
     """快进落后分支，保留已包含 PR head 的本地提交。"""
     origin_check = '[ "$(git remote get-url origin)" = "$repo_url" ] || exit 41' if verify_origin else ""
-    dirty_branch_check = (
-        '&& [ "$(git symbolic-ref --quiet --short HEAD)" = "$head_ref" ]' if verify_origin else ""
-    )
+    dirty_branch_check = '&& [ "$(git symbolic-ref --quiet --short HEAD)" = "$head_ref" ]'
     return f"""set -eu
 repo_url={shlex.quote(repo_url)}
 repo_dir={shlex.quote(repo_dir)}
@@ -68,7 +66,7 @@ fi
 worktree_status=$(git status --porcelain)
 current_sha=$(git rev-parse HEAD)
 if [ -n "$worktree_status" ]; then
-  if [ "$current_sha" = "$head_sha" ] {dirty_branch_check}; then
+  if git merge-base --is-ancestor "$head_sha" "$current_sha" {dirty_branch_check}; then
     echo "__HARNESS_WORKTREE_PRESERVED__"
     echo "__HARNESS_SYNCED__ $current_sha"
     exit 0
@@ -165,7 +163,7 @@ async def sync_pull_workspace(
     if "__HARNESS_WORKTREE_PRESERVED__" in output:
         return PullSyncResult(
             True,
-            f"PR #{number} 已位于目标 head，保留了重启前未提交的工作区改动。",
+            f"PR #{number} 工作区已包含远端提交，保留本地提交和未提交改动。",
             pull,
             preserved=True,
             local_head_sha=synced[1],

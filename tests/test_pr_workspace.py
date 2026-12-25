@@ -158,9 +158,12 @@ async def test_sync_workspace_branch_relationships(tmp_path: Path, relation: str
     expected_head = remote_head if relation == "behind" else local_before
     assert git(workspace, "rev-parse", "HEAD").strip() == expected_head
     assert git(origin, "rev-parse", "HEAD").strip() == remote_head
-    if relation in {"ahead", "behind"}:
+    if relation in {"ahead", "behind", "dirty_ahead"}:
         assert result.ok, result.message
         assert result.local_head_sha == expected_head
+        if relation == "dirty_ahead":
+            assert result.preserved
+            assert (workspace / "local.txt").read_text(encoding="utf-8") == "uncommitted"
     else:
         assert not result.ok
         assert ("分叉" if relation == "diverged" else "未提交") in result.message

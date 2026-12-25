@@ -71,17 +71,21 @@ async def test_only_coding_main_gets_unbound_closure_tool(tmp_path):
             assert ("closeWorkTask" in {t.name for t in tools}) == (form == "orchestrate")
 
 
-@pytest.mark.parametrize("message", ["解释如何关闭任务 #1", "不要关闭任务 #1", "关闭任务 #2", "关闭任务 #1 和任务 #2"])
-async def test_closure_needs_explicit_unique_authorization(tmp_path, message):
+@pytest.mark.parametrize("message", [
+    "继续处理", "任务 #999 是背景，现在关闭当前目标",
+    "为什么之前关闭失败？这次直接关闭已确认的任务", "Close the previously selected task",
+])
+async def test_closure_uses_structured_task_id_independently_of_wording(tmp_path, message):
     async with _database(tmp_path) as (db, _):
-        task_id = await _task(db)
+        task_id, other_id = await _task(db), await _task(db)
         context = turn_context(TurnRequest(message=message), session=db.owner)
         result = json.loads(await _tools(db)["closeWorkTask"].ainvoke(
-            {"task_id": task_id, "reason": "requested"}, config=tool_config(context),
+            {"task_id": task_id, "reason": "用户已确认关闭该任务"}, config=tool_config(context),
         ))
-        assert result["ok"] is False
+        assert result["ok"] and result["task_id"] == task_id
         async with db.session() as sql:
-            assert (await sql.get(WorkTask, task_id)).status == "active"
+            assert (await sql.get(WorkTask, task_id)).status == "closed"
+            assert (await sql.get(WorkTask, other_id)).status == "active"
 
 
 async def test_closure_enforces_user_session_and_terminal_write_guards(tmp_path):

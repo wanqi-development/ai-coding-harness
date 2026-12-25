@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import json
 import logging
-import re
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any, Literal
 
@@ -13,7 +12,7 @@ from langgraph.types import interrupt
 from pydantic import BaseModel, Field
 
 from ai_coding_harness.agent.pr_state import PrState
-from ai_coding_harness.agent.target_scope import BindingError, TargetScope
+from ai_coding_harness.agent.target_scope import BindingError, TargetScope, select_target
 from ai_coding_harness.agent.turn_context import current_pr, current_task, current_turn
 from ai_coding_harness.db import Database, dao
 from ai_coding_harness.db.models import (
@@ -442,12 +441,15 @@ class OpenWorkTaskArgs(BaseModel):
         default=None, gt=0,
         description="目标会话仓库绑定 ID。只指定 PR 编号或绑定普通仓库任务时必填；方案或任务 ID 已能确定仓库时可省略。",
     )
-    review_id: int | None = Field(default=None, gt=0, description="本地审查编号，修复已完成方案时使用。")
+    review_id: int | None = Field(
+        default=None, gt=0,
+        description="要修复的问题对应的已完成审查编号。与 task_id 一起使用时沿用该任务工作区。",
+    )
     operation: TaskOperation = Field(
         default="verify",
         description=(
             "首次实施或用户已确认重试 failed 方案用 execute，按 task_id 续接也一样。"
-            "resume 仅续跑未失败的方案。仅验收用 verify，交付用 deliver。已完成方案的本地审查修复用 repair，沿用原任务。"
+            "resume 仅续跑未失败的方案。仅验收用 verify，交付用 deliver。修复已完成审查用 repair，沿用 task_id 对应的原工作区。"
         ),
     )
     change_kind: ChangeKind = Field(
@@ -461,8 +463,8 @@ class OpenWorkTaskArgs(BaseModel):
 class RecordSubmissionArgs(BaseModel):
     task_id: int = Field(description="openWorkTask 返回的任务 ID。")
     commit_sha: str = Field(description="本次提交的完整 Git SHA。")
-    head_sha: str = Field(description="推送后核验到的远端任务分支 HEAD SHA，须与 commit_sha 相同。")
-    branch: str = Field(description="已推送的任务分支名，即 PR 的源分支。")
+    head_sha: str = Field(default="", description="已核验的远端任务分支 HEAD SHA。仅本地提交时可省略，不代表已推送。")
+    branch: str = Field(description="本地任务分支名，也是 PR 的源分支。")
     base_ref: str = Field(description="PR 的合并目标分支，须与任务基准一致且与 branch 不同。")
     summary: str = Field(description="本次提交的改动摘要。")
     merged_summary: str = Field(description="合并此前提交与本次改动后的整个任务摘要。")
@@ -657,7 +659,7 @@ def build_work_task_tools(ctx: WorkTaskContext) -> list[BaseTool]:
         if (operation == "repair" or review_id is not None) and (
             not ctx.bind_worktree or ctx.repository_only or operation != "repair" or relation != "same" or pr_number
         ):
-            return "本地修复须在主控中用 relation=same、operation=repair 绑定原审查任务。"
+            return "审查修复须在主控中用 relation=same、operation=repair 和原 task_id 绑定；不要同时传 PR 编号。"
         if task_id is not None and (
             relation != "same" or plan_id is not None or pr_number is not None
         ):
@@ -721,10 +723,10 @@ def build_work_task_tools(ctx: WorkTaskContext) -> list[BaseTool]:
             if relation == "same" and task_id is None and plan_id is None and pr_number is None:
                 pr_number = turn.target_scope.pr_number
             try:
-                turn.target_scope.select(
+                await select_target(
+                    ctx.database, ctx.session, turn.target_scope,
                     task_id=task_id, plan_id=plan_id, pr_number=pr_number,
                     session_repo_id=session_repo_id or ctx.session_repo_id, operation=operation,
-                    message=turn.request.message, relation=relation,
                 )
             except BindingError as exc:
                 turn.binding_failed = True
@@ -758,11 +760,11 @@ def build_work_task_tools(ctx: WorkTaskContext) -> list[BaseTool]:
     async def recordTaskSubmission(
         task_id: int,
         commit_sha: str,
-        head_sha: str,
         branch: str,
         base_ref: str,
         summary: str,
         merged_summary: str,
+        head_sha: str = "",
         changed_files: list[str] | None = None,
         verification: list[str] | None = None,
     ) -> str:
@@ -771,7 +773,6 @@ def build_work_task_tools(ctx: WorkTaskContext) -> list[BaseTool]:
             return "提交记录未保存：任务与本轮绑定不一致。"
         values = {
             "commit_sha": commit_sha.strip(),
-            "head_sha": head_sha.strip(),
             "branch": branch.strip(),
             "summary": summary.strip(),
             "merged_summary": merged_summary.strip(),
@@ -784,10 +785,6 @@ def build_work_task_tools(ctx: WorkTaskContext) -> list[BaseTool]:
             ctx.base_ref,
         ):
             return "提交记录与本轮方案工作区的分支不一致。"
-        if values["commit_sha"] != values["head_sha"]:
-            return (
-                "提交记录未保存：commit_sha 与已推送 head_sha 不一致。请先确认 push 成功后再记录。"
-            )
         try:
             async with ctx.database.session() as db:
                 result = await dao.append_task_submission(
@@ -797,7 +794,7 @@ def build_work_task_tools(ctx: WorkTaskContext) -> list[BaseTool]:
                     plan_id=ctx.plan_id,
                     task_id=task_id,
                     commit_sha=values["commit_sha"],
-                    head_sha=values["head_sha"],
+                    head_sha=head_sha.strip(),
                     branch=values["branch"],
                     base_ref=base_ref.strip(),
                     summary=values["summary"],
@@ -856,19 +853,13 @@ def build_work_task_tools(ctx: WorkTaskContext) -> list[BaseTool]:
         """Close the user's explicitly numbered task without binding a code workspace.
 
         Call alone after the user authorizes closure. Preserve its plan, PR and files.
+        Interpret authorization from the conversation before calling this tool.
+        The tool checks persisted ownership and lifecycle state.
         """
-        turn = current_turn()
-        message = turn.request.message if turn else ""
-        ids = {int(n) for n in re.findall(r"(?:任务|work[ _]?task)\s*[#＃]?\s*(\d+)", message, re.IGNORECASE)}
-        if (
-            ctx.repository_only or ids != {task_id} or not reason.strip()
-            or not re.search(r"关闭|取消|结束|终止|\b(?:close|cancel)\b", message, re.IGNORECASE)
-            or re.search(
-                r"(?:不要|不用|不必|先不|暂不|别|not|don't)\s*(?:关闭|取消|结束|终止|close|cancel)|"
-                r"如何|怎么|为什么|是否|能否|\b(?:how|explain)\b", message, re.IGNORECASE,
-            )
-        ):
-            return _json({"ok": False, "code": "CLOSE_NOT_AUTHORIZED", "reason": "请用户明确授权关闭唯一编号的任务。"})
+        if ctx.repository_only:
+            return _json({"ok": False, "code": "TASK_STATE_BLOCKED", "reason": "当前形态不能关闭工作任务。"})
+        if not reason.strip():
+            return _json({"ok": False, "code": "INVALID_CLOSE_REQUEST", "reason": "关闭原因不能为空。"})
         try:
             async with ctx.database.session() as db:
                 task = await dao.close_work_task(

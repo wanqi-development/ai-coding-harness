@@ -1,7 +1,6 @@
 """Logical-turn work target constraints. Identifiers restrict selection, never grant access."""
 
 import json
-import re
 
 from pydantic import BaseModel, ConfigDict, PositiveInt
 
@@ -30,25 +29,15 @@ class TargetScope(BaseModel):
     def select(
         self, *, task_id: int | None = None, plan_id: int | None = None,
         pr_number: int | None = None, session_repo_id: int | None = None,
-        operation: str | None = None, review_id: int | None = None, message: str = "", relation: str | None = None,
+        operation: str | None = None, review_id: int | None = None,
     ) -> None:
         ids = {"task_id": task_id, "plan_id": plan_id, "pr_number": pr_number}
         if self.failure == "UNKNOWN_TARGET":
             raise BindingError("TARGET_MISMATCH", "旧中断缺少失败目标，请在新一轮明确指定任务。")
-        if self.review_id is not None and review_id != self.review_id:
+        if self.review_id is not None and review_id not in (None, self.review_id):
             raise BindingError("TARGET_MISMATCH", "不能切换本轮审查目标。")
-        if not any((self.task_id, self.plan_id, self.pr_number)):
-            # Only explicit user references constrain the first selection. Never parse a tool summary.
-            explicit = set(re.findall(r"(?:任务|work[ _]?task)\s*[#＃]\s*([0-9]+)", message, re.IGNORECASE))
-            if len(explicit) > 1:
-                raise BindingError("TARGET_MISMATCH", "本轮涉及多个任务，请明确唯一目标。")
-            if explicit:
-                requested = int(explicit.pop())
-                if requested <= 0:
-                    raise BindingError("TARGET_MISMATCH", "任务编号必须大于零。")
-                self.task_id = requested
-            elif not review_id and not any(ids.values()) and relation and re.search(r"(?:方案|审查|review|PR)\s*[#＃]\s*\d+", message, re.IGNORECASE):
-                raise BindingError("TARGET_MISMATCH", "请先核对已指定的方案、审查或 PR，不能改用普通仓库任务。")
+        # The main agent selects structured identifiers after interpreting the conversation.
+        # Keep an established target fixed across binding failures and retries.
         if any((self.task_id, self.plan_id, self.pr_number)):
             if any(getattr(self, key) != value for key, value in ids.items()) or (
                 self.session_repo_id and self.session_repo_id != session_repo_id
@@ -70,3 +59,45 @@ class TargetScope(BaseModel):
             "target": self.model_dump(exclude_none=True, exclude={"failure"}),
             "next": "核对原目标并更正操作后单独重试 openWorkTask；无法确认时请用户明确目标。"
         }, ensure_ascii=False)
+
+
+async def select_target(database, session, scope: TargetScope, **selection) -> None:
+    """Allow alternative identifiers only when persisted relations prove one task."""
+    fields = ("task_id", "plan_id", "pr_number")
+    previous = {key: getattr(scope, key) for key in fields if getattr(scope, key) is not None}
+    incoming = {key: selection.get(key) for key in fields if selection.get(key) is not None}
+    if previous and incoming and previous.keys() != incoming.keys():
+        from sqlalchemy import select
+
+        from ai_coding_harness.db.models import PullRequest, WorkTask
+
+        async def resolve(db, values, binding):
+            query = select(WorkTask.id, WorkTask.session_repo_id).where(
+                WorkTask.session_id == session.db_id, WorkTask.user_id == session.user_id,
+            )
+            if binding is not None:
+                query = query.where(WorkTask.session_repo_id == binding)
+            if "task_id" in values:
+                query = query.where(WorkTask.id == values["task_id"])
+            elif "plan_id" in values:
+                query = query.where(WorkTask.plan_id == values["plan_id"])
+            else:
+                query = query.join(PullRequest, PullRequest.id == WorkTask.pull_request_id).where(
+                    PullRequest.number == values["pr_number"],
+                )
+            rows = (await db.execute(query.limit(2))).all()
+            if len(rows) != 1:
+                raise BindingError("TARGET_MISMATCH", "无法将目标编号关联到唯一任务，请沿用原任务编号。")
+            return tuple(rows[0])
+
+        async with database.session() as db:
+            old = await resolve(db, previous, scope.session_repo_id)
+            new = await resolve(db, incoming, selection.get("session_repo_id") or scope.session_repo_id)
+        if old != new:
+            raise BindingError("TARGET_MISMATCH", "本轮已有明确工作任务，不能切换到其他任务。")
+        # Validate review, repository and legacy recovery constraints before mutating.
+        normalized = scope.model_copy(update={"task_id": old[0], "plan_id": None, "pr_number": None})
+        selection = {**selection, "task_id": old[0], "plan_id": None, "pr_number": None}
+        normalized.select(**selection)
+        scope.task_id, scope.plan_id, scope.pr_number = old[0], None, None
+    scope.select(**selection)

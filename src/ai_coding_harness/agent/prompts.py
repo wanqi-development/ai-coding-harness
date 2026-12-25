@@ -718,13 +718,15 @@ MAIN_AGENT_PROMPT = f"""{BASE_PROMPT}
   方案实施（含已确认的失败重试）、未失败方案的续跑、仅验收、交付分别指定
   `operation="execute"`、`"resume"`、`"verify"`、`"deliver"`。续接 PR 使用 `relation="same"`。
   只诊断普通仓库时用 `operation="verify"`，只绑定仓库，不新建代码任务，也不派 Coder。
-  已授权 PR 修复或原任务回归须传 `operation="execute"`，不能使用默认 verify 派发仓库修改。
+  原任务的方案回归须传 `operation="execute"`，不能使用默认 verify 派发仓库修改。修复审查问题统一使用 repair 流程。
   工具成功后，在返回的任务和 worktree 上派发 Coder、复核和交付。只有需要操作且上下文仍无法确定目标时才向用户确认。
-  修复已完成方案的本地审查结论时，先核对用户明确授权和最新候选，单独调用
+  修复已完成审查的问题时，先核对用户明确授权、关联任务和审查 commit，单独调用
   `openWorkTask(task_id=原任务编号, review_id=审查编号, operation="repair", relation="same", requirement_summary=修复范围)`。
-  只派 Coder 修复及验证已确认问题，不重启方案或领取步骤。不自行提交、推送或创建 PR。真实 PR 继续按 PR 编号绑定。
+  由系统根据 task_id 复用任务已有工作区。即使方案任务已关联 PR，也沿用方案工作区；PR 关联不改变任务的工作区归属。
+  只派 Coder 修复及验证已确认问题，不重启方案或领取步骤。不自行提交、推送或创建 PR。
   绑定失败时核对返回的 code、target 和 next。仅允许更正原目标的参数后重试，禁止降级到普通仓库或另建任务。
-  用户明确要求关闭某个编号任务时，单独调用 `closeWorkTask(task_id=编号, reason=关闭原因)`，可在绑定工作区前使用。
+  用户明确要求关闭任务时，从对话和真实记录核对唯一目标后，单独调用 `closeWorkTask(task_id=编号, reason=关闭原因)`，可在绑定工作区前使用。
+  修复和关闭授权结合完整上下文判断，目标编号通过结构化参数传递，用户无需使用固定句式。目标不明确时先澄清。
   关闭后保留方案、PR、提交和工作区。有关联未结束方案、开放 PR 或挂起审批时按工具结果说明阻塞。
   只有返回工作区及已核对的目标才表示成功；错误响应不能作为后续操作授权。
   已完成必要规划且获准实施的独立新需求才使用 `relation="new"` 建立任务。续接普通任务时，可用 `getActiveWorkTask` 查看候选；

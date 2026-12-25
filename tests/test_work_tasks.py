@@ -281,7 +281,7 @@ async def test_same_relation_binds_existing_task_and_submissions_accumulate(
 
 
 @pytest.mark.asyncio
-async def test_submission_requires_pushed_same_head(tmp_path: Path) -> None:
+async def test_submission_accepts_local_commit_ahead_of_remote(tmp_path: Path) -> None:
     async with _database(tmp_path) as (db, user_id):
         context = turn_context(session=db.owner)
         token = var_child_runnable_config.set(
@@ -314,7 +314,8 @@ async def test_submission_requires_pushed_same_head(tmp_path: Path) -> None:
         finally:
             var_child_runnable_config.reset(token)
 
-        assert "commit_sha 与已推送 head_sha 不一致" in message
+        assert json.loads(message)["latest_commit_sha"] == "a" * 40
+        assert json.loads(message)["latest_head_sha"] == "b" * 40
 
 
 @pytest.mark.asyncio

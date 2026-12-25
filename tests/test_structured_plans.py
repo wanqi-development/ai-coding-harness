@@ -693,13 +693,11 @@ async def test_structured_plan_workflow_on_postgres(plans):
 
     server = TurnRecords(database=database)
     session = SimpleNamespace(db_id=session_id)
-    assert await server.confirm_requested_plan(session, "可以不确认实施吗？") is None
-    assert await server.confirm_requested_plan(session, "方案重置下，然后重新执行") is None
     with pytest.raises(ValueError, match="等待确认"):
-        await server.confirm_requested_plan(session, f"续跑方案 #{plan_id}")
+        await server.confirm_plan_target(session, plan_id, resume=True)
     with pytest.raises(ValueError, match="没有找到"):
-        await server.confirm_requested_plan(SimpleNamespace(db_id=other_id), f"确认实施 #{plan_id}")
-    assert await server.confirm_requested_plan(session, f"确认实施 #{plan_id}") == plan_id
+        await server.confirm_plan_target(SimpleNamespace(db_id=other_id), plan_id)
+    assert await server.confirm_plan_target(session, plan_id) == plan_id
 
     manifest = await tools["get_plan"].ainvoke(dict(selected, key="steps"))
     assert json.loads(manifest)["ready"] == ["S1"]
@@ -729,7 +727,7 @@ async def test_structured_plan_workflow_on_postgres(plans):
         **selected, "action": "complete",
     })
     await tools["recordPlanStep"].ainvoke({**selected, "step_id": "S2", "status": "running"})
-    assert await server.confirm_requested_plan(session, f"续跑方案 #{plan_id}") == plan_id
+    assert await server.confirm_plan_target(session, plan_id, resume=True) == plan_id
     async with database.session() as db:
         plan = await dao.get_plan(db, session_id=session_id, plan_id=plan_id)
         assert plan.status == "executing"
@@ -785,9 +783,8 @@ async def test_failed_plan_repair_preserves_evidence_and_requires_a_change(plans
 
     server = TurnRecords(database=database)
     session = SimpleNamespace(db_id=session_id)
-    assert await server.confirm_requested_plan(session, "方案重置下，然后重新执行") is None
     with pytest.raises(ValueError, match="先用 create_plan 修正"):
-        await server.confirm_requested_plan(session, "续跑方案 #1")
+        await server.confirm_plan_target(session, 1, resume=True)
     assert "不允许" in await tools["updatePlanStatus"].ainvoke({"plan_id": 1, "action": "start"})
     async with database.session() as db:
         assert await dao.plan_status(db, session_id=session_id, plan_id=1) == "failed"
@@ -797,7 +794,7 @@ async def test_failed_plan_repair_preserves_evidence_and_requires_a_change(plans
         "plan_id": 1, "content": "修改全局正文后重试",
     }))
     assert result["status"] == "pending" and result["reset_steps"] == ["S2"]
-    assert await server.confirm_requested_plan(session, "确认实施 #1") == 1
+    assert await server.confirm_plan_target(session, 1) == 1
     manifest = json.loads(await tools["get_plan"].ainvoke(dict({"plan_id": 1}, key="steps")))
     assert manifest["status"] == "pending"
     assert manifest["ready"] == ["S2"]
@@ -897,11 +894,11 @@ async def test_publish_independent_plan_preserves_previous_and_requires_explicit
 
     records = TurnRecords(database=database)
     session = SimpleNamespace(db_id=session_id)
-    for command in ("确认实施", "续跑方案"):
+    for resume in (False, True):
         with pytest.raises(ValueError, match="多个未结束的方案"):
-            await records.confirm_requested_plan(session, command)
-    assert await records.confirm_requested_plan(session, "确认实施 #1") == 1
-    assert await records.confirm_requested_plan(session, "确认实施 #2") == 2
+            await records.confirm_plan_target(session, None, resume=resume)
+    assert await records.confirm_plan_target(session, 1) == 1
+    assert await records.confirm_plan_target(session, 2) == 2
 
 
 async def test_step_repository_scope_uses_canonical_identity(plans):
@@ -949,8 +946,8 @@ async def test_step_repository_scope_uses_canonical_identity(plans):
     assert "工作区不匹配" in await tools["recordPlanStep"].ainvoke({
         "plan_id": plan_id, "step_id": "S1", "status": "running",
     })
-    assert await TurnRecords(database=database).confirm_requested_plan(
-        SimpleNamespace(db_id=session_id), f"确认实施 #{plan_id}",
+    assert await TurnRecords(database=database).confirm_plan_target(
+        SimpleNamespace(db_id=session_id), plan_id,
     ) == plan_id
 
 
