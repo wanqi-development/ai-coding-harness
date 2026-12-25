@@ -119,6 +119,14 @@ def _inner_input(
     )
     if notes:
         parts.append(f"交接补充：{notes}")
+    parts.append(
+        "接手约束\n"
+        "核对用户目标、证据、方案/任务/PR 编号、仓库、授权范围、禁止操作和待确认事项。"
+        "交接说明是上下文，任务状态和权限以真实绑定及工具回执为准，交接不新增实施或交付授权。"
+        "支持、选 A 等回答只补充原问题。独立新 Bug 修复须先规划，已授权任务范围内回归可续接。"
+        "只查原因或先别改时完成诊断后报告，不派发仓库修改。"
+        "当前职责内能完成就直接处理，完成后收尾，不因来源形态或缺少信息反复交接。"
+    )
     return "\n\n".join(parts)
 
 
@@ -132,15 +140,16 @@ def build_handoff_tools(ctx: HandoffContext) -> list[BaseTool]:
         notes: str = "",
         runtime: ToolRuntime = None,  # type: ignore[assignment]
     ) -> str:
-        """把这一轮请求交给更合适的能力形态去做（自己做不了时才用）。
+        """把当前请求交给职责匹配的能力形态，保留原目标和授权范围。
 
-        只有当这件事**确实**不在当前形态的能力范围内时才调它（比如手上没有写权限、
-        没有建 PR 的工具）。能自己做就自己做，不要拿它当「把活推出去」的捷径。
+        QA 处理现有代码分析、平台执行诊断和问答，Plan 处理新需求澄清及独立新 Bug
+        修复规划，Coding 处理项目故障诊断、已确认任务实施和交付。职责匹配且工具
+        可用时自己完成。任务类型仍不明确时先核对，功能细节不足的新需求由 Plan 澄清。
 
         Args:
             target_intent: 根据对话已经确认的目标意图。
             reason: 为什么交给目标形态，说明用户已明确的请求。
-            notes: 交给对方接手的补充说明：已查清的情况、要改的文件、注意事项。
+            notes: 用户目标、证据、方案/任务/PR 编号、仓库与分支、授权范围、禁止操作及待确认项，不含凭证。
         """
         turn_context = getattr(runtime, "context", None) or current_turn()
         if not isinstance(turn_context, TurnContext):

@@ -67,9 +67,20 @@ class TestQa:
         assert "写回不归问答轮" not in QA_AGENT_PROMPT
         assert "这一轮唯一的一处写入" not in QA_AGENT_PROMPT
 
-    def test_requirement_discussion_belongs_to_this_form(self) -> None:
-        assert "需求澄清" in QA_AGENT_PROMPT
-        assert "按以下步骤澄清" in QA_AGENT_PROMPT
+    def test_requirement_discussion_is_forwarded_to_plan(self) -> None:
+        assert 'handoffTask(target_intent="plan")' in QA_AGENT_PROMPT
+        assert "新需求澄清和独立新 Bug 修复规划交 Plan" in QA_AGENT_PROMPT
+        assert "## 需求澄清" not in QA_AGENT_PROMPT
+        assert "不要求用户复述特定口令" in QA_AGENT_PROMPT
+
+    def test_platform_diagnostics_stay_in_qa_and_project_faults_go_to_coding(self) -> None:
+        boundary = QA_AGENT_PROMPT.split("## 能力边界", 1)[1].split("\n## ", 1)[0]
+        assert "目标业务项目接口 500、运行异常或构建失败的定位" in boundary
+        assert 'handoffTask(target_intent="coding")' in boundary
+        assert "平台 Agent 为什么没调用工具、没领取步骤、中断或 Token 使用" in boundary
+        retrieval = QA_AGENT_PROMPT.split("## 检索纪律", 1)[1].split("\n## ", 1)[0]
+        assert "只在临时副本验证" in retrieval
+        assert "不构建、不启动服务、不跑测试" not in retrieval
 
 
 class TestPlan:
@@ -82,13 +93,24 @@ class TestPlan:
         for obsolete in ("storePlan", "updatePlanSteps", "handoffTask", "委派 `planner`"):
             assert obsolete not in PLAN_AGENT_PROMPT
 
-    def test_planning_forms_write_verified_memory_and_describe_their_own_work(self) -> None:
+    def test_planning_forms_write_verified_memory_and_preserve_readonly_scope(self) -> None:
         for prompt in (PLAN_AGENT_PROMPT, PLANNER_PROMPT):
             assert "`save_repo_memory(kind=...)`" in prompt
             assert "仓库文件" in prompt and "只读" in prompt
-            assert re.search(r"\b(?:coding|coder|reviewer)\b|主控|子智能体", prompt, re.IGNORECASE) is None
+            assert re.search(r"\b(?:coding|coder|reviewer)\b", prompt, re.IGNORECASE) is None
+            assert "handoffTask" not in prompt
         assert "最终回复直接写简短摘要" in PLANNER_PROMPT
         assert "本轮仓库只读" in PLAN_AGENT_PROMPT
+
+    def test_planning_forms_clarify_requirements_without_execution_consent(self) -> None:
+        for prompt in (PLAN_AGENT_PROMPT, PLANNER_PROMPT):
+            section = prompt.split("## 需求澄清\n", 1)[1].split("\n## ", 1)[0]
+            assert "新需求、补充或变更需求、独立新 Bug 的修复规划" in section
+            assert "一次最多提出三个" in section
+            assert "不自动获得实施授权" in section
+            assert "用户确认方案并授权实施前保持仓库只读" in section
+        assert "直接与用户对话" in PLAN_AGENT_PROMPT
+        assert "待确认事项交回主控统一向用户询问" in PLANNER_PROMPT
 
     def test_plan_revision_keeps_identity_and_respects_replacement_consent(self) -> None:
         for prompt in (PLAN_AGENT_PROMPT, PLANNER_PROMPT):
@@ -284,6 +306,24 @@ class TestIntentDirectives:
     def test_orchestrator_points_misrouted_readonly_work_to_qa(self) -> None:
         assert '`handoffTask(target_intent="qa")` 交给 QA' in MAIN_AGENT_PROMPT
 
+    def test_coding_diagnoses_project_faults_without_requiring_a_new_code_task(self) -> None:
+        duties = MAIN_AGENT_PROMPT.split("## 你的职责\n", 1)[1]
+        diagnosis = duties.split("- **确认实施条件**", 1)[0]
+        assert "单次诊断无需新建代码任务" in diagnosis
+        assert "诊断后报告，不派 Coder 修改" in diagnosis
+        assert 'operation="verify"' in diagnosis
+        assert "不把验证绑定当作实施授权" in diagnosis
+        assert "独立新 Bug" in diagnosis and "交给 Plan 制定修复方案" in diagnosis
+        assert "原任务目标及验收范围内的回归缺陷" in diagnosis
+
+    def test_coding_routes_new_scope_to_plan_and_retains_authorized_regressions(self) -> None:
+        duties = MAIN_AGENT_PROMPT.split("## 你的职责\n", 1)[1]
+        assert 'handoffTask(target_intent="plan")' in duties
+        assert "新增业务行为或改变验收标准时，先修订并取得确认" in duties
+        assert "已完成必要规划且获准实施的独立新需求" in duties
+        assert "需求讨论、仓库问答或通用解释用" not in duties
+        assert "不设置诊断模式、执行模式或模式切换状态" in MAIN_AGENT_PROMPT
+
     def test_memory_rules_are_split_between_stable_rules_and_turn_payload(self) -> None:
         assert "save_repo_memory(kind=...)" in CODING_PROMPT
         assert 'kind="gaps"' in CODING_PROMPT
@@ -296,6 +336,15 @@ class TestCapabilityExit:
         for prompt in (QA_AGENT_PROMPT, MAIN_AGENT_PROMPT):
             assert "handoffTask" in prompt
             assert "先确认真的缺能力" in prompt
+
+    def test_handoff_carries_target_evidence_and_authorization_without_ping_pong(self) -> None:
+        for prompt in (QA_AGENT_PROMPT, MAIN_AGENT_PROMPT):
+            section = prompt.split("## 按职责交接", 1)[1].split("\n## ", 1)[0]
+            for field in ("用户目标", "证据", "方案/任务/PR 编号", "授权范围", "待确认事项"):
+                assert field in section
+            assert "交接不新增写入或交付授权" in section
+            assert "不再次交接同一请求" in section
+            assert "回答需求选项不等于授权实施" in section
 
 
 class TestReadDiscipline:

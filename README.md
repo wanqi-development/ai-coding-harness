@@ -8,7 +8,7 @@
 
 当前重点能力：
 
-- 意图只负责识别 `qa / plan / coding`；当前 PR 状态不再改写意图，也不再当写操作闸门。
+- 意图识别覆盖 `qa / plan / coding / review / skill-manager`，当前 PR 状态不改写意图。路由与修改授权分别判断。
 - 三种主形态：`qa`、`plan`、`orchestrate`；coding 挂 planner / coder / reviewer 三个子智能体。
 - 代码任务持久化：每次开始写代码前由主控建立或绑定数据库中的 work task；同一任务的 coder
   提交、累计摘要、分支与 PR 都归在同一条任务下。明显的新需求必须等当前任务创建并合并 PR
@@ -51,9 +51,13 @@
 
 | 意图 | 形态 | 主要职责 |
 |---|---|---|
-| `qa` | `qa` | 问答、解释、需求澄清和执行诊断，可受控 clone/fast-forward 代码并保存经过验证的分析记忆 |
-| `plan` | `plan` | 方案讨论、方案落库、步骤设计；不写任务代码 |
-| `coding` | `orchestrate` | 新任务实施与既有 PR 跟进：按当前 work task 决定派 planner、coder 或 reviewer；纯文档可跳过 planner；PR 仅在用户最后授权后由主控创建 |
+| `qa` | `qa` | 现有代码和功能分析、平台执行诊断、技术问答、普通问答，可保存经过验证的分析记忆 |
+| `plan` | `plan` | 新需求澄清、补充或变更需求、独立新 Bug 的修复规划和方案管理，仓库保持只读 |
+| `coding` | `orchestrate` | 主控直接诊断目标项目问题，编排已确认方案执行、原任务回归、PR/Review 修复、明确文档修改和 Git 交付，仓库及 Git 写操作交 Coder |
+| `review` | `orchestrate` | 使用只读审查权限派发 reviewer，保存并汇报审查结论 |
+| `skill-manager` | `skill-creator` | 技能设计、依赖准备、创建、更新、测试、发布和角色分配 |
+
+新功能和独立新 Bug 的修复先进入 Plan。只要求查原因时，Coding 主控诊断后报告。回答「支持」「选 A」只补充原问题，方案确认和实施授权仍需核对。完整边界、用例及分步实施状态见 [意图路由与角色职责](docs/intent-routing.md)。
 
 约束：
 
@@ -62,7 +66,7 @@
   同一需求用 `same`；明显的新需求用 `new`，工具会拒绝并提示先完成当前任务、创建并合并 PR。
 - 非本 Harness 登记的 open PR 不自动阻塞编码；它们只作为仓库快照提示。真正是否冲突看当前
   work task 与用户这轮需求。
-- 当前没有独立 `review` 主形态；reviewer 是 coding 的内部子智能体。
+- `review` 意图复用 `orchestrate` 主形态，只挂 reviewer，按只读审查权限运行。
 - `qa` 可写经过代码验证的分析文档；`plan`、planner、coder、reviewer 只读。
   coding 主控还可写当前缺口和长期约束。
 - **方案执行状态自动恢复**：coding 主控、planner、coder 进入时会把上一轮遗留的
@@ -88,7 +92,7 @@
   决定是否创建 PR。
   若文档必须依赖代码改动才能成立，则停止直做并回到普通 coding 流程。
 
-所有主形态都能使用联网工具和 `handoffTask`。handoff 的目标形态由服务端重新判定，不允许当前模型自行指定。
+QA 和 Coding 主控可通过 `handoffTask` 指定职责匹配的目标意图，传递原始请求、最近对话和证据及授权说明。接手方仍须核对真实任务状态。独立 Plan 保留规划边界，不提供交接工具。
 
 ### 意图澄清弹窗
 

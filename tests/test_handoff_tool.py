@@ -13,7 +13,7 @@ from langchain.tools import ToolRuntime
 from langchain_core.messages import AIMessage
 from langchain_core.runnables.config import var_child_runnable_config
 
-from ai_coding_harness.agent.profiles import QA_FORM
+from ai_coding_harness.agent.profiles import ORCHESTRATE_FORM, QA_FORM, profile_for
 from ai_coding_harness.agent.turn_context import TurnContext, TurnRequest
 from ai_coding_harness.config import Settings
 from ai_coding_harness.tools.handoff import (
@@ -505,3 +505,63 @@ async def test_handoff_to_skill_manager_reuses_initialized_skills(ambient):
 
     assert inner.context.skills is context.skills
     assert inner.context.skills.initialized
+
+
+@pytest.mark.parametrize("streaming", [False, True])
+@pytest.mark.parametrize(("source", "target", "message", "notes"), [
+    pytest.param(
+        QA_FORM, "plan", "想做退款功能，支持哪些渠道还没确定",
+        "目标为新增退款。尚无方案和实施授权。待确认渠道。", id="qa-new-requirement",
+    ),
+    pytest.param(
+        QA_FORM, "coding", "退款接口返回 500，查原因，先别改",
+        "证据为退款接口 500。仓库 repo-1，只授权诊断，禁止修改和提交。", id="qa-project-diagnosis",
+    ),
+    pytest.param(
+        ORCHESTRATE_FORM, "plan", "修复吧",
+        "已定位独立新 Bug，尚无方案。复现为重复退款，先规划，不提交。", id="coding-new-bug",
+    ),
+    pytest.param(
+        ORCHESTRATE_FORM, "plan", "原方案 #84 增加部分退款验收",
+        "目标为方案 #84，任务 #16，分支 feature/refund，新增验收尚待确认。", id="coding-new-acceptance",
+    ),
+    pytest.param(
+        ORCHESTRATE_FORM, "qa", "为什么 Agent 没领取步骤，只解释原因",
+        "查询方案 #84 的平台执行记录，不重试、不修改步骤。", id="coding-platform-diagnosis",
+    ),
+])
+async def test_role_handoff_preserves_context_and_does_not_grant_task_binding(
+    ambient, streaming, source, target, message, notes,
+):
+    request = TurnRequest(
+        message=message,
+        dialogue=[{"role": "assistant", "content": "只处理当前目标，其他操作等待确认"}],
+    )
+    context = ambient(request)
+    inner = _StreamingInner([AIMessage("已核对当前目标")], []) if streaming else _Inner(
+        [AIMessage("已核对当前目标")],
+    )
+    ctx = _context(inner, form=source)
+    assert context.task is None
+
+    await _call(
+        build_handoff_tools(ctx)[0], target_intent=target,
+        reason="本轮目标属于目标形态职责", notes=notes,
+    )
+
+    assert ctx.manager.profiles == [profile_for(target)]
+    assert len(inner.payloads) == 1
+    text = inner.payloads[0]["messages"][0]["content"]
+    for required in (message, notes, request.dialogue[0]["content"]):
+        assert required in text
+    for required in (
+        "任务状态和权限以真实绑定及工具回执为准",
+        "交接不新增实施或交付授权",
+        "不派发仓库修改",
+        "独立新 Bug 修复须先规划",
+        "完成后收尾",
+    ):
+        assert required in text
+    assert context.task is None and inner.context.task is None
+    assert inner.context.request is request
+    assert context.handoff.count == 1
