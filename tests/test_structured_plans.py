@@ -1267,6 +1267,39 @@ async def test_atomic_claim_and_summary(plans):
     assert json.loads(directory)["ready"] == []
 
 
+@pytest.mark.parametrize("status", ["done", "failed"])
+async def test_step_result_receipt_can_retry_without_reexecuting_or_overwriting(plans, status):
+    database, sid, _ = plans
+    tools = _tools(database, sid)
+    plan = json.loads(await tools["create_plan"].ainvoke({
+        "title": "receipt", "content": "scope",
+        "steps": [{"step_id": "A", "goal": "change", "done_criteria": ["verified"]}],
+    }))
+    pid = plan["plan_id"]
+    async with database.session() as db:
+        await dao.set_plan_status(db, pid, "executing", session_id=sid)
+    record = tools["recordPlanStep"]
+    args = {"plan_id": pid, "step_id": "A"}
+    token = json.loads(await record.ainvoke({**args, "status": "running"}))["execution_token"]
+    receipt = {**args, "status": status, "execution_token": token,
+               "checks": [{"criterion": 1, "observation": "verified"}] if status == "done" else [],
+               "artifacts": ["file.py"], "commit_sha": "b" * 40 if status == "done" else None,
+               "failure_reason": "temporary issue" if status == "failed" else None}
+    first = json.loads(await record.ainvoke(receipt))
+    retry = json.loads(await record.ainvoke(receipt))
+    assert retry["idempotent"] and retry["status"] == first["status"]
+    assert "不能覆盖" in await record.ainvoke({**receipt, "execution_token": "old-token"})
+    assert "不能覆盖" in await record.ainvoke({**receipt, "artifacts": ["other.py"]})
+    async with database.session() as db:
+        step = await db.get(PlanStep, (pid, "A"))
+        assert len(step.evidence["attempts"]) == 1
+        assert step.evidence["attempts"][0]["commit_sha"] == receipt["commit_sha"]
+    if status == "failed":
+        fresh = json.loads(await record.ainvoke({**args, "status": "running"}))["execution_token"]
+        assert fresh != token
+        assert "失效" in await record.ainvoke(receipt)
+
+
 @pytest.mark.parametrize("claim_kind", ["current", "legacy_token", "legacy_no_token"])
 async def test_coder_resumes_the_same_attempt_after_interruption(plans, claim_kind):
     import asyncio

@@ -112,7 +112,7 @@ async def upstream_results(
     )
     return {
         step_id: {key: value for key, value in (evidence or {}).items()
-                  if key in ("checks", "artifacts", "summary", "integration")}
+                  if key in ("checks", "artifacts", "summary", "integration", "commit_sha")}
         for step_id, evidence in rows
     }
 

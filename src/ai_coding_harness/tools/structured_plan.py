@@ -123,6 +123,10 @@ class AdjustStepArgs(BaseModel):
 
 
 class RecordPlanStepArgs(BaseModel):
+    commit_sha: str | None = Field(
+        default=None, pattern=r"^(?:[0-9a-f]{40}|[0-9a-f]{64})$",
+        description="步骤验证通过后的本地提交 SHA，done 时提供并同时列入产物。历史调用可省略。",
+    )
     requires_replan: bool = Field(
         default=False, description="仅 failed 可用。已确认方案有误且当前步骤无法通过重试解决时设为 true，并说明原因。",
     )
@@ -714,6 +718,7 @@ def build_structured_plan_tools(
         artifacts: list[str] | None = None,
         failure_reason: str | None = None, execution_token: str | None = None,
         requires_replan: bool = False,
+        commit_sha: str | None = None,
     ) -> str:
         """用 running 领取待执行步骤。续跑已有 running 步骤时用 resume 恢复原令牌。done/failed 回传令牌，done 需要逐项证据。"""
         bound = current_task()
@@ -724,7 +729,7 @@ def build_structured_plan_tools(
         overlap = 0
         async with database.session() as db:
             if not await structured.lock_structured_plan(
-                db, session_id=session.db_id, plan_id=plan_id, statuses=("executing",), touch=False
+                db, session_id=session.db_id, plan_id=plan_id, statuses=("executing", "done", "failed"), touch=False
             ):
                 return "未找到本会话正在执行的分步方案。"
             plan = await db.get(Plan, plan_id)
@@ -752,6 +757,23 @@ def build_structured_plan_tools(
             attempts = evidence.get("attempts")
             # Never mutate the nested list attached to the ORM's original JSONB value.
             attempts = list(attempts) if isinstance(attempts, list) else []
+            if status in {"done", "failed"} and step.status == status and attempts:
+                last = attempts[-1]
+                receipt = {
+                    "execution_token": execution_token, "status": status,
+                    "checks": [check.model_dump() for check in checks or []],
+                    "artifacts": artifacts or [], "commit_sha": commit_sha,
+                    "failure_reason": failure_reason if status == "failed" else None,
+                    "requires_replan": requires_replan,
+                    "task_id": bound.task_id if bound else None,
+                }
+                if (execution_token and isinstance(last, dict)
+                        and all(last.get(key) == value for key, value in receipt.items())):
+                    return _json({"plan_id": plan_id, "step_id": step_id, "status": status,
+                                  "plan_status": plan.status, "idempotent": True})
+                return "结果或执行令牌与已完成尝试不一致，不能覆盖步骤回执。"
+            if plan.status != "executing":
+                return "方案当前未执行，不能领取或修改步骤。"
             attempt_count = len(attempts)
             claim = _claim_identity(step)
             run_id = current_logical_run.get()
@@ -848,6 +870,10 @@ def build_structured_plan_tools(
                     "status": status,
                     "checks": checks_data,
                     "artifacts": artifacts_data,
+                    "execution_token": execution_token,
+                    "task_id": bound.task_id if bound else None,
+                    "commit_sha": commit_sha,
+                    "requires_replan": requires_replan,
                     **({"failure_reason": failure_reason} if status == "failed" else {}),
                 }
                 if attempts and isinstance(attempts[-1], dict) and attempts[-1].get("status") == "running":
@@ -855,11 +881,13 @@ def build_structured_plan_tools(
                 else:
                     attempts.append(attempt_result)
                 evidence.pop("claim", None)
+                evidence.pop("commit_sha", None)
                 step.evidence = {
                     **evidence,
                     "checks": checks_data,
                     "artifacts": artifacts_data,
                     "attempts": attempts,
+                    **({"commit_sha": commit_sha} if commit_sha else {}),
                 }
                 if requires_replan:
                     step.evidence["requires_replan"] = True

@@ -19,6 +19,15 @@ from ai_coding_harness.constants import paths
 CODING_PROMPT = build_main_prompt("https://gitee.com/o/r.git")
 
 
+def test_coder_commits_each_step_and_review_fix_and_checks_remaining_changes():
+    for text in ("方案每完成一个步骤", "Review 每完成一项实际修复", "再回写 done、commit_sha",
+                 "问题编号与 commit SHA", "git status --short", "不使用 `git add .`",
+                 "先 fetch 更新该远端分支", "续跑任务不重新创建分支"):
+        assert text in CODER_PROMPT
+    assert "每次收到 Coder 的本地提交记录即可" in CODING_PROMPT
+    assert "同一模块的几条问题一起改完" not in CODER_PROMPT
+
+
 def test_skill_creator_reuses_the_sandbox_rules_from_coder() -> None:
     prompt = build_main_prompt(
         "https://gitee.com/o/r.git", form=SKILL_CREATOR_FORM, session_id="test-session"
