@@ -141,26 +141,37 @@ class WorkspaceManager:
         )
         scoped = session.for_repository(binding.id)
         worktree = PlanWorktree(self._root, plan_id, binding.repository_id)
-        base = await runtime.sandbox.run(
-            repository_command(worktree, scoped.repo.web_url, primary_branch=pinned.base_ref if pinned else ""),
-            timeout=timedelta(seconds=180),
+        if pinned is not None:
+            # A task's base is immutable. Remote main advancing does not change
+            # the identity of an existing worktree or require another fetch.
+            base_ref, base_commit = pinned.base_ref, pinned.base_commit
+        else:
+            base = await runtime.sandbox.run(
+                repository_command(worktree, scoped.repo.web_url),
+                timeout=timedelta(seconds=180),
+            )
+            lines = (base.stdout or "").splitlines()
+            if base.exit_code != 0 or len(lines) != 2:
+                raise ValueError("无法更新方案基准分支，请检查仓库权限及工作区。")
+            base_ref, base_commit = lines
+        command = worktree.ensure_command(
+            base_commit, require_existing=pinned is not None or delivery_only or resume_approval,
         )
-        lines = (base.stdout or "").splitlines()
-        if base.exit_code != 0 or len(lines) != 2:
-            raise ValueError("无法核验方案仓库和目标分支，请检查仓库权限及工作区。")
-        base_ref, base_commit = lines
-        if pinned is not None and (pinned.base_ref, pinned.base_commit) != (base_ref, base_commit):
-            raise ValueError(f"方案 #{plan_id} 的目标分支 {pinned.base_ref} 已变更，请复核基线后再继续。")
-        command = worktree.ensure_command(base_commit, require_existing=delivery_only or resume_approval)
+        if pinned is not None:
+            command = (
+                "set -eu\n"
+                f"[ \"$(git -C {shlex.quote(worktree.repository.as_posix())} remote get-url origin)\""
+                f" = {shlex.quote(scoped.repo.web_url)} ]\n" + command
+            )
+        checked = await runtime.sandbox.run(command, timeout=timedelta(seconds=120))
+        if checked.exit_code != 0:
+            raise ValueError("无法创建或验证方案 worktree。")
         if pinned is None:
             async with self._db.session() as db:
                 db.add(PlanCheckout(
                     plan_id=plan_id, session_repo_id=binding.id, base_ref=base_ref,
                     base_commit=base_commit,
                 ))
-        checked = await runtime.sandbox.run(command, timeout=timedelta(seconds=120))
-        if checked.exit_code != 0:
-            raise ValueError("无法创建或验证方案 worktree。")
         task = TaskContext(
             session.db_id, binding.id, worktree.checkout.as_posix(),
             plan_id=plan_id, branch=worktree.branch, base_ref=base_ref,

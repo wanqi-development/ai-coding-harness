@@ -1028,7 +1028,7 @@ async def test_prepare_plan_execution_reuses_sandbox_and_pins_repository_and_bas
     sandbox = SimpleNamespace(run=AsyncMock(side_effect=[
         SimpleNamespace(exit_code=0, stdout=f"main\n{sha}"),
         SimpleNamespace(exit_code=0),
-        SimpleNamespace(exit_code=0, stdout=f"main\n{sha}"),
+        SimpleNamespace(exit_code=0, stdout=f"main\n{'b' * 40}"),
         SimpleNamespace(exit_code=0),
         SimpleNamespace(exit_code=0, stdout=f"main\n{'b' * 40}"),
     ]))
@@ -1050,9 +1050,16 @@ async def test_prepare_plan_execution_reuses_sandbox_and_pins_repository_and_bas
     assert first.task.session_repo_id == second.task.session_repo_id == binding.id
     async with database.session() as db:
         assert (await db.get(PlanCheckout, (1, binding.id))).base_commit == sha
-    with pytest.raises(ValueError, match="目标分支.*已变更"):
-        await workspaces.prepare_plan(session, shared, 1, expected_binding=binding.id)
+        assert (await db.get(PlanCheckout, (2, binding.id))).base_commit == "b" * 40
+    assert "fetch -- origin" in sandbox.run.await_args_list[0].args[0]
+    assert "base=" + "b" * 40 in sandbox.run.await_args_list[3].args[0]
+    _, resumed = await workspaces.prepare_plan(session, shared, 1, expected_binding=binding.id)
+    assert resumed.task.branch == first.task.branch
     assert sandbox.run.await_count == 5
+    command = sandbox.run.await_args.args[0]
+    assert "fetch" not in command and sha in command
+    async with database.session() as db:
+        assert (await db.get(PlanCheckout, (1, binding.id))).base_commit == sha
 
 
 @pytest.mark.parametrize("multi", [False, True])
