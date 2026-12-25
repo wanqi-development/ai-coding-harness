@@ -5,8 +5,10 @@ from __future__ import annotations
 import asyncio
 import json
 import time
-from dataclasses import dataclass
+from contextvars import ContextVar
+from dataclasses import dataclass, field
 from typing import Any
+from uuid import uuid4
 
 from langchain.agents.middleware.internal_call_transformer import internal_call_metadata
 from langchain_core.exceptions import ContextOverflowError
@@ -54,6 +56,17 @@ class SummaryNode:
 
     def payload(self) -> dict:
         return {"source_start": self.start, "source_end": self.end, "summary": self.text}
+
+
+@dataclass
+class SummaryProgress:
+    summary_id: str = field(default_factory=lambda: uuid4().hex)
+    started: int = 0
+    completed: int = 0
+    levels: dict = field(default_factory=dict)
+
+
+_progress: ContextVar[SummaryProgress | None] = ContextVar("summary_progress", default=None)
 
 
 class SummaryTree:
@@ -104,6 +117,14 @@ class SummaryTree:
 
     def _emit(self, stage, **fields):
         if self.audit:
+            progress = _progress.get()
+            if progress:
+                fields = {
+                    "summary_id": progress.summary_id,
+                    "started_calls": progress.started, "completed_calls": progress.completed,
+                    "completed_in_level": progress.levels.get((fields.get("phase"), fields.get("level")), 0),
+                    **fields,
+                }
             self.audit(stage, **fields)
 
     async def _invoke(self, messages, semaphore, *, phase, level, index, total):
@@ -111,29 +132,52 @@ class SummaryTree:
             raise ValueError("Summary request exceeds input budget")
         async with semaphore:
             started = time.perf_counter()
-            self._emit("summary_call_started", phase=phase, level=level, index=index, total=total)
-            with logical_call("summary"):
-                response = await self.model.ainvoke(
-                    messages,
-                    config={"metadata": {
-                        "lc_source": "summarization", **internal_call_metadata(),
-                        "summary_phase": phase, "summary_level": level,
-                        "summary_index": index, "summary_total": total,
-                    }},
-                    max_tokens=self.output_tokens,
+            payload = json.loads(messages[1].text)
+            nodes = payload["Partial Summaries"]
+            fields = {
+                "phase": phase, "level": level, "index": index, "chunk": index, "total": total,
+                "fragment_start": nodes[0]["source_start"] if nodes else payload["fragment_start"],
+                "fragment_end": nodes[-1]["source_end"] if nodes else payload["fragment_end"],
+                "input_tokens": self.counter(messages),
+            }
+            progress = _progress.get()
+            if progress:
+                progress.started += 1
+            self._emit("summary_call_started", **fields)
+            try:
+                with logical_call("summary"):
+                    response = await self.model.ainvoke(
+                        messages,
+                        config={"metadata": {
+                            "lc_source": "summarization", **internal_call_metadata(),
+                            "summary_phase": phase, "summary_level": level,
+                            "summary_index": index, "summary_total": total,
+                            "summary_id": progress.summary_id if progress else None,
+                        }},
+                        max_tokens=self.output_tokens,
+                    )
+                result = self.clean(response.text.strip())
+                metadata = response.response_metadata or {}
+                finish = metadata.get("finish_reason") or metadata.get("stop_reason")
+                if (
+                    not result or result in {
+                        "Previous conversation was too long to summarize.", "No previous conversation history.",
+                    } or finish in {"length", "max_tokens"} or metadata.get("status") == "incomplete"
+                ):
+                    raise ValueError("Summary response is empty, truncated or unusable")
+            except BaseException as error:
+                self._emit(
+                    "summary_call_cancelled" if isinstance(error, asyncio.CancelledError) else "summary_call_failed",
+                    **fields, error_type=type(error).__name__,
+                    duration_seconds=round(time.perf_counter() - started, 3),
                 )
-            result = self.clean(response.text.strip())
-            metadata = response.response_metadata or {}
-            finish = metadata.get("finish_reason") or metadata.get("stop_reason")
-            if (
-                not result or result in {
-                    "Previous conversation was too long to summarize.", "No previous conversation history.",
-                } or finish in {"length", "max_tokens"} or metadata.get("status") == "incomplete"
-            ):
-                raise ValueError("Summary response is empty, truncated or unusable")
+                raise
+            if progress:
+                progress.completed += 1
+                key = (phase, level)
+                progress.levels[key] = progress.levels.get(key, 0) + 1
             self._emit(
-                "summary_chunk", phase=phase, level=level, index=index, total=total,
-                input_tokens=self.counter(messages), duration_seconds=round(time.perf_counter() - started, 3),
+                "summary_chunk", **fields, duration_seconds=round(time.perf_counter() - started, 3),
             )
             return result
 
@@ -142,10 +186,18 @@ class SummaryTree:
         # bounded, including when a long history produces many small fragments.
         pending = iter(enumerate(jobs))
         results = [None] * len(jobs)
+        stopped = False
 
         async def worker():
-            for index, job in pending:
-                results[index] = await job()
+            nonlocal stopped
+            try:
+                for index, job in pending:
+                    if stopped:
+                        return
+                    results[index] = await job()
+            except BaseException:
+                stopped = True
+                raise
 
         tasks = [asyncio.create_task(worker()) for _ in range(min(self.concurrency, len(jobs)))]
         try:
@@ -200,6 +252,24 @@ class SummaryTree:
         return groups
 
     async def run(self, document: SourceDocument, task: str, previous: str) -> str:
+        token = _progress.set(SummaryProgress())
+        started = time.perf_counter()
+        self._emit("summary_started", source_characters=len(document.text), concurrency=self.concurrency)
+        try:
+            result = await self._run(document, task, previous)
+        except BaseException as error:
+            self._emit(
+                "summary_cancelled" if isinstance(error, asyncio.CancelledError) else "summary_failed",
+                error_type=type(error).__name__, duration_seconds=round(time.perf_counter() - started, 3),
+            )
+            raise
+        else:
+            self._emit("summary_completed", duration_seconds=round(time.perf_counter() - started, 3))
+            return result
+        finally:
+            _progress.reset(token)
+
+    async def _run(self, document: SourceDocument, task: str, previous: str) -> str:
         semaphore = asyncio.Semaphore(self.concurrency)
         if not self._fits(self._messages(task, final=True, previous=previous)):
             raise ValueError("Summary task, previous context and prompt leave no source input budget")
@@ -238,9 +308,11 @@ class SummaryTree:
             groups = self._groups(nodes, task, max(2, len(nodes) // 2) if force_split else None)
             if len(groups) == len(nodes):
                 raise ValueError("Summary reduction made no progress within the input budget")
-            self._emit("summary_level", phase="merge", level=level, total=len(groups))
+            total = len(groups)
+            self._emit("summary_level", phase="merge", level=level, total=total,
+                       passthrough=sum(len(group) == 1 for group in groups))
             texts = await self._parallel([
-                lambda group=group, i=i, level=level, total=len(groups): self._merge(
+                lambda group=group, i=i, level=level, total=total: self._merge(
                     group, task, semaphore, level, i + 1, total,
                 )
                 for i, group in enumerate(groups)

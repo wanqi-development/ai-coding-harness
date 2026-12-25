@@ -91,11 +91,18 @@ Coder 存在可用的步骤完成回执时，优先在该完整批次之后切�
 | `output_reserve` | 4,096 | 与请求模型的 `max_tokens` 取较大值，预留给输出 |
 | `safety_margin` | 1,024 | 计算可用输入预算时额外扣除的 Token 数 |
 
-`CONTEXT_SUMMARY_INPUT_TOKENS` 默认 40,000 Token，限制每次摘要请求的总输入，包含角色提示词、
-原始任务、旧 Working Context 和当前源片段。超预算历史按顺序分段并增量合并，全部源内容都参与摘要。
+`CONTEXT_SUMMARY_INPUT_TOKENS` 默认 40,000 Token，限制每次摘要请求的总输入，包含当前阶段提示词、
+原始任务、源片段或下层摘要，最终生成还包含旧 Working Context。完整轮次优先聚合，超大轮次依次按
+成功业务回执、阶段转换及完整工具批次分片，超大记录携带来源和连续位置。全部源内容都参与摘要。
 该预算还受模型窗口、输出预留和安全余量约束。
+`CONTEXT_SUMMARY_CONCURRENCY` 默认 2，范围 1–16，限制每次压缩内同层摘要请求的并发数，
+多个会话独立计数。局部证据按源位置归并，超预算时继续分层，最多 8 层并检查归并进展。
+旧 Working Context 仅在最终角色生成时提供。单片可容纳时直接生成，单节点中间归并直接透传。
+任一片段失败或取消后取消并等待同层请求，整体完成且归档、收益校验成功后才替换上下文。
 `CONTEXT_SUMMARY_OUTPUT_TOKENS` 默认 8,192，单独限制摘要生成量，截断响应按失败处理。
 四角色使用独立提示词及任务快照，已有压缩事件继续兼容。子智能体每次调用前都会重新判断普通压缩条件。
+诊断时按日志 `summary_id` 关联各层请求，`index` 为来源序号，`completed_in_level` 为该层实际完成数。
+`summary_completed` 表示摘要生成完成，后续 `executed` 才表示上下文替换成功。分层不保证减少请求费用。
 升级时可移除环境变量 `CONTEXT_SUMMARY_KEEP_TOKENS` 和策略中的 `redundancy_threshold`、
 `min_new_tokens`、`min_calls`。服务会忽略这些旧配置，已有检查点中的摘要仍可用于恢复。
 
