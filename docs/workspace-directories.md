@@ -93,6 +93,10 @@ Coding 主控在每次模型调用前收到本轮工作区绑定状态、操作�
 
 入口为 `agent/middleware/work_task_binding.py`、`tools/register.py`、`tools/git.py` 和 `agent/middleware/boundary.py`。
 
+新轮次使用绑定版本 2。openWorkTask 单独调用 WorkspaceBindingService.bind_tool，本轮 TurnContext 在工作区准备成功后更新。同一图继续执行，混合批次在工具分发前整批拒绝。QA 转交结束后恢复会话只读视图。
+
+Git、凭证及人工审批仍保存检查点。恢复时由 WorkspaceBindingService.restore 重新核验原目标，按原中断 ID 消费审批结果。缺少版本号的历史检查点沿用旧绑定中断，未知版本或不完整的新版快照停止恢复。
+
 ### 结构化目标与授权判断
 
 主控根据完整对话判断用户授权和目标，再通过 `openWorkTask` 提供结构化的任务、方案、审查或 PR 编号及操作类型。

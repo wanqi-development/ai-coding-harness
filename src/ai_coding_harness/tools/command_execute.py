@@ -66,11 +66,11 @@ def build_invalidate_task_env_tool(
         """按用户要求清除当前任务和当前仓库的单个临时变量。先完成清除，再执行依赖该变量的命令。"""
         task = current_task()
         task_id = task.task_id if task else None
-        if type(task_id) is not int:
+        if type(task_id) is not int or task.session_id != session_id:
             return "当前轮次没有已绑定的任务，无法清除任务级临时变量。"
         async with database.session() as db:
             target = await command_variables(
-                db, user_id=user_id, session_id=session_id, session_repo_id=session_repo_id, names=(),
+                db, user_id=user_id, session_id=session_id, session_repo_id=task.session_repo_id, names=(),
             )
             if target is None:
                 return "无法核验本轮命令的仓库工作区或会话权限。"

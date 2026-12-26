@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
@@ -18,6 +19,7 @@ from ai_coding_harness.backends.user_preferences import TurnPreferences
 
 if TYPE_CHECKING:
     from ai_coding_harness.observability.execution_audit import ExecutionRecorder
+    from ai_coding_harness.server.turn.binding_service import WorkspaceBindingService
     from ai_coding_harness.session.context import Session
     from ai_coding_harness.session.sandbox_runtime import SandboxRuntime
     from ai_coding_harness.session.task_context import TaskContext
@@ -74,7 +76,12 @@ class TurnContext:
 
     __slots__ = (
         "accounting",
+        "base_workspace",
         "binding_failed",
+        "binding_lock",
+        "binding_receipts",
+        "binding_service",
+        "binding_version",
         "events",
         "execution_audit",
         "expired_credential_names",
@@ -95,6 +102,11 @@ class TurnContext:
         self, session: Session, runtime: SandboxRuntime | Workspace,
         request: TurnRequest, accounting: TurnAccounting | None = None,
     ) -> None:
+        self.binding_service: WorkspaceBindingService | None = None
+        self.binding_version = 2
+        self.binding_lock = asyncio.Lock()
+        self.binding_receipts: dict[str, tuple[str, str]] = {}
+        self.base_workspace = (session, runtime)
         self.request = request
         self.accounting = accounting if accounting is not None else TurnAccounting()
         self.execution_audit: ExecutionRecorder | None = None
@@ -113,10 +125,19 @@ class TurnContext:
         self.runtime = runtime
 
     def bind_workspace(self, session: Session, workspace: Workspace) -> None:
-        """Update both scoped references between graph runs after a successful bind."""
+        """Update both scoped references atomically after a successful bind."""
         self.session = session
         self.runtime = workspace
         self.binding_failed = False
+
+    def restore_qa_view(self) -> None:
+        """Discard the inner agent's workspace permissions after a QA handoff."""
+        self.session, self.runtime = self.base_workspace
+        self.plan = PlanState()
+        self.pr = PrState()
+        self.target_scope = TargetScope()
+        self.binding_failed = False
+        self.binding_receipts.clear()
 
     def redact_terms(self, settings: object) -> tuple[str, ...]:
         """Resolve secrets from the current workspace snapshot without retaining them."""

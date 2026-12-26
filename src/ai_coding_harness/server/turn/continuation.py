@@ -62,6 +62,7 @@ class TurnContinuation:
         validation_version = guard_fields.pop("validation_version")
         return cls(
             state={
+                "binding_version": context.binding_version,
                 "intent_context": {
                     "previous_intent": context.request.previous_intent,
                     "dialogue": [dict(item) for item in context.request.dialogue],
@@ -109,12 +110,23 @@ class TurnContinuation:
 
     def workspace_checkpoint(self) -> dict[str, Any]:
         """Return untrusted identifiers, never an executable TaskContext."""
+        version = self.state.get("binding_version", 1)
+        if version not in (1, 2):
+            raise ValueError("审批工作区版本不受支持，请重新发起请求。")
+        if version == 2 and "task_context" not in self.state:
+            raise ValueError("审批缺少工作区快照，请重新发起请求。")
         if "task_context" in self.state:
             checkpoint = self.state["task_context"]
             if checkpoint is None:
                 return {}
             if not isinstance(checkpoint, dict) or not {"session_id", "session_repo_id", "task_id"} <= checkpoint.keys():
                 raise ValueError("审批缺少任务绑定信息。")
+            if version == 2:
+                required = {"operation", "plan_id", "pr_number", "pull_request_id", "branch", "base_ref"}
+                if checkpoint.get("operation") == "repair":
+                    required.update({"review_id", "submission_id", "reviewed_sha", "progress_sha"})
+                if not required <= checkpoint.keys():
+                    raise ValueError("审批工作区快照不完整，请重新发起请求。")
             return dict(checkpoint)
         # Older approvals split the binding between runtime_state and the tool response.
         runtime = self.state.get("runtime_state") or {}
@@ -151,6 +163,7 @@ class TurnContinuation:
         request = TurnRequest(**(saved.get("intent_context") or {}))
         request.message = message
         context = TurnContext(session, runtime, request, accounting)
+        context.binding_version = saved.get("binding_version", 1)
         context.expired_credential_names = {
             key: list(names) for key, names in runtime_state.get("expired_credential_names", {}).items()
         }

@@ -23,6 +23,12 @@ def get_config() -> dict[str, Any]:
 
 def get_configurable(key: str, default: Any = None) -> Any:
     """从 ``configurable`` 读取一个键值，无上下文时返回 default。"""
+    if key == "project_id":
+        from ai_coding_harness.agent.turn_context import current_turn
+
+        turn = current_turn()
+        if turn is not None and turn.workspace is not None:
+            return getattr(getattr(turn.session, "repo", None), "full_name", default)
     try:
         cfg = _langgraph_get_config()
     except RuntimeError:

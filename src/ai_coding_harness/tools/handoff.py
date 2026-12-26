@@ -20,7 +20,7 @@ from langchain_core.tools import BaseTool, tool
 from langgraph.errors import GraphInterrupt
 from langgraph.types import Command, interrupt
 
-from ai_coding_harness.agent.profiles import TASK_TYPES, IntentKind, profile_for
+from ai_coding_harness.agent.profiles import QA_FORM, TASK_TYPES, IntentKind, profile_for
 from ai_coding_harness.agent.turn_context import TurnContext, current_turn
 from ai_coding_harness.core.stream import (
     RUN_EVENT_KIND,
@@ -277,6 +277,7 @@ def build_handoff_tools(ctx: HandoffContext) -> list[BaseTool]:
             target_intent,
             thread,
         )
+        paused = False
         result: Any = None
         trace = V3Translator(run_id=current_logical_run.get() or "")
         if pending:
@@ -395,6 +396,7 @@ def build_handoff_tools(ctx: HandoffContext) -> list[BaseTool]:
                 snapshot = await inner.aget_state(config)
                 result = snapshot.values
         except GraphInterrupt:
+            paused = True
             raise
         except Exception as exc:
             emit(
@@ -417,6 +419,9 @@ def build_handoff_tools(ctx: HandoffContext) -> list[BaseTool]:
                 status="done",
             )
         finally:
+            # The interrupted inner graph needs its workspace until the approval snapshot is saved.
+            if ctx.form == QA_FORM and not paused and turn_context.binding_service is not None:
+                turn_context.restore_qa_view()
             if token is not None:
                 var_child_runnable_config.reset(token)
             usage = run_log.usage_snapshot()

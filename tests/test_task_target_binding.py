@@ -127,6 +127,7 @@ async def test_target_is_bound_inside_executor_ignoring_old_task_9(tmp_path, mon
         )
         saver = InMemorySaver()
         assemblies = []
+        published = []
 
         def get_agent(runtime, scoped_session, profile):
             assemblies.append((runtime, scoped_session))
@@ -141,6 +142,7 @@ async def test_target_is_bound_inside_executor_ignoring_old_task_9(tmp_path, mon
                     }])]}
 
                 def report_handoff(state):
+                    assert current_turn().task is None
                     assert "已交给「coding」形态完成" in state["messages"][-1].content
                     assert "bound" in state["messages"][-1].content
                     return {"messages": [AIMessage(content="bound")]}
@@ -158,35 +160,37 @@ async def test_target_is_bound_inside_executor_ignoring_old_task_9(tmp_path, mon
                 assert current_turn().workspace is None
                 assert message in state["messages"][-1].content
                 assert previous == current_turn().request.dialogue[-1]["content"]
-                args = {"requirement_summary": "continue", "relation": "same", "session_repo_id": binding.id}
-                args.update({"plan_id": 79, "operation": "verify"} if delivery else {"pr_number": 39})
+                target = {"session_repo_id": binding.id, **({"plan_id": 79} if delivery else {"pr_number": 39})}
+                args = {"target": target, "action": "verify" if delivery else "fix_pr", "requirement": "continue"}
                 if by_task:
-                    args = {"requirement_summary": "continue", "relation": "same",
-                            "task_id": expected_task_id, "operation": "deliver"}
+                    args = {"target": {"task_id": expected_task_id}, "action": "deliver"}
                 return {"messages": [AIMessage(content="", tool_calls=[{
                     "id": "chosen-target", "name": "openWorkTask", "args": args,
                 }])]}
 
             def report(state, config: RunnableConfig):
                 turn = current_turn()
-                assert turn.runtime is runtime
+                assert turn.runtime is not runtime
+                assert "chosen-target" in turn.binding_receipts
+                published.append(turn.runtime)
+                assert len([m for m in state["messages"] if getattr(m, "tool_call_id", None) == "chosen-target"]) == 1
                 assert turn.task.task_id not in (None, 9)
                 payload = turn.workspace.task_payload()
                 assert turn.task.session_repo_id == payload["session_repo_id"] == binding.id
-                assert runtime.sandbox is sandbox
-                assert payload["branch"] == runtime.task.branch
-                assert payload["base_ref"] == runtime.task.base_ref
+                assert turn.runtime.sandbox is sandbox
+                assert payload["branch"] == turn.task.branch
+                assert payload["base_ref"] == turn.task.base_ref
                 if delivery:
-                    assert scoped_session.repo.repo == "frontend"
-                    assert runtime.task.repo_dir.endswith(f"/plans/plan-79/repo-{binding.repository_id}")
+                    assert turn.session.repo.repo == "frontend"
+                    assert turn.task.repo_dir.endswith(f"/plans/plan-79/repo-{binding.repository_id}")
                     assert turn.task.task_id == expected_task_id
                 else:
                     assert turn.task.task_id != 10
-                    assert runtime.task.repo_dir.endswith(f"/pulls/repo-{binding.repository_id}/pr-39")
+                    assert turn.task.repo_dir.endswith(f"/pulls/repo-{binding.repository_id}/pr-39")
                     assert turn.task.pr_number == 39
                     assert payload["session_id"] == child.id
                 assert '"task_id"' in state["messages"][-1].content
-                assert runtime.task.repo_dir in state["messages"][-1].content
+                assert turn.task.repo_dir in state["messages"][-1].content
                 return {"messages": [AIMessage(content="bound")]}
 
             return (
@@ -210,12 +214,12 @@ async def test_target_is_bound_inside_executor_ignoring_old_task_9(tmp_path, mon
         assert any(frame["type"] == "ai" and frame["content"] == "bound" for frame in frames), frames
         assert frames[-1] == {"type": "done"}
         assert [runtime.task.session_repo_id if isinstance(runtime, Workspace) else None for runtime, _ in assemblies] == (
-            [None, None, binding.id, binding.id] if qa_handoff else [None, binding.id]
+            [None, None] if qa_handoff else [None]
         )
         if not delivery:
             flow = ResumeTurn(settings=settings, database=database, manager=manager,
                                 approvals=None, records=records, executor=executor)
-            current = assemblies[-1][0].task
+            current = published[0].task
             execution = current.checkpoint()
             assert execution["pr_number"] == 39
             sandbox.run.side_effect = None
@@ -298,10 +302,8 @@ async def test_bound_plan_can_claim_steps_without_separate_start(initial_status,
             )
             task_id = original.id
 
-        sandbox = SimpleNamespace(run=AsyncMock(side_effect=[
-            SimpleNamespace(exit_code=0, stdout=f"main\n{sha}"),
-            SimpleNamespace(exit_code=0 if checkout_ok else 1),
-        ]))
+        # PlanCheckout already pins the base. Only worktree validation calls the sandbox.
+        sandbox = SimpleNamespace(run=AsyncMock(return_value=SimpleNamespace(exit_code=0 if checkout_ok else 1)))
         runtime = SandboxRuntime(sandbox=sandbox, backend=object())
         manager = SimpleNamespace(workspaces=WorkspaceManager(
             settings=settings, database=database, store=None, safety=None,

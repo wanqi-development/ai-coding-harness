@@ -146,8 +146,10 @@ class PromptContextMiddleware(AgentMiddleware, MiddlewareProvider):
         if self._is_main and self._include_task and isinstance(context, TurnContext):
             workspace = context.workspace
             if workspace:
-                payload = workspace.task_payload() or {
-                    **workspace.task.checkpoint(), "worktree": workspace.task.repo_dir,
+                payload = {
+                    **workspace.task.checkpoint(), **(workspace.task_payload() or {}),
+                    "worktree": workspace.task.repo_dir,
+                    "repository": getattr(getattr(context.session, "repo", None), "full_name", None),
                 }
                 blocks.append("## 当前工作区\n" + json.dumps(payload, ensure_ascii=False))
             confirmed_plan_id = context.plan.confirmed_plan_id

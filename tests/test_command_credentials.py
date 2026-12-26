@@ -468,15 +468,19 @@ async def test_credentials_are_submitted_once_and_restored_by_replacement_worker
             again = request.model_copy(update={"tool_calls": [{
                 "name": "execute", "id": "call-2", "args": {"command": "pytest", "required_env": ["TEST_TOKEN", "CONFIG_TOKEN", "SHARED_FLAG"]},
             }]})
-            await graph().ainvoke({"messages": [again]}, input_config, context=initial_context)
+            other_graph = graph()
+            await other_graph.ainvoke({"messages": [again]}, input_config, context=initial_context)
             sandbox.run.assert_awaited_once()
             assert sandbox.run.await_args.kwargs["envs"]["TEST_TOKEN"] == secret
             # Even using the same task ID, the other repository must request its own TEST_TOKEN.
             other = again.model_copy(update={"tool_calls": [{
                 **again.tool_calls[0], "id": "call-other-repository",
             }]})
-            other_graph = graph(primary)
-            await other_graph.ainvoke({"messages": [other]}, input_config, context=initial_context)
+            other_context = turn_context(
+                task=TaskContext(session.db_id, primary.id, "/worktree/api", task_id=task_id),
+                session=session.for_repository(primary.id),
+            )
+            await other_graph.ainvoke({"messages": [other]}, input_config, context=other_context)
             sandbox.run.assert_awaited_once()
             other_interrupt, = (await other_graph.aget_state(restore_config)).interrupts
             other_payload = other_interrupt.value
@@ -486,6 +490,9 @@ async def test_credentials_are_submitted_once_and_restored_by_replacement_worker
                 )
                 assert interrupts.details_for(other_request)["missing_env"] == ["TEST_TOKEN"]
                 assert not interrupts.details_for(other_request)["task_available"]
+                # Settle the independent credential probe and plan before closing the task.
+                await interrupts.finish_request(db, row=other_request, failed=True)
+                (await db.get(Plan, 17)).status = "done"
             redis.advance(settings.task_credential_ttl_seconds)
             assert await redis.get(task_key) is None
             await temp.update_task(task_key, {"TEST_TOKEN": secret})
@@ -498,7 +505,7 @@ async def test_credentials_are_submitted_once_and_restored_by_replacement_worker
             closed = await update_task.ainvoke(
                 {"task_id": task_id, "status": "closed"}, config=tool_config(active),
             )
-            assert json.loads(closed)["status"] == "closed"
+            assert json.loads(closed).get("status") == "closed", closed
         assert await redis.get(task_key) is None
 
         # A repeated stream delivery after the command is consumed cannot execute it again.

@@ -322,7 +322,6 @@ class SessionManager:
         main_skill_role = main_context.skill_role
         needs_repository = main_context.needs_repository
         task = workspace_task(runtime)
-        repo_dir = task.repo_dir if task else None
         binding_id = task.session_repo_id if task else None
         script_runner = build_script_runner(settings)
         preference_tools = (
@@ -439,12 +438,6 @@ class SessionManager:
                 form=profile.form, settings=settings,
                 review_only=profile.review_only,
                 session_id=session.public_id,
-            ) + (
-                f"\n本轮唯一可写 Git 工作区：{repo_dir}。"
-                "不要切换到其他目录、仓库或分支；Git 任务与 PR 必须使用本轮绑定的工作区。"
-                if repo_dir else
-                "\n本轮尚未绑定仓库。规划时可列出会话仓库并给步骤指定归属；"
-                "用 listPlanRepositories 获取仓库绑定 ID；需要操作或查看仓库时，用 openWorkTask 绑定对应仓库。" if needs_repository else ""
             ),
             middleware=get_middleware(main_context),
             subagents=subagents,

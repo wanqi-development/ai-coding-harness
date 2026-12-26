@@ -180,7 +180,19 @@ class BoundaryMiddleware(AgentMiddleware, MiddlewareProvider):
             kept = [tool for tool in request.tools if _tool_name(tool) not in hidden]
             if len(kept) != len(request.tools):
                 request = request.override(tools=kept)
-        return await handler(request)
+        response = await handler(request)
+        model = response.model_response if isinstance(response, ExtendedModelResponse) else response
+        if isinstance(model, ModelResponse) and model.result and isinstance(model.result[-1], AIMessage):
+            calls = model.result[-1].tool_calls
+            if len(calls) > 1 and any(call["name"] == "openWorkTask" for call in calls):
+                # Resolve every call before LangChain creates parallel ToolNode sends.
+                model.result.extend(
+                    ToolMessage(
+                        name=call["name"], tool_call_id=call["id"] or "", status="error",
+                        content="本批工具均未执行，请单独调用 openWorkTask 后再继续。",
+                    ) for call in calls
+                )
+        return response
 
     async def awrap_tool_call(
         self,
@@ -202,7 +214,7 @@ class BoundaryMiddleware(AgentMiddleware, MiddlewareProvider):
         if not isinstance(turn, TurnContext):
             turn = current_turn()
         policy, approval = self._resolve_turn(turn)
-        if policy.name != "qa" and bindings and (len(bindings) != 1 or bindings[0].get("id") != call.get("id")):
+        if bindings and len(batch) != 1:
             return self._tool_error(request, "请先单独调用 openWorkTask 绑定工作区，再执行其他工具。")
         if turn and turn.binding_failed and policy.name != "qa" and name in {
             "task", "execute", "write_file", "edit_file", "create_pr", "comment_pr",

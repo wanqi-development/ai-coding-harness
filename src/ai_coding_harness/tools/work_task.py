@@ -8,6 +8,7 @@ from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any, Literal
 
 from langchain_core.tools import BaseTool, tool
+from langgraph.prebuilt import ToolRuntime
 from langgraph.types import interrupt
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
@@ -491,8 +492,11 @@ class OpenWorkTaskArgs(BaseModel):
     @classmethod
     def migrate_legacy_arguments(cls, values: Any) -> Any:
         """Accept old checkpoints and direct callers while exposing only the new schema."""
-        if not isinstance(values, dict) or "target" in values:
+        if not isinstance(values, dict):
             return values
+        if "target" in values:
+            # Legacy fields must never override the action of a structured call.
+            return {k: v for k, v in values.items() if k not in {"operation", "relation", "change_kind"}}
         legacy = dict(values)
         target = {
             key: legacy.pop(key)
@@ -697,6 +701,7 @@ def build_work_task_tools(ctx: WorkTaskContext) -> list[BaseTool]:
         target: OpenWorkTaskTarget,
         action: WorkAction,
         requirement: str = "",
+        runtime: ToolRuntime = None,
         **_legacy: Any,
     ) -> str:
         """Bind this turn to its repository work target before PR operations, task updates or coder delegation.
@@ -707,9 +712,18 @@ def build_work_task_tools(ctx: WorkTaskContext) -> list[BaseTool]:
         ``same``. For a bound PR, ``pr_head_sha`` is the verified remote head and
         ``local_head_sha`` is the checked-out commit, which may be ahead.
         """
+        turn = current_turn()
+        direct = turn is not None and turn.binding_service is not None
+
+        def invalid_target(reason: str) -> str:
+            if direct:
+                turn.binding_failed = True
+                return turn.target_scope.error("INVALID_TARGET", reason)
+            return reason
+
         active = snapshot()
         if active is None:
-            return "当前轮次未绑定目标仓库，无法打开工作任务。"
+            return invalid_target("当前轮次未绑定目标仓库，无法打开工作任务。")
         ctx = active
         requirement = requirement.strip()
         task_id = target.task_id
@@ -722,6 +736,10 @@ def build_work_task_tools(ctx: WorkTaskContext) -> list[BaseTool]:
         operation: TaskOperation = "execute" if action in {"execute", "retry", "fix_pr", "document"} else action
         relation: TASK_RELATION = "same" if any((task_id, plan_id, pr_number, review_id)) else "new"
         change_kind: ChangeKind = "documentation" if action == "document" else "code"
+        if _legacy.get("operation") is not None and _legacy.get("relation") in {"same", "new", "unclear"}:
+            relation = _legacy["relation"]
+        if _legacy.get("change_kind") == "git" and _legacy.get("operation") == "execute" and action == "execute":
+            change_kind = "git"
         if action == "repair":
             relation = "same"
         if action in {"execute", "retry"} and plan_id is not None:
@@ -729,28 +747,30 @@ def build_work_task_tools(ctx: WorkTaskContext) -> list[BaseTool]:
         if action == "verify" and not requirement:
             requirement = "核验当前目标工作区"
         if action == "document" and not requirement:
-            return "创建文档任务失败：requirement 不能为空。"
+            return invalid_target("创建文档任务失败：requirement 不能为空。")
         state = current_pr()
         if (operation == "repair" or review_id is not None) and (
             not ctx.bind_worktree or ctx.repository_only or operation != "repair" or relation != "same" or pr_number
         ):
-            return "审查修复须在主控中用 relation=same、operation=repair 和原 task_id 绑定；不要同时传 PR 编号。"
+            return invalid_target("审查修复须在主控中用 relation=same、operation=repair 和原 task_id 绑定；不要同时传 PR 编号。")
         if task_id is not None and (
             relation != "same" or plan_id is not None or pr_number is not None
         ):
-            return '指定 task_id 时请使用 relation="same"，并省略方案和 PR 编号。'
+            return invalid_target('指定 task_id 时请使用 relation="same"，并省略方案和 PR 编号。')
         if task_id is not None and not ctx.matches(task_id):
-            return "本轮已绑定其他任务，请沿用当前任务。"
+            if direct:
+                turn.binding_failed = True
+                return turn.target_scope.error("TARGET_MISMATCH", "本轮已绑定其他任务，请沿用当前任务。")
+            return invalid_target("本轮已绑定其他任务，请沿用当前任务。")
         if ctx.repository_only and (
             session_repo_id is None
             or any(value is not None for value in (plan_id, pr_number, task_id))
         ):
-            return "请只指定本轮要查看的会话仓库 ID。"
+            return invalid_target("请只指定本轮要查看的会话仓库 ID。")
         if ctx.needs_repository and all(
             value is None for value in (plan_id, pr_number, session_repo_id, task_id, review_id)
         ):
-            return "请明确指定本轮的方案、PR 或会话仓库 ID。"
-        turn = current_turn()
+            return invalid_target("请明确指定本轮的方案、PR 或会话仓库 ID。")
         if turn and turn.plan.awaiting_confirmation_id is not None and operation in {"execute", "resume"}:
             turn.binding_failed = True
             return turn.target_scope.error(
@@ -763,35 +783,40 @@ def build_work_task_tools(ctx: WorkTaskContext) -> list[BaseTool]:
                 turn.binding_failed = True
                 return turn.target_scope.error("PLAN_REQUIRED", PLAN_REQUIRED_MESSAGE)
             return PLAN_REQUIRED_MESSAGE
-        # Consume the same interrupt on replay, even when the rebuilt agent is already scoped.
-        if ctx.bind_worktree:
+        if ctx.bind_worktree or direct:
             if pr_number is not None and session_repo_id is None and ctx.task is None:
-                return "PR 编号只在仓库内唯一，请同时指定会话仓库绑定 ID。"
+                return invalid_target("PR 编号只在仓库内唯一，请同时指定会话仓库绑定 ID。")
             if session_repo_id is None and ctx.task is not None and (pr_number is not None or all(
                 value is None for value in (task_id, plan_id)
             )):
                 session_repo_id = ctx.session_repo_id
             if plan_id is not None and (plan_id <= 0 or pr_number is not None):
-                return "请指定一个正整数方案编号，不要同时指定方案和 PR。"
+                return invalid_target("请指定一个正整数方案编号，不要同时指定方案和 PR。")
             if pr_number is not None and (pr_number <= 0 or relation != "same"):
-                return '续接指定 PR 时，请传入正整数编号并使用 relation="same"。'
-            result = interrupt(
-                {
-                    "kind": WORK_TARGET_INTERRUPT,
-                    **({"review_id": review_id} if review_id is not None else {}),
-                    "plan_id": plan_id,
-                    "pr_number": pr_number,
-                    "task_id": task_id,
-                    "session_repo_id": session_repo_id,
-                    "operation": operation,
-                    "requirement": requirement,
-                    "relation": None if ctx.repository_only else relation,
-                    "title": title,
-                    "base_ref": base_ref.strip(),
-                    "change_kind": change_kind,
-                    "action": action,
-                }
-            )
+                return invalid_target('续接指定 PR 时，请传入正整数编号并使用 relation="same"。')
+            values = {
+                "kind": WORK_TARGET_INTERRUPT,
+                **({"review_id": review_id} if review_id is not None else {}),
+                "plan_id": plan_id,
+                "pr_number": pr_number,
+                "task_id": task_id,
+                "session_repo_id": session_repo_id,
+                "operation": operation,
+                "requirement": requirement,
+                "relation": None if ctx.repository_only else relation,
+                "title": title,
+                "base_ref": base_ref.strip(),
+                "change_kind": change_kind,
+                "action": action,
+            }
+            if direct:
+                from ai_coding_harness.tools.context import get_redact_terms
+
+                return await turn.binding_service.bind_tool(
+                    turn, values, call_id=getattr(runtime, "tool_call_id", None), terms=get_redact_terms(),
+                )
+            # Existing checkpoints still consume their original interrupt.
+            result = interrupt(values)
             return result if isinstance(result, str) else _json(result)
         turn = current_turn()
         if turn:

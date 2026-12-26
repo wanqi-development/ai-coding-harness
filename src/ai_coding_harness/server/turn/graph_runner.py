@@ -68,6 +68,8 @@ class TurnGraphRunner:
         clarification: dict[str, Any] | None,
     ) -> AsyncIterator[dict[str, Any]]:
         context = execution.context
+        if context.binding_version == 2:
+            context.binding_service = self._binding
         approval_turn = {
             "message": context.request.message,
             "intent": execution.intent,
@@ -88,6 +90,8 @@ class TurnGraphRunner:
             ]
             if not internal:
                 break
+            if context.binding_version == 2:
+                raise RuntimeError("当前图版本不接受工作区绑定中断，请核对检查点版本。")
             if len(interrupts) != 1:
                 raise RuntimeError("A workspace binding must be the only interrupt in its tool batch")
             await self._resume_after_workspace_binding(execution, graph, internal[0])
@@ -110,9 +114,9 @@ class TurnGraphRunner:
         stream: AsyncIterable[dict[str, Any]],
     ) -> AsyncIterator[dict[str, Any]]:
         context = execution.context
-        session = context.session
         async for event in stream:
             for item in graph.collector.feed(event):
+                session = context.session
                 if item is StreamSignal.USAGE_CHANGED:
                     live = self._usage.live(
                         session, execution.intent, graph.collector.run_log,
@@ -127,7 +131,7 @@ class TurnGraphRunner:
                     task = context.task
                     bound_id = task.plan_id if task else None
                     plan_bound = task is not None and bound_id is not None and (
-                        item.name == "create_pr" or (item.name == "openWorkTask" and not task.plan_read_only)
+                        item.name == "create_pr" or (item.name == "openWorkTask" and not context.binding_failed)
                     )
                     if item.name in _PLAN_TOOLS or plan_bound:
                         if item.name == "deletePlan":

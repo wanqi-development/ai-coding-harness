@@ -163,9 +163,9 @@ def build_main_tools(
         ReviewContext(
             database=database,
             session_id=session.db_id,
-            platform=repo.platform.value,
-            owner=repo.owner,
-            repo=repo.repo,
+            platform=repo.platform.value if repo else "",
+            owner=repo.owner if repo else "",
+            repo=repo.repo if repo else "",
             repo_dir=repo_dir,
             backend=backend,
             plan_id=task.plan_id if task else None,
@@ -173,7 +173,7 @@ def build_main_tools(
             dynamic=True,
             user_id=user_id,
         )
-        if form != QA_FORM and database is not None and repo is not None
+        if form != QA_FORM and database is not None and (repo is not None or review_only)
         else None
     )
     pulls = (
@@ -212,7 +212,7 @@ def build_main_tools(
             dynamic=True,
             user_id=user_id,
         )
-    } if repo is not None or form == ORCHESTRATE_FORM else {}
+    } if repo is not None or form != QA_FORM else {}
     memory_kinds = (
         QA_KINDS
         if form in (QA_FORM, PLAN_FORM)
@@ -233,7 +233,7 @@ def build_main_tools(
             session_id=session.db_id,
             user_id=user_id,
         )
-    ) if backend is not None and (repo is not None or form == ORCHESTRATE_FORM) else []
+    ) if backend is not None and (repo is not None or form != QA_FORM) else []
     pool.update({tool.name: tool for tool in memory_tools})
     if form in (ORCHESTRATE_FORM, PLAN_FORM):
         reader = "planner" if form == PLAN_FORM else "coding"

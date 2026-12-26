@@ -260,24 +260,27 @@ async def test_invalidate_task_env_is_scoped_idempotent_and_preserves_ttl(tmp_pa
             ]
             return StateGraph(MessagesState).add_node("tools", ToolNode(tools)).add_edge(START, "tools").compile()
 
-        async def invoke(agent, tool_name, **args):
+        async def invoke(agent, tool_name, *, binding_id=web.id, **args):
             message = AIMessage(content="", tool_calls=[{
                 "id": "command", "name": tool_name, "args": args,
             }])
             from ai_coding_harness.session.task_context import TaskContext
             from tests.turn_context import turn_context
 
-            context = turn_context(task=TaskContext(session.id, web.id, "/worktree/web", task_id=current.id))
+            context = turn_context(
+                task=TaskContext(session.id, binding_id, "/worktree/web", task_id=current.id),
+                session=SimpleNamespace(db_id=session.id, user_id=1),
+            )
             result = await agent.ainvoke({"messages": [message]}, context=context)
             return result["messages"][-1].content
 
-        refused = await invoke(graph(primary.id), "invalidateTaskEnv", name="API_TOKEN")
+        agent = graph(None)
+        refused = await invoke(agent, "invalidateTaskEnv", binding_id=primary.id, name="API_TOKEN")
         assert "当前任务不属于" in refused
-        refused = await invoke(graph(other_web.id), "invalidateTaskEnv", name="API_TOKEN")
+        refused = await invoke(agent, "invalidateTaskEnv", binding_id=other_web.id, name="API_TOKEN")
         assert "无法核验" in refused
         assert await credentials.read(target_key) == {"API_TOKEN": "temporary-token", "KEEP": "keep-value"}
 
-        agent = graph(web.id)
         removed = await invoke(agent, "invalidateTaskEnv", name="API_TOKEN")
         duplicate = await invoke(agent, "invalidateTaskEnv", name="API_TOKEN")
         assert "已清除" in removed and "没有可清除" in duplicate

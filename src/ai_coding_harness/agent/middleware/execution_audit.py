@@ -114,6 +114,13 @@ class ExecutionAuditMiddleware(AgentMiddleware, MiddlewareProvider):
                 {**input_detail, **error_detail(exc, audit.terms)},
                 None,
             )
+        turn = getattr(request.runtime, "context", None)
+        task = getattr(turn, "task", None)
+        if task is not None:
+            detail = {**detail, "workspace": {
+                "project_id": getattr(getattr(turn.session, "repo", None), "full_name", None),
+                "session_repo_id": task.session_repo_id, "task_id": task.task_id, "plan_id": task.plan_id,
+            }}
         await audit.finish_record(
             event_id,
             status=status,
