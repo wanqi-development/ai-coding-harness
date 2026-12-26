@@ -12,6 +12,7 @@ from langchain_core.runnables.config import var_child_runnable_config
 from ai_coding_harness.config import Settings
 from ai_coding_harness.session.context import Session
 from ai_coding_harness.session.sandbox_runtime import SandboxRuntime
+from ai_coding_harness.session.task_context import TaskContext
 from ai_coding_harness.tools import git as git_mod
 from ai_coding_harness.tools import plan as plan_mod
 from ai_coding_harness.tools.git import GiteeRepo, build_pr_tools
@@ -193,14 +194,14 @@ class TestRoundStateCapture:
                 return {"number": 88, "html_url": "https://example/pr/88"}
 
         monkeypatch.setattr(git_mod, "build_git_client", lambda *_a, **_kw: _Client())
-        context = turn_context()
+        context = turn_context(session=_session(), task=TaskContext(1, 1, "/repo", task_id=1))
         token = var_child_runnable_config.set(tool_config(context))
         try:
             tool = next(
                 t
                 for t in build_pr_tools(
                     Settings(_env_file=None),
-                    GiteeRepo(owner="owner", repo="repo", token="t"),
+                    GiteeRepo(owner="owner", repo="repo", token="t"), session_id=1,
                 )
                 if t.name == "create_pr"
             )
@@ -223,14 +224,14 @@ class TestRoundStateCapture:
                 return {"number": 99, "html_url": "https://example/pr/99"}
 
         monkeypatch.setattr(git_mod, "build_git_client", lambda *_a, **_kw: _Client())
-        context = turn_context()
+        context = turn_context(session=_session(), task=TaskContext(1, 1, "/repo", task_id=1))
         token = var_child_runnable_config.set(tool_config(context))
         try:
             tool = next(
                 t
                 for t in build_pr_tools(
                     Settings(_env_file=None),
-                    GiteeRepo(owner="owner", repo="repo", token="t"),
+                    GiteeRepo(owner="owner", repo="repo", token="t"), session_id=1,
                 )
                 if t.name == "create_pr"
             )
@@ -268,7 +269,10 @@ class TestRoundStateCapture:
 
         monkeypatch.setattr(git_mod, "build_git_client", lambda *_a, **_kw: _Client())
         monkeypatch.setattr(git_mod.dao, "upsert_pull_request", fake_upsert)
-        context = turn_context()
+        context = turn_context(
+            session=single_repo_session("s", 7, GiteeRepo(owner="owner", repo="repo")),
+            task=TaskContext(7, 1, "/repo", task_id=1, plan_id=57),
+        )
         context.plan.plan_id = 57
         token = var_child_runnable_config.set(tool_config(context))
         try:

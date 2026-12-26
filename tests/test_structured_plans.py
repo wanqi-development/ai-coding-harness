@@ -42,7 +42,7 @@ from tests.interrupt_helpers import submit_choice
 from tests.postgres_database import PostgresTestDatabase, postgres_url
 from tests.session_factory import single_repo_session
 from tests.test_plan_events import FAKE_SETTINGS
-from tests.turn_context import tool_config, turn_context
+from tests.turn_context import bound_context, tool_config, turn_context
 
 
 @pytest.fixture
@@ -312,7 +312,7 @@ async def test_plan_delete_resumes_through_turn_approval(plans):
         assert await dao.plan_status(db, session_id=session_id, plan_id=1) == "closed"
 
 
-async def test_planner_returns_summary_and_preserves_prior_tool_history(plans, caplog):
+async def test_planner_returns_summary_and_preserves_prior_tool_history(plans, caplog, logical_turn_id):
     database, session_id, _ = plans
     tools = _tools(database, session_id)
     draft = "SENTINEL_DRAFT_CONTENT"
@@ -328,8 +328,8 @@ async def test_planner_returns_summary_and_preserves_prior_tool_history(plans, c
         AIMessage(content=child_reply),
     ])
     main = _PlanningModel(replies=[
-        _call("write_todos", "todo", todos=[{"content": "拟定方案", "status": "in_progress"}]),
-        _call("task", "plan", subagent_type="planner", description="制定支付改造方案"),
+        _call("write_todos", "todo", todos=[{"id": "t1", "content": "拟定方案", "status": "in_progress"}]),
+        _call("task", "plan", subagent_type="planner", parent_todo_id="t1", description="制定支付改造方案"),
         AIMessage(content="方案已发布，请确认实施 #1。"),
         AIMessage(content="继续讨论方案。"),
     ])
@@ -432,14 +432,16 @@ async def test_revise_draft_preserves_saved_content_and_rejects_invalid_edits(pl
         assert (step.content_md, step.done_criteria) == ("已保存正文", ["验证"])
 
 
-async def _published_revision_fixture(database, session_id):
+async def _published_revision_fixture(database, session_id, *, binding_id=None):
     tools = _tools(database, session_id)
     await tools["create_plan"].ainvoke({
         "title": "原方案", "content": "保留约束", "parallel_execution": True,
         "steps": [
-            {"step_id": "S1", "goal": "接口", "write_scope": ["src/api.py"]},
-            {"step_id": "S2", "goal": "更新实现", "depends_on": ["S1"]},
-            {"step_id": "S3", "goal": "后续", "depends_on": ["S2"]},
+            {**step, "session_repo_id": binding_id} if binding_id else step for step in (
+                {"step_id": "S1", "goal": "接口", "write_scope": ["src/api.py"]},
+                {"step_id": "S2", "goal": "更新实现", "depends_on": ["S1"]},
+                {"step_id": "S3", "goal": "后续", "depends_on": ["S2"]},
+            )
         ],
     })
     await tools["create_plan"].ainvoke({
@@ -552,9 +554,15 @@ async def test_revision_refuses_terminal_plan(plans, status):
     assert "仅可保存本会话" in await tools["create_plan"].ainvoke({"plan_id": 1, "content": "改写"})
 
 
-async def test_revision_resumes_same_plan_through_main_planner_and_coder(plans, monkeypatch):
+async def test_revision_resumes_same_plan_through_main_planner_and_coder(plans, monkeypatch, logical_turn_id):
     database, session_id, _ = plans
-    tools = await _published_revision_fixture(database, session_id)
+    from ai_coding_harness.db.dao.session_repositories import list_bindings
+
+    async with database.session() as db:
+        await add_binding(db, session_id=session_id, platform="gitee", owner="team", name="project",
+                          url="https://gitee.com/team/project")
+        binding, = await list_bindings(db, session_id)
+    tools = await _published_revision_fixture(database, session_id, binding_id=binding.id)
     repo = RepoSpec(owner="team", repo="project")
     session = single_repo_session(str(uuid.uuid4()), session_id, repo)
     records = TurnRecords(database=database)
@@ -577,12 +585,12 @@ async def test_revision_resumes_same_plan_through_main_planner_and_coder(plans, 
         AIMessage(content="S2 已按新正文开始执行。"),
     ])
     main = _PlanningModel(replies=[
-        _call("write_todos", "todo", todos=[{"content": "修订方案", "status": "in_progress"}]),
-        _call("task", "plan", subagent_type="planner", description="修订原方案 #1"),
+        _call("write_todos", "todo", todos=[{"id": "t1", "content": "修订方案", "status": "in_progress"}]),
+        _call("task", "plan", subagent_type="planner", parent_todo_id="t1", description="修订原方案 #1"),
         _call("get_plan", "manifest", plan_id=1, key="content"),
         _call("updatePlanStatus", "start-plan", plan_id=1, action="start"),
-        _call("write_todos", "todo2", todos=[{"content": "续跑方案", "status": "in_progress"}]),
-        _call("task", "code", subagent_type="coder", description="用原方案 #1 在原分支继续 S2"),
+        _call("write_todos", "todo2", todos=[{"id": "t2", "content": "续跑方案", "status": "in_progress"}]),
+        _call("task", "code", subagent_type="coder", parent_todo_id="t2", description="用原方案 #1 在原分支继续 S2"),
         AIMessage(content="已续跑方案 #1。"),
     ])
     profile = profile_for("coding")
@@ -603,7 +611,7 @@ async def test_revision_resumes_same_plan_through_main_planner_and_coder(plans, 
     )
     from ai_coding_harness.session.task_context import TaskContext
 
-    context = turn_context(task=TaskContext(1, 1, "/repo", task_id=1))
+    context = bound_context(TaskContext(session_id, binding.id, "/repo", task_id=1, plan_id=1, operation="resume"))
     context.plan.bind(1)
     context.plan.record_attempt(1, "S2", 4)
     result = await graph.ainvoke({"messages": [HumanMessage("修订受阻的步骤并继续")]}, config={
@@ -1126,6 +1134,7 @@ async def test_repository_delivery_requires_verified_steps_before_pr(plans, monk
     assert (first_session.repo.repo, first_runtime.task.session_repo_id) == ("backend", backend.id)
 
     async def deliver(binding, repo_name, step_id):
+        from ai_coding_harness.agent.coder_target import CoderTarget
         from ai_coding_harness.session.task_context import TaskContext
         branch = f"harness/plan-1-repo-{binding.repository_id}"
         async with database.session() as db:
@@ -1155,9 +1164,11 @@ async def test_repository_delivery_requires_verified_steps_before_pr(plans, monk
             session_id, binding.id, "/worktree", task_id=task.id, plan_id=1, branch=branch, base_ref="main",
         )
         args = {"task_id": task.id, "title": "change", "body": "tests passed"}
-        context = turn_context(task=bound, session=session)
+        context = turn_context(task=bound, session=session.for_repository(binding.id))
         context.plan.bind(1)
         config = tool_config(context)
+        target = CoderTarget(1, replace(bound, operation="execute"), "sandbox", 0, 0)
+        await target.verify(database, context.session)
         assert "仍有步骤未验收" in await pr.ainvoke(args, config=config)
         client.create_pr.assert_not_awaited()
         async with database.session() as db:
@@ -1167,6 +1178,12 @@ async def test_repository_delivery_requires_verified_steps_before_pr(plans, monk
             assert next_repository_stage(stages).binding == binding
         assert "PR 已创建" in await pr.ainvoke(args, config=config)
         client.create_pr.assert_awaited_once()
+        with pytest.raises(ValueError, match="关联 PR"):
+            await target.verify(database, context.session)
+        delivered = replace(target, task=replace(target.task, pull_request_id=context.task.pull_request_id))
+        expected_error = "方案不在可实施状态" if binding == frontend else "仓库阶段"
+        with pytest.raises(ValueError, match=expected_error):
+            await delivered.verify(database, context.session)
 
     await deliver(backend, "backend", "API")
     first = json.loads(await tools["getPlanDelivery"].ainvoke({"plan_id": 1}))

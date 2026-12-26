@@ -201,7 +201,7 @@ def test_no_clarification_means_no_block() -> None:
     assert clarification_block(None) == ""
 
 
-async def test_native_context_shared_with_subagent_and_isolated_between_turns(monkeypatch):
+async def test_native_context_shared_with_subagent_and_isolated_between_turns(monkeypatch, logical_turn_id):
 
     from langgraph.store.memory import InMemoryStore
 
@@ -237,13 +237,13 @@ async def test_native_context_shared_with_subagent_and_isolated_between_turns(mo
             if not self.child and messages[-1].type == "human":
                 todo = AIMessage(content="", tool_calls=[{
                     "name": "write_todos", "id": "todo",
-                    "args": {"todos": [{"content": "inspect", "status": "in_progress"}]},
+                    "args": {"todos": [{"id": "t1", "content": "inspect", "status": "in_progress"}]},
                 }])
                 return ChatResult(generations=[ChatGeneration(message=todo)])
             if messages[-1].type == "tool" and messages[-1].tool_call_id != "todo":
                 return super()._generate(messages)
             call = {"name": "inspect_turn", "args": {}} if self.child else {
-                "name": "task", "args": {"description": "inspect", "subagent_type": "probe"},
+                "name": "task", "args": {"description": "inspect", "subagent_type": "probe", "parent_todo_id": "t1"},
             }
             message = AIMessage(content="", tool_calls=[dict(call, id="probe-call")])
             return ChatResult(generations=[ChatGeneration(message=message)])

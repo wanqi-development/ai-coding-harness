@@ -13,6 +13,17 @@ if sys.platform == "win32":
         return {"selector": selector_loop_factory}
 
 
+@pytest.fixture
+def logical_turn_id():
+    from ai_coding_harness.server.output_run_context import current_logical_run
+
+    token = current_logical_run.set("test-turn")
+    try:
+        yield
+    finally:
+        current_logical_run.reset(token)
+
+
 @pytest.fixture(autouse=True)
 def database_schemas():
     # Helpers may allocate multiple independent databases in a single test.
