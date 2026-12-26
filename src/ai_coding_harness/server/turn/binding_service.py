@@ -2,6 +2,7 @@
 
 import json
 import logging
+import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import Any
@@ -17,6 +18,8 @@ from ai_coding_harness.session.workspace import Workspace
 
 from .records import TurnRecords
 from .task_target import WorkTarget, bind_work_target
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True, slots=True)
@@ -89,6 +92,7 @@ class WorkspaceBindingService:
             signature = json.dumps(values, sort_keys=True, ensure_ascii=False)
             if call_id and call_id in context.binding_receipts:
                 original, result = context.binding_receipts[call_id]
+                logger.info("workspace_binding_replay version=%s matched=%s", context.binding_version, original == signature)
                 if original == signature:
                     return result
                 context.binding_failed = True
@@ -104,7 +108,7 @@ class WorkspaceBindingService:
                     "绑定工作区失败：" + redact(str(exc), terms),
                 )
             except Exception:
-                logging.getLogger(__name__).exception("绑定任务工作区失败")
+                logger.exception("绑定任务工作区失败")
                 context.binding_failed = True
                 result = context.target_scope.error("BINDING_FAILED", "无法安全准备目标工作区，请核对原目标。")
             if call_id:
@@ -112,6 +116,24 @@ class WorkspaceBindingService:
             return result
 
     async def bind(self, context: TurnContext, target: WorkTarget, *, terms: tuple[str, ...] = ()) -> WorkspaceBindingResult:
+        started = time.monotonic()
+        outcome = "failed"
+        try:
+            result = await self._bind(context, target, terms=terms)
+            outcome = "bound"
+            return result
+        except BindingError as exc:
+            outcome = exc.code
+            raise
+        finally:
+            logger.info(
+                "workspace_binding version=%s outcome=%s duration_ms=%.1f",
+                context.binding_version, outcome, (time.monotonic() - started) * 1000,
+            )
+
+    async def _bind(
+        self, context: TurnContext, target: WorkTarget, *, terms: tuple[str, ...],
+    ) -> WorkspaceBindingResult:
         if context.plan.awaiting_confirmation_id is not None and target.operation in {"execute", "resume"}:
             raise BindingError(
                 "PLAN_AWAITING_CONFIRMATION",

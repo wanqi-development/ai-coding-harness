@@ -93,9 +93,11 @@ Coding 主控在每次模型调用前收到本轮工作区绑定状态、操作�
 
 入口为 `agent/middleware/work_task_binding.py`、`tools/register.py`、`tools/git.py` 和 `agent/middleware/boundary.py`。
 
-新轮次使用绑定版本 2。openWorkTask 单独调用 WorkspaceBindingService.bind_tool，本轮 TurnContext 在工作区准备成功后更新。同一图继续执行，混合批次在工具分发前整批拒绝。QA 转交结束后恢复会话只读视图。
+WORKSPACE_DIRECT_BINDING_ENABLED 默认关闭，新轮次沿用版本 1 的内部中断。开启后，新轮次使用版本 2。openWorkTask 单独调用 WorkspaceBindingService.bind_tool，本轮 TurnContext 在工作区准备成功后更新。同一图继续执行，混合批次在工具分发前整批拒绝。QA 转交结束后恢复会话只读视图。
 
-Git、凭证及人工审批仍保存检查点。恢复时由 WorkspaceBindingService.restore 重新核验原目标，按原中断 ID 消费审批结果。缺少版本号的历史检查点沿用旧绑定中断，未知版本或不完整的新版快照停止恢复。
+Git、凭证及人工审批的检查点保存图版本和绑定方式。切换开关只影响新轮次，恢复不读取当前开关。恢复时由 WorkspaceBindingService.restore 重新核验原目标，按原中断 ID 消费审批结果。缺少版本号的历史检查点沿用旧绑定中断，阶段三仅有 binding_version 的记录按该版本恢复。版本未知、方式冲突或新版快照不完整时停止恢复。
+
+先在测试环境启用，再对小范围新轮次启用。按执行记录核对“主智能体构建完成”日志、workspace_binding 的耗时与结果、workspace_binding_replay 的参数匹配情况和 workspace_restore_failed。结合工具审计核对任务、仓库、审批和实际副作用。发现误绑、越权或重复执行时关闭开关，保留在途检查点、工作树和事件。此开关不启用 Coder 并行工作流。
 
 ### 结构化目标与授权判断
 

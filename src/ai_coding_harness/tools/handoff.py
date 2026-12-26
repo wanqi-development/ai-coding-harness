@@ -420,7 +420,7 @@ def build_handoff_tools(ctx: HandoffContext) -> list[BaseTool]:
             )
         finally:
             # The interrupted inner graph needs its workspace until the approval snapshot is saved.
-            if ctx.form == QA_FORM and not paused and turn_context.binding_service is not None:
+            if ctx.form == QA_FORM and not paused:
                 turn_context.restore_qa_view()
             if token is not None:
                 var_child_runnable_config.reset(token)

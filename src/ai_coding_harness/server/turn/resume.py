@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 from collections.abc import AsyncIterator
 from typing import TYPE_CHECKING, Any
 
@@ -32,6 +33,9 @@ from .records import TurnRecords
 
 if TYPE_CHECKING:
     from .runner import TurnExecutor
+
+
+logger = logging.getLogger(__name__)
 
 
 class ResumeTurn:
@@ -127,6 +131,7 @@ class ResumeTurn:
             execution = continuation.workspace_checkpoint()
             session, runtime = await self._restore_workspace(session, runtime, execution)
         except ValueError as exc:
+            logger.warning("workspace_restore_failed session_id=%s", session.db_id)
             yield {"type": "error", "error": str(exc)}
             yield {"type": "done"}
             return

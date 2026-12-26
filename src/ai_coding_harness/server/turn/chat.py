@@ -154,6 +154,7 @@ class ChatTurn:
             yield {"type": "done"}
             return
         context = TurnContext(session, runtime, request, accounting)
+        context.binding_version = 2 if settings.workspace_direct_binding_enabled else 1
         paused = False
         try:
             agent = self._manager.get_agent(runtime, session, profile_for(intent))

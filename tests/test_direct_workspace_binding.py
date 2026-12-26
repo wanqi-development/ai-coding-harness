@@ -174,6 +174,10 @@ async def test_direct_binding_then_real_interrupt_rebuild(choice):
 
 @pytest.mark.parametrize("state", [
     {"binding_version": 3},
+    {"binding_version": True},
+    {"binding_version": 2, "graph_version": 1, "binding_mode": "direct", "task_context": None},
+    {"binding_version": 1, "graph_version": 1, "binding_mode": "direct"},
+    {"binding_mode": "interrupt"},
     {"binding_version": 2},
     {"binding_version": 2, "task_context": {"session_id": 1, "session_repo_id": 3, "task_id": 5}},
 ])

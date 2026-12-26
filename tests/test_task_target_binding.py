@@ -41,9 +41,12 @@ from tests.postgres_database import PostgresTestDatabase, postgres_url
     ("delivery", "qa_handoff", "by_task"), [(True, False, False), (False, False, False), (True, True, False), (True, False, True)],
     ids=["short-reply-plan-79", "new-session-pr-39", "qa-handoff-plan-79", "explicit-task-plan-79"],
 )
-async def test_target_is_bound_inside_executor_ignoring_old_task_9(tmp_path, monkeypatch, delivery, qa_handoff, by_task):
+@pytest.mark.parametrize("direct", [False, True], ids=["interrupt", "direct"])
+async def test_target_is_bound_inside_executor_ignoring_old_task_9(
+    tmp_path, monkeypatch, delivery, qa_handoff, by_task, direct,
+):
     settings = Settings(
-        _env_file=None, database_url=postgres_url(),
+        _env_file=None, database_url=postgres_url(), workspace_direct_binding_enabled=direct,
     )
     database = PostgresTestDatabase(settings)
     await database.prepare()
@@ -170,8 +173,8 @@ async def test_target_is_bound_inside_executor_ignoring_old_task_9(tmp_path, mon
 
             def report(state, config: RunnableConfig):
                 turn = current_turn()
-                assert turn.runtime is not runtime
-                assert "chosen-target" in turn.binding_receipts
+                assert (turn.runtime is not runtime) == direct
+                assert ("chosen-target" in turn.binding_receipts) == direct
                 published.append(turn.runtime)
                 assert len([m for m in state["messages"] if getattr(m, "tool_call_id", None) == "chosen-target"]) == 1
                 assert turn.task.task_id not in (None, 9)
@@ -213,9 +216,9 @@ async def test_target_is_bound_inside_executor_ignoring_old_task_9(tmp_path, mon
         frames = [frame async for frame in turn.chat(session, message)]
         assert any(frame["type"] == "ai" and frame["content"] == "bound" for frame in frames), frames
         assert frames[-1] == {"type": "done"}
-        assert [runtime.task.session_repo_id if isinstance(runtime, Workspace) else None for runtime, _ in assemblies] == (
-            [None, None] if qa_handoff else [None]
-        )
+        builds = 2 if qa_handoff else 1
+        expected = [None] * builds + ([] if direct else [binding.id] * builds)
+        assert [r.task.session_repo_id if isinstance(r, Workspace) else None for r, _ in assemblies] == expected
         if not delivery:
             flow = ResumeTurn(settings=settings, database=database, manager=manager,
                                 approvals=None, records=records, executor=executor)

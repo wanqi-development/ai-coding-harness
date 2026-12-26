@@ -63,6 +63,8 @@ class TurnContinuation:
         return cls(
             state={
                 "binding_version": context.binding_version,
+                "graph_version": context.binding_version,
+                "binding_mode": "direct" if context.binding_version == 2 else "interrupt",
                 "intent_context": {
                     "previous_intent": context.request.previous_intent,
                     "dialogue": [dict(item) for item in context.request.dialogue],
@@ -108,11 +110,20 @@ class TurnContinuation:
     def binding_failed(self) -> bool:
         return bool((self.state.get("runtime_state") or {}).get("work_target_binding_failed"))
 
+    def _binding_version(self) -> int:
+        version = self.state.get("binding_version", 1)
+        if type(version) is not int or version not in (1, 2):
+            raise ValueError("审批工作区版本不受支持，请重新发起请求。")
+        if "graph_version" in self.state or "binding_mode" in self.state:
+            mode = "direct" if version == 2 else "interrupt"
+            graph = self.state.get("graph_version")
+            if type(graph) is not int or graph != version or self.state.get("binding_mode") != mode:
+                raise ValueError("审批图版本与工作区绑定方式不匹配，请重新发起请求。")
+        return version
+
     def workspace_checkpoint(self) -> dict[str, Any]:
         """Return untrusted identifiers, never an executable TaskContext."""
-        version = self.state.get("binding_version", 1)
-        if version not in (1, 2):
-            raise ValueError("审批工作区版本不受支持，请重新发起请求。")
+        version = self._binding_version()
         if version == 2 and "task_context" not in self.state:
             raise ValueError("审批缺少工作区快照，请重新发起请求。")
         if "task_context" in self.state:
@@ -163,7 +174,7 @@ class TurnContinuation:
         request = TurnRequest(**(saved.get("intent_context") or {}))
         request.message = message
         context = TurnContext(session, runtime, request, accounting)
-        context.binding_version = saved.get("binding_version", 1)
+        context.binding_version = self._binding_version()
         context.expired_credential_names = {
             key: list(names) for key, names in runtime_state.get("expired_credential_names", {}).items()
         }

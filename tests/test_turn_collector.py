@@ -60,6 +60,9 @@ def test_checkpoint_keeps_only_binding_identity_and_does_not_grant_execution():
     assert saved.binding_failed
     resumed = saved.restore_context(context.session, context.runtime, message="continue")
     assert resumed.binding_version == 2
+    assert saved.state.pop("graph_version") == 2
+    assert saved.state.pop("binding_mode") == "direct"
+    assert saved.workspace_checkpoint() == task.checkpoint()  # phase three snapshot
     saved.state.pop("binding_version")
     assert saved.restore_context(context.session, context.runtime, message="continue").binding_version == 1
     assert resumed.plan.plan_id == 88 and not hasattr(resumed, "task_context")
