@@ -19,8 +19,8 @@ from opensandbox.exceptions import (
 
 from ai_coding_harness.config import Settings
 from ai_coding_harness.sandbox import proxy as proxy_mod
-from ai_coding_harness.sandbox.types import CommandResult
 from ai_coding_harness.sandbox.proxy import OpenSandboxProxy
+from ai_coding_harness.sandbox.types import CommandResult
 
 
 class FakeSandbox:
@@ -217,6 +217,7 @@ async def test_probe_failure_reconnects_before_rebuilding() -> None:
     assert provider.create_calls == 0  # 沙箱还在，不重建
     assert rebuilt == []  # 重连不算重建，不通知回填
     assert proxy.id == "sb-new"
+    assert proxy.generation == 1
     assert new.run_calls == ["ls"]
 
 

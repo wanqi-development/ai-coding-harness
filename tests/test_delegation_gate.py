@@ -9,6 +9,7 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from typing import Any
 
 import pytest
@@ -16,12 +17,15 @@ from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from langchain_core.runnables.config import var_child_runnable_config
 from langgraph.prebuilt.tool_node import ToolCallRequest
 
+from ai_coding_harness.agent.coder_target import active_coder_target
 from ai_coding_harness.agent.middleware import (
     DelegationGateMiddleware,
     LoopGuardMiddleware,
 )
+from ai_coding_harness.agent.middleware.boundary import BoundaryMiddleware
+from ai_coding_harness.safety.policy import policy_for
 from ai_coding_harness.session.task_context import TaskContext
-from tests.turn_context import tool_config, turn_context
+from tests.turn_context import bound_context, tool_config, turn_context
 
 
 @pytest.fixture
@@ -123,7 +127,9 @@ async def test_coder_delegation_uses_verified_turn_binding(use_state, messages_a
         1, 1, "/repo", task_id=16,
         operation=condition if condition in {"verify", "repair", "deliver"} else "execute",
     )
-    context = turn_context(task=task)
+    if condition == "repair":
+        task = replace(task, review_id=7, submission_id=8, reviewed_sha="a" * 40)
+    context = bound_context(task)
     context.binding_failed = condition == "failed"
     if condition == "scope-failed":
         context.target_scope.failure = "TARGET_MISMATCH"
@@ -140,6 +146,51 @@ async def test_coder_delegation_uses_verified_turn_binding(use_state, messages_a
     allowed = condition in {"execute", "repair", "deliver"}
     assert handler.calls == int(allowed)
     assert (result.status != "error") == allowed
+
+
+@pytest.mark.parametrize("change", [
+    "backend", "generation", "sandbox", "credentials", "branch", "directory", "repository", "plan", "progress", "review",
+])
+async def test_coder_tools_stay_on_delegated_target(use_state, change):
+    task = TaskContext(
+        1, 1, "/repo", task_id=16, plan_id=4, operation="repair", review_id=7,
+        submission_id=8, reviewed_sha="a" * 40, progress_sha="b" * 40,
+    )
+    context = bound_context(task)
+    context.plan.bind(4, delivery_only=True)
+    var_child_runnable_config.set(tool_config(context))
+    request = _request("task", None)
+    request.tool_call["args"] = {"subagent_type": "coder"}
+    tool = _Handler()
+
+    async def delegate(_):
+        assert active_coder_target.get().task.task_id == 16
+        workspace = context.workspace
+        if change == "generation":
+            workspace.sandbox.generation += 1
+        elif change == "sandbox":
+            workspace.sandbox.id = "replacement"
+        elif change == "credentials":
+            context.base_workspace[1].credential_version += 1
+        elif change == "backend":
+            context.runtime = replace(workspace, backend=object())
+        elif change == "repository":
+            context.session.target_binding.id = 2
+        elif change == "plan":
+            context.plan.bind(4)
+        else:
+            changes = {
+                "branch": {"branch": "other"}, "directory": {"repo_dir": "/other"},
+                "progress": {"progress_sha": "c" * 40}, "review": {"review_id": 10},
+            }
+            context.runtime = replace(workspace, task=replace(task, **changes[change]))
+        return await BoundaryMiddleware(policy_for("coder")).awrap_tool_call(_request("read_file", None), tool)
+
+    result = await DelegationGateMiddleware().awrap_tool_call(request, delegate)
+    allowed = change in {"backend", "progress"}
+    assert tool.calls == int(allowed)
+    assert (result.status != "error") == allowed
+    assert active_coder_target.get() is None
 
 
 class TestFirstDelegation:

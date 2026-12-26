@@ -40,9 +40,11 @@ from langchain.agents.middleware import AgentMiddleware, ToolCallRequest
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from langgraph.types import Command
 
+from ai_coding_harness.agent.coder_target import CoderTarget, active_coder_target
 from ai_coding_harness.agent.middleware.base import MiddlewareContext, MiddlewareProvider
 from ai_coding_harness.agent.turn_context import current_plan, current_task, current_turn
 from ai_coding_harness.core.stream import TASK_TOOL, TODO_TOOL, subagent_name
+from ai_coding_harness.db import Database
 from ai_coding_harness.observability.logging import MAIN_AGENT
 
 logger = logging.getLogger(__name__)
@@ -50,6 +52,13 @@ logger = logging.getLogger(__name__)
 
 class DelegationGateMiddleware(AgentMiddleware, MiddlewareProvider):
     """主控专用：每次 ``task`` 之前都必须有一段新的 ``write_todos``。"""
+
+    def __init__(self, database: Database | None = None):
+        self._database = database
+
+    @classmethod
+    def build(cls, context: MiddlewareContext) -> DelegationGateMiddleware:
+        return cls(context.services.database)
 
     @classmethod
     def should_load(cls, context: MiddlewareContext) -> bool:
@@ -72,11 +81,7 @@ class DelegationGateMiddleware(AgentMiddleware, MiddlewareProvider):
             )
 
         messages = _messages(request.state)
-        if not messages:
-            logger.debug("委派闸门：拿不到消息历史，按直通处理（只应出现在脚本/单测）")
-            return await handler(request)
-
-        if not _todo_updated_since_boundary(messages, str(call.get("id") or "")):
+        if messages and not _todo_updated_since_boundary(messages, str(call.get("id") or "")):
             logger.warning(
                 "委派闸门拦下 `task`：这一段还没有新的 `write_todos`，不派子智能体",
                 extra={"agent": MAIN_AGENT},
@@ -109,6 +114,22 @@ class DelegationGateMiddleware(AgentMiddleware, MiddlewareProvider):
                     tool_call_id=current_call_id,
                     status="error",
                 )
+            try:
+                turn = current_turn()
+                target = CoderTarget.capture(turn)
+                if self._database is not None:
+                    await target.verify(self._database, turn.session)
+                    if target != CoderTarget.capture(turn):
+                        raise ValueError("核验期间委派目标已变化，请重新绑定。")
+            except ValueError as exc:
+                return ToolMessage(
+                    content=f"{exc}本轮未派发 coder。", name=name, tool_call_id=current_call_id, status="error",
+                )
+            token = active_coder_target.set(target)
+            try:
+                return await handler(request)
+            finally:
+                active_coder_target.reset(token)
         return await handler(request)
 
 

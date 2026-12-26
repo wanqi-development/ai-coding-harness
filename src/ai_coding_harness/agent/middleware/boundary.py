@@ -33,6 +33,7 @@ from langchain.agents.middleware import (
 from langchain_core.messages import AIMessage, ToolMessage
 from langgraph.types import Command, interrupt
 
+from ai_coding_harness.agent.coder_target import coder_target_changed
 from ai_coding_harness.agent.middleware.base import MiddlewareContext, MiddlewareProvider
 from ai_coding_harness.agent.turn_context import TurnContext, current_turn
 from ai_coding_harness.constants.paths import draft_root, import_root
@@ -213,6 +214,8 @@ class BoundaryMiddleware(AgentMiddleware, MiddlewareProvider):
         turn = getattr(request.runtime, "context", None)
         if not isinstance(turn, TurnContext):
             turn = current_turn()
+        if coder_target_changed(turn):
+            return self._tool_error(request, "Coder 委派目标或沙箱版本已变化，请停止执行并重新核对原任务。")
         policy, approval = self._resolve_turn(turn)
         if bindings and len(batch) != 1:
             return self._tool_error(request, "请先单独调用 openWorkTask 绑定工作区，再执行其他工具。")

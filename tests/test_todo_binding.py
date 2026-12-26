@@ -44,13 +44,13 @@ from ai_coding_harness.agent.tokens.tokenizers.local import LocalTokenizer
 from ai_coding_harness.server.output_run_context import current_logical_run
 from ai_coding_harness.session.task_context import TaskContext
 from tests.agent_middleware import middleware_context
-from tests.turn_context import tool_config, turn_context
+from tests.turn_context import bound_context, tool_config
 
 
 @pytest.fixture(autouse=True)
 def logical_run():
     run = current_logical_run.set("run-1")
-    config = var_child_runnable_config.set(tool_config(turn_context(
+    config = var_child_runnable_config.set(tool_config(bound_context(
         task=TaskContext(1, 1, "/repo", task_id=16, operation="execute"),
     )))
     yield
@@ -314,7 +314,10 @@ class LocalRegistry(TokenizerRegistry):
 async def test_real_native_write_task_graph_retry_and_private_checkpoint(native_tools, monkeypatch):
     child_inputs = []
 
+    from ai_coding_harness.agent.coder_target import active_coder_target
+
     def child(state):
+        assert active_coder_target.get().task.task_id == 16
         child_inputs.append(state)
         return {"messages": [AIMessage("完成") ]}
 
@@ -335,7 +338,7 @@ async def test_real_native_write_task_graph_retry_and_private_checkpoint(native_
                         subagents=[{"name": "coder", "description": "编码", "runnable": RunnableLambda(child)}])
     config = {"configurable": {"thread_id": "native"}}
     result = await graph.ainvoke({"messages": [HumanMessage("执行")]}, config,
-                                context=turn_context(task=TaskContext(1, 1, "/repo", task_id=16, operation="execute")))
+                                context=bound_context(task=TaskContext(1, 1, "/repo", task_id=16, operation="execute")))
     assert result["messages"][-1].content == "结束"
     assert next(msg for msg in result["messages"] if isinstance(msg, ToolMessage)).status == "error"
     snapshot = await graph.aget_state(config)

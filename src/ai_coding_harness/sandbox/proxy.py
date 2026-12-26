@@ -113,6 +113,11 @@ class OpenSandboxProxy:
         }
 
     @property
+    def generation(self) -> int:
+        """Changes when recovery replaces the live client, even for the same sandbox ID."""
+        return self._generation
+
+    @property
     def id(self) -> str:
         return self._client.id
 
