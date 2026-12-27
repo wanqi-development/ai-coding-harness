@@ -777,7 +777,8 @@ def build_structured_plan_tools(
             attempt_count = len(attempts)
             claim = _claim_identity(step)
             run_id = current_logical_run.get()
-            failures = evidence.get("failures", 0) if evidence.get("failure_run") == (run_id or "") else 0
+            failure_scope = structured.failure_scope()
+            failures = evidence.get("failures", 0) if evidence.get("failure_run") == failure_scope else 0
             owner = claim.get("task_id")
             if step.status == "running" and owner is not None and (bound is None or owner != bound.task_id):
                 return "该步骤由其他执行任务领取。"
@@ -894,7 +895,7 @@ def build_structured_plan_tools(
                     step.evidence["requires_replan"] = True
                 if status == "failed":
                     failures += 1
-                    step.evidence.update(failure_reason=failure_reason, failure_run=run_id or "", failures=failures)
+                    step.evidence.update(failure_reason=failure_reason, failure_run=failure_scope, failures=failures)
                 else:
                     step.evidence.pop("failure_reason", None)
                 step.execution_token = None

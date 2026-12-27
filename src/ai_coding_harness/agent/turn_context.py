@@ -92,6 +92,7 @@ class TurnContext:
         "pr",
         "preferences",
         "request",
+        "retry_scope",
         "runtime",
         "session",
         "skills",
@@ -104,6 +105,9 @@ class TurnContext:
         request: TurnRequest, accounting: TurnAccounting | None = None,
     ) -> None:
         self.binding_service: WorkspaceBindingService | None = None
+        from uuid import uuid4
+
+        self.retry_scope = uuid4().hex
         self.binding_version = 2
         self.binding_lock = asyncio.Lock()
         self.binding_receipts: dict[str, tuple[str, str]] = {}

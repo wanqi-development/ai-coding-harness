@@ -64,7 +64,8 @@ class TurnContinuation:
             state={
                 "binding_version": context.binding_version,
                 "graph_version": context.binding_version,
-                "binding_mode": "direct" if context.binding_version == 2 else "interrupt",
+                "binding_mode": "direct",
+                "retry_scope": context.retry_scope,
                 "intent_context": {
                     "previous_intent": context.request.previous_intent,
                     "dialogue": [dict(item) for item in context.request.dialogue],
@@ -112,11 +113,11 @@ class TurnContinuation:
         return bool((self.state.get("runtime_state") or {}).get("work_target_binding_failed"))
 
     def _binding_version(self) -> int:
-        version = self.state.get("binding_version", 1)
-        if type(version) is not int or version not in (1, 2):
+        version = self.state.get("binding_version", 2)
+        if type(version) is not int or version != 2:
             raise ValueError("审批工作区版本不受支持，请重新发起请求。")
         if "graph_version" in self.state or "binding_mode" in self.state:
-            mode = "direct" if version == 2 else "interrupt"
+            mode = "direct"
             graph = self.state.get("graph_version")
             if type(graph) is not int or graph != version or self.state.get("binding_mode") != mode:
                 raise ValueError("审批图版本与工作区绑定方式不匹配，请重新发起请求。")
@@ -140,23 +141,7 @@ class TurnContinuation:
                 if not required <= checkpoint.keys():
                     raise ValueError("审批工作区快照不完整，请重新发起请求。")
             return dict(checkpoint)
-        # Older approvals split the binding between runtime_state and the tool response.
-        runtime = self.state.get("runtime_state") or {}
-        payload = self.state.get("work_task_payload") or {}
-        if not isinstance(runtime, dict) or not isinstance(payload, dict):
-            raise ValueError("审批任务信息无效。")  # noqa: TRY004 - invalid persisted approval uses the validation error path
-        result = {key: payload[key] for key in (
-            "session_id", "session_repo_id", "task_id", "plan_id", "pull_request_id", "branch", "base_ref",
-        ) if key in payload}
-        for key, old in (("task_id", "work_task_id"), ("session_repo_id", "execution_session_repo_id"),
-                         ("plan_id", "execution_plan_id"), ("pr_number", "execution_pr_number")):
-            if runtime.get(old) is not None:
-                if key in result and result[key] != runtime[old]:
-                    raise ValueError("审批任务信息不一致。")
-                result[key] = runtime[old]
-        if result:
-            result["operation"] = "deliver" if runtime.get("delivery_only") else "resume"
-        return result
+        return {}
 
     def restore_context(
         self, session: Session, runtime: SandboxRuntime | Workspace, *, message: str,
@@ -176,6 +161,7 @@ class TurnContinuation:
         request.message = message
         context = TurnContext(session, runtime, request, accounting)
         context.binding_version = self._binding_version()
+        context.retry_scope = saved.get("retry_scope") or context.retry_scope
         context.expired_credential_names = {
             key: list(names) for key, names in runtime_state.get("expired_credential_names", {}).items()
         }

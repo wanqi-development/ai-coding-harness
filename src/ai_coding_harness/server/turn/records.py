@@ -339,7 +339,7 @@ class TurnRecords:
                 return plan.id
             if resume and plan.status == structured.AWAITING_CONFIRMATION:
                 raise ValueError(
-                    f"方案 #{plan.id} 正在等待确认，核对用户实施授权后用 operation=execute 绑定该方案。"
+                    f"方案 #{plan.id} 正在等待确认，核对用户实施授权后用 startTaskWork 启动该方案。"
                 )
             if getattr(plan, "format_version", 1) != structured.STRUCTURED_FORMAT:
                 if requested is None:
@@ -351,9 +351,7 @@ class TurnRecords:
                 if resume:
                     raise ValueError(
                         f"方案 #{plan.id} 已失败，resume 不会重置失败步骤。"
-                        '若用户已授权按原方案重试，本轮直接重新调用 openWorkTask，保留原目标和授权范围，'
-                        '改传 operation="execute"。'
-                        "绑定成功后方案自动进入 executing，再派 Coder。不要用 updatePlanStatus 代替重试。"
+                        "若用户已授权按原方案重试，打开原任务后调用 startTaskWork。"
                         "若需修改方案，请先用 create_plan 修正。未获重试授权时先向用户确认。"
                     )
                 if not await structured.lock_structured_plan(
@@ -364,7 +362,10 @@ class TurnRecords:
                 ):
                     raise ValueError(f"方案 #{plan.id} 状态已变化，请重新核对。")
                 now = datetime.now(UTC).isoformat()
-                for step in await structured.list_plan_steps(db, plan.id):
+                failed_steps = await structured.list_plan_steps(db, plan.id)
+                if any(step.status == "failed" and (step.evidence or {}).get("requires_replan") for step in failed_steps):
+                    raise ValueError("步骤要求重新规划，请先修正方案再实施。")
+                for step in failed_steps:
                     if step.status == "failed":
                         structured.reset_failed_step(step, reset_at=now)
                 plan.status = "pending"

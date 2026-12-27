@@ -269,15 +269,10 @@ async def test_credentials_are_submitted_once_and_restored_by_replacement_worker
             target for target in (primary, binding) if target.id == runtime.task.session_repo_id
         ))
         approvals = ApprovalStore(settings=settings, database=database, manager=manager)
-        if mode == "consumed-before-restart":
-            continuation = {"runtime_state": {
-                "work_task_id": task_id, "execution_plan_id": 17, "execution_session_repo_id": binding.id,
-            }}
-        else:
-            continuation = {"task_context": TaskContext(
-                session.db_id, binding.id, opening_cwd, task_id=task_id, plan_id=17,
-                branch="feature/test", base_ref="main", operation="execute",
-            ).checkpoint()}
+        continuation = {"task_context": TaskContext(
+            session.db_id, binding.id, opening_cwd, task_id=task_id, plan_id=17,
+            branch="feature/test", base_ref="main", operation="execute",
+        ).checkpoint()}
         payload = await approvals.bind_interrupt(
             session, approval_id, pending.id, message="run tests", intent="coding", state=continuation,
         )

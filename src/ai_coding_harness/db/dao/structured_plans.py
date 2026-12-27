@@ -80,10 +80,16 @@ async def missing_step_details(db: AsyncSession, plan_id: int) -> list[str]:
     return list(rows.scalars())
 
 
-async def step_index(db: AsyncSession, plan_id: int) -> list[dict]:
+def failure_scope() -> str:
+    from ai_coding_harness.agent.turn_context import current_turn
     from ai_coding_harness.server.output_run_context import current_logical_run
 
-    run = current_logical_run.get() or ""
+    turn = current_turn()
+    return current_logical_run.get() or (turn.retry_scope if turn else "")
+
+
+async def step_index(db: AsyncSession, plan_id: int) -> list[dict]:
+    run = failure_scope()
     rows = await db.execute(
         select(
             PlanStep.step_id, PlanStep.goal, PlanStep.depends_on, PlanStep.write_scope,

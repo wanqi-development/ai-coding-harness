@@ -806,6 +806,7 @@ async def test_removed_skill_does_not_block_resuming_graph(monkeypatch, caplog):
             "intent": "coding", "message": "继续",
             "state": {
                 "intent_context": {"previous_intent": "qa", "dialogue": []},
+                "task_context": None,
                 "runtime_state": {"skill_snapshot": {"catalog": {}, "versions": [["coder", "compile", 7]]}},
             },
         },
