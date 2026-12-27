@@ -23,7 +23,7 @@ async def test_handoff_maps_reordered_repositories_and_keeps_delivered_stage(mon
 
     source = Row(id=1, user_id=7, status="archived", workspace_id="ws", title="title")
     entry = Row(session_id=1, successor_session_id=None)
-    child = Row(id=2)
+    child = Row(id=2, user_id=7)
     monkeypatch.setattr(handoff, "create_context_branch", AsyncMock(return_value=child))
     monkeypatch.setattr(handoff, "list_bindings", AsyncMock(side_effect=[
         [binding(10, 100, "api"), binding(11, 101, "web")],
@@ -35,6 +35,7 @@ async def test_handoff_maps_reordered_repositories_and_keeps_delivered_stage(mon
     done = Row(session_repo_id=11, identity=Row(id=101), pull_request_id=5)
     task = Row(id=4, user_id=7, session_id=1, plan_id=79, repositories=[api, done])
     db = AsyncMock()
+    db.execute.return_value = []
     db.scalars.side_effect = [[plan], [link], [step], [checkout]]
     assert await handoff.transfer_workspace(db, source, entry, [], [task]) is child
     assert child.workspace_id == "ws"

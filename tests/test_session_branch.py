@@ -132,6 +132,10 @@ async def test_archive_handoff_persists_plan_and_workspace():
                 db, session=Session.from_row(source), title="task", requirement_summary="work",
                 branch="feature/task", **scope,
             )
+            await dao.append_task_submission(
+                db, session=Session.from_row(source), task_id=task.id, **scope, branch="feature/task",
+                base_ref="main", commit_sha="b" * 40, head_sha="", summary="change",
+            )
             await dao.add_record(db, session_id=source.id, type="assistant", content="progress",
                                  extra={"completed_checkpoint_id": "cp"})
             rows = await live_conversation(db, source.id, None)
@@ -146,6 +150,8 @@ async def test_archive_handoff_persists_plan_and_workspace():
             assert binding.id != original.id and binding.repository_id == original.repository_id
             resumed, = await unfinished_session_tasks(db, session_id=child_id, user_id=1)
             assert (resumed.id, resumed.repositories[0].session_repo_id, resumed.repositories[0].branch) == (task_id, binding.id, "feature/task")
+            receipt, = await dao.submissions_for(db, task_id)
+            assert (receipt.session_repo_id, receipt.commit_sha) == (binding.id, "b" * 40)
             assert (await db.get(Plan, plan_id)).session_id == child_id
             for model in (PlanRepository, PlanCheckout, PlanStep):
                 assert await db.scalar(select(model.session_repo_id).where(model.plan_id == plan_id)) == binding.id

@@ -12,6 +12,7 @@ from ai_coding_harness.db.models import (
     PlanRepository,
     PlanStep,
     SessionArchive,
+    TaskSubmission,
     WorkTask,
 )
 from ai_coding_harness.sandbox.volumes import build_workspace_volume
@@ -62,10 +63,20 @@ async def transfer_workspace(
             for row in await db.scalars(select(model).where(model.plan_id.in_(plan_ids)).with_for_update()):
                 row.session_repo_id = remap(row.session_repo_id)
 
+    task_ids = [task.id for task in tasks]
+    receipts = select(
+        TaskSubmission.id, TaskSubmission.task_id, TaskSubmission.session_repo_id, TaskSubmission.commit_sha,
+    ).where(TaskSubmission.task_id.in_(task_ids))
+    expected = {
+        (item.id, item.task_id, remap(item.session_repo_id), item.commit_sha)
+        for item in await db.execute(receipts.with_for_update())
+    }
     # Transfer all repositories of each task, including already delivered stages.
     for task in tasks:
         if task.user_id != source.user_id or task.session_id != source.id:
             raise ArchiveConflict(f"任务 #{task.id} 的归属不匹配。")
+        if not task.repositories or task.user_id != child.user_id:
+            raise ArchiveConflict(f"任务 #{task.id} 的仓库或接收用户不匹配。")
         for row in task.repositories:
             target = remap(row.session_repo_id)
             if row.identity.id != old[row.session_repo_id].repository_id:
@@ -73,4 +84,6 @@ async def transfer_workspace(
             row.session_repo_id = target
         task.session_id = child.id
     await db.flush()
+    if set(await db.execute(receipts)) != expected:
+        raise ArchiveConflict("移交后提交记录与任务仓库不一致，已停止移交。")
     return child
