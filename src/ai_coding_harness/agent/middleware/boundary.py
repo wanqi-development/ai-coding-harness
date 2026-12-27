@@ -84,13 +84,13 @@ class BoundaryMiddleware(AgentMiddleware, MiddlewareProvider):
             return cls(policy)
         if context.needs_repository:
             business_tools = {
-                "getActiveWorkTask", "recordTaskSubmission", "updateWorkTask",
+                "recordTaskSubmission", "updateWorkTask",
                 "get_pr_info", "list_pr_comments", "create_pr", "comment_pr", "close_pr",
             } if context.is_main and context.profile.can_deliver else set()
             policy = replace(policy, writes_project=False, write_roots=(), hidden_tools=policy.hidden_tools | {
                 "execute", "ls", "read_file", "glob", "grep", "edit_file", "write_file",
                 "sync_repo_code", "getExecutionEnvironment", "read_repo_memory", "save_repo_memory",
-                "getActiveWorkTask", "recordTaskSubmission", "updateWorkTask",
+                "recordTaskSubmission", "updateWorkTask",
                 "get_pr_info", "list_pr_comments", "create_pr", "comment_pr", "close_pr",
             } - business_tools)
         approval = GitApprovalContext(
@@ -143,18 +143,21 @@ class BoundaryMiddleware(AgentMiddleware, MiddlewareProvider):
             self._settings,
             project_root_override=task.repo_dir if task else None,
         )
+        if self._policy_role == "coder" and (not task or not task.task_id or task.operation == "verify"):
+            policy = replace(policy, writes_project=False, write_roots=(),
+                             hidden_tools=policy.hidden_tools | {"execute", "write_file", "edit_file"})
         needs_repository = self._policy_role != "qa" and (
             task is None or task.session_repo_id is None or turn.binding_failed
         )
         if needs_repository:
             business_tools = {
-                "getActiveWorkTask", "recordTaskSubmission", "updateWorkTask",
+                "recordTaskSubmission", "updateWorkTask",
                 "get_pr_info", "list_pr_comments", "create_pr", "comment_pr", "close_pr",
             } if self._is_main and self._can_deliver else set()
             policy = replace(policy, writes_project=False, write_roots=(), hidden_tools=policy.hidden_tools | {
                 "execute", "ls", "read_file", "glob", "grep", "edit_file", "write_file",
                 "sync_repo_code", "getExecutionEnvironment", "read_repo_memory", "save_repo_memory",
-                "getActiveWorkTask", "recordTaskSubmission", "updateWorkTask",
+                "recordTaskSubmission", "updateWorkTask",
                 "get_pr_info", "list_pr_comments", "create_pr", "comment_pr", "close_pr",
             } - business_tools)
         approval = None
@@ -172,9 +175,6 @@ class BoundaryMiddleware(AgentMiddleware, MiddlewareProvider):
         request: ModelRequest,
         handler: Callable[[ModelRequest], Awaitable[ModelResponse]],
     ) -> ModelResponse | ExtendedModelResponse:
-        turn = getattr(request.runtime, "context", None)
-        if not isinstance(turn, TurnContext):
-            turn = current_turn()
         hidden = self._policy.hidden_tools
         if self._settings is not None and not self._is_skill_creator:
             hidden = policy_for(self._policy_role, self._settings).hidden_tools
@@ -186,7 +186,7 @@ class BoundaryMiddleware(AgentMiddleware, MiddlewareProvider):
         model = response.model_response if isinstance(response, ExtendedModelResponse) else response
         if isinstance(model, ModelResponse) and model.result and isinstance(model.result[-1], AIMessage):
             calls = model.result[-1].tool_calls
-            if len(calls) > 1 and any(call["name"] == "openWorkTask" for call in calls):
+            if len(calls) > 1 and any(call["name"] in {"openWorkTask", "startTaskGit", "startTaskWork", "prepareTaskRepository", "inspectRepository"} for call in calls):
                 # Resolve every call before LangChain creates parallel ToolNode sends.
                 model.result.extend(
                     ToolMessage(
@@ -209,7 +209,7 @@ class BoundaryMiddleware(AgentMiddleware, MiddlewareProvider):
         batch = next((message.tool_calls for message in reversed(messages)
                       if isinstance(message, AIMessage)
                       and any(item.get("id") == call.get("id") for item in message.tool_calls)), ())
-        bindings = [item for item in batch if item["name"] == "openWorkTask"]
+        bindings = [item for item in batch if item["name"] in {"openWorkTask", "startTaskGit", "startTaskWork", "prepareTaskRepository", "inspectRepository"}]
         if any(item["name"] == "closeWorkTask" for item in batch) and len(batch) != 1:
             return self._tool_error(request, "请单独调用 closeWorkTask，关闭完成后再执行其他工具。")
         turn = getattr(request.runtime, "context", None)
@@ -225,6 +225,9 @@ class BoundaryMiddleware(AgentMiddleware, MiddlewareProvider):
             "close_pr", "recordTaskSubmission", "updateWorkTask", "invalidateTaskEnv",
         }:
             return self._tool_error(request, "目标工作区绑定失败，请先用 openWorkTask 重新绑定。")
+        if (policy.name == "coder" and turn and turn.task and turn.task.operation == "deliver"
+                and name in {"write_file", "edit_file"}):
+            return self._tool_error(request, "本次仅授权 Git 操作，不能修改仓库文件。")
         reason = policy.check_tool(name, args)
         if reason is None:
             command = args.get("command") if name == "execute" else None

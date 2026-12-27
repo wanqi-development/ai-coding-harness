@@ -109,7 +109,7 @@ def test_registry_uses_bound_workspace_for_task_roles_only(monkeypatch):
     monkeypatch.setattr(register, "build_work_task_tools", lambda ctx: contexts.append(ctx) or [])
     qa = build_main_tools(*args, database=object(), form=QA_FORM, handoff=_handoff(QA_FORM))
     assert not {"sync_repo_code", "openWorkTask"} & set(_names(qa))
-    assert not contexts and reviews
+    assert contexts[0].repository_only and reviews
     for form in (PLAN_FORM, ORCHESTRATE_FORM):
         build_main_tools(*args, database=object(), form=form)
     for role in ("coder", "planner", "reviewer"):
@@ -135,7 +135,8 @@ def test_main_can_read_and_post_pr_comments():
         "updatePlanStatus",
         "save_repo_memory",
         "read_repo_memory",
-        "listPlanRepositories",
+        "prepareTaskRepository", "startTaskGit", "startTaskWork", "openWorkTask", "recordTaskSubmission", "updateWorkTask",
+        "closeWorkTask", "listPlanRepositories", "latestReview", "getWorkTask", "inspectRepository",
     ]
 
 
@@ -182,7 +183,7 @@ def test_main_owns_pr_creation_and_task_lifecycle():
     names = set(_main())
 
     assert "create_pr" in names
-    assert "getActiveWorkTask" not in names  # 无 DB 时任务工具不组装
+    assert {"getWorkTask", "openWorkTask", "startTaskWork"} <= names
 
 
 def test_planner_gets_no_pr_tools():
@@ -234,3 +235,20 @@ def test_subagents_cannot_hand_off():
     """交接是**主控**的出口：子智能体只回报结论，做不了就说做不了。"""
     for role in ("planner", "coder", "reviewer"):
         assert "handoffTask" not in _subagent(role)
+
+
+@pytest.mark.parametrize("form", [QA_FORM, PLAN_FORM, ORCHESTRATE_FORM])
+async def test_same_role_tool_names_and_schemas_without_database_or_checkout(form):
+    from ai_coding_harness.session.context import Session
+
+    def assemble(session, backend, database):
+        tools = build_main_tools(Settings(), _fake("search"), _fake("fetch"), session,
+                                 SandboxRuntime(None, backend), form=form, database=database, handoff=_handoff(form))
+        return {tool.name: tool for tool in tools if hasattr(tool, "args_schema")}
+
+    absent = assemble(Session("s", 1, user_id=1), None, None)
+    present = assemble(single_repo_session("s", 1, REPO), _fake_backend(), object())
+    assert absent.keys() == present.keys()
+    for name in present:
+        assert absent[name].args == present[name].args
+    assert "数据库" in await absent["getWorkTask"].ainvoke({})

@@ -320,8 +320,10 @@ def test_coder_only_writes_progress_and_restricted_step_definitions():
         session=_session(),
     )
     assert [t.name for t in tools] == [
+        "getExecutionEnvironment",
         "get_plan",
         "recordPlanStep",
         "update_step_definition",
         "list_pr_comments",
+        "read_repo_memory",
     ]

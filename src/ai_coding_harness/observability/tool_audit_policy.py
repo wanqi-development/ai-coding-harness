@@ -140,14 +140,14 @@ class TaskAuditPolicy(DefaultAuditPolicy):
 
 class WorkTaskAuditPolicy(DefaultAuditPolicy):
     keep_full = True
-    input_keys = ("target", "action", "task_id", "plan_id", "review_id", "pr_number", "session_repo_id", "operation", "relation", "reason", "status")
+    input_keys = ("target", "task_id", "plan_id", "review_id", "pr_number", "session_repo_id", "reason", "status")
 
     def capture_metadata(self, output: Any) -> dict[str, Any]:
         try:
             payload = json.loads(output) if isinstance(output, str) else output
         except ValueError:
             return _preview(output)
-        return _fields(payload, "ok", "code", "reason", "target", "task_id", "session_repo_id", "plan_id", "repository", "action", "worktree", "status", "actor_user_id", "credentials_cleanup_requested")
+        return _fields(payload, "ok", "code", "reason", "target", "task_id", "session_repo_id", "plan_id", "repository", "task_root", "worktree", "status", "actor_user_id", "credentials_cleanup_requested")
 
     def classify(self, output: Any, metadata: dict[str, Any]) -> str:
         if metadata.get("ok") is False:
@@ -233,6 +233,10 @@ _POLICIES: dict[str, ToolAuditPolicy] = {
     "write_file": _WRITE,
     "edit_file": _WRITE,
     "openWorkTask": _WORK_TASK,
+    "prepareTaskRepository": _WORK_TASK,
+    "startTaskGit": _WORK_TASK,
+    "startTaskWork": _WORK_TASK,
+    "inspectRepository": _WORK_TASK,
     "closeWorkTask": _WORK_TASK,
     "updateWorkTask": _WORK_TASK,
     "recordTaskSubmission": _WORK_TASK,

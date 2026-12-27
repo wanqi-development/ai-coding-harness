@@ -196,17 +196,10 @@ class TestCoding:
         duties = CODING_PROMPT.split("## 你的职责\n", 1)[1].split("\n## ", 1)[0]
         implementation = duties.split("- **处理实施阻塞**", 1)[0]
         assert "`openWorkTask`" in implementation
-        assert '`operation="execute"`' in implementation
-        assert "重置失败步骤，沿用原编号" in implementation
-        assert "允许，继续" in implementation
-        assert "本轮改用 execute" in implementation
-        assert "自动进入 executing，再派 Coder" in implementation
-
+        assert "startTaskWork" in implementation and "保留已完成步骤" in implementation
         from ai_coding_harness.tools.work_task import OpenWorkTaskArgs
 
-        operation = OpenWorkTaskArgs.model_json_schema()["properties"]["operation"]["description"]
-        assert "重试 failed 方案用 execute" in operation
-        assert "resume 仅续跑未失败的方案" in operation
+        assert set(OpenWorkTaskArgs.model_json_schema()["properties"]) == {"target"}
 
     def test_coding_passes_the_plan_reference_and_reads_only_content(self) -> None:
         assert '`get_plan(plan_id, key="content")`' in CODING_PROMPT
@@ -221,7 +214,7 @@ class TestCoding:
         assert "修正后仍为 executing" in blockers
         assert "修正回到 pending 后" in blockers
         assert "沿用原编号和已有授权" in blockers
-        assert "从实施入口绑定原工作区" in blockers
+        assert "startTaskWork" in blockers
         assert "resetPlanStatus" not in blockers
         assert "**环境前置条件缺失**" in blockers and "等用户选择" in blockers
 
@@ -320,7 +313,7 @@ class TestIntentDirectives:
         diagnosis = duties.split("- **确认实施条件**", 1)[0]
         assert "单次诊断无需新建代码任务" in diagnosis
         assert "诊断后报告，不派 Coder 修改" in diagnosis
-        assert 'operation="verify"' in diagnosis
+        assert 'prepareTaskRepository' in diagnosis
         assert "不把验证绑定当作实施授权" in diagnosis
         assert "独立新 Bug" in diagnosis and "交给 Plan 制定修复方案" in diagnosis
         assert "原任务目标及验收范围内的回归缺陷" in diagnosis
@@ -329,12 +322,12 @@ class TestIntentDirectives:
         duties = MAIN_AGENT_PROMPT.split("## 你的职责\n", 1)[1]
         assert 'handoffTask(target_intent="plan")' in duties
         assert "新增业务行为或改变验收标准时，先修订并取得确认" in duties
-        assert "已完成必要规划且获准实施的独立新需求" in duties
+        assert "新功能和独立新 Bug 必须绑定已确认方案" in duties
         assert "需求讨论、仓库问答或通用解释用" not in duties
         assert "不设置诊断模式、执行模式或模式切换状态" in MAIN_AGENT_PROMPT
 
     def test_review_repair_reuses_the_task_workspace_even_after_pr_creation(self) -> None:
-        assert 'operation="repair"' in MAIN_AGENT_PROMPT
+        assert '修复审查问题时另传 review_id' in MAIN_AGENT_PROMPT
         assert "由系统根据 task_id 复用任务已有工作区" in MAIN_AGENT_PROMPT
         assert "PR 关联不改变任务的工作区归属" in MAIN_AGENT_PROMPT
         assert "真实 PR 继续按 PR 编号绑定" not in MAIN_AGENT_PROMPT

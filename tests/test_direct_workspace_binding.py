@@ -30,6 +30,7 @@ def _setup():
     bind = AsyncMock(return_value=(scoped, Workspace(None, None, task)))
     context = turn_context(session=session)
     context.binding_service = WorkspaceBindingService(manager=None, database=None, records=None, bind_fn=bind)
+    context.target_scope.task_id = 5
     return context, bind
 
 
@@ -51,8 +52,8 @@ async def test_compiled_agent_dispatch(mixed):
     class Script(_Recorder):
         def _generate(self, messages, stop=None, run_manager=None, **kwargs):
             if messages[-1].type == "human":
-                calls = [{"name": "openWorkTask", "id": "bind", "args": {
-                    "action": "verify", "target": {"task_id": 5},
+                calls = [{"name": "prepareTaskRepository", "id": "bind", "args": {
+                    "task_id": 5,
                 }}]
                 if mixed:
                     calls.append({"name": "probe", "args": {}, "id": "other"})
@@ -62,7 +63,7 @@ async def test_compiled_agent_dispatch(mixed):
                 return super()._generate(messages)
             return ChatResult(generations=[ChatGeneration(message=AIMessage(content="", tool_calls=calls))])
 
-    tools = build_work_task_tools(WorkTaskContext(None, context.session, bind_worktree=True))
+    tools = build_work_task_tools(WorkTaskContext(None, context.session))
     agent = build_agent(
         model=Script(), backend=None, tools=[*tools, probe], store=None, checkpointer=None,
         system_prompt="test", middleware=[Probe(), BoundaryMiddleware(policy_for("main"))],
@@ -74,27 +75,27 @@ async def test_compiled_agent_dispatch(mixed):
         assert not dispatched and all(m.status == "error" for m in outputs)
         bind.assert_not_awaited()
     else:
-        assert dispatched == ["openWorkTask", "probe"]
+        assert dispatched == ["prepareTaskRepository", "probe"]
         assert outputs[-1].content == "test/repo"
         assert "bind" in context.binding_receipts
         assert context.plan.plan_id == 7 and context.plan.confirmed_plan_id is None
         bind.assert_awaited_once()
 
 
-async def test_structured_call_ignores_legacy_override():
+def test_structured_call_rejects_legacy_override():
+    from pydantic import ValidationError
+
     from ai_coding_harness.tools.work_task import OpenWorkTaskArgs
 
-    args = OpenWorkTaskArgs.model_validate({
-        "target": {"session_repo_id": 3}, "action": "execute",
-        "operation": "execute", "change_kind": "git", "relation": "same",
-    })
-    assert not args.model_fields_set.intersection({"operation", "change_kind", "relation"})
+    for name in ("relation", "operation", "action", "change_kind"):
+        with pytest.raises(ValidationError):
+            OpenWorkTaskArgs.model_validate({"target": {"task_id": 5}, name: "execute"})
 
 
 async def test_duplicate_call_and_conflicts():
     context, bind = _setup()
     run = context.binding_service.bind_tool
-    args = {"task_id": 5, "operation": "verify", "requirement": ""}
+    args = {"task_id": 5, "operation": "verify"}
     first, second = await asyncio.gather(*(run(context, args, call_id="a", terms=()) for _ in range(2)))
     assert first == second and json.loads(first)["task_id"] == 5
     before = context.target_scope.session_repo_id
@@ -131,8 +132,8 @@ async def test_direct_binding_then_real_interrupt_rebuild(choice):
     class Script(_Recorder):
         def _generate(self, messages, stop=None, run_manager=None, **kwargs):
             if messages[-1].type == "human":
-                call = {"name": "openWorkTask", "id": "bind", "args": {
-                    "target": {"task_id": 5}, "action": "verify",
+                call = {"name": "prepareTaskRepository", "id": "bind", "args": {
+                    "task_id": 5,
                 }}
             elif messages[-1].type == "tool" and messages[-1].tool_call_id == "bind":
                 call = {"name": "approve", "id": "approval-call", "args": {}}
@@ -143,7 +144,7 @@ async def test_direct_binding_then_real_interrupt_rebuild(choice):
     def graph():
         return build_agent(
             model=Script(), backend=None,
-            tools=[*build_work_task_tools(WorkTaskContext(None, base_session, bind_worktree=True)), approve],
+            tools=[*build_work_task_tools(WorkTaskContext(None, base_session)), approve],
             store=None, checkpointer=saved, system_prompt="test", middleware=[],
         )
 

@@ -11,12 +11,9 @@ from langgraph.graph.state import CompiledStateGraph
 from langgraph.types import Command, Interrupt
 
 from ai_coding_harness.agent.profiles import AgentProfile
-from ai_coding_harness.agent.target_scope import BindingError
 from ai_coding_harness.db import Database
-from ai_coding_harness.safety.redact import redact
 from ai_coding_harness.session.manager import SessionManager
 from ai_coding_harness.tools.review import SAVE_REVIEW_TOOL
-from ai_coding_harness.tools.work_task import WORK_TARGET_INTERRUPT
 
 from .approvals import ApprovalStore
 from .binding_service import WorkspaceBindingService
@@ -25,7 +22,7 @@ from .common import _PLAN_TOOLS
 from .continuation import TurnContinuation
 from .execution import TurnExecution
 from .records import TurnRecords
-from .task_target import WorkTarget, bind_work_target
+from .task_target import bind_work_target
 from .usage import TurnUsage
 
 logger = logging.getLogger(__name__)
@@ -68,33 +65,20 @@ class TurnGraphRunner:
         clarification: dict[str, Any] | None,
     ) -> AsyncIterator[dict[str, Any]]:
         context = execution.context
-        if context.binding_version == 2:
-            context.binding_service = self._binding
+        context.binding_service = self._binding
         approval_turn = {
             "message": context.request.message,
             "intent": execution.intent,
             "clarification": clarification,
         }
-        while True:
-            # v3 的 astream_events 返回的是协程，得先 await 出流（v2 直接就是流）
-            stream = await graph.agent.astream_events(
-                graph.graph_input, config=graph.config, context=context, version="v3",
-            )
-            async with aclosing(self._collect_events(execution, graph, stream)) as frames:
-                async for frame in frames:
-                    yield frame
-            interrupts = await stream.interrupts() if callable(getattr(stream, "interrupts", None)) else ()
-            internal = [
-                item for item in interrupts
-                if isinstance(item.value, dict) and item.value.get("kind") == WORK_TARGET_INTERRUPT
-            ]
-            if not internal:
-                break
-            if context.binding_version == 2:
-                raise RuntimeError("当前图版本不接受工作区绑定中断，请核对检查点版本。")
-            if len(interrupts) != 1:
-                raise RuntimeError("A workspace binding must be the only interrupt in its tool batch")
-            await self._resume_after_workspace_binding(execution, graph, internal[0])
+        # v3 的 astream_events 返回的是协程，得先 await 出流（v2 直接就是流）
+        stream = await graph.agent.astream_events(
+            graph.graph_input, config=graph.config, context=context, version="v3",
+        )
+        async with aclosing(self._collect_events(execution, graph, stream)) as frames:
+            async for frame in frames:
+                yield frame
+        interrupts = await stream.interrupts() if callable(getattr(stream, "interrupts", None)) else ()
 
         get_output = getattr(stream, "output", None)
         if callable(get_output):
@@ -152,28 +136,6 @@ class TurnGraphRunner:
                     yield item
         for pending in context.events.drain():
             yield pending
-
-    async def _resume_after_workspace_binding(
-        self, execution: TurnExecution, graph: TurnGraphState, item: Interrupt,
-    ) -> None:
-        context = execution.context
-        try:
-            target = WorkTarget.model_validate(item.value)
-            bound = await self._binding.bind(context, target, terms=execution.terms)
-        except ValueError as exc:
-            result = context.target_scope.error(
-                exc.code if isinstance(exc, BindingError) else "BINDING_FAILED",
-                "绑定工作区失败：" + redact(str(exc), execution.terms),
-            )
-        except Exception:
-            logger.exception("绑定任务工作区失败")
-            result = context.target_scope.error("BINDING_FAILED", "无法安全准备目标工作区。")
-        else:
-            graph.config["configurable"]["project_id"] = bound.session.repo.full_name
-            graph.agent = self._manager.get_agent(bound.runtime, bound.session, graph.profile)
-            result = bound.payload
-        context.binding_failed = isinstance(result, str)
-        graph.graph_input = Command(resume={item.id: result})
 
     async def _bind_approval(
         self,

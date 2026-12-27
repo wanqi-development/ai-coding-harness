@@ -5,7 +5,6 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
-from langgraph.types import Interrupt
 from pydantic import ValidationError
 
 from ai_coding_harness.agent.target_scope import BindingError
@@ -28,18 +27,16 @@ async def test_binding_forwards_structured_target_without_parsing_prose(monkeypa
     bind = AsyncMock(side_effect=BindingError("CHECKOUT_MISSING", "missing checkout"))
     monkeypatch.setattr("ai_coding_harness.server.turn.graph_runner.bind_work_target", bind)
     runner = TurnGraphRunner(manager=None, approvals=None, records=None, usage=None, database=None)
-    graph = SimpleNamespace()
-    item = Interrupt(value={
-        "task_id": 21, "review_id": 19, "session_repo_id": 20,
-        "operation": "repair", "relation": "same", "requirement": "fix the confirmed review",
-    }, id="bind")
-    await runner._resume_after_workspace_binding(SimpleNamespace(context=context, terms=[]), graph, item)
+    context.target_scope.task_id = 21
+    result = await runner._binding.bind_tool(context, {
+        "task_id": 21, "review_id": 19, "session_repo_id": 20, "operation": "repair",
+    }, call_id="bind", terms=())
     bind.assert_awaited_once()
     assert bind.await_args.args[5].task_id == 21
     assert bind.await_args.args[5].review_id == 19
     assert "user_message" not in bind.await_args.kwargs
     assert context.target_scope.task_id == 21
-    assert json.loads(graph.graph_input.resume["bind"])["code"] == "CHECKOUT_MISSING"
+    assert json.loads(result)["code"] == "CHECKOUT_MISSING"
 
 
 def _close_tool(monkeypatch, *, repository_only=False):
@@ -48,7 +45,7 @@ def _close_tool(monkeypatch, *, repository_only=False):
     database = MagicMock()
     database.session.return_value.__aenter__ = AsyncMock(return_value=sql)
     database.session.return_value.__aexit__ = AsyncMock(return_value=False)
-    task = SimpleNamespace(id=21, status="closed", finished_at="finished")
+    task = SimpleNamespace(id=21, session_repo_id=20, status="closed", finished_at="finished")
     close = AsyncMock(return_value=task)
     lookup = AsyncMock(return_value=task)
     monkeypatch.setattr(dao, "close_work_task", close)

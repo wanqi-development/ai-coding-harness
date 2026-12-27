@@ -4,26 +4,22 @@ from __future__ import annotations
 
 import json
 from contextlib import asynccontextmanager
-from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 from uuid import uuid4
 
 import pytest
-from langchain_core.runnables.config import var_child_runnable_config
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from ai_coding_harness.config import Settings
-from ai_coding_harness.core.codeplatform import Platform, RepoSpec
 from ai_coding_harness.db import Base, dao
 from ai_coding_harness.db.dao.session_repositories import (
     add_binding,
     list_bindings,
     repository_index,
 )
-from ai_coding_harness.db.models import PullRequest, User
-from ai_coding_harness.server.pull_tracking import PullTracker
+from ai_coding_harness.db.models import User
 from ai_coding_harness.session.context import Session
 from ai_coding_harness.tools.work_task import WorkTaskContext, build_work_task_tools
 from tests.postgres_database import postgres_url
@@ -77,366 +73,6 @@ def _tool(db, user_id: int, name: str):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("relation", ["new", "unclear"])
-async def test_creating_task_does_not_query_unrelated_open_pull_requests(tmp_path, relation):
-    async with _database(tmp_path) as (db, _):
-        async with db.session() as sql:
-            await dao.upsert_pull_request(
-                sql, platform="gitee", owner="owner", repo="repo", number=7, state="open",
-                source=dao.PR_SOURCE_AGENT,
-            )
-        client = SimpleNamespace(get_pull=AsyncMock())
-        tracker = PullTracker(
-            Settings(_env_file=None), db,
-            RepoSpec(platform=Platform.GITEE, owner="owner", repo="repo", token=""),
-            1, client,
-        )
-        open_task = next(t for t in build_work_task_tools(
-            WorkTaskContext(db, db.owner, pulls=tracker, repo_dir="/repo"),
-        ) if t.name == "openWorkTask")
-        assert '"task_id"' in await open_task.ainvoke({
-            "requirement_summary": "更新启动文档", "relation": relation,
-            "change_kind": "documentation", "operation": "execute",
-        })
-        client.get_pull.assert_not_awaited()
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("terminal", ["merged", "closed"])
-async def test_target_pr_rework_and_new_work_after_remote_completion(tmp_path, terminal):
-    async with _database(tmp_path) as (db, _):
-        session_id = db.owner.db_id
-        raw = {
-            "number": 34, "title": "原需求", "state": "open",
-            "head": {"ref": "feature/topic", "sha": "a" * 40},
-            "base": {"ref": "main"},
-        }
-        client = SimpleNamespace(get_pull=AsyncMock(return_value=raw))
-        runtime = SimpleNamespace(sandbox=SimpleNamespace(run=AsyncMock(return_value=SimpleNamespace(
-            exit_code=1, stdout="__HARNESS_WORKTREE_DIRTY__", stderr="",
-        ))))
-        tracker = PullTracker(
-            Settings(_env_file=None), db,
-            RepoSpec(platform=Platform.GITEE, owner="owner", repo="repo", token=""),
-            session_id, client, runtime=runtime, repo_url="https://gitee.com/owner/repo.git", repo_dir="/repo",
-        )
-        open_task = next(t for t in build_work_task_tools(
-            WorkTaskContext(db, db.owner, pulls=tracker, repo_dir="/repo"),
-        ) if t.name == "openWorkTask")
-        context = turn_context(session=db.owner)
-        token = var_child_runnable_config.set(tool_config(context))
-        try:
-            args = {"requirement_summary": "继续补测试", "relation": "same", "pr_number": 34}
-            assert "未提交" in await open_task.ainvoke(args)
-            assert context.task is None
-            local_head = "b" * 40
-            runtime.sandbox.run.return_value = SimpleNamespace(
-                exit_code=0, stdout=f"__HARNESS_SYNCED__ {local_head}\n", stderr="",
-            )
-            payload = json.loads(await open_task.ainvoke({**args, "pr_number": None}))
-            assert payload["pr_number"] == 34
-            assert payload["pr_head_sha"] == raw["head"]["sha"]
-            assert payload["local_head_sha"] == local_head
-            assert context.workspace.task_payload() == payload
-            task_id = context.task.task_id
-            assert task_id is not None
-            assert context.pr.refs == {"base": "main", "head": "feature/topic"}
-            runtime.sandbox.run.reset_mock()
-            client.get_pull.reset_mock()
-            args_new = {"requirement_summary": "更新无关的部署文档", "relation": "new",
-                        "change_kind": "documentation", "operation": "execute"}
-            assert "TARGET_MISMATCH" in await open_task.ainvoke(args_new)
-            # An unrelated requirement starts a fresh logical turn.
-            context = turn_context(session=db.owner)
-            var_child_runnable_config.set(tool_config(context))
-            assert "当前工作区不能开始新的写代码任务" in await open_task.ainvoke(args_new)
-            client.get_pull.assert_awaited_once_with(owner="owner", repo="repo", number=34)
-            runtime.sandbox.run.assert_not_awaited()
-            client.get_pull.reset_mock()
-            client.get_pull.return_value = {**raw, "state": terminal}
-            assert '"task_id"' in await open_task.ainvoke(args_new)
-            assert context.task.task_id != task_id
-            client.get_pull.assert_awaited_once_with(owner="owner", repo="repo", number=34)
-            runtime.sandbox.run.assert_not_awaited()
-        finally:
-            var_child_runnable_config.reset(token)
-        async with db.session() as sql:
-            previous = await dao.get_task_by_id(sql, session=db.owner, task_id=task_id)
-            assert previous.status == terminal
-            pull = await sql.get(PullRequest, previous.pull_request_id)
-            assert pull.synced_head_sha == raw["head"]["sha"]
-
-
-@pytest.mark.asyncio
-async def test_open_task_and_reject_a_new_task_until_current_is_finished(
-    tmp_path: Path,
-) -> None:
-    async with _database(tmp_path) as (db, user_id):
-        context = turn_context(session=db.owner)
-        token = var_child_runnable_config.set(
-            tool_config(context)
-        )
-        try:
-            opened = await _tool(db, user_id, "openWorkTask").ainvoke(
-                {
-                    "requirement_summary": "更新模型协议适配文档",
-                    "relation": "new",
-                    "change_kind": "documentation", "operation": "execute",
-                    "title": "模型协议适配文档",
-                    "base_ref": "main",
-                }
-            )
-            rejected = await _tool(db, user_id, "openWorkTask").ainvoke(
-                {
-                    "requirement_summary": "更新无关的部署文档",
-                    "relation": "new",
-                    "change_kind": "documentation", "operation": "execute",
-                }
-            )
-        finally:
-            var_child_runnable_config.reset(token)
-
-        assert '"task_id"' in opened
-        assert "当前工作区不能开始新的写代码任务" in rejected
-        assert "创建并合并 PR" in rejected
-        assert context.task.task_id is not None
-
-
-@pytest.mark.asyncio
-async def test_same_relation_binds_existing_task_and_submissions_accumulate(
-    tmp_path: Path,
-) -> None:
-    async with _database(tmp_path) as (db, user_id):
-        context = turn_context(session=db.owner)
-        token = var_child_runnable_config.set(
-            tool_config(context)
-        )
-        try:
-            opened = await _tool(db, user_id, "openWorkTask").ainvoke(
-                {
-                    "requirement_summary": "补充接口文档",
-                    "relation": "new",
-                    "change_kind": "documentation", "operation": "execute",
-                    "title": "接口文档",
-                    "base_ref": "main",
-                }
-            )
-            task_id = context.task.task_id
-            assert task_id is not None
-
-        finally:
-            var_child_runnable_config.reset(token)
-
-        # A fresh turn can bind and update the durable task without any prior state.
-        context = turn_context(session=db.owner)
-        token = var_child_runnable_config.set(
-            tool_config(context)
-        )
-        try:
-            rebound = await _tool(db, user_id, "openWorkTask").ainvoke(
-                {
-                    "requirement_summary": "补充同一接口的边界说明",
-                    "relation": "same",
-                }
-            )
-            recorded = await _tool(
-                db, user_id, "recordTaskSubmission"
-            ).ainvoke(
-                {
-                    "task_id": task_id,
-                    "commit_sha": "a" * 40,
-                    "head_sha": "a" * 40,
-                    "branch": "feat/api",
-                    "base_ref": "main",
-                    "summary": "补齐边界处理",
-                    "merged_summary": "实现接口并补齐边界处理",
-                    "changed_files": ["api.py"],
-                    "verification": ["pytest tests/test_api.py"],
-                }
-            )
-        finally:
-            var_child_runnable_config.reset(token)
-
-        assert '"task_id"' in opened
-        assert f'"task_id": {task_id}' in rebound
-        assert "实现接口并补齐边界处理" in recorded
-        assert '"changed_files"' in recorded or '"changed_files": [' in recorded
-        assert context.task.task_id == task_id
-        async with db.session() as session:
-            current = await dao.list_repository_tasks(session, session=db.owner, session_repo_id=db.binding_id)
-            assert [task.id for task in current] == [task_id]
-            assert (current[0].owner, current[0].repo) == ("owner", "repo")
-            for platform, name in (("github", "repo"), ("gitee", "another")):
-                await add_binding(session, session_id=db.owner.db_id, platform=platform, owner="owner",
-                                  name=name, url=f"https://{platform}.com/owner/{name}")
-            _, github, another = await list_bindings(session, db.owner.db_id)
-            for owner, binding_id in (
-                (replace(db.owner, user_id=user_id + 1), db.binding_id),
-                (db.owner, github.id), (db.owner, another.id),
-            ):
-                assert not await dao.list_repository_tasks(session, session=owner, session_repo_id=binding_id)
-                assert await dao.update_work_task(
-                    session, session=owner, session_repo_id=binding_id, task_id=task_id, status="closed"
-                ) is None
-
-
-@pytest.mark.asyncio
-async def test_submission_accepts_local_commit_ahead_of_remote(tmp_path: Path) -> None:
-    async with _database(tmp_path) as (db, user_id):
-        context = turn_context(session=db.owner)
-        token = var_child_runnable_config.set(
-            tool_config(context)
-        )
-        try:
-            await _tool(db, user_id, "openWorkTask").ainvoke(
-                {
-                    "requirement_summary": "补充接口文档",
-                    "relation": "new",
-                    "change_kind": "documentation", "operation": "execute",
-                    "base_ref": "main",
-                }
-            )
-            task_id = context.task.task_id
-            assert task_id is not None
-            message = await _tool(
-                db, user_id, "recordTaskSubmission"
-            ).ainvoke(
-                {
-                    "task_id": task_id,
-                    "commit_sha": "a" * 40,
-                    "head_sha": "b" * 40,
-                    "branch": "feat/api",
-                    "base_ref": "main",
-                    "summary": "实现",
-                    "merged_summary": "实现",
-                }
-            )
-        finally:
-            var_child_runnable_config.reset(token)
-
-        assert json.loads(message)["latest_commit_sha"] == "a" * 40
-        assert json.loads(message)["latest_head_sha"] == "b" * 40
-
-
-@pytest.mark.asyncio
-async def test_submission_repairs_a_task_that_saved_head_as_base(
-    tmp_path: Path,
-) -> None:
-    async with _database(tmp_path) as (db, user_id):
-        context = turn_context(session=db.owner)
-        token = var_child_runnable_config.set(
-            tool_config(context)
-        )
-        try:
-            await _tool(db, user_id, "openWorkTask").ainvoke(
-                {
-                    "requirement_summary": "补充检索契约文档",
-                    "relation": "new",
-                    "change_kind": "documentation", "operation": "execute",
-                    "base_ref": "feature/retrieval-result-contract",
-                }
-            )
-            task_id = context.task.task_id
-            assert task_id is not None
-            recorded = await _tool(
-                db, user_id, "recordTaskSubmission"
-            ).ainvoke(
-                {
-                    "task_id": task_id,
-                    "commit_sha": "a" * 40,
-                    "head_sha": "a" * 40,
-                    "branch": "feature/retrieval-result-contract",
-                    "base_ref": "main",
-                    "summary": "完成实现",
-                    "merged_summary": "完成实现",
-                }
-            )
-        finally:
-            var_child_runnable_config.reset(token)
-
-        assert '"base_ref": "main"' in recorded
-        assert '"branch": "feature/retrieval-result-contract"' in recorded
-
-
-@pytest.mark.asyncio
-async def test_same_relation_repairs_legacy_invalid_base_from_submission(
-    tmp_path: Path,
-) -> None:
-    async with _database(tmp_path) as (db, user_id):
-        context = turn_context(session=db.owner)
-        token = var_child_runnable_config.set(
-            tool_config(context)
-        )
-        try:
-            await _tool(db, user_id, "openWorkTask").ainvoke(
-                {
-                    "requirement_summary": "补充检索契约文档",
-                    "relation": "new",
-                    "change_kind": "documentation", "operation": "execute",
-                    "base_ref": "main",
-                }
-            )
-            task_id = context.task.task_id
-            assert task_id is not None
-            await _tool(db, user_id, "recordTaskSubmission").ainvoke(
-                {
-                    "task_id": task_id,
-                    "commit_sha": "a" * 40,
-                    "head_sha": "a" * 40,
-                    "branch": "feature/retrieval-result-contract",
-                    "base_ref": "main",
-                    "summary": "完成实现",
-                    "merged_summary": "完成实现",
-                }
-            )
-            async with db.session() as session:
-                await dao.update_work_task(
-                    session,
-                    session=db.owner, session_repo_id=db.binding_id,
-                    task_id=task_id,
-                    base_ref="feature/retrieval-result-contract",
-                )
-            repaired = await _tool(
-                db, user_id, "openWorkTask"
-            ).ainvoke(
-                {
-                    "requirement_summary": "继续修复审查问题",
-                    "relation": "same",
-                    "base_ref": "",
-                }
-            )
-        finally:
-            var_child_runnable_config.reset(token)
-
-        assert '"base_ref": "main"' in repaired
-
-
-@pytest.mark.asyncio
-async def test_same_relation_without_a_task_or_pr_is_rejected(
-    tmp_path: Path,
-) -> None:
-    async with _database(tmp_path) as (db, user_id):
-        context = turn_context(session=db.owner)
-        token = var_child_runnable_config.set(
-            tool_config(context)
-        )
-        try:
-            message = await _tool(
-                db, user_id, "openWorkTask"
-            ).ainvoke(
-                {
-                    "requirement_summary": "继续一个不存在的任务",
-                    "relation": "same",
-                }
-            )
-        finally:
-            var_child_runnable_config.reset(token)
-
-        assert "当前没有可续接的活跃任务" in message
-        assert context.task is None
-
-
-@pytest.mark.asyncio
 async def test_plan_task_scope_separates_same_repo_and_direct_tasks(tmp_path):
     from ai_coding_harness.db.models import Plan, PlanRepository
 
@@ -465,32 +101,148 @@ async def test_plan_task_scope_separates_same_repo_and_direct_tasks(tmp_path):
         ) == [tasks[-1]]
 
 
-@pytest.mark.asyncio
-async def test_same_repository_tasks_require_a_unique_or_explicit_target(tmp_path):
+def _context(db, manager=None):
+    from ai_coding_harness.server.turn.binding_service import WorkspaceBindingService
+    from ai_coding_harness.server.turn.records import TurnRecords
+
+    turn = turn_context(session=db.owner)
+    turn.binding_service = WorkspaceBindingService(manager=manager, database=db, records=TurnRecords(database=db))
+    return turn
+
+
+async def _invoke(db, turn, name, **kwargs):
+    return json.loads(await _tool(db, db.owner.user_id, name).ainvoke(kwargs, config=tool_config(turn)))
+
+
+async def test_query_does_not_create_and_document_is_independent(tmp_path):
+    async with _database(tmp_path) as (db, _):
+        first = _context(db)
+        assert await _invoke(db, first, "getWorkTask", task_id=999) == []
+        assert first.target_scope.task_id is None
+        doc = {"document": {"session_repo_ids": [db.binding_id], "requirement": "更新 README"}}
+        one = await _invoke(db, first, "openWorkTask", target=doc)
+        assert one["source"] == "document" and not one["repositories"][0]["prepared"]
+        assert first.task is None
+        assert (await _invoke(db, first, "openWorkTask", target=doc))["code"] == "TARGET_MISMATCH"
+        other = _context(db)
+        two = await _invoke(db, other, "openWorkTask", target=doc)
+        assert one["task_id"] != two["task_id"]
+        read = _context(db)
+        rows = await _invoke(db, read, "getWorkTask")
+        assert {row["task_id"] for row in rows} == {one["task_id"], two["task_id"]}
+        assert read.target_scope.task_id is None
+        resumed = await _invoke(db, read, "openWorkTask", target={"task_id": one["task_id"]})
+        assert resumed == one
+        assert (await _invoke(db, read, "openWorkTask", target={"task_id": two["task_id"]}))["code"] == "TARGET_MISMATCH"
+
+
+@pytest.mark.parametrize("source", ["agent", "external", "unknown"])
+async def test_pr_ownership_and_reuse(tmp_path, source):
     async with _database(tmp_path) as (db, _):
         async with db.session() as sql:
-            earlier = await dao.create_work_task(
-                sql, session=db.owner, session_repo_id=db.binding_id, title="修复付款失败", requirement_summary="修付款", branch="fix/payment",
-            )
-            later = await dao.create_work_task(
-                sql, session=db.owner, session_repo_id=db.binding_id, title="优化列表", requirement_summary="改列表", branch="feature/list",
-            )
+            pull = await dao.upsert_pull_request(sql, platform="gitee", owner="owner", repo="repo",
+                                                 number=17, state="open", source=source,
+                                                 head_ref="feature/x", head_sha="a" * 40, base_ref="main")
+        tracker = SimpleNamespace(lookup=AsyncMock(return_value=({}, pull)))
+        manager = SimpleNamespace(workspaces=SimpleNamespace(pull_tracker=lambda _: tracker))
+        target = {"session_repo_id": db.binding_id, "pr_number": 17}
+        turn = _context(db, manager)
+        assert await _invoke(db, turn, "getWorkTask", **target) == []
+        tracker.lookup.assert_not_called()
+        opened = await _invoke(db, turn, "openWorkTask", target=target)
+        if source == "agent":
+            assert "原任务" in opened["reason"]
+            async with db.session() as sql:
+                original = await dao.create_work_task(sql, session=db.owner, session_repo_id=db.binding_id,
+                                                      requirement_summary="original", title="original")
+                await dao.link_work_task_pull(sql, session=db.owner, session_repo_id=db.binding_id,
+                                              task_id=original.id, pull_request_id=pull.id)
+            opened = await _invoke(db, turn, "openWorkTask", target=target)
+            assert opened["task_id"] == original.id
+        else:
+            assert opened["source"] == "pr"
+        later = await _invoke(db, _context(db, manager), "openWorkTask", target=target)
+        assert later["task_id"] == opened["task_id"]
+        assert len(await _invoke(db, turn, "getWorkTask", **target)) == 1
 
-        tools = {item.name: item for item in build_work_task_tools(WorkTaskContext(db, db.owner, repo_dir="/repo"))}
-        context = turn_context(session=db.owner)
-        config = tool_config(context)
-        candidates = json.loads(await tools["getActiveWorkTask"].ainvoke({}, config=config))
-        assert {task["task_id"] for task in candidates["tasks"]} == {earlier.id, later.id}
-        args = {"requirement_summary": "继续修复付款失败", "relation": "same"}
-        ambiguous = json.loads(await tools["openWorkTask"].ainvoke(args, config=config))
-        assert ambiguous["tasks"] == candidates["tasks"]
-        assert context.task is None
 
-        selected = json.loads(await tools["openWorkTask"].ainvoke({**args, "task_id": earlier.id}, config=config))
-        assert selected["task_id"] == context.task.task_id == earlier.id
-        assert selected["branch"] == "fix/payment"
-        current = json.loads(await tools["getActiveWorkTask"].ainvoke({}, config=config))
-        assert current["task_id"] == earlier.id
-        assert "本轮已绑定其他任务" in await tools["openWorkTask"].ainvoke(
-            {**args, "task_id": later.id}, config=config,
-        )
+async def test_multi_document_prepares_only_requested_repository_and_restores(tmp_path):
+    from ai_coding_harness.session.workspace import WorkspaceManager
+
+    async with _database(tmp_path) as (db, _):
+        async with db.session() as sql:
+            await add_binding(sql, session_id=db.owner.db_id, platform="gitee", owner="owner",
+                              name="api", url="https://gitee.com/owner/api")
+            db.owner.set_repositories(await list_bindings(sql, db.owner.db_id))
+        settings = Settings(_env_file=None)
+        manager = SimpleNamespace(workspaces=WorkspaceManager(settings=settings, database=db, store=None, safety=None))
+        turn = _context(db, manager)
+        sha = "a" * 40
+        sandbox = SimpleNamespace(run=AsyncMock(return_value=SimpleNamespace(exit_code=0, stdout=f"main\n{sha}")))
+        turn.runtime.sandbox = sandbox
+        keys = list(db.owner.repositories)
+        doc = {"document": {"session_repo_ids": keys, "requirement": "更新 API 文档"}}
+        task_id = (await _invoke(db, turn, "openWorkTask", target=doc))["task_id"]
+        missing = await _invoke(db, turn, "startTaskWork", task_id=task_id)
+        assert "session_repo_id" in missing["reason"]
+        sandbox.run.assert_not_called()
+        for n, key in enumerate(keys):
+            payload = await _invoke(db, turn, "startTaskWork", task_id=task_id, session_repo_id=key)
+            assert payload["worktree"].endswith(f"/tasks/{task_id}/{db.owner.repositories[key].repository_id}")
+            assert turn.task.session_repo_id == key
+            rows = await _invoke(db, turn, "getWorkTask", task_id=task_id)
+            assert sum(row["prepared"] for row in rows[0]["repositories"]) == n + 1
+            receipt = await _invoke(db, turn, "recordTaskSubmission", task_id=task_id, commit_sha=sha,
+                                    branch=payload["branch"], base_ref="main", summary="README", merged_summary="docs")
+            assert receipt["latest_commit_sha"] == sha and not receipt["latest_head_sha"]
+        git = await _invoke(db, turn, "startTaskGit", task_id=task_id, session_repo_id=keys[-1])
+        assert git["task_id"] == turn.task.task_id and turn.task.operation == "deliver"
+        snapshot = turn.task.checkpoint()
+        _, restored = await turn.binding_service.restore(*turn.base_workspace, snapshot)
+        assert restored.task.checkpoint() == snapshot
+        with pytest.raises(ValueError):
+            await turn.binding_service.restore(*turn.base_workspace, {**snapshot, "session_repo_id": keys[0]})
+
+
+async def test_plan_only_opens_and_does_not_start(tmp_path):
+    from ai_coding_harness.db.models import Plan, PlanRepository
+
+    async with _database(tmp_path) as (db, _):
+        async with db.session() as sql:
+            sql.add(Plan(id=57, session_id=db.owner.db_id, content="plan", title="new", status="failed"))
+            await sql.flush()
+            sql.add(PlanRepository(plan_id=57, session_repo_id=db.binding_id, position=1))
+        turn = _context(db)
+        opened = await _invoke(db, turn, "openWorkTask", target={"plan_id": 57})
+        assert opened["source"] == "plan" and turn.plan.confirmed_plan_id is None
+        assert await _invoke(db, _context(db), "openWorkTask", target={"plan_id": 57}) == opened
+        async with db.session() as sql:
+            assert (await sql.get(Plan, 57)).status == "failed"
+
+
+async def test_invalid_repository_and_unprepared_git_do_not_grant_access(tmp_path):
+    async with _database(tmp_path) as (db, _):
+        turn = _context(db)
+        doc = {"document": {"session_repo_ids": [db.binding_id], "requirement": "更新文档"}}
+        task_id = (await _invoke(db, turn, "openWorkTask", target=doc))["task_id"]
+        for args in ({"session_repo_id": db.binding_id + 99}, {}):
+            rejected = await _invoke(db, turn, "startTaskGit", task_id=task_id, **args)
+            assert not rejected["ok"] and turn.task is None
+        with pytest.raises(ValueError):
+            async with db.session() as sql:
+                await dao.create_work_task(
+                    sql, session=db.owner, session_repo_id=db.binding_id,
+                    repository_ids=[db.binding_id, db.binding_id + 99], title="other", requirement_summary="other",
+                )
+        assert len(await _invoke(db, turn, "getWorkTask")) == 1
+
+
+async def test_document_replay_only_creates_one_task(tmp_path):
+    async with _database(tmp_path) as (db, _):
+        turn = _context(db)
+        run = turn.binding_service.bind_tool
+        values = {"target": {"document": {"session_repo_ids": [db.binding_id], "requirement": "update docs"}}}
+        result = await run(turn, values, call_id="open", terms=())
+        assert json.loads(result)["task_id"] > 0
+        assert await run(turn, values, call_id="open", terms=()) == result
+        assert len(await _invoke(db, turn, "getWorkTask")) == 1

@@ -22,7 +22,7 @@ from ai_coding_harness.db.dao.work_tasks import list_session_task_candidates
 
 REPOSITORY_BUSINESS_TOOLS = frozenset({
     "create_pr", "comment_pr", "close_pr", "get_pr_info", "list_pr_comments",
-    "getActiveWorkTask", "recordTaskSubmission", "updateWorkTask",
+    "recordTaskSubmission", "updateWorkTask",
 })
 TASK_BUSINESS_TOOLS = frozenset({"create_pr", "recordTaskSubmission", "updateWorkTask"})
 
@@ -37,7 +37,7 @@ def binding_required(arguments: Mapping[str, Any], turn: TurnContext | None = No
         "error": "WORKSPACE_REQUIRED", "message": "当前操作需要先绑定工作任务及目标仓库。",
         "next_tool": "openWorkTask", "target": target,
         "guidance": "核对用户授权和目标后单独调用 openWorkTask，成功后重试原操作。"
-        "已有任务使用 relation=same；交付使用 operation=deliver。修复审查问题时同时指定 task_id 和 review_id，使用 operation=repair，系统沿用任务工作区。"
+        "已打开任务请用 prepareTaskRepository 核验，明确获准实施时用 startTaskWork。只读查询可用 inspectRepository。"
         "目标不明确时先查询方案或仓库并向用户澄清，禁止猜测编号或默认新建任务。",
     }, ensure_ascii=False)
 
@@ -78,7 +78,7 @@ class WorkTaskBindingMiddleware(AgentMiddleware, MiddlewareProvider):
                 lines.append("当前仅绑定仓库，创建 PR、登记提交和更新任务前仍须用 openWorkTask 绑定代码任务。")
         else:
             lines.append("本轮尚未成功绑定目标工作区。PR 与任务业务工具已展示，调用前须先单独调用 openWorkTask。"
-                         "仓库文件和命令执行能力在绑定后开放。禁止在尝试绑定前认定平台缺少这些能力。"
+                         "仓库文件和命令需要先准备对应目录。禁止在尝试绑定前认定平台缺少这些能力。"
                          "纯问答、诊断结果解释可直接回答。")
         if turn.binding_failed:
             lines.append("上次绑定失败，必须核对原目标后重试，禁止切换目标或降级新建普通任务。")

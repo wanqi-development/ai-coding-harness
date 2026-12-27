@@ -291,7 +291,7 @@ class TestMiddlewareAssembly:
         qa = manager.get_agent(runtime, session, profiles_module.profile_for("qa"))
         tools = {tool.name: tool for tool in qa["tools"]}
         assert {"handoffTask", "listPlanRepositories", "execute"} <= tools.keys()
-        assert not {"openWorkTask", "sync_repo_code", "getActiveWorkTask"} & tools.keys()
+        assert not {"openWorkTask", "sync_repo_code", "startTaskWork"} & tools.keys()
         listing = json.loads(await tools["listPlanRepositories"].ainvoke({}))["repositories"]
         assert [(r["session_repo_id"], r["repository_id"], r["checkout_subdir"]) for r in listing] == [
             (17, 2, "repos/repo-2"), (18, 3, "repos/repo-3"),
@@ -379,7 +379,7 @@ class TestMainTools:
         assert set(_main_tools(PLAN_FORM)) == {
             "web_search_tool", "fetch_url_tool", "get_pr_info", "list_pr_comments",
             "getPlanReference", "read_repo_memory", "save_repo_memory",
-            "openWorkTask", "create_plan", "get_plan",
+            "inspectRepository", "getWorkTask", "create_plan", "get_plan",
             "handoffTask", "latestReview", "deletePlan", "updatePlanStatus", "getExecutionEnvironment", "listPlanRepositories",
         }
 
@@ -393,7 +393,7 @@ class TestMainTools:
         assert "getPlanReference" in names
         assert "planExists" not in names
         for name in (
-            "getActiveWorkTask",
+            "getWorkTask", "prepareTaskRepository", "startTaskWork",
             "openWorkTask",
             "recordTaskSubmission",
             "updateWorkTask",

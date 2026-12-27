@@ -6,78 +6,32 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
-from langgraph.types import Interrupt
-from sqlalchemy import select
 
-from ai_coding_harness.agent.turn_context import TurnRequest
 from ai_coding_harness.db import dao
-from ai_coding_harness.db.models import Plan, PlanCheckout, PlanRepository, Review, WorkTask
+from ai_coding_harness.db.models import Plan, PlanCheckout, PlanRepository, Review
 from ai_coding_harness.server.turn.continuation import TurnContinuation
 from ai_coding_harness.server.turn.graph_runner import TurnGraphRunner
-from ai_coding_harness.server.turn.records import TurnRecords
 from ai_coding_harness.server.turn.task_target import WorkTarget, bind_work_target
 from ai_coding_harness.session.task_context import TaskContext
 from ai_coding_harness.session.workspace import Workspace
 from ai_coding_harness.tools.review import CodeVersion, ReviewContext, build_review_tools
-from tests.test_work_tasks import _database, _tool
+from tests.test_work_tasks import _database
 from tests.turn_context import tool_config, turn_context
 
 
-async def _attempt(db, context, **args):
-    manager = SimpleNamespace(workspaces=SimpleNamespace(prepare_repository=AsyncMock()))
-    runner = TurnGraphRunner(manager=manager, approvals=None, records=TurnRecords(database=db), usage=None, database=db)
-    graph = SimpleNamespace()
-    item = Interrupt(value={"requirement": "test", **args}, id="bind")
-    await runner._resume_after_workspace_binding(SimpleNamespace(context=context, terms=[]), graph, item)
-    manager.workspaces.prepare_repository.assert_not_awaited()
-    return json.loads(graph.graph_input.resume["bind"])
-
-
-async def test_failed_resume_pins_task_across_restore_and_new_round(tmp_path):
-    async with _database(tmp_path) as (db, user):
-        async with db.session() as sql:
-            sql.add(Plan(id=84, session_id=db.owner.db_id, format_version=2, status="done", content="done"))
-            await sql.flush()
-            sql.add(PlanRepository(plan_id=84, session_repo_id=db.binding_id, position=1))
-            await sql.flush()
-            task = await dao.create_work_task(
-                sql, session=db.owner, session_repo_id=db.binding_id, plan_id=84, title="done",
-                requirement_summary="existing", base_ref="main", branch="plan",
-            )
-        context = turn_context(TurnRequest(message=f"继续任务 #{task.id}"), session=db.owner)
-        failed = await _attempt(db, context, task_id=task.id, operation="resume")
-        assert failed["code"] == "PLAN_DONE" and context.binding_failed
-        same = await _attempt(db, context, task_id=task.id, operation="execute")
-        assert same["code"] == "PLAN_DONE"
-        for other in ({"task_id": task.id + 1}, {"plan_id": 85}, {"pr_number": 22}):
-            refused = await _attempt(db, context, **other, session_repo_id=db.binding_id)
-            assert refused["code"] == "TARGET_MISMATCH"
-        saved = {"runtime_state": {"work_target_binding_failed": True, "target_scope": context.target_scope.model_dump()}}
-        restored = TurnContinuation(saved, None, {}).restore_context(db.owner, context.runtime, message="继续")
-        for relation in ("new", "same", "unclear", None):
-            refused = await _attempt(db, restored, session_repo_id=db.binding_id, relation=relation)
-            assert refused["code"] == "TARGET_MISMATCH"
-        direct = _tool(db, user, "openWorkTask")
-        args = {"relation": "new", "requirement_summary": "更新独立文档",
-                "change_kind": "documentation", "operation": "execute"}
-        assert "TARGET_MISMATCH" in await direct.ainvoke(args, config=tool_config(restored))
-        async with db.session() as sql:
-            assert list(await sql.scalars(select(WorkTask.id))) == [task.id]
-        fresh = turn_context(TurnRequest(message="修改文档"), session=db.owner)
-        created = json.loads(await direct.ainvoke(args, config=tool_config(fresh)))
-        assert created["task_id"] != task.id
-
-
-async def test_failed_unknown_target_and_legacy_checkpoint_cannot_create(tmp_path):
+async def test_failed_lookup_pins_task_across_restore_and_new_round(tmp_path):
     async with _database(tmp_path) as (db, _):
         context = turn_context(session=db.owner)
-        await _attempt(db, context, task_id=999)
-        result = await _attempt(db, context, session_repo_id=db.binding_id, relation="new")
-        assert result["code"] == "TARGET_MISMATCH"
-        saved = {"runtime_state": {"work_target_binding_failed": True}}
-        legacy = TurnContinuation(saved, None, {}).restore_context(db.owner, context.runtime, message="继续")
-        result = await _attempt(db, legacy, session_repo_id=db.binding_id, relation="same")
-        assert result["code"] == "TARGET_MISMATCH"
+        service = TurnGraphRunner(manager=None, approvals=None, records=None, usage=None, database=db)._binding
+        failure = await service.bind_tool(context, {"target": {"task_id": 999}}, call_id="a", terms=())
+        assert "BINDING_FAILED" in failure
+        saved = {"runtime_state": {"work_target_binding_failed": True, "target_scope": context.target_scope.model_dump()}}
+        restored = TurnContinuation(saved, None, {}).restore_context(db.owner, context.runtime, message="继续")
+        args = {"target": {"document": {"session_repo_ids": [db.binding_id], "requirement": "README"}}}
+        assert "TARGET_MISMATCH" in await service.bind_tool(restored, args, call_id="b", terms=())
+        fresh = turn_context(session=db.owner)
+        created = json.loads(await service.bind_tool(fresh, args, call_id="c", terms=()))
+        assert created["task_id"] and fresh.task is None
 
 
 async def _candidate(db):
@@ -112,7 +66,7 @@ async def test_local_repair_reuses_checkout_without_reopening_done_plan(tmp_path
         version = CodeVersion("main", "a" * 40, "plan", "b" * 40, "e" * 64, False)
         probe = AsyncMock(return_value=version)
         monkeypatch.setattr("ai_coding_harness.server.turn.local_repair.read_workspace_head", probe)
-        target = WorkTarget(operation="repair", relation="same", task_id=task_id, review_id=11, requirement="修复")
+        target = WorkTarget(operation="repair", task_id=task_id, review_id=11)
 
         async def bind(t=target, saved=None):
             return await bind_work_target(manager, db, None, db.owner, object(), t, saved=saved)
@@ -143,8 +97,8 @@ async def test_local_repair_reuses_checkout_without_reopening_done_plan(tmp_path
         probe.return_value = version
         async with db.session() as sql:
             assert (await sql.get(Plan, 84)).status == "done"
-            assert (await sql.get(WorkTask, task_id)).branch == "plan"
-            (await sql.get(WorkTask, task_id)).latest_commit_sha = "c" * 40
+            assert (await dao.get_task_by_id(sql, session=db.owner, task_id=task_id)).branch == "plan"
+            (await dao.get_task_by_id(sql, session=db.owner, task_id=task_id)).latest_commit_sha = "c" * 40
         _, continued = await bind()
         assert continued.task.reviewed_sha == "b" * 40
 
@@ -157,7 +111,7 @@ async def test_repair_reuses_plan_workspace_after_task_is_linked_to_open_pr(tmp_
                 sql, platform="gitee", owner="owner", repo="repo", number=7,
                 state="open", source=dao.PR_SOURCE_AGENT, head_ref="plan",
             )
-            task = await sql.get(WorkTask, task_id)
+            task = await dao.get_task_by_id(sql, session=db.owner, task_id=task_id)
             task.pull_request_id = pull.id
             task.status = "pr_open"
 
@@ -171,7 +125,7 @@ async def test_repair_reuses_plan_workspace_after_task_is_linked_to_open_pr(tmp_
         probe = AsyncMock(return_value=version)
         monkeypatch.setattr("ai_coding_harness.server.turn.local_repair.read_workspace_head", probe)
         target = WorkTarget(
-            operation="repair", relation="same", task_id=task_id, review_id=11, requirement="修复审查问题",
+            operation="repair", task_id=task_id, review_id=11,
         )
 
         runtime = object()
@@ -196,7 +150,7 @@ async def test_repair_reuses_plan_workspace_after_task_is_linked_to_open_pr(tmp_
 async def test_repair_rejects_missing_checkout_and_cross_session_review(tmp_path):
     async with _database(tmp_path) as (db, _):
         task_id, _ = await _candidate(db)
-        target = WorkTarget(task_id=task_id, review_id=11, operation="repair", requirement="fix", relation="same")
+        target = WorkTarget(task_id=task_id, review_id=11, operation="repair")
         for session in (replace(db.owner, db_id=999), replace(db.owner, user_id=999), db.owner):
             if session is db.owner:
                 async with db.session() as sql:
@@ -216,7 +170,7 @@ async def test_repair_preserves_uncommitted_and_new_commit_progress(tmp_path, mo
         version = CodeVersion("main", "a" * 40, "plan", "b" * 40, "e" * 64, False)
         probe = AsyncMock(return_value=version)
         monkeypatch.setattr("ai_coding_harness.server.turn.local_repair.read_workspace_head", probe)
-        target = WorkTarget(task_id=task_id, review_id=11, operation="repair", requirement="fix", relation="same")
+        target = WorkTarget(task_id=task_id, review_id=11, operation="repair")
         _, bound = await bind_work_target(manager, db, None, db.owner, object(), target)
         checkpoint = bound.task.checkpoint()
         probe.return_value = replace(version, dirty=True, code_revision="f" * 64)
@@ -239,7 +193,7 @@ async def test_repair_rejects_unavailable_or_ambiguous_candidate(tmp_path, chang
         task_id, _ = await _candidate(db)
         async with db.session() as sql:
             if change == "closed":
-                (await sql.get(WorkTask, task_id)).status = "closed"
+                (await dao.get_task_by_id(sql, session=db.owner, task_id=task_id)).status = "closed"
             elif change == "review_status":
                 (await sql.get(Review, 11)).status = "running"
             elif change == "different_remote":
@@ -258,7 +212,7 @@ async def test_repair_rejects_unavailable_or_ambiguous_candidate(tmp_path, chang
                     summary="duplicate", merged_summary="duplicate",
                 )
         target = WorkTarget(task_id=None if change == "ambiguous" else task_id, review_id=11,
-                            operation="repair", requirement="fix", relation="same")
+                            operation="repair")
         with pytest.raises(ValueError):
             await bind_work_target(None, db, None, db.owner, object(), target)
 
@@ -298,13 +252,13 @@ async def test_repair_accepts_executing_plan_and_local_progress_without_push(tmp
         monkeypatch.setattr("ai_coding_harness.server.turn.local_repair.read_workspace_head", AsyncMock(
             return_value=CodeVersion("main", "d" * 40, "plan", "c" * 40, "f" * 64, True),
         ))
-        target = WorkTarget(task_id=task_id, review_id=11, operation="repair", relation="same", requirement="next fix")
+        target = WorkTarget(task_id=task_id, review_id=11, operation="repair")
         _, bound = await bind_work_target(manager, db, None, db.owner, object(), target)
         assert bound.task.reviewed_sha == "b" * 40
         assert bound.task.progress_sha == "c" * 40
         async with db.session() as sql:
             assert (await sql.get(Plan, 84)).status == "executing"
-            assert (await sql.get(WorkTask, task_id)).latest_head_sha == "b" * 40
+            assert (await dao.get_task_by_id(sql, session=db.owner, task_id=task_id)).latest_head_sha == "b" * 40
 
 
 async def test_pr_review_without_plan_or_submission_reuses_pr_task_checkout(tmp_path, monkeypatch):
@@ -333,7 +287,7 @@ async def test_pr_review_without_plan_or_submission_reuses_pr_task_checkout(tmp_
         monkeypatch.setattr("ai_coding_harness.server.turn.local_repair.read_workspace_head", AsyncMock(
             return_value=CodeVersion("main", "a" * 40, "feature/existing", "c" * 40, "f" * 64, True),
         ))
-        target = WorkTarget(task_id=task_id, review_id=review_id, operation="repair", relation="same", requirement="fix")
+        target = WorkTarget(task_id=task_id, review_id=review_id, operation="repair")
         _, bound = await bind_work_target(manager, db, None, db.owner, object(), target)
         assert bound.task.task_id == task_id and bound.task.plan_id is None
         assert bound.task.pr_number == 7 and bound.task.repo_dir == "/pulls/pr-7"
@@ -354,7 +308,7 @@ async def test_alternative_identifiers_must_resolve_the_same_persisted_task(tmp_
                 sql, platform="gitee", owner="owner", repo="repo", number=7,
                 state="open", source=dao.PR_SOURCE_AGENT, head_ref="plan",
             )
-            (await sql.get(WorkTask, task_id)).pull_request_id = pull.id
+            (await dao.get_task_by_id(sql, session=db.owner, task_id=task_id)).pull_request_id = pull.id
         await select_target(db, db.owner, scope, pr_number=7, operation="deliver")
         assert scope.task_id == task_id
         with pytest.raises(BindingError):
@@ -363,7 +317,7 @@ async def test_alternative_identifiers_must_resolve_the_same_persisted_task(tmp_
 
 
 async def test_resolved_pr_alias_keeps_the_plan_tasks_original_workspace(tmp_path, monkeypatch):
-    from ai_coding_harness.agent.target_scope import BindingError, TargetScope
+    from ai_coding_harness.agent.target_scope import TargetScope
 
     async with _database(tmp_path) as (db, _):
         task_id, _ = await _candidate(db)
@@ -372,17 +326,16 @@ async def test_resolved_pr_alias_keeps_the_plan_tasks_original_workspace(tmp_pat
                 sql, platform="gitee", owner="owner", repo="repo", number=7,
                 state="open", source=dao.PR_SOURCE_AGENT, head_ref="plan",
             )
-            (await sql.get(WorkTask, task_id)).pull_request_id = pull.id
+            (await dao.get_task_by_id(sql, session=db.owner, task_id=task_id)).pull_request_id = pull.id
         context = turn_context(session=db.owner)
         context.target_scope = TargetScope(task_id=task_id, session_repo_id=db.binding_id)
-        bind = AsyncMock(side_effect=BindingError("TEST_STOP", "stop before workspace preparation"))
-        monkeypatch.setattr("ai_coding_harness.server.turn.graph_runner.bind_work_target", bind)
-        runner = TurnGraphRunner(manager=None, approvals=None, records=None, usage=None, database=db)
-        item = Interrupt(value={"pr_number": 7, "session_repo_id": db.binding_id,
-                                "operation": "verify", "requirement": "same task"}, id="bind")
-        await runner._resume_after_workspace_binding(SimpleNamespace(context=context, terms=[]), SimpleNamespace(), item)
-        target = bind.await_args.args[5]
-        assert target.task_id == task_id and target.pr_number is None and target.plan_id is None
+        tracker = SimpleNamespace(lookup=AsyncMock(return_value=({}, pull)))
+        manager = SimpleNamespace(workspaces=SimpleNamespace(pull_tracker=lambda session: tracker))
+        service = TurnGraphRunner(manager=manager, approvals=None, records=None, usage=None, database=db)._binding
+        result = await service.bind_tool(context, {"target": {"session_repo_id": db.binding_id, "pr_number": 7}},
+                                         call_id="alias", terms=())
+        assert json.loads(result)["task_id"] == task_id
+        assert context.target_scope.task_id == task_id and context.target_scope.pr_number is None
 
 
 async def test_local_submission_receipt_and_push_are_independent_and_idempotent(tmp_path):

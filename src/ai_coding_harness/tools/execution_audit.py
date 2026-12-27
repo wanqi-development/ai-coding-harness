@@ -209,6 +209,5 @@ def build_execution_audit_tools(
             }
 
     tools = [list_execution_runs, get_execution_summary, list_execution_events]
-    if checkpointer is not None:
-        tools.append(build_execution_checkpoint_tool(database, checkpointer, session_id, thread_id))
+    tools.append(build_execution_checkpoint_tool(database, checkpointer, session_id, thread_id))
     return tools

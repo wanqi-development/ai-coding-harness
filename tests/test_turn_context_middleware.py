@@ -244,7 +244,7 @@ def test_clarification_block_supports_direct_handoff_or_a_question() -> None:
     assert "仍无法区分用户意图时才提问" in text
     assert "<CLARIFY>" in text
     assert '"steps"' in text
-    assert "review" in text
+    assert "coding" in text and "review" not in text
     assert "置信度" not in text
 
 
