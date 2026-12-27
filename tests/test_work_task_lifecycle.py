@@ -194,7 +194,7 @@ async def test_repair_rejects_unavailable_or_ambiguous_candidate(tmp_path, chang
         task_id, _ = await _candidate(db)
         async with db.session() as sql:
             if change == "closed":
-                (await dao.get_task_by_id(sql, session=db.owner, task_id=task_id)).status = "closed"
+                await dao.close_work_task(sql, session=db.owner, task_id=task_id)
             elif change == "review_status":
                 (await sql.get(Review, 11)).status = "running"
             elif change == "different_remote":

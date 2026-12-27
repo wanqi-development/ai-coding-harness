@@ -594,7 +594,11 @@ class WorkTask(Base):
     """One requirement shared by all its repository checkouts."""
 
     __tablename__ = "work_tasks"
-    __table_args__ = (UniqueConstraint("plan_id", name="work_tasks_plan_uq"),)
+    __table_args__ = (
+        UniqueConstraint("plan_id", name="work_tasks_plan_uq"),
+        CheckConstraint("status IN ('active', 'merged', 'closed')", name="work_tasks_status_ck"),
+        CheckConstraint("(status = 'active') = (finished_at IS NULL)", name="work_tasks_finished_ck"),
+    )
 
     repositories: Mapped[list[WorkTaskRepository]] = relationship(
         back_populates="task", cascade="all, delete-orphan", order_by="WorkTaskRepository.session_repo_id",
@@ -602,16 +606,14 @@ class WorkTask(Base):
     id: Mapped[int] = mapped_column(
         _AUTO_BIGINT, primary_key=True, autoincrement=True, comment="主键"
     )
-    user_id: Mapped[int | None] = mapped_column(
-        BigInteger,
-        ForeignKey("users.id", ondelete="SET NULL"),
-        comment="所属用户；没有归属的历史任务保留为 NULL",
+    user_id: Mapped[int] = mapped_column(
+        BigInteger, ForeignKey("users.id", ondelete="RESTRICT"), nullable=False, comment="所属用户",
     )
     plan_id: Mapped[int | None] = mapped_column(
         BigInteger, ForeignKey("plans.id", ondelete="RESTRICT"), nullable=True,
     )
-    session_id: Mapped[int | None] = mapped_column(
-        BigInteger, ForeignKey("sessions.id", ondelete="SET NULL"), index=True,
+    session_id: Mapped[int] = mapped_column(
+        BigInteger, ForeignKey("sessions.id", ondelete="RESTRICT"), nullable=False, index=True,
     )
     title: Mapped[str] = mapped_column(
         Text, nullable=False, server_default="", comment="任务标题"
@@ -650,7 +652,13 @@ class WorkTaskRepository(Base):
     """A repository scoped view of one task. The composite key is also used by submissions."""
 
     __tablename__ = "work_task_repositories"
-    __table_args__ = (UniqueConstraint("pull_request_id", name="work_task_pull_uq"),)
+    __table_args__ = (
+        UniqueConstraint("pull_request_id", name="work_task_pull_uq"),
+        CheckConstraint(
+            "NOT prepared OR (branch ~ '[^[:space:]]' AND base_ref ~ '[^[:space:]]' "
+            "AND base_commit ~ '[^[:space:]]')", name="work_task_repositories_prepared_ck",
+        ),
+    )
 
     task_id: Mapped[int] = mapped_column(ForeignKey("work_tasks.id", ondelete="CASCADE"), primary_key=True)
     session_repo_id: Mapped[int] = mapped_column(ForeignKey("session_repositories.id"), primary_key=True)
@@ -661,10 +669,6 @@ class WorkTaskRepository(Base):
     task: Mapped[WorkTask] = relationship(back_populates="repositories", lazy="joined", innerjoin=True)
     prepared: Mapped[bool] = mapped_column(Boolean, server_default=sa_false())
     base_commit: Mapped[str] = mapped_column(Text, server_default="")
-    # a312ce05f197 still requires these columns on INSERT. Remove with the drop-column migration.
-    _legacy_platform: Mapped[str] = mapped_column("git_platform", Text, deferred=True)
-    _legacy_owner: Mapped[str] = mapped_column("owner", Text, deferred=True)
-    _legacy_repo: Mapped[str] = mapped_column("repo", Text, deferred=True)
     branch: Mapped[str] = mapped_column(
         Text, nullable=False, server_default="", comment="任务工作分支"
     )

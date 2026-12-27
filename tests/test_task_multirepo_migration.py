@@ -137,3 +137,113 @@ def test_ambiguous_legacy_task_is_not_assigned(legacy):
     """)
     with pytest.raises(sa.exc.DBAPIError, match="task_id=21"), db.begin_nested():
         upgrade()
+
+
+@pytest.fixture
+def lifecycle(legacy):
+    db, split = legacy
+    split()
+    db.exec_driver_sql("""
+        UPDATE pull_requests SET state='open', source='agent', plan_id=7 WHERE id=8;
+        UPDATE work_tasks SET status='cancelled',finished_at=now() WHERE id=21;
+        UPDATE work_task_repositories SET prepared=true,base_commit='root'
+            WHERE task_id=20 AND session_repo_id=11;
+    """)
+    scripts = ScriptDirectory(str(Path(__file__).resolve().parents[1] / "alembic"))
+    return db, scripts.get_revision("c8e4a1f97b62").module
+
+
+def test_lifecycle_upgrade_preserves_receipts_and_enforces_guards(lifecycle):
+    db, migration = lifecycle
+
+    def facts():
+        return [db.exec_driver_sql(sql).all() for sql in (
+            "SELECT id,user_id,session_id,plan_id,finished_at FROM work_tasks ORDER BY id",
+            """SELECT task_id,session_repo_id,repository_id,pull_request_id,branch,base_ref,base_commit,
+                      latest_commit_sha,latest_head_sha,prepared FROM work_task_repositories
+               JOIN session_repositories ON session_repositories.id=session_repo_id ORDER BY 1,2""",
+            "SELECT * FROM task_submissions ORDER BY id",
+            "SELECT * FROM pull_requests ORDER BY id",
+        )]
+
+    before = facts()
+    migration.upgrade()
+    assert facts() == before
+    assert db.exec_driver_sql("SELECT id,status FROM work_tasks ORDER BY id").all() == [(20, "active"), (21, "closed")]
+    assert "source" not in {c["name"] for c in sa.inspect(db).get_columns("work_tasks")}
+    assert not {"git_platform", "owner", "repo", "delivery_status"} & {
+        c["name"] for c in sa.inspect(db).get_columns("work_task_repositories")
+    }
+    for sql in (
+        "DELETE FROM sessions WHERE id=2", "DELETE FROM users WHERE id=1",
+        "UPDATE work_tasks SET user_id=NULL", "UPDATE work_tasks SET session_id=NULL",
+        "UPDATE work_tasks SET status='pr_open' WHERE id=20",
+        "UPDATE work_tasks SET finished_at=NULL WHERE id=21",
+        "UPDATE work_tasks SET finished_at=now() WHERE id=20",
+        "UPDATE work_task_repositories SET branch=' ' WHERE prepared",
+        "UPDATE work_task_repositories SET base_commit=chr(9) WHERE prepared",
+        "UPDATE work_task_repositories SET base_ref='' WHERE prepared",
+    ):
+        with pytest.raises(sa.exc.IntegrityError), db.begin_nested():
+            db.exec_driver_sql(sql)
+
+
+@pytest.mark.parametrize("status,expected", [("done", "done"), ("failed", "closed"), ("executing", "closed")])
+def test_upgrade_closes_only_unfinished_plans(lifecycle, status, expected):
+    db, migration = lifecycle
+    db.exec_driver_sql("UPDATE pull_requests SET state='closed'")
+    db.exec_driver_sql("UPDATE work_tasks SET status='closed',finished_at=now() WHERE id=20")
+    db.execute(sa.text("UPDATE plans SET status=:status"), {"status": status})
+    migration.upgrade()
+    assert db.exec_driver_sql("SELECT status FROM plans WHERE id=7").scalar_one() == expected
+
+
+def test_lifecycle_reports_all_blockers_before_any_change(lifecycle):
+    db, migration = lifecycle
+    db.exec_driver_sql("""
+        UPDATE work_tasks SET user_id=NULL WHERE id=20;
+        UPDATE work_tasks SET status='merged' WHERE id=21;
+        UPDATE work_task_repositories SET owner='wrong',base_commit=' ' WHERE prepared;
+        UPDATE pull_requests SET source='unknown';
+        DELETE FROM work_task_repositories WHERE task_id=20 AND session_repo_id=12;
+    """)
+    with pytest.raises(RuntimeError) as error, db.begin_nested():
+        migration.upgrade()
+    for detail in ("task_id=20", "task_id=21", "ownership", "repository_identity", "missing_plan_repository",
+                   "prepared_baseline", "pr_source", "unconfirmed_merge"):
+        assert detail in str(error.value)
+    assert db.exec_driver_sql("SELECT status FROM work_tasks WHERE id=20").scalar_one() == "pr_open"
+    assert db.exec_driver_sql("SELECT count(source) FROM work_tasks").scalar_one() == 2
+
+
+def test_lifecycle_ddl_failure_rolls_back_data(lifecycle):
+    db, migration = lifecycle
+    db.exec_driver_sql("ALTER TABLE work_task_repositories ADD CONSTRAINT work_task_repositories_prepared_ck CHECK(true)")
+    with pytest.raises(sa.exc.ProgrammingError), db.begin_nested():
+        migration.upgrade()
+    assert db.exec_driver_sql("SELECT status,source FROM work_tasks WHERE id=21").one() == ("cancelled", "document")
+    assert db.exec_driver_sql("SELECT count(*) FROM task_submissions").scalar_one() == 2
+
+
+def test_lifecycle_preserves_eight_inferred_owners_across_both_revisions(legacy):
+    db, split = legacy
+    db.exec_driver_sql("""
+        UPDATE pull_requests SET state='open',source='agent',plan_id=7 WHERE id=8;
+        INSERT INTO work_tasks(id,user_id,session_id,session_repo_id,git_platform,owner,repo,
+                               requirement_summary,branch,base_ref,status)
+        SELECT n,1,NULL,NULL,'github','team','api','inferred','task-'||n,'main','active'
+        FROM generate_series(101,108) n;
+        INSERT INTO task_submissions(task_id,commit_sha,head_sha,branch,summary)
+        SELECT n,'commit-'||n,'','task-'||n,'result' FROM generate_series(101,108) n;
+    """)
+    split()
+    scripts = ScriptDirectory(str(Path(__file__).resolve().parents[1] / "alembic"))
+    scripts.get_revision("c8e4a1f97b62").module.upgrade()
+    rows = db.exec_driver_sql("""
+        SELECT t.id,t.user_id,t.session_id,r.session_repo_id,b.repository_id,s.commit_sha
+        FROM work_tasks t JOIN work_task_repositories r ON r.task_id=t.id
+        JOIN session_repositories b ON b.id=r.session_repo_id
+        JOIN task_submissions s ON (s.task_id,s.session_repo_id)=(r.task_id,r.session_repo_id)
+        WHERE t.id BETWEEN 101 AND 108 ORDER BY t.id
+    """).all()
+    assert rows == [(n, 1, 2, 11, 3, f"commit-{n}") for n in range(101, 109)]

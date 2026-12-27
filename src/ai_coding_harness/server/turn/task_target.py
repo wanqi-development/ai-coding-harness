@@ -94,6 +94,8 @@ async def bind_work_target(manager, database, records, session, runtime, target:
             if not current.pull or not current.pull.head_sha:
                 raise ValueError("无法确认外部 PR 的初始提交。")
             current.base_commit = current.pull.head_sha
+        if not all(value.strip() for value in (current.branch, current.base_ref, current.base_commit)):
+            raise ValueError("任务工作区缺少分支或基准提交，不能标记为已准备。")
         current.prepared = True
         await db.flush()
         await db.refresh(current)

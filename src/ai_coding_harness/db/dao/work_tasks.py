@@ -322,20 +322,19 @@ async def create_work_task(
             PlanRepository.plan_id == plan_id,
         )))
     requested = set(repository_ids or [session_repo_id])
-    bindings = (await db.execute(select(SessionRepository.id, RepositoryIdentity).join(
-        RepositoryIdentity, RepositoryIdentity.id == SessionRepository.repository_id,
-    ).where(SessionRepository.session_id == session.db_id, SessionRepository.id.in_(requested)))).all()
+    bindings = list(await db.scalars(select(SessionRepository.id).where(
+        SessionRepository.session_id == session.db_id, SessionRepository.id.in_(requested),
+    )))
     if len(bindings) != len(requested) or session_repo_id not in requested:
         raise ValueError("任务仓库必须全部属于当前会话。")
     parent = WorkTask(
         user_id=session.user_id, session_id=session.db_id, plan_id=plan_id,
         title=title, requirement_summary=requirement_summary, current_summary=requirement_summary, status="active",
     )
-    for key, repo in bindings:
+    for key in bindings:
         selected = key == session_repo_id
         parent.repositories.append(WorkTaskRepository(
-            session_repo_id=key, _legacy_platform=repo.platform, _legacy_owner=repo.owner_key,
-            _legacy_repo=repo.name_key, base_ref=base_ref if selected else "", branch=branch if selected else "",
+            session_repo_id=key, base_ref=base_ref if selected else "", branch=branch if selected else "",
             pull_request_id=pull_request_id if selected else None,
         ))
     db.add(parent)

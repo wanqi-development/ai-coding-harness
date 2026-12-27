@@ -205,6 +205,9 @@ async def test_credentials_are_submitted_once_and_restored_by_replacement_worker
                 db, session=session, session_repo_id=binding.id, plan_id=17, branch="feature/test", base_ref="main",
                 title="test", requirement_summary="test",
             )
+            # The replacement worker resumes an already prepared task checkout.
+            task.repositories[0].base_commit = "a" * 40
+            task.repositories[0].prepared = True
             task_id = task.id
 
         restore_config = {"configurable": {"thread_id": session.public_id}}
