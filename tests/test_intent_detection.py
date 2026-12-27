@@ -87,6 +87,10 @@ async def test_timeout_or_absent_model_does_not_guess_from_keywords():
     ("更新 README 中已经明确的启动命令", "coding"),
     ("把当前改动提交并推送", "coding"),
     ("关闭工作任务 #17，保留方案和工作区", "coding"),
+    ("已推送的任务等待本机验收，用户反馈「windows现在是正常的，PR也已经合并了」", "coding"),
+    ("上次核对 PR 合并状态并登记验收结果时失败，本轮说「重试」", "coding"),
+    ("PR #3 合并了吗？", "qa"),
+    ("上一轮只需解释验证方法，回答失败后用户说「重试」", "qa"),
     ("审查 PR #42，等我确认后再修", "review"),
     ("这个 Skill 为什么没有触发？", "skill-manager"),
 ])

@@ -114,6 +114,19 @@ async def recent_user_summaries(
     return [summary for summary in reversed(list(rows)) if summary]
 
 
+def _failed_progress(extra: dict) -> str:
+    """Return only the last user-visible progress, never tool output or exception text."""
+    parts = extra.get("parts")
+    if not isinstance(parts, list):
+        return ""
+    for part in reversed(parts):
+        if isinstance(part, dict) and part.get("kind") == "progress_text":
+            text = part.get("content")
+            if isinstance(text, str) and text.strip():
+                return text.strip()
+    return ""
+
+
 async def recent_dialogue(
     db: AsyncSession, *, session_id: int, rounds: int = DEFAULT_INTENT_HISTORY_TURNS
 ) -> list[tuple[str, str]]:
@@ -121,7 +134,7 @@ async def recent_dialogue(
 
     中断轮不占完整轮次的名额：从中断标记的 assistant 记录（``extra.partial``）
     继续向前找，直到找到指定数量的完整轮次。返回该窗口内全部 user / assistant /
-    plan 引用；中断的 assistant 以 ``assistant_interrupted`` 角色返回。
+    plan 引用。最近失败轮以 failed_progress 提供进度，其他中断为 assistant_interrupted。
     """
     rounds = max(1, rounds)
     limit = max(12, rounds * 4)
@@ -226,13 +239,24 @@ async def recent_dialogue(
     ).all()
 
     out: list[tuple[str, str]] = []
-    for kind, content, extra in rows:
-        if not isinstance(content, str) or not content.strip():
-            continue
+    latest = next((i for i in reversed(range(len(rows))) if rows[i][0] != "plan"), -1)
+    for index, (kind, content, extra) in enumerate(rows):
         role = str(kind)
         if role == "assistant" and isinstance(extra, dict) and extra.get("partial") is True:
             role = "assistant_interrupted"
-        out.append((role, content))
+            error = extra.get("error")
+            if not extra.get("cancelled") and (error or extra.get("aborted")):
+                # Never use exception messages as dialogue or as the retry target.
+                reason = "守卫中止" if extra.get("aborted") else "执行失败"
+                if isinstance(error, dict) and error.get("type") == "GraphRecursionError":
+                    reason = "图递归超限（GraphRecursionError）"
+                if index == latest:
+                    out.append(("failed_progress", f"{reason}。{_failed_progress(extra) or '未记录进度'}"))
+                else:
+                    out.append((role, reason))
+                continue
+        if isinstance(content, str) and content.strip():
+            out.append((role, content))
     return out
 
 

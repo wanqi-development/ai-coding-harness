@@ -101,7 +101,7 @@ class ChatTurn:
         else:
             await self._clarifications.clear(session)
         user_id = getattr(session, "user_id", None)
-        request = await self._intents.load_context(session)
+        request = await self._intents.load_context(session, terms=terms)
         request.dialogue = [
             {**item, "content": redact_credentials(item["content"], detector)} for item in request.dialogue
         ]

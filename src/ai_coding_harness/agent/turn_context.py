@@ -55,6 +55,7 @@ class TurnRequest:
     previous_intent: str | None = None
     dialogue: list[dict[str, str]] = field(default_factory=list)
     message: str = ""
+    failed_progress: str = ""  # Classifier hint only, excluded from handoff and approval snapshots.
 
 
 class TurnEvents:
