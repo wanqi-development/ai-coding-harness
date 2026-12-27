@@ -79,7 +79,7 @@ def _fixture(open_pull_ids):
         code_revision="e" * 64,
     )
     task = SimpleNamespace(
-        task=SimpleNamespace(id=21, user_id=7, session_id=48, plan_id=88, status="pr_open"),
+        task=SimpleNamespace(id=21, user_id=7, session_id=48, plan_id=88, status="active"),
         task_id=21, session_repo_id=20, pull_request_id=37,
         identity=SimpleNamespace(platform="github", owner_key="owner", name_key="repo"),
         pull=SimpleNamespace(source="agent", state="open", platform="github", repo_owner="owner", repo_name="repo"),

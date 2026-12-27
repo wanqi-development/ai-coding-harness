@@ -91,7 +91,7 @@ async def _pull_task(db, session, key, pull_id, bound_id):
     return await dao.create_work_task(
         db, session=session, session_repo_id=key, title=pull.title or f"PR #{pull.number}",
         requirement_summary=pull.title or f"PR #{pull.number}", pull_request_id=pull.id,
-        branch=pull.head_ref, base_ref=pull.base_ref, status="pr_open",
+        branch=pull.head_ref, base_ref=pull.base_ref,
     )
 
 

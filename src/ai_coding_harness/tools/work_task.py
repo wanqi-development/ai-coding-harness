@@ -207,13 +207,17 @@ class RecordSubmissionArgs(BaseModel):
 
 
 class UpdateWorkTaskArgs(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+
     task_id: int = Field(description="要更新的代码任务 ID。")
     current_summary: str | None = Field(default=None, description="更新后的任务累计摘要。")
     title: str | None = Field(default=None, description="更新后的任务标题。")
-    status: str | None = Field(
-        default=None,
-        description="更新后的任务状态，可填 active、pr_open、merged、closed 或 cancelled。",
-    )
+
+    @model_validator(mode="after")
+    def validate_metadata(self):
+        if not (self.title or self.current_summary) or "" in (self.title, self.current_summary):
+            raise ValueError("请提供非空的标题或任务摘要。")
+        return self
 
 
 class CloseWorkTaskArgs(BaseModel):
@@ -364,9 +368,8 @@ def build_work_task_tools(ctx: WorkTaskContext) -> list[BaseTool]:
         task_id: int,
         current_summary: str | None = None,
         title: str | None = None,
-        status: str | None = None,
     ) -> str:
-        """Update the main-owned task summary, title, or lifecycle status."""
+        """Update the main-owned task summary or title only."""
         active = snapshot()
         if active is None:
             return "任务未更新：当前轮次未绑定目标仓库。"
@@ -374,11 +377,8 @@ def build_work_task_tools(ctx: WorkTaskContext) -> list[BaseTool]:
         turn = current_turn()
         opened = (turn and not turn.binding_failed and not turn.target_scope.failure
                   and turn.target_scope.task_id == task_id and not ctx.repository_only)
-        if not ctx.matches(task_id) and not (opened and status is None):
+        if not ctx.matches(task_id) and not opened:
             return "任务未更新：任务与本轮绑定不一致。"
-        allowed = {"active", "pr_open", "merged", "closed", "cancelled"}
-        if status is not None and status not in allowed:
-            return "任务未更新：status 只能是 active / pr_open / merged / closed / cancelled。"
         try:
             async with ctx.database.session() as db:
                 task = await dao.update_work_task(
@@ -386,25 +386,20 @@ def build_work_task_tools(ctx: WorkTaskContext) -> list[BaseTool]:
                     task_id=task_id,
                     current_summary=current_summary,
                     title=title,
-                    status=status,
-                    execution_id=current_execution_id.get(),
                 )
                 if task is None:
                     return f"任务未更新：当前仓库没有任务 #{task_id}。"
                 payload = dao.work_task_payload(task, await dao.submissions_for(db, task.id))
         except ValueError as exc:
             return _json({"ok": False, "code": "TASK_STATE_BLOCKED", "reason": str(exc), "task_id": task_id})
-        if task.status not in dao.ACTIVE_TASK_STATUSES:
-            payload["credentials_cleanup_requested"] = await _settle_closed_task(ctx, task, payload)
-        else:
-            _set_task(ctx, payload)
+        _set_task(ctx, payload)
         return _json(payload)
 
     @tool(args_schema=CloseWorkTaskArgs)
     async def closeWorkTask(task_id: int, reason: str) -> str:
         """Close the user's explicitly numbered task without binding a code workspace.
 
-        Call alone after the user authorizes closure. Preserve its plan, PR and files.
+        Call alone after the user authorizes closure. Close unfinished plans and preserve completed plans, PRs and files.
         Interpret authorization from the conversation before calling this tool.
         The tool checks persisted ownership and lifecycle state.
         """

@@ -495,10 +495,10 @@ async def test_credentials_are_submitted_once_and_restored_by_replacement_worker
                 database, session,
                 temporary_credentials=temp,
             ))
-            update_task = next(tool for tool in task_tools if tool.name == "updateWorkTask")
+            update_task = next(tool for tool in task_tools if tool.name == "closeWorkTask")
             active = turn_context(task=restored_tasks[-1], session=session)
             closed = await update_task.ainvoke(
-                {"task_id": task_id, "status": "closed"}, config=tool_config(active),
+                {"task_id": task_id, "reason": "用户确认关闭"}, config=tool_config(active),
             )
             assert json.loads(closed).get("status") == "closed", closed
         assert await redis.get(task_key) is None

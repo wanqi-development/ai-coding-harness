@@ -479,7 +479,7 @@ async def test_create_pr_uses_only_task_and_submission_from_current_session(
             task, = await dao.list_repository_tasks(session, session=db.owner, session_repo_id=db.binding_id)
             submissions = await dao.submissions_for(session, task.id)
             assert task.id == task_id
-            assert task.status == "pr_open"
+            assert task.status == "active"
             assert len(submissions) == 1
             pull = await session.get(PullRequest, task.repositories[0].pull_request_id)
             assert pull is not None and pull.session_id == session_id

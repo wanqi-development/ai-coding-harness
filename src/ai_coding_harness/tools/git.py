@@ -337,7 +337,7 @@ def build_pr_tools(
                 if workspace.task.task_id == work_task_id:
                     context.bind_workspace(context.session, workspace.with_task(
                         replace(workspace.task, pull_request_id=pull_id),
-                        {**(workspace.details or {}), "status": "pr_open"},
+                        {**(workspace.details or {}), "status": "active"},
                     ))
         if existing is not None:
             return (

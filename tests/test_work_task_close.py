@@ -56,7 +56,7 @@ async def test_unbound_closure_is_idempotent_and_preserves_other_tasks(tmp_path,
         assert context.task is None
         async with db.session() as sql:
             assert (await sql.get(WorkTask, other_id)).status == "active"
-            with pytest.raises(ValueError, match="重新激活"):
+            with pytest.raises(TypeError, match="status"):
                 await dao.update_work_task(sql, session=owner,
                                            task_id=task_id, status="active")
 
@@ -105,18 +105,17 @@ async def test_closure_enforces_user_session_and_terminal_write_guards(tmp_path)
                 )
 
 
-@pytest.mark.parametrize("blocker", ["plan", "pr", "execution", "approval"])
-async def test_closure_and_generic_update_share_blockers(tmp_path, blocker):
+@pytest.mark.parametrize("blocker", ["pr", "execution", "approval"])
+async def test_closure_blockers(tmp_path, blocker):
     async with _database(tmp_path) as (db, _):
         task_id = await _task(db)
         now = datetime.now(UTC)
         async with db.session() as sql:
             task = await sql.get(WorkTask, task_id)
-            if blocker == "plan":
-                sql.add(Plan(id=84, session_id=db.owner.db_id, content="ongoing", status="executing"))
-                await sql.flush()
-                task.plan_id = 84
-            elif blocker == "pr":
+            sql.add(Plan(id=84, session_id=db.owner.db_id, content="ongoing", status="executing"))
+            await sql.flush()
+            task.plan_id = 84
+            if blocker == "pr":
                 pull = await dao.upsert_pull_request(sql, platform="gitee", owner="owner", repo="repo",
                                                      number=7, state="open", source=dao.PR_SOURCE_AGENT)
                 (await dao.get_task_by_id(sql, session=db.owner, task_id=task_id)).repositories[0].pull_request_id = pull.id
@@ -127,15 +126,43 @@ async def test_closure_and_generic_update_share_blockers(tmp_path, blocker):
                 sql.add(TurnInterrupt(id="paused", session_id=db.owner.db_id, execution_id="paused",
                                       run_id="paused", thread_id="thread", kind="git_approval", status="pending",
                                       request_hash="a" * 64, payload={}, expires_at=now + timedelta(minutes=5)))
-        for generic in (False, True):
+        async with db.session() as sql:
+            with pytest.raises(ValueError):
+                await dao.close_work_task(sql, session=db.owner, task_id=task_id)
+            assert (await sql.get(WorkTask, task_id)).status == "active"
+            assert (await sql.get(Plan, 84)).status == "executing"
+
+
+@pytest.mark.parametrize("status", ["pending", "executing", "failed", "done", "closed"])
+async def test_close_plan_atomic_and_irreversible(tmp_path, status):
+    async with _database(tmp_path) as (db, _):
+        task_id = await _task(db)
+        async with db.session() as sql:
+            sql.add(Plan(id=84, session_id=db.owner.db_id, content="plan", status=status))
+            await sql.flush()
+            (await sql.get(WorkTask, task_id)).plan_id = 84
+        with pytest.raises(RuntimeError):
             async with db.session() as sql:
-                with pytest.raises(ValueError):
-                    if generic:
-                        await dao.update_work_task(sql, session=db.owner,
-                                                   task_id=task_id, status="cancelled")
-                    else:
-                        await dao.close_work_task(sql, session=db.owner, task_id=task_id)
-                assert (await sql.get(WorkTask, task_id)).status == "active"
+                await dao.close_work_task(sql, session=db.owner, task_id=task_id)
+                raise RuntimeError("rollback")
+        async with db.session() as sql:
+            assert (await sql.get(Plan, 84)).status == status
+            assert (await sql.get(WorkTask, task_id)).status == "active"
+            await dao.close_work_task(sql, session=db.owner, task_id=task_id)
+        async with db.session() as sql:
+            assert (await sql.get(WorkTask, task_id)).finished_at
+            assert (await sql.get(Plan, 84)).status == ("done" if status == "done" else "closed")
+            if status != "done":
+                assert not await dao.set_plan_status(sql, 84, "executing", session_id=db.owner.db_id)
+
+
+def test_update_schema_only_accepts_metadata():
+    from ai_coding_harness.tools.work_task import UpdateWorkTaskArgs
+
+    for args in ({}, {"title": " "}, {"current_summary": " "}, {"status": "closed", "title": "t"},
+                 {"requirement_summary": "new", "title": "t"}):
+        with pytest.raises(ValueError):
+            UpdateWorkTaskArgs(task_id=1, **args)
 
 
 async def test_current_execution_is_allowed_and_bound_write_access_is_revoked(tmp_path):
@@ -170,7 +197,7 @@ async def test_concurrent_closure_keeps_one_finished_timestamp(tmp_path):
         assert first == second
 
 
-@pytest.mark.parametrize("status", ["closed", "cancelled", "merged"])
+@pytest.mark.parametrize("status", ["closed", "merged"])
 async def test_terminal_task_keeps_status_and_allows_metadata_updates(tmp_path, status):
     async with _database(tmp_path) as (db, _):
         task_id = await _task(db)
@@ -209,3 +236,18 @@ def test_closure_audit_records_reason_and_business_failure():
                                              result, (), call_id="close")
         assert status == expected and detail["input"]["reason"] == "requested"
         assert full["input"]["task_id"] == 17
+
+
+async def test_closed_unmerged_pull_keeps_task_in_archive_scope(tmp_path):
+    from ai_coding_harness.server.session_archive import unfinished_session_tasks
+
+    async with _database(tmp_path) as (db, _):
+        task_id = await _task(db)
+        async with db.session() as sql:
+            pull = await dao.upsert_pull_request(sql, platform="gitee", owner="owner", repo="repo",
+                                                 number=7, state="closed", source=dao.PR_SOURCE_AGENT)
+            task = await dao.get_task_by_id(sql, session=db.owner, task_id=task_id)
+            task.repositories[0].pull_request_id = pull.id
+        async with db.session() as sql:
+            task, = await unfinished_session_tasks(sql, session_id=db.owner.db_id, user_id=db.owner.user_id)
+            assert task.id == task_id and task.status == "active"

@@ -94,8 +94,6 @@ async def test_plan_task_scope_separates_same_repo_and_direct_tasks(tmp_path):
             )
             assert task is expected
             assert await dao.get_task_by_id(sql, session=db.owner, task_id=expected.id) is expected
-            with pytest.raises(ValueError, match="方案尚未结束"):
-                await dao.update_work_task(sql, session=db.owner, task_id=expected.id, status="closed")
         assert await dao.list_repository_tasks(
             sql, session=db.owner, session_repo_id=db.binding_id,
         ) == [tasks[-1]]

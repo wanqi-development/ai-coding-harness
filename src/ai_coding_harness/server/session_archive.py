@@ -19,12 +19,10 @@ from ai_coding_harness.db.dao.session_repositories import list_bindings
 from ai_coding_harness.db.dao.work_tasks import ACTIVE_TASK_STATUSES, session_tasks
 from ai_coding_harness.db.models import (
     AgentSession,
-    PullRequest,
     SessionArchive,
     SessionRecord,
     SessionRecordDetail,
     WorkTask,
-    WorkTaskRepository,
 )
 from ai_coding_harness.server.archive_storage import (
     ObjectStore,
@@ -43,7 +41,7 @@ async def unfinished_session_tasks(
         return []
     query = session_tasks(session_id=session_id, user_id=user_id).where(
         WorkTask.status.in_(ACTIVE_TASK_STATUSES),
-        WorkTask.repositories.any(~WorkTaskRepository.pull.has(PullRequest.state.in_(("merged", "closed")))),
+        WorkTask.repositories.any(),
     ).order_by(WorkTask.id)
     return list(await db.scalars(query.with_for_update() if lock else query))
 

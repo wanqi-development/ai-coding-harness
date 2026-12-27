@@ -113,7 +113,7 @@ async def test_repair_reuses_plan_workspace_after_task_is_linked_to_open_pr(tmp_
             )
             task = await dao.get_task_by_id(sql, session=db.owner, task_id=task_id)
             task.repositories[0].pull_request_id = pull.id
-            task.status = "pr_open"
+            task.status = "active"
 
         original = TaskContext(
             db.owner.db_id, db.binding_id, "/verified", plan_id=84, branch="plan", base_ref="main",
@@ -280,7 +280,7 @@ async def test_pr_review_without_plan_or_submission_reuses_pr_task_checkout(tmp_
             task = await dao.create_work_task(
                 sql, session=db.owner, session_repo_id=db.binding_id, title="PR task",
                 requirement_summary="repair", branch="feature/existing", base_ref="main",
-                pull_request_id=pull.id, status="pr_open",
+                pull_request_id=pull.id,
             )
             review = Review(session_id=db.owner.db_id, pull_request_id=pull.id, stage="pr", status="completed",
                             base_ref="main", base_sha="a" * 40, head_ref="feature/existing",

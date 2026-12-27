@@ -59,6 +59,7 @@ from ai_coding_harness.db.dao.session_repositories import (
     list_bindings,
 )
 from ai_coding_harness.db.dao.structured_plans import STRUCTURED_FORMAT
+from ai_coding_harness.db.dao.work_tasks import close_locked_task
 from ai_coding_harness.db.models import AgentSession, ExecutionRun, SessionArchive
 from ai_coding_harness.infra.temporary_credentials import TemporaryCredentials
 from ai_coding_harness.observability.run_log import account_key
@@ -492,8 +493,10 @@ async def archive_session(
                 source.sandbox_id = None
             else:
                 for task in tasks:
-                    task.status = "cancelled"
-                    task.finished_at = datetime.now().astimezone()
+                    try:
+                        await close_locked_task(db, task)
+                    except ValueError as exc:
+                        raise ArchiveConflict(str(exc)) from exc
             await db.flush()
         except Exception as exc:
             # Only discard on a known rollback, never on an ambiguous commit.

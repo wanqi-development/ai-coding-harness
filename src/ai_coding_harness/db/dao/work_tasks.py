@@ -26,7 +26,7 @@ from ai_coding_harness.db.models import (
 if TYPE_CHECKING:
     from ai_coding_harness.session.context import Session
 
-ACTIVE_TASK_STATUSES = frozenset({"active", "pr_open"})
+ACTIVE_TASK_STATUSES = frozenset({"active"})
 
 
 async def active_credential_task(db: AsyncSession, *, user_id: int, session_id: int, repository_id: int, task_id: int) -> bool:
@@ -178,19 +178,20 @@ async def get_task_repository(
     return next(row for row in parent.repositories if row.session_repo_id == session_repo_id)
 
 
-async def _finish_task(db: AsyncSession, task: WorkTask, status: str, execution_id: str | None) -> None:
-    """Validate a terminal transition while the caller holds the task row lock."""
+async def close_locked_task(db: AsyncSession, task: WorkTask, execution_id: str | None = None) -> None:
+    """Close an owned, row-locked task and its unfinished plan in one transaction."""
+    if task.status not in ACTIVE_TASK_STATUSES:
+        return
+    plan = None
     if task.plan_id is not None:
-        plan = await db.get(Plan, task.plan_id, with_for_update=True)
-        if plan is None or plan.session_id != task.session_id or plan.status not in {"done", "failed", "closed"}:
-            raise ValueError("关联方案尚未结束，请先处理该方案。")
+        plan = await db.get(Plan, task.plan_id, with_for_update=True, populate_existing=True)
+        if plan is None or plan.session_id != task.session_id:
+            raise ValueError("关联方案与任务会话不一致。")
     states = list(await db.scalars(select(PullRequest.state).select_from(WorkTaskRepository).outerjoin(
         PullRequest, PullRequest.id == WorkTaskRepository.pull_request_id,
     ).where(WorkTaskRepository.task_id == task.id)))
     if any(state not in (None, "merged", "closed") for state in states):
         raise ValueError("关联 PR 尚未关闭或合并，请先处理该 PR。")
-    if status == "merged" and (not states or any(state != "merged" for state in states)):
-        raise ValueError("只有全部仓库的关联 PR 已合并的任务才能标记 merged。")
     executions = select(ExecutionRun.id).where(
         ExecutionRun.session_id == task.session_id,
         ExecutionRun.status.in_(("queuing", "queued", "running")),
@@ -210,14 +211,22 @@ async def _finish_task(db: AsyncSession, task: WorkTask, status: str, execution_
         ))
     if await db.scalar(approvals.limit(1)):
         raise ValueError("会话有挂起或待恢复的审批，请先处理审批。")
-    task.status = status
+    task.status = "closed"
     task.finished_at = datetime.now(UTC)
+    if plan is not None and plan.status not in {"done", "closed"}:
+        plan.status = "closed"
+        plan.finished_at = task.finished_at
+    await db.flush()
+    await db.refresh(task, ["updated_at"])
 
 
 async def close_work_task(
     db: AsyncSession, *, session: Session, task_id: int, execution_id: str | None = None,
 ) -> WorkTask | None:
-    return await update_work_task(db, session=session, task_id=task_id, status="closed", execution_id=execution_id)
+    task = await get_task_by_id(db, session=session, task_id=task_id, lock=True)
+    if task is not None:
+        await close_locked_task(db, task, execution_id)
+    return task
 
 
 async def _live_tasks(db: AsyncSession, query, session_repo_id: int) -> list[WorkTask]:
@@ -287,7 +296,6 @@ async def create_work_task(
     base_ref: str = "",
     branch: str = "",
     pull_request_id: int | None = None,
-    status: str = "active",
     repository_ids: list[int] | None = None,
 ) -> WorkTask:
     query = (
@@ -318,7 +326,7 @@ async def create_work_task(
         raise ValueError("任务仓库必须全部属于当前会话。")
     parent = WorkTask(
         user_id=session.user_id, session_id=session.db_id, plan_id=plan_id,
-        title=title, requirement_summary=requirement_summary, current_summary=requirement_summary, status=status,
+        title=title, requirement_summary=requirement_summary, current_summary=requirement_summary, status="active",
     )
     for key, repo in bindings:
         selected = key == session_repo_id
@@ -343,30 +351,18 @@ async def reconcile_delivery(db: AsyncSession, task_id: int) -> None:
     if states and all(state == "merged" for state in states):
         parent.status = "merged"
         parent.finished_at = datetime.now(UTC)
-    elif any(state in {"open", "merged"} for state in states):
-        parent.status = "pr_open"
     await db.flush()
 
 
 async def update_work_task(
     db: AsyncSession, *, session: Session, task_id: int,
-    current_summary: str | None = None, status: str | None = None,
-    title: str | None = None, execution_id: str | None = None,
+    current_summary: str | None = None, title: str | None = None,
 ) -> WorkTask | None:
+    if not (title or current_summary) or any(v is not None and not v.strip() for v in (title, current_summary)):
+        raise ValueError("请提供非空的标题或任务摘要。")
     task = await get_task_by_id(db, session=session, task_id=task_id, lock=True)
     if task is None:
         return None
-    if status is not None and status not in {*ACTIVE_TASK_STATUSES, "merged", "closed", "cancelled"}:
-        raise ValueError("任务状态无效。")
-    if task.status not in ACTIVE_TASK_STATUSES:
-        if status in ACTIVE_TASK_STATUSES:
-            raise ValueError("已结束任务不能重新激活或修改工作目标。")
-        if status is not None:
-            return task
-    if status in {"merged", "closed", "cancelled"}:
-        await _finish_task(db, task, status, execution_id)
-    elif status is not None:
-        task.status = status
     if current_summary is not None:
         task.current_summary = current_summary
     if title is not None:
@@ -425,10 +421,10 @@ async def append_task_submission(
         # A later push can enrich the same submission without creating a duplicate.
         if head_sha and (existing.head_sha != commit_sha or head_sha == commit_sha):
             existing.head_sha = head_sha
-        if row.latest_commit_sha == commit_sha:
-            if head_sha and (row.latest_head_sha != commit_sha or head_sha == commit_sha):
-                row.latest_head_sha = head_sha
-            row.task.current_summary = merged_summary or summary
+        if row.latest_commit_sha == commit_sha and head_sha and (
+            row.latest_head_sha != commit_sha or head_sha == commit_sha
+        ):
+            row.latest_head_sha = head_sha
         await db.flush()
         await db.refresh(row)
         return row, existing
@@ -449,7 +445,6 @@ async def append_task_submission(
     row.latest_commit_sha = commit_sha
     if head_sha:
         row.latest_head_sha = head_sha
-    row.task.current_summary = merged_summary or summary
     await db.flush()
     # ``updated_at`` uses a server-side onupdate. Refresh while still inside
     # the async session so serializing the payload never triggers lazy I/O.
@@ -476,14 +471,13 @@ async def link_work_task_pull(
     identity = row.identity
     await _validate_pull(db, pull_request_id, identity.platform, identity.owner_key, identity.name_key)
     row.pull_request_id = pull_request_id
-    row.task.status = "pr_open"
     await db.flush()
     await db.refresh(row)
     return row
 
 
 __all__ = [
-    "ACTIVE_TASK_STATUSES", "append_task_submission", "close_work_task", "create_work_task", "get_task_by_id",
+    "ACTIVE_TASK_STATUSES", "append_task_submission", "close_locked_task", "close_work_task", "create_work_task", "get_task_by_id",
     "get_task_by_plan", "get_task_by_pr", "get_task_repository", "link_work_task_pull", "list_repository_tasks", "list_work_tasks",
     "submissions_for", "task_repository_payload", "update_work_task", "work_task_candidates", "work_task_payload",
 ]

@@ -216,7 +216,7 @@ def test_work_task_block_contains_cumulative_summary_and_submissions() -> None:
     text = work_task_block(
         {
             "task_id": 9,
-            "status": "pr_open",
+            "status": "active",
             "current_summary": "累计改动：接口、测试与文档",
             "requirement_summary": "实现接口",
             "branch": "feat/api",

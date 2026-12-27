@@ -29,6 +29,7 @@ async def test_two_repositories_same_sha_and_independent_delivery(tmp_path):
                 await dao.link_work_task_pull(
                     db, session=session, session_repo_id=key, task_id=task_id, pull_request_id=pull.id,
                 )
+            assert task.current_summary == "update both"
             assert {r.session_repo_id for r in task.repositories} == set(ids)
             matched, = await dao.list_work_tasks(db, session=session, session_repo_id=ids[0], pr_number=5)
             assert matched.id == task_id
@@ -45,7 +46,7 @@ async def test_two_repositories_same_sha_and_independent_delivery(tmp_path):
                 await upsert_pull_request(db, platform="gitee", owner="owner", repo=session.repositories[key].name,
                                           number=5, state="merged")
                 row = await db.get(WorkTask, task_id)
-                assert row.status == ("merged" if key == ids[-1] else "pr_open")
+                assert row.status == ("merged" if key == ids[-1] else "active")
 
 
 async def test_task_scope_and_repository_identity(tmp_path):
