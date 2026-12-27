@@ -26,6 +26,29 @@ def upgrade():
             created_at timestamptz NOT NULL DEFAULT now(), updated_at timestamptz NOT NULL DEFAULT now()
         );
 
+        -- Some tasks predate session lineage. Only infer a missing session when
+        -- one matching binding existed during the task's creation, respecting PR ownership.
+        WITH recovered AS (
+            SELECT t.id, min(s.id) AS session_id
+            FROM work_tasks t
+            JOIN repository_identities r ON r.platform = lower(t.git_platform)
+                AND r.owner_key = lower(t.owner) AND r.name_key = lower(t.repo)
+            JOIN session_repositories b ON b.repository_id = r.id
+            JOIN sessions s ON s.id = b.session_id AND s.user_id = t.user_id
+            LEFT JOIN pull_requests pr ON pr.id = t.pull_request_id
+            WHERE t.session_id IS NULL AND t.session_repo_id IS NULL AND t.plan_id IS NULL
+              AND (pr.session_id IS NULL OR pr.session_id = s.id)
+              AND s.created_at <= t.created_at
+              AND (s.status = 'active' OR s.updated_at >= t.created_at)
+              AND NOT EXISTS (
+                  SELECT 1 FROM session_archives a
+                  WHERE a.session_id = s.id AND a.created_at < t.created_at
+              )
+            GROUP BY t.id HAVING count(*) = 1
+        )
+        UPDATE work_tasks t SET session_id = recovered.session_id
+        FROM recovered WHERE t.id = recovered.id;
+
         -- Resolve only the original repository before adding other plan repositories.
         -- Both repository identity and (session_id, repository_id) are unique.
         INSERT INTO work_task_repositories (

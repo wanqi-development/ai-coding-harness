@@ -100,3 +100,40 @@ def test_conflicting_binding_is_never_reassigned(legacy):
     assert (
         db.exec_driver_sql("SELECT session_repo_id FROM work_tasks WHERE id=20").scalar_one() == 12
     )
+
+
+@pytest.mark.parametrize("with_pr", [True, False])
+def test_legacy_task_without_session(legacy, with_pr):
+    db, upgrade = legacy
+    db.exec_driver_sql("""
+        UPDATE work_tasks SET session_id=NULL, session_repo_id=NULL, plan_id=NULL WHERE id=20;
+        UPDATE pull_requests SET session_id=2 WHERE id=8;
+        INSERT INTO sessions(id,user_id,public_id,workspace_id,status,created_at,updated_at)
+        VALUES (3,1,gen_random_uuid(),gen_random_uuid(),'destroyed',now()-interval '2 days',now()-interval '1 day'),
+               (4,1,gen_random_uuid(),gen_random_uuid(),'active',now()+interval '1 day',now()+interval '1 day');
+        INSERT INTO session_repositories(id,session_id,repository_id,url)
+        VALUES (13,3,3,'https://github.com/team/api'),(14,4,3,'https://github.com/team/api');
+    """)
+    if with_pr:
+        db.exec_driver_sql("UPDATE sessions SET created_at=now() WHERE id=4")
+    else:
+        db.exec_driver_sql("UPDATE work_tasks SET pull_request_id=NULL WHERE id=20")
+    upgrade()
+    assert db.exec_driver_sql("SELECT session_id FROM work_tasks WHERE id=20").scalar_one() == 2
+    assert (
+        db.exec_driver_sql("SELECT DISTINCT session_repo_id FROM task_submissions").scalar_one()
+        == 11
+    )
+
+
+def test_ambiguous_legacy_task_is_not_assigned(legacy):
+    db, upgrade = legacy
+    db.exec_driver_sql("""
+        UPDATE work_tasks SET session_id=NULL WHERE id=21;
+        INSERT INTO sessions(id,user_id,public_id,workspace_id)
+        VALUES (3,1,gen_random_uuid(),gen_random_uuid());
+        INSERT INTO session_repositories(id,session_id,repository_id,url)
+        VALUES (13,3,4,'https://github.com/team/web');
+    """)
+    with pytest.raises(sa.exc.DBAPIError, match="task_id=21"), db.begin_nested():
+        upgrade()
