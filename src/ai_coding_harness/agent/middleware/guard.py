@@ -169,6 +169,21 @@ class LoopGuardMiddleware(AgentMiddleware, MiddlewareProvider):
         call = request.tool_call
         name = str(call.get("name") or "")
         args = call.get("args")
+        if name == "get_user_preferences" and self._repeats > 0:
+            if state.aborted is not None:
+                raise state.aborted
+            key = args.get("key") if isinstance(args, Mapping) else None
+            if not context.preferences.can_read(key):
+                # Changing guessed keys does not constitute progress.
+                count = state.note_call(name, {"mode": "no_progress"}, self._agent, call_id=call.get("id"))
+                if count > self._repeats:
+                    raise state.abort(name, count)
+                if count == self._repeats:
+                    return ToolMessage(
+                        content=f"本轮已有 {count} 次偏好查询未获得新章节。停止查询，继续处理用户请求。",
+                        name=name, tool_call_id=call.get("id") or "", status="error",
+                    )
+            return await handler(request)
         command = args.get("command") if name == "execute" and isinstance(args, Mapping) else None
         directory = ""
         backend = None

@@ -86,6 +86,7 @@ class TurnContinuation:
                     "target_scope": context.target_scope.model_dump(exclude_none=True),
                     "validation_version": validation_version,
                     "skill_snapshot": context.skills.checkpoint(),
+                    "preference_reads": context.preferences.checkpoint(),
                     "todo_bindings": context.todo_bindings.checkpoint(),
                 },
             },
@@ -190,5 +191,6 @@ class TurnContinuation:
         context.plan = PlanState.restore(saved)
         context.pr = PrState.restore(saved, self.pr_refs)
         context.skills = SkillSnapshot.restore(runtime_state.get("skill_snapshot"))
+        context.preferences.restore(runtime_state.get("preference_reads"))
         context.todo_bindings = TodoBindings.restore(runtime_state.get("todo_bindings"))
         return context

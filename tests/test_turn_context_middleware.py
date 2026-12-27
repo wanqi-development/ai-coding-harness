@@ -6,6 +6,7 @@ import asyncio
 from types import SimpleNamespace
 from typing import Any
 
+import pytest
 from langchain.agents.middleware import AgentMiddleware
 from langchain.tools import ToolRuntime, tool
 from langchain_core.language_models.chat_models import BaseChatModel
@@ -84,6 +85,54 @@ async def _run(
     return model
 
 
+@pytest.mark.parametrize("mode", ["guess", "no_args", "already_loaded", "empty", "valid"])
+async def test_preference_loop_is_bounded_across_changing_keys(mode):
+    from langgraph.store.memory import InMemoryStore
+
+    from ai_coding_harness.agent.guard_state import TurnStop
+    from ai_coding_harness.backends.user_preferences import UserPreferenceStore
+    from ai_coding_harness.config import Settings
+    from ai_coding_harness.tools.user_preferences import build_user_preference_tools
+    from tests.turn_context import turn_context
+
+    class Reader(_Recorder):
+        def _generate(self, messages, stop=None, run_manager=None, **kwargs):
+            i = len(self.seen)
+            if i >= 6:
+                return super()._generate(messages)
+            self.seen.append(list(messages))
+            keys = {"guess": f"git.guess_{i}", "valid": f"git.rule_{i + 4}", "already_loaded": "git.rule_0", "empty": ""}
+            call = {"name": "get_user_preferences", "id": f"read-{i}",
+                    "args": {} if mode == "no_args" else {"key": keys[mode]}}
+            return ChatResult(generations=[ChatGeneration(message=AIMessage(content="", tool_calls=[call]))])
+
+    model = Reader()
+    store = InMemoryStore()
+    prefs = UserPreferenceStore(store, 1)
+    for i in range(10):
+        await prefs.save(f"git.rule_{i}", str(i) * 400)
+    context = turn_context(session=SimpleNamespace(user_id=1, repo=None))
+    agent = build_agent(
+        model=model, backend=None, tools=build_user_preference_tools(prefs), store=store,
+        checkpointer=None, system_prompt=_SYSTEM_PROMPT, subagents=None,
+        middleware=graph_middleware("main", model, intent="qa", settings=Settings(_env_file=None, loop_guard_repeats=3)),
+    )
+    run = agent.ainvoke({"messages": [{"role": "user", "content": "查看偏好"}]},
+                        config={"recursion_limit": 100}, context=context)
+    if mode == "valid":
+        await run
+        assert len(model.seen) == 7
+        assert "未加载的 key:\n（无）" in model.seen[-1][0].text
+        assert "4" * 400 in model.seen[1][-1].text
+    else:
+        with pytest.raises(TurnStop) as stop:
+            await run
+        assert stop.value.extra["repeats"] == len(model.seen) == 4
+        assert stop.value.extra["reason"] == "no_new_preference"
+        assert "无效偏好查询" in stop.value.marker
+        assert "停止查询" in model.seen[-1][-1].text
+
+
 class TestPromptContextMiddleware:
     async def test_intent_label_is_not_injected(self) -> None:
         text = _first_system_text(await _run())
@@ -111,7 +160,9 @@ class TestPromptContextMiddleware:
         text = _first_system_text(await _run(context=context, store=store))
 
         assert "当轮用户明确要求优先" in text
-        assert "- 功能分支用 feature/ 前缀。" in text
+        assert "git.branch:\n功能分支用 feature/ 前缀。" in text
+        assert "未加载的 key:\n（无）" in text
+        assert "禁止猜测" in text and "完整正文" in text
         assert "用户长期偏好" not in _first_system_text(await _run())
 
     async def test_active_work_task_facts_are_injected(self) -> None:

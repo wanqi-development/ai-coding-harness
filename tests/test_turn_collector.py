@@ -233,6 +233,33 @@ def test_publish_interrupt_persists_and_restores_repeat_counts(legacy):
     assert restored.note_call("run_skill_trial", args, "main", input_version="rev-2") == 1
 
 
+async def test_preference_reads_survive_approval_without_storing_contents():
+    from types import SimpleNamespace
+
+    from langgraph.store.memory import InMemoryStore
+
+    from ai_coding_harness.backends.user_preferences import UserPreferenceStore
+
+    store = InMemoryStore()
+    preferences = UserPreferenceStore(store, 1)
+    for i in range(6):
+        await preferences.save(f"git.rule_{i}", "正文" * 200)
+    context = turn_context(session=SimpleNamespace(user_id=1))
+    await context.preferences.load(store, 1)
+    for key in ("git.rule_4", "git.rule_5"):
+        assert context.preferences.lookup(1, key)["status"] == "read"
+    checkpoint = json.dumps(TurnContinuation.capture(context, _collector(), ()).to_details(), ensure_ascii=False)
+    assert "正文" not in checkpoint
+    await preferences.save("git.rule_5", "新版" * 200)
+    resumed = TurnContinuation.from_details(json.loads(checkpoint)).restore_context(
+        context.session, context.runtime, message="继续",
+    )
+    snapshot = await resumed.preferences.load(store, 1)
+    assert snapshot.endswith("未加载的 key:\ngit.rule_5")
+    assert resumed.preferences.lookup(1, "git.rule_4")["status"] == "already_loaded"
+    assert resumed.preferences.lookup(1, "git.rule_5")["status"] == "read"
+
+
 def test_plan_retry_budget_survives_multiple_interrupts_and_legacy_snapshot():
     plan = PlanState.restore({"plan_id": 79, "runtime_state": {"awaiting_plan_confirmation_id": 79}})
     plan.bind(79, delivery_only=True)
