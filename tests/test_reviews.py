@@ -178,7 +178,7 @@ async def test_save_review_updates_turn_context_and_reminds_before_pr(
         monkeypatch.setattr(review_mod, "current_code_version", fake_version)
         async with db.session() as sql:
             sql.add(Plan(id=17, session_id=session_id, content="review target"))
-        context = turn_context()
+        context = turn_context(session=db.owner)
         context.plan.plan_id = 17
         token = var_child_runnable_config.set(tool_config(context))
         try:
@@ -303,6 +303,8 @@ async def test_review_intent_saves_pinned_pr_without_using_workspace_head(
     state_token = var_child_runnable_config.set(tool_config(context))
     try:
         async with _database(tmp_path) as (db, session_id):
+            context.session = db.owner
+            context.runtime = turn_context(task=TaskContext(session_id, db.binding_id, "/test")).runtime
             previous, _ = await _store(db, session_id)
             review_tools = {tool.name: tool for tool in build_review_tools(
                 ReviewContext(
@@ -311,7 +313,7 @@ async def test_review_intent_saves_pinned_pr_without_using_workspace_head(
                 )
             )}
             comment = next(tool for tool in build_pr_tools(
-                Settings(), GiteeRepo(owner="owner", repo="repo"), review_only=True,
+                Settings(), GiteeRepo(owner="owner", repo="repo"), session_id=session_id,
             ) if tool.name == "comment_pr")
             report = {
                 "report_markdown": "# Review", "findings": [],
@@ -451,7 +453,7 @@ async def test_create_pr_uses_only_task_and_submission_from_current_session(
             database=db, session_id=other.db_id, work_task_ctx=WorkTaskContext(db, other),
         )
         foreign_create = next(item for item in other_tools if item.name == "create_pr")
-        denied = await foreign_create.ainvoke({"title": "t", "task_id": task_id, "body": "b"})
+        denied = await foreign_create.ainvoke({"title": "t", "task_id": task_id, "body": "b"}, config=tool_config(turn_context(session=other, task=TaskContext(other.db_id, other_binding, "/test", task_id=task_id))))
         assert "当前仓库没有任务" in denied
         assert calls == []
         ctx = WorkTaskContext(database=db, session=db.owner)
@@ -464,7 +466,7 @@ async def test_create_pr_uses_only_task_and_submission_from_current_session(
         )
         create = next(item for item in tools if item.name == "create_pr")
 
-        context = turn_context()
+        context = turn_context(session=db.owner, task=TaskContext(session_id, db.binding_id, "/test", task_id=task_id))
         token = var_child_runnable_config.set(tool_config(context))
         try:
             allowed = await create.ainvoke(
@@ -549,7 +551,7 @@ async def test_create_pr_rejects_task_and_submission_ref_mismatch_before_remote(
             )
             if item.name == "create_pr"
         )
-        context = turn_context()
+        context = turn_context(session=db.owner, task=TaskContext(session_id, db.binding_id, "/test", task_id=task_id))
         token = var_child_runnable_config.set(tool_config(context))
         try:
             message = await create.ainvoke(

@@ -884,19 +884,14 @@ QA_AGENT_PROMPT = f"""{READONLY_BASE_PROMPT}
 - 直接作答。用户要求查看已有文件时，回复相关内容并附可预览链接。用户明确要求下载文件时，发布后给出工具返回的链接。
 """
 
-REVIEWING_PROMPT = f"""{READONLY_BASE_PROMPT}
-
-{_MAIN_CORE}
-
-{TODO_PROMPT}
-
-## 当前任务是代码审查
+REVIEWING_PROMPT = """
+## 用户要求代码审查时
 - 确定用户要求的目标。明确指定 PR 时，把本仓库的 PR 编号交给 reviewer；其他仓库的 PR 请用户切到对应会话。
   明确要求审查当前改动时，
   把本地 diff 和用户指定的基准交给 reviewer。目标不清楚时先确认，当前代码任务的 PR 不自动替代用户指定的目标。
 - 通过 `write_todos` 记录任务，再用 `task` 委派 reviewer。reviewer 负责取证和保存审查报告，
   主控向用户回报 review_id、主要发现、未覆盖范围和检视的版本。
-- 本轮只读审查代码。需要修复时等待用户下一轮授权，由 Coding 的实施流程处理。
+- 仅要求审查时保持只读。明确授权修复后，由 Coding 的实施流程处理。
 - 用户明确要求把本轮审查结论发布到 PR 时，主控核对目标 PR 和已保存的结论后调用 `comment_pr`。
 """
 
@@ -911,9 +906,9 @@ REVIEW_TARGET_PROMPT = """## 本轮的审查目标与版本
 # 形态 → 主智能体提示词。形态名由 ``agent/profiles.py`` 定义，同时是缓存键与主工具子集
 # 的索引：表里没有的形态直接报错 —— 形态不是用户输入，漏一条就该当场炸，不该静默给错提示词。
 _MAIN_PROMPTS: dict[str, str] = {
-    ORCHESTRATE_FORM: MAIN_AGENT_PROMPT,
+    ORCHESTRATE_FORM: MAIN_AGENT_PROMPT + REVIEWING_PROMPT,
     QA_FORM: QA_AGENT_PROMPT,
-    PLAN_FORM: PLAN_AGENT_PROMPT,
+    PLAN_FORM: PLAN_AGENT_PROMPT + "\n" + _CAPABILITY_EXIT,
     SKILL_CREATOR_FORM: SKILL_CREATOR_PROMPT,
 }
 
@@ -934,7 +929,6 @@ def build_main_prompt(
         repo_url: str,
         *,
         form: str = ORCHESTRATE_FORM,
-        review_only: bool = False,
         settings: Settings | None = None,
         session_id: str | None = None,
 ) -> str:
@@ -944,10 +938,10 @@ def build_main_prompt(
     各是独立常量（``PLANNER_PROMPT`` / ``CODER_PROMPT`` / ``REVIEWER_PROMPT``），不经过，
     所以「只约束主智能体」是结构保证的，不靠在别处记得别加。
     """
-    prompt = REVIEWING_PROMPT if review_only else _MAIN_PROMPTS[form]
+    prompt = _MAIN_PROMPTS[form]
     settings = settings or get_settings()
     style = _read_output_style(settings)
-    if form == QA_FORM and not review_only:
+    if form == QA_FORM:
         prompt = prompt.replace(paths.SANDBOX_PROJECT_DIR, settings.sandbox_project_dir.rstrip("/"))
         return f"{prompt}\n\n{style}"
     return f"""{prompt}

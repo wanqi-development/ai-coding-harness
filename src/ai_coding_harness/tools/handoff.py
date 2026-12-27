@@ -10,7 +10,7 @@ import logging
 import time
 from collections.abc import Mapping
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 
 from langchain.tools import ToolRuntime
 from langchain_core.messages import AIMessage
@@ -19,6 +19,7 @@ from langchain_core.runnables.config import var_child_runnable_config
 from langchain_core.tools import BaseTool, tool
 from langgraph.errors import GraphInterrupt
 from langgraph.types import Command, interrupt
+from pydantic import BaseModel, Field
 
 from ai_coding_harness.agent.profiles import QA_FORM, TASK_TYPES, IntentKind, profile_for
 from ai_coding_harness.agent.turn_context import TurnContext, current_turn
@@ -132,10 +133,16 @@ def _inner_input(
     return "\n\n".join(parts)
 
 
+class HandoffArgs(BaseModel):
+    reason: str = Field(description="请求转交的原因和用户明确的目标")
+    target_intent: Literal["qa", "plan", "coding"] | None = Field(None, description="目标形态")
+    notes: str = Field("", description="上下文、证据、授权范围和限制")
+
+
 def build_handoff_tools(ctx: HandoffContext) -> list[BaseTool]:
     """构建能力交接工具（绑定当前会话与当前形态）。"""
 
-    @tool
+    @tool(args_schema=HandoffArgs)
     async def handoffTask(
         reason: str,
         target_intent: IntentKind | None = None,
@@ -168,7 +175,7 @@ def build_handoff_tools(ctx: HandoffContext) -> list[BaseTool]:
         if resuming:
             ordinal = pending["ordinal"]
         else:
-            if target.form == ctx.form and not target.review_only:
+            if target.form == ctx.form:
                 return SAME_FORM
             ordinal = handoff.reserve(ctx.settings.max_handoffs)
             if ordinal is None:

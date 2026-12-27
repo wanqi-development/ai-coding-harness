@@ -76,7 +76,7 @@ class MiddlewareContext:
 
     @property
     def planning_policy(self) -> bool:
-        return self.is_main and (self.profile.form == PLAN_FORM or self.profile.review_only)
+        return self.is_main and self.profile.form == PLAN_FORM
 
 
 class MiddlewareProvider:

@@ -47,7 +47,7 @@ def _fake(name: str) -> SimpleNamespace:
     return SimpleNamespace(name=name)
 
 
-def _main_tools(form: str, *, review_only: bool = False) -> list[str]:
+def _main_tools(form: str) -> list[str]:
     handoff = HandoffContext(
         manager=SimpleNamespace(),  # type: ignore[arg-type]
         settings=Settings(),
@@ -62,7 +62,6 @@ def _main_tools(form: str, *, review_only: bool = False) -> list[str]:
         form=form,
         database=object(),  # type: ignore[arg-type]
         handoff=handoff,
-        review_only=review_only,
     )
     return [tool.name for tool in tools]
 
@@ -76,10 +75,7 @@ class TestIntentToProfile:
     def test_qa_and_plan_run_without_subagents(self) -> None:
         assert profiles_module.profile_for("qa").subagents == ()
         assert profiles_module.profile_for("plan").subagents == ()
-        review = profiles_module.profile_for("review")
-        assert review.form == ORCHESTRATE_FORM
-        assert review.subagents == ("reviewer",)
-        assert review.review_only and not review.can_deliver
+        assert "review" not in profiles_module.TASK_TYPES
         assert profiles_module.profile_for("coding").subagents == (
             "planner",
             "coder",
@@ -110,7 +106,7 @@ class TestMiddlewareAssembly:
             pass
 
         monkeypatch.setitem(MIDDLEWARE_CONFIG, ORCHESTRATE_FORM, (Second, First))
-        for intent, role in (("coding", "main"), ("coding", "coder"), ("review", "reviewer")):
+        for intent, role in (("coding", "main"), ("coding", "coder"), ("coding", "reviewer")):
             context = middleware_context(role, SimpleNamespace(), intent=intent)
             assert [type(item) for item in get_middleware(context)] == [Second, First]
         qa = middleware_context("main", SimpleNamespace(), intent="qa")
@@ -121,8 +117,6 @@ class TestMiddlewareAssembly:
         [
             ("qa", "main", "qa", True),
             ("plan", "main", "planning", False),
-            ("review", "main", "planning", False),
-            ("review", "reviewer", "reviewer", True),
             ("coding", "main", "orchestrate", True),
             ("coding", "planner", "planner", False),
             ("coding", "coder", "coder", True),
@@ -386,7 +380,7 @@ class TestMainTools:
             "web_search_tool", "fetch_url_tool", "get_pr_info", "list_pr_comments",
             "getPlanReference", "read_repo_memory", "save_repo_memory",
             "openWorkTask", "create_plan", "get_plan",
-            "deletePlan", "updatePlanStatus", "getExecutionEnvironment", "listPlanRepositories",
+            "handoffTask", "latestReview", "deletePlan", "updatePlanStatus", "getExecutionEnvironment", "listPlanRepositories",
         }
 
     def test_orchestrate_has_the_full_crew_tools(self) -> None:
@@ -406,11 +400,8 @@ class TestMainTools:
         ):
             assert name in names
 
-    def test_review_main_has_only_review_and_comment_tools(self) -> None:
-        assert set(_main_tools(ORCHESTRATE_FORM, review_only=True)) == {
-            "web_search_tool", "fetch_url_tool", "get_pr_info", "list_pr_comments",
-            "openWorkTask", "latestReview", "comment_pr", "read_repo_memory",
-        }
+    def test_coding_includes_review_tools(self) -> None:
+        assert {"latestReview", "comment_pr"} <= set(_main_tools(ORCHESTRATE_FORM))
 
     @pytest.mark.parametrize("form", [QA_FORM, ORCHESTRATE_FORM])
     def test_every_form_can_hand_off(self, form: str) -> None:
@@ -422,14 +413,12 @@ class TestPrompts:
         assert set(profiles_module.PROFILED_INTENTS) == {
             "qa",
             "plan",
-            "review",
             "coding",
             "skill-manager",
         }
         assert set(profiles_module._PROFILES) == {
             "qa",
             "plan",
-            "review",
             "coding",
             "skill-manager",
         }
@@ -449,10 +438,10 @@ class TestPrompts:
         assert "https://gitee.com/o/r.git" in prompt
 
     def test_review_prompt_delegates_without_defining_an_implementation_flow(self) -> None:
-        prompt = build_main_prompt("https://gitee.com/o/r.git", review_only=True)
+        prompt = build_main_prompt("https://gitee.com/o/r.git")
         assert "委派 reviewer" in prompt
         assert "用户明确要求" in prompt and "comment_pr" in prompt
-        assert "openWorkTask" not in prompt
+        assert "openWorkTask" in prompt
 
     def test_orchestrate_reviews_and_fixes_through_the_same_crew(self) -> None:
         prompt = build_main_prompt("https://gitee.com/o/r.git")

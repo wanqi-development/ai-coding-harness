@@ -495,16 +495,12 @@ async def test_configured_handoff_limit_allocates_separate_threads(ambient):
     ]
 
 
-async def test_handoff_to_skill_manager_reuses_initialized_skills(ambient):
-    context = ambient(TurnRequest(message="管理技能"))
-    context.skills.initialized = True
-    inner = _Inner([AIMessage("已完成")])
-    ctx = _context(inner)
+async def test_handoff_excludes_skill_manager(ambient):
+    from pydantic import ValidationError
 
-    await _call(build_handoff_tools(ctx)[0], target_intent="skill-manager")
-
-    assert inner.context.skills is context.skills
-    assert inner.context.skills.initialized
+    ctx = _context(_Inner([AIMessage("已完成")]))
+    with pytest.raises(ValidationError):
+        await _call(build_handoff_tools(ctx)[0], target_intent="skill-manager")
 
 
 @pytest.mark.parametrize("streaming", [False, True])

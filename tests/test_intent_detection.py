@@ -91,7 +91,7 @@ async def test_timeout_or_absent_model_does_not_guess_from_keywords():
     ("上次核对 PR 合并状态并登记验收结果时失败，本轮说「重试」", "coding"),
     ("PR #3 合并了吗？", "qa"),
     ("上一轮只需解释验证方法，回答失败后用户说「重试」", "qa"),
-    ("审查 PR #42，等我确认后再修", "review"),
+    ("审查 PR #42，等我确认后再修", "coding"),
     ("这个 Skill 为什么没有触发？", "skill-manager"),
 ])
 def test_routing_examples_have_one_owner_in_the_classifier_prompt(example, owner):

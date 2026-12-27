@@ -358,13 +358,11 @@ class SessionManager:
             session,
             runtime,
             form=profile.form,
-            review_only=profile.review_only,
             database=self._db,
             audit_thread_id=SessionManager.thread_id(session),
             audit_checkpointer=self._checkpointer,
             temporary_credentials=getattr(self, "_temporary_credentials", None),
             store=self._store,
-            # 规划阶段由工具注册表排除交接出口。
             handoff=HandoffContext(
                 manager=self,
                 settings=settings,
@@ -383,8 +381,8 @@ class SessionManager:
         if profile.can_deliver or profile.form == QA_FORM:
             main_tools.extend(artifact_tools)
         sandbox_backend = getattr(runtime.backend, "default", None)
-        main_uses_credentials = profile.form in (QA_FORM, ORCHESTRATE_FORM) and not profile.review_only
-        coder_uses_credentials = "coder" in profile.subagents and not profile.review_only
+        main_uses_credentials = profile.form in (QA_FORM, ORCHESTRATE_FORM)
+        coder_uses_credentials = "coder" in profile.subagents
         credential_tools = []
         temporary_credentials = getattr(self, "_temporary_credentials", None)
         if (
@@ -404,7 +402,7 @@ class SessionManager:
                 ),
                 qa_read_only=profile.form == QA_FORM,
             ))
-            if temporary_credentials is not None and profile.form == ORCHESTRATE_FORM and not profile.review_only:
+            if temporary_credentials is not None and profile.form == ORCHESTRATE_FORM:
                 main_tools.append(build_invalidate_task_env_tool(
                     database=self._db, session_id=session.db_id, user_id=user_id,
                     session_repo_id=binding_id,
@@ -415,7 +413,6 @@ class SessionManager:
                 role: build_subagent_tools(
                     role, settings, self._web_search, self._fetch_url,
                     session, runtime, database=self._db,
-                    review_only=profile.review_only,
                     store=self._store,
                     assigned_skill_script=assigned_script_tool(role),
                 ) + preference_tools
@@ -425,7 +422,6 @@ class SessionManager:
             },
             model_for=lambda role: self._model_for(role, user_id),
             middleware_for=middleware_for,
-            review_only=profile.review_only,
         )
         agent = build_agent(
             model=main_model,
@@ -436,7 +432,6 @@ class SessionManager:
             system_prompt=build_main_prompt(
                 session.repo_url if not needs_repository else "本轮未指定",
                 form=profile.form, settings=settings,
-                review_only=profile.review_only,
                 session_id=session.public_id,
             ),
             middleware=get_middleware(main_context),

@@ -44,7 +44,7 @@ def _names(tools) -> list[str]:
     return [t.name for t in tools]
 
 
-def _subagent(role: str, *, review_only: bool = False) -> list[str]:
+def _subagent(role: str) -> list[str]:
     return _names(
         build_subagent_tools(
             role,
@@ -54,7 +54,6 @@ def _subagent(role: str, *, review_only: bool = False) -> list[str]:
             database=object(),  # type: ignore[arg-type]  # 只为通过 build_plan_tools 的真值判断
             session=single_repo_session(public_id="s", db_id=1, repo=REPO),
             runtime=SandboxRuntime(None, _fake_backend()),  # type: ignore[arg-type]
-            review_only=review_only,
         )
     )
 
@@ -110,7 +109,7 @@ def test_registry_uses_bound_workspace_for_task_roles_only(monkeypatch):
     monkeypatch.setattr(register, "build_work_task_tools", lambda ctx: contexts.append(ctx) or [])
     qa = build_main_tools(*args, database=object(), form=QA_FORM, handoff=_handoff(QA_FORM))
     assert not {"sync_repo_code", "openWorkTask"} & set(_names(qa))
-    assert not contexts and not reviews
+    assert not contexts and reviews
     for form in (PLAN_FORM, ORCHESTRATE_FORM):
         build_main_tools(*args, database=object(), form=form)
     for role in ("coder", "planner", "reviewer"):
@@ -136,6 +135,7 @@ def test_main_can_read_and_post_pr_comments():
         "updatePlanStatus",
         "save_repo_memory",
         "read_repo_memory",
+        "listPlanRepositories",
     ]
 
 
@@ -172,7 +172,7 @@ def test_reviewer_can_read_pr_comments_and_returns_review_to_main():
         "prepare_pr_review",
         "read_repo_memory",
     ]
-    assert _subagent("reviewer", review_only=True) == [
+    assert _subagent("reviewer") == [
         "list_pr_comments", "get_pr_info", "save_review", "latestReview", "prepare_pr_review",
         "read_repo_memory",
     ]

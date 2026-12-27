@@ -108,7 +108,7 @@ SKILL_CREATOR_STACK: MiddlewareStack = (
     *_BOUNDARY, ReadGuardMiddleware, DelegationGateMiddleware, *_CALLS,
 )
 
-# Coding 和 Review 共用编排形态，权限由 profile.review_only 区分。
+# Coding 统一编排实施与审查。
 MIDDLEWARE_CONFIG: dict[str, MiddlewareStack] = {
     QA_FORM: QA_STACK,
     PLAN_FORM: PLAN_STACK,

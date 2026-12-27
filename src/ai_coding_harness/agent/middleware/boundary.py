@@ -175,8 +175,9 @@ class BoundaryMiddleware(AgentMiddleware, MiddlewareProvider):
         turn = getattr(request.runtime, "context", None)
         if not isinstance(turn, TurnContext):
             turn = current_turn()
-        policy, _approval = self._resolve_turn(turn)
-        hidden = policy.hidden_tools
+        hidden = self._policy.hidden_tools
+        if self._settings is not None and not self._is_skill_creator:
+            hidden = policy_for(self._policy_role, self._settings).hidden_tools
         if hidden:
             kept = [tool for tool in request.tools if _tool_name(tool) not in hidden]
             if len(kept) != len(request.tools):

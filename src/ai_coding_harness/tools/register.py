@@ -95,18 +95,10 @@ _PLAN_MAIN_TOOLS = (
     "read_repo_memory",
     "save_repo_memory",
     *DRAFT_TOOLS,
+    "openWorkTask",
     "deletePlan",
     "getExecutionEnvironment",
 )
-_REVIEWING_TOOLS = (
-    "get_pr_info",
-    "list_pr_comments",
-    "read_repo_memory",
-    "latestReview",
-    "comment_pr",
-)
-
-
 def _by_name(tools: list[BaseTool], name: str) -> list[BaseTool]:
     return [t for t in tools if t.name == name]
 
@@ -121,7 +113,6 @@ def build_main_tools(
     form: str = ORCHESTRATE_FORM,
     database: Database | None = None,
     handoff: HandoffContext | None = None,
-    review_only: bool = False,
     store: BaseStore | None = None,
     skill_context: SkillToolContext | None = None,
     assigned_skill_script: BaseTool | None = None,
@@ -133,7 +124,7 @@ def build_main_tools(
 
     仓库记忆由主控写入。独立 Plan 直接使用现有规划工具。
 
-    交接工具由 ``handoff`` 提供。规划阶段保留本轮只读边界，关闭交接出口。
+    交接工具由 ``handoff`` 提供。交接保留原授权范围。
     """
     online = [web_search_tool, fetch_url_tool]
     user_id = session.user_id
@@ -148,17 +139,8 @@ def build_main_tools(
     backend = runtime.backend
     repo_dir = workspace_directory(settings, session, runtime)
     needs_repository = session.target_binding is None
-    if review_only:
-        wanted = _REVIEWING_TOOLS
-    elif form == PLAN_FORM:
-        wanted = _PLAN_MAIN_TOOLS
-    else:
-        wanted = _FORM_TOOLS[form]
-    if form != QA_FORM and (needs_repository or handoff is not None) and "openWorkTask" not in wanted:
-        # The tool must still exist when a bound graph replays its interrupt.
-        wanted = (*wanted, "openWorkTask")
-    if needs_repository and "listPlanRepositories" not in wanted:
-        wanted = (*wanted, "listPlanRepositories")
+    wanted = _PLAN_MAIN_TOOLS if form == PLAN_FORM else _FORM_TOOLS[form]
+    wanted = tuple(dict.fromkeys((*wanted, "listPlanRepositories", "latestReview")))
     review_ctx = (
         ReviewContext(
             database=database,
@@ -173,7 +155,7 @@ def build_main_tools(
             dynamic=True,
             user_id=user_id,
         )
-        if form != QA_FORM and database is not None and (repo is not None or review_only)
+        if database is not None
         else None
     )
     pulls = (
@@ -192,7 +174,7 @@ def build_main_tools(
             workspace=runtime if isinstance(runtime, Workspace) else None,
             temporary_credentials=temporary_credentials,
             bind_worktree=needs_repository or handoff is not None,
-            repository_only=form != ORCHESTRATE_FORM or review_only,
+            repository_only=form != ORCHESTRATE_FORM,
             settings=settings,
         )
         if form != QA_FORM and database is not None and user_id is not None
@@ -207,12 +189,11 @@ def build_main_tools(
             database=database,
             session_id=session.db_id,
             work_task_ctx=work_task_ctx,
-            review_only=review_only,
             pull_tracker=pulls,
             dynamic=True,
             user_id=user_id,
         )
-    } if repo is not None or form != QA_FORM else {}
+    }
     memory_kinds = (
         QA_KINDS
         if form in (QA_FORM, PLAN_FORM)
@@ -228,12 +209,12 @@ def build_main_tools(
             backend=backend,
             prefix=settings.memories_prefix,
             allowed_kinds=memory_kinds,
-            persist_migration=form != PLAN_FORM and not review_only,
+            persist_migration=form != PLAN_FORM,
             dynamic=True,
             session_id=session.db_id,
             user_id=user_id,
         )
-    ) if backend is not None and (repo is not None or form != QA_FORM) else []
+    ) if backend is not None else []
     pool.update({tool.name: tool for tool in memory_tools})
     if form in (ORCHESTRATE_FORM, PLAN_FORM):
         reader = "planner" if form == PLAN_FORM else "coding"
@@ -263,7 +244,7 @@ def build_main_tools(
             })
     handoff_tools = (
         build_handoff_tools(handoff)
-        if handoff is not None and form != PLAN_FORM and not review_only
+        if handoff is not None
         else []
     )
     skills = [assigned_skill_script] if assigned_skill_script is not None else []
@@ -279,7 +260,6 @@ def build_subagent_tools(
     runtime: SandboxRuntime | Workspace,
     *,
     database: Database | None = None,
-    review_only: bool = False,
     store: BaseStore | None = None,
     assigned_skill_script: BaseTool | None = None,
 ) -> list[BaseTool]:
@@ -320,7 +300,7 @@ def build_subagent_tools(
                 repo_dir=repo_dir,
                 backend=backend,
                 plan_id=task.plan_id if task else None,
-                pr_client=build_git_client(settings, repo) if review_only and repo is not None else None,
+                pr_client=build_git_client(settings, repo) if repo is not None else None,
                 pull_tracker=pulls,
                 settings=settings,
                 dynamic=True,

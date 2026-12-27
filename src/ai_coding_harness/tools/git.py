@@ -127,7 +127,6 @@ def build_pr_tools(
     database: Database | None = None,
     session_id: int | None = None,
     work_task_ctx: WorkTaskContext | None = None,
-    review_only: bool = False,
     pull_tracker: PullTracker | None = None,
     dynamic: bool = False,
     user_id: int | None = None,
@@ -362,14 +361,13 @@ def build_pr_tools(
         _active_repo, active_client, _active_tracker = active_target()
         if active_client is None:
             return "当前轮次没有匹配的仓库工作区，PR 工具未执行。"
-        if review_only:
-            state = current_pr()
-            if state is None:
-                return "评论未发布：本轮没有已保存的 PR 审查。"
-            target = state.review_targets.get(number)
-            review = state.review_payload or {}
-            if target is None or review.get("pull_request_id") != target.pull_request_id:
-                return "评论未发布：请先保存当前目标 PR 的审查结论。"
+        state = current_pr()
+        if state is None:
+            return "评论未发布：本轮没有已保存的 PR 审查。"
+        target = state.review_targets.get(number)
+        review = state.review_payload or {}
+        if target is None or review.get("pull_request_id") != target.pull_request_id:
+            return "评论未发布：请先保存当前目标 PR 的审查结论。"
         try:
             data = await active_client.comment_pr(number=number, body=body)
         except httpx.HTTPStatusError as exc:

@@ -528,7 +528,7 @@ class TestHideTools:
             await middleware.awrap_model_call(original, handler)
             return [tool["name"] for tool in seen]
 
-        assert await inspect(turn) == []
+        assert await inspect(turn) == ["write_file"]
         scoped = SimpleNamespace(db_id=1, public_id="session", target_binding=object())
         task = TaskContext(1, 7, "/ai_coding/project/repos/repo-7", task_id=19)
         turn.bind_workspace(scoped, Workspace(None, backend, task))
