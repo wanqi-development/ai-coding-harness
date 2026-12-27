@@ -544,8 +544,8 @@ class Settings(BaseSettings):
     turn_tool_call_warning: int = Field(default=DEFAULT_TURN_TOOL_CALL_WARNING, ge=0)
     #: 单个方案同时领取的步骤上限，默认串行。
     plan_max_parallelism: int = Field(default=1, ge=1)
-    #: 每个方案步骤首次失败后的自动重试上限。
-    plan_step_max_retries: int = Field(default=3, ge=0)
+    #: 每条用户消息中每个步骤最多失败三次，首次失败计入。
+    plan_step_max_failures: int = Field(default=3, ge=1, le=3)
 
     max_handoffs: int = int(os.getenv("MAX_HANDOFFS", "1"))
     # handoffTask 把内层结果交回外层时的正文上限（字符）。内层是完整的一轮智能体运行，

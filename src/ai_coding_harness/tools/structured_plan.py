@@ -238,7 +238,7 @@ async def _check_repository_order(db: AsyncSession, plan: Plan, rows: list[PlanS
 def _schedule(plan: Plan, index: list[dict], settings: Settings, binding: int | None) -> Schedule:
     limit = min(settings.plan_max_parallelism, plan.max_parallelism or settings.plan_max_parallelism)
     return schedule(index, limit=limit if plan.parallel_execution else 1,
-                    max_retries=settings.plan_step_max_retries, binding=binding)
+                    max_retries=(settings.plan_step_max_failures - 1), binding=binding)
 
 
 async def _refresh_execution(
@@ -294,7 +294,7 @@ async def format_manifest(db, plan: Plan, *, settings: Settings) -> str:
         "plan_id": plan.id, "version": _version(plan),
         "status": plan.status, "title": plan.title, "summary": plan.summary or plan.title,
         "parallel_execution": plan.parallel_execution, "max_parallelism": decision.limit,
-        "max_step_retries": settings.plan_step_max_retries,
+        "max_step_retries": (settings.plan_step_max_failures - 1),
         "steps": index, "active_session_repo_id": binding,
         "missing": await structured.missing_step_details(db, plan.id),
         "ready": decision.ready, "retryable": decision.retryable,
@@ -777,6 +777,7 @@ def build_structured_plan_tools(
             attempt_count = len(attempts)
             claim = _claim_identity(step)
             run_id = current_logical_run.get()
+            failures = evidence.get("failures", 0) if evidence.get("failure_run") == (run_id or "") else 0
             owner = claim.get("task_id")
             if step.status == "running" and owner is not None and (bound is None or owner != bound.task_id):
                 return "该步骤由其他执行任务领取。"
@@ -811,7 +812,7 @@ def build_structured_plan_tools(
                 return _json({
                     "plan_id": plan_id, "step_id": step_id, "status": "running",
                     "execution_token": step.execution_token, "resumed": True,
-                    "attempts_used": attempt_count,
+                    "attempts_used": failures,
                 })
             if status == "running":
                 if execution_token is not None:
@@ -827,8 +828,8 @@ def build_structured_plan_tools(
                         "step_id": step_id,
                         "status": step.status,
                         "retry_available": False,
-                        "attempts_used": attempt_count,
-                        "max_retries": settings.plan_step_max_retries,
+                        "attempts_used": failures,
+                        "max_retries": (settings.plan_step_max_failures - 1),
                     })
                 if eligibility not in ("ready", "retryable"):
                     return {
@@ -892,7 +893,8 @@ def build_structured_plan_tools(
                 if requires_replan:
                     step.evidence["requires_replan"] = True
                 if status == "failed":
-                    step.evidence["failure_reason"] = failure_reason
+                    failures += 1
+                    step.evidence.update(failure_reason=failure_reason, failure_run=run_id or "", failures=failures)
                 else:
                     step.evidence.pop("failure_reason", None)
                 step.execution_token = None
@@ -912,12 +914,13 @@ def build_structured_plan_tools(
                 f"同仓库有 {overlap} 个其他活动方案可能重叠，请复核写入范围和执行顺序。"
             )
         if status == "failed":
-            used = attempt_number
+            used = failures
             result.update({
                 "attempts_used": used,
-                "max_retries": settings.plan_step_max_retries,
-                "retries_remaining": 0 if requires_replan else max(0, settings.plan_step_max_retries - used + 1),
-                "retry_available": not requires_replan and used <= settings.plan_step_max_retries,
+                "failures_this_turn": used,
+                "max_retries": (settings.plan_step_max_failures - 1),
+                "retries_remaining": 0 if requires_replan else max(0, (settings.plan_step_max_failures - 1) - used + 1),
+                "retry_available": not requires_replan and used <= (settings.plan_step_max_failures - 1),
                 "requires_replan": requires_replan,
             })
         return _json(result)

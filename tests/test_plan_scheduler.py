@@ -48,7 +48,7 @@ def test_transitive_blocking_and_stalled_stage():
 ])
 def test_capacity_and_resource_decisions(enabled, cap, system, effective):
     plan = SimpleNamespace(parallel_execution=enabled, max_parallelism=cap)
-    settings = SimpleNamespace(plan_max_parallelism=system, plan_step_max_retries=1)
+    settings = SimpleNamespace(plan_max_parallelism=system, plan_step_max_failures=2)
     result = _schedule(plan, [step("A", "running"), step("B", read=["A"]), step("C")], settings, 1)
     assert result.limit == effective
     assert result.states["B"] == "waiting_resource"

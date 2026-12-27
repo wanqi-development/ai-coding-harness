@@ -81,13 +81,16 @@ async def missing_step_details(db: AsyncSession, plan_id: int) -> list[str]:
 
 
 async def step_index(db: AsyncSession, plan_id: int) -> list[dict]:
-    attempts = PlanStep.evidence["attempts"]
+    from ai_coding_harness.server.output_run_context import current_logical_run
+
+    run = current_logical_run.get() or ""
     rows = await db.execute(
         select(
             PlanStep.step_id, PlanStep.goal, PlanStep.depends_on, PlanStep.write_scope,
             PlanStep.status, PlanStep.session_repo_id, PlanStep.read_scope,
             case(
-                (func.jsonb_typeof(attempts) == "array", func.jsonb_array_length(attempts)), else_=0,
+                (PlanStep.evidence["failure_run"].astext == run, PlanStep.evidence["failures"].as_integer()),
+                else_=0,
             ).label("attempt_count"),
             (PlanStep.evidence["requires_replan"].astext == "true").label("requires_replan"),
         )
@@ -147,7 +150,10 @@ def reset_failed_step(step: PlanStep, *, reset_at: str) -> None:
     history.append({"reset_at": reset_at, "evidence": evidence})
     step.execution_token = None
     step.status = "pending"
-    step.evidence = {"reset_history": history}
+    step.evidence = {
+        "reset_history": history,
+        **{key: evidence[key] for key in ("failure_run", "failures") if key in evidence},
+    }
 
 
 def plan_document(plan: Plan, steps: Sequence[PlanStep]) -> str:

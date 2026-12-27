@@ -980,7 +980,7 @@ async def test_revision_moves_repository_without_changing_plan_identity(plans):
         public_id="s", db_id=session_id,
         repositories={b.id: b for b in (backend, frontend)},
     )
-    settings = Settings(_env_file=None, plan_step_max_retries=7)
+    settings = Settings(_env_file=None, plan_step_max_failures=2)
     tools = {tool.name: tool for tool in build_plan_tools(database, session, settings)}
     created = json.loads(await tools["create_plan"].ainvoke({
         "title": "move", "content": "scope",
@@ -997,7 +997,7 @@ async def test_revision_moves_repository_without_changing_plan_identity(plans):
     assert await targets(plan_id) == (frontend.id,)
     manifest = json.loads(await tools["get_plan"].ainvoke({"plan_id": plan_id, "key": "steps"}))
     assert manifest["steps"][0]["session_repo_id"] == frontend.id
-    assert manifest["max_step_retries"] == 7
+    assert manifest["max_step_retries"] == 1
     from ai_coding_harness.db.models import PlanCheckout
 
     async with database.session() as db:
@@ -1233,7 +1233,7 @@ async def test_record_step_failure_and_retry_control_plan_status_in_parallel_bat
 
     checks = [{"criterion": 1, "observation": "已验收"}]
     old = None
-    for attempt in range(4):
+    for attempt in range(3):
         claim = json.loads(await step("A", "running"))
         assert "冲突" in await step("B", "running")
         if attempt:
@@ -1241,8 +1241,16 @@ async def test_record_step_failure_and_retry_control_plan_status_in_parallel_bat
         old = claim["execution_token"]
         result = json.loads(await step("A", "failed", execution_token=old, failure_reason="测试失败"))
         assert result["plan_status"] == "executing"
-        assert result["retry_available"] == (attempt < 3)
+        assert result["retry_available"] == (attempt < 2)
     assert not json.loads(await step("A", "running"))["retry_available"]
+    from ai_coding_harness.server.output_run_context import current_logical_run
+
+    token = current_logical_run.set("next-user-message")
+    try:
+        manifest = json.loads(await tools["get_plan"].ainvoke({"plan_id": plan_id, "key": "steps"}))
+        assert "A" in manifest["retryable"]
+    finally:
+        current_logical_run.reset(token)
     for key in ("B", "C"):
         claim = json.loads(await step(key, "running"))
         done = json.loads(await step(key, "done", execution_token=claim["execution_token"], checks=checks))
@@ -1250,7 +1258,7 @@ async def test_record_step_failure_and_retry_control_plan_status_in_parallel_bat
     async with database.session() as db:
         assert await dao.plan_status(db, session_id=session_id, plan_id=plan_id) == "failed"
         retry = await db.get(PlanStep, (plan_id, "A"))
-        assert [item["status"] for item in retry.evidence["attempts"]] == ["failed"] * 4
+        assert [item["status"] for item in retry.evidence["attempts"]] == ["failed"] * 3
         assert (await db.get(PlanStep, (plan_id, "B"))).status == "done"
 
 
@@ -1392,7 +1400,7 @@ async def test_coder_resumes_the_same_attempt_after_interruption(plans, claim_ki
             recovered = json.loads(next(response for response in responses if "execution_token" in response))
             assert recovered["execution_token"] == old_token
 
-        assert recovered["resumed"] is True and recovered["attempts_used"] == 1
+        assert recovered["resumed"] is True and recovered["attempts_used"] == 0
         assert resumed.plan.attempt_count(pid, "A") == 1
         token = recovered["execution_token"]
         repeat = json.loads(await record.ainvoke({**args, "status": "resume"}, config=config))

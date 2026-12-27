@@ -52,7 +52,8 @@ def schedule(
             continue
         if binding is not None and step["session_repo_id"] not in (None, binding):
             states[key] = "waiting_repository"
-        elif status == "failed" and (step.get("requires_replan") or step.get("attempt_count", 0) > max_retries):
+        elif (status == "failed" and step.get("requires_replan")) or step.get("attempt_count", 0) > max_retries:
+            states[key] = "failed"
             continue
         elif any(parent in blocked for parent in graph[key]):
             states[key] = "blocked"
