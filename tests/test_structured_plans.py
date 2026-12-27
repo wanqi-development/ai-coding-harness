@@ -1017,6 +1017,11 @@ async def test_prepare_plan_execution_reuses_sandbox_and_pins_repository_and_bas
 
     database, session_id, _ = plans
     async with database.session() as db:
+        from ai_coding_harness.db.models import User
+
+        db.add(User(id=1, username="owner"))
+        await db.flush()
+        (await db.get(AgentSession, session_id)).user_id = 1
         await add_binding(
             db, session_id=session_id, platform="gitee", owner="team", name="project",
             url="https://gitee.com/team/project",
@@ -1030,7 +1035,7 @@ async def test_prepare_plan_execution_reuses_sandbox_and_pins_repository_and_bas
         })
 
     session = Session(
-        public_id="session", db_id=session_id, repositories={binding.id: binding},
+        public_id="session", db_id=session_id, user_id=1, repositories={binding.id: binding},
     )
     sha = "a" * 40
     sandbox = SimpleNamespace(run=AsyncMock(side_effect=[
@@ -1052,8 +1057,8 @@ async def test_prepare_plan_execution_reuses_sandbox_and_pins_repository_and_bas
     assert first.sandbox is second.sandbox is shared.sandbox
     assert not hasattr(shared, "repo_dir")
     assert first.backend is not second.backend and first.backend is not shared.backend
-    assert first.task.repo_dir.endswith(f"/plans/plan-1/repo-{binding.repository_id}")
-    assert second.task.repo_dir.endswith(f"/plans/plan-2/repo-{binding.repository_id}")
+    assert first.task.repo_dir.endswith(f"/tasks/{first.task.task_id}/{binding.repository_id}")
+    assert second.task.repo_dir.endswith(f"/tasks/{second.task.task_id}/{binding.repository_id}")
     assert first.task.branch != second.task.branch and first.task.base_ref == second.task.base_ref == "main"
     assert first.task.session_repo_id == second.task.session_repo_id == binding.id
     async with database.session() as db:
@@ -1136,7 +1141,7 @@ async def test_repository_delivery_requires_verified_steps_before_pr(plans, monk
     async def deliver(binding, repo_name, step_id):
         from ai_coding_harness.agent.coder_target import CoderTarget
         from ai_coding_harness.session.task_context import TaskContext
-        branch = f"harness/plan-1-repo-{binding.repository_id}"
+        branch = f"harness/task-{first_runtime.task.task_id}-repo-{binding.repository_id}"
         async with database.session() as db:
             task = await dao.create_work_task(
                 db, session=session, session_repo_id=binding.id, plan_id=1, title=repo_name, requirement_summary="change",

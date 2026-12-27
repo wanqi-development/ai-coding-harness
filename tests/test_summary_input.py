@@ -24,7 +24,14 @@ from ai_coding_harness.agent.middleware.summary_input import (
     sanitize,
     summary_inputs,
 )
-from ai_coding_harness.db.models import Plan, PlanStep, Review, ReviewFinding, WorkTask
+from ai_coding_harness.db.models import (
+    Plan,
+    PlanStep,
+    Review,
+    ReviewFinding,
+    WorkTask,
+    WorkTaskRepository,
+)
 from ai_coding_harness.session.task_context import TaskContext
 from tests.test_summarization import (
     _backend,
@@ -284,7 +291,9 @@ async def test_explicit_persistence_references_are_session_scoped_and_use_actual
     task = TaskContext(session_id=1, session_repo_id=2, repo_dir="/repo", task_id=18, plan_id=84, review_id=9)
     turn = _turn(task)
     monkeypatch.setattr(summary_context, "current_turn", lambda: turn)
-    get_task = AsyncMock(return_value=WorkTask(id=18, status="active", plan_id=84))
+    get_task = AsyncMock(return_value=WorkTaskRepository(
+        task=WorkTask(id=18, status="active", plan_id=84), task_id=18, session_repo_id=2, branch="feature/docs",
+    ))
     get_plan = AsyncMock(return_value=Plan(id=84, status="executing", updated_at=stamp))
     steps = AsyncMock(return_value=[PlanStep(plan_id=84, step_id="s1", status="running", evidence={"checks": [{"command": "pytest"}]})])
     monkeypatch.setattr(summary_context, "get_task_by_id", get_task)
@@ -298,6 +307,7 @@ async def test_explicit_persistence_references_are_session_scoped_and_use_actual
     get_plan.assert_awaited_once_with(db, session_id=1, plan_id=84)
     types = {r.get("record_type") for r in inputs.records}
     assert {"work_task", "plan", "review", "review_finding"} <= types
+    assert next(r for r in inputs.records if r.get("record_type") == "work_task")["value"]["branch"] == "feature/docs"
     assert ("plan_step" in types) == (role != "main")
     assert "reviews.session_id" in str(db.queries[0])
     assert db.queries[0].compile().params["session_id_1"] == 1

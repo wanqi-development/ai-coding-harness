@@ -84,6 +84,9 @@ class WorkspaceManager:
         self._safety = safety
         self._root = PurePosixPath(settings.sandbox_project_dir)
 
+    def task_root(self, task_id: int) -> str:
+        return (self._root / "tasks" / str(task_id)).as_posix()
+
     def _workspace(self, runtime: SandboxRuntime, task: TaskContext) -> Workspace:
         backend = build_composite_backend(
             OpenSandboxBackend(runtime.sandbox, safety=self._safety, cwd=task.repo_dir),
@@ -139,8 +142,27 @@ class WorkspaceManager:
             session, plan_id, expected_binding=expected_binding,
             delivery_only=delivery_only, resume_approval=resume_approval,
         )
+        async with self._db.session() as db:
+            row = await dao.get_task_by_plan(db, session=session, plan_id=plan_id, session_repo_id=binding.id)
+            if row is None:
+                if delivery_only or resume_approval:
+                    raise ValueError("该仓库没有已准备的任务。")
+                row = await dao.create_work_task(
+                    db, session=session, plan_id=plan_id, session_repo_id=binding.id,
+                    title=f"方案 #{plan_id}", requirement_summary=f"方案 #{plan_id}",
+                )
+        return await self.prepare_checkout(session, runtime, row, pinned=pinned,
+                                           existing=delivery_only or resume_approval)
+
+    async def prepare_checkout(self, session, runtime, row, *, pinned=None, existing=False):
+        binding = session.get_repository(row.session_repo_id)
         scoped = session.for_repository(binding.id)
-        worktree = PlanWorktree(self._root, plan_id, binding.repository_id)
+        plan_id = row.plan_id
+        worktree = PlanWorktree(self._root, row.id, binding.repository_id)
+        if row.prepared:
+            pinned = row
+        if existing and pinned is None:
+            raise ValueError("原任务工作区尚未准备，不能恢复或交付。")
         if pinned is not None:
             # A task's base is immutable. Remote main advancing does not change
             # the identity of an existing worktree or require another fetch.
@@ -155,7 +177,7 @@ class WorkspaceManager:
                 raise ValueError("无法更新方案基准分支，请检查仓库权限及工作区。")
             base_ref, base_commit = lines
         command = worktree.ensure_command(
-            base_commit, require_existing=pinned is not None or delivery_only or resume_approval,
+            base_commit, require_existing=pinned is not None or existing,
         )
         if pinned is not None:
             command = (
@@ -166,15 +188,19 @@ class WorkspaceManager:
         checked = await runtime.sandbox.run(command, timeout=timedelta(seconds=120))
         if checked.exit_code != 0:
             raise ValueError("无法创建或验证方案 worktree。")
-        if pinned is None:
-            async with self._db.session() as db:
-                db.add(PlanCheckout(
-                    plan_id=plan_id, session_repo_id=binding.id, base_ref=base_ref,
-                    base_commit=base_commit,
-                ))
+        async with self._db.session() as db:
+            current = await dao.get_task_by_id(db, session=session, task_id=row.id, session_repo_id=binding.id, lock=True)
+            if (current is None or current.status not in dao.ACTIVE_TASK_STATUSES or current.plan_id != plan_id
+                    or current.branch not in ("", worktree.branch) or current.base_ref not in ("", base_ref)
+                    or current.base_commit not in ("", base_commit)):
+                raise ValueError("准备期间任务或工作区基准已变化。")
+            current.prepared = True
+            current.base_ref, current.base_commit, current.branch = base_ref, base_commit, worktree.branch
+            if plan_id is not None and pinned is None:
+                db.add(PlanCheckout(plan_id=plan_id, session_repo_id=binding.id, base_ref=base_ref, base_commit=base_commit))
         task = TaskContext(
             session.db_id, binding.id, worktree.checkout.as_posix(),
-            plan_id=plan_id, branch=worktree.branch, base_ref=base_ref,
+            task_id=row.id, plan_id=plan_id, branch=worktree.branch, base_ref=base_ref,
         )
         return scoped, self._workspace(runtime, task)
 
@@ -190,7 +216,7 @@ class WorkspaceManager:
         )
         if result.exit_code != 0:
             raise ValueError("无法准备目标仓库，请检查仓库权限及工作区。")
-        task = TaskContext(session.db_id, binding.id, directory.as_posix())
+        task = TaskContext(session.db_id, binding.id, directory.as_posix(), operation="verify")
         return scoped, self._workspace(runtime, task)
 
     def pull_tracker(self, session: Session):
@@ -203,7 +229,7 @@ class WorkspaceManager:
         return PullTracker(settings, self._db, session.repo, session.db_id, build_git_client(settings, session.repo))
 
     async def prepare_pull(
-        self, session: Session, runtime: SandboxRuntime, *, number: int, binding_id: int | None,
+        self, session: Session, runtime: SandboxRuntime, *, number: int, binding_id: int | None, task_id: int,
     ) -> tuple[Session, Workspace]:
         from ai_coding_harness.server.pr_workspace import pull_head, pull_refs, sync_pull_workspace
         from ai_coding_harness.tools.pr_client import PrLookupError
@@ -224,7 +250,7 @@ class WorkspaceManager:
             raise ValueError(f"PR #{number} 来自其他仓库，不能用当前仓库凭据直接续接。")
         if pull.state != "open" or not refs or refs["base"] == refs["head"] or not pull_head(raw)[1]:
             raise ValueError(f"PR #{number} 不可续接，或缺少可信的分支和提交信息。")
-        directory = (self._root / "pulls" / f"repo-{binding.repository_id}" / f"pr-{number}").as_posix()
+        directory = (self._root / "tasks" / str(task_id) / str(binding.repository_id)).as_posix()
         sync = await sync_pull_workspace(
             runtime, repo_url=repo.web_url, repo_dir=directory, pull=raw, verify_origin=True,
         )

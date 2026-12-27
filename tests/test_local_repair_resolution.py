@@ -79,6 +79,7 @@ def _fixture(open_pull_ids):
         code_revision="e" * 64,
     )
     task = SimpleNamespace(
+        task=SimpleNamespace(source="plan"),
         id=21,
         user_id=7,
         session_id=48,
@@ -105,7 +106,7 @@ def _fixture(open_pull_ids):
     checkout = SimpleNamespace(base_ref="main", base_commit="a" * 40)
     session = SimpleNamespace(db_id=48, user_id=7, repositories={20: object()})
     target = WorkTarget(
-        task_id=21, review_id=19, operation="repair", relation="same", requirement="repair review",
+        task_id=21, review_id=19, operation="repair",
     )
     return _Database(review, task, submission, plan, checkout, open_pull_ids), session, target
 
@@ -126,7 +127,7 @@ async def test_review_repair_resolves_plan_task_even_when_task_has_open_pr(monke
     assert payload == {"task_id": 21}
 
 
-async def _submissions(database, task_id):
+async def _submissions(database, task_id, session_repo_id):
     assert task_id == 21
     return [database.submission]
 

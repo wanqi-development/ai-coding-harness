@@ -58,15 +58,15 @@ class RepairCandidate:
 async def _resolve(db, session, target, review_id, saved):
     selected = None
     if target.task_id is not None:
-        selected = await dao.get_task_by_id(db, session=session, task_id=target.task_id)
+        selected = await dao.get_task_by_id(db, session=session, task_id=target.task_id, session_repo_id=target.session_repo_id)
         if selected is None:
             raise BindingError("TARGET_MISMATCH", "未找到本会话指定的任务。")
     query = select(Review).where(Review.session_id == session.db_id, Review.status == "completed")
     if review_id is not None:
         query = query.where(Review.id == review_id)
     elif selected is not None:
-        submissions = select(TaskSubmission.id).where(TaskSubmission.task_id == selected.id)
-        commits = select(TaskSubmission.commit_sha).where(TaskSubmission.task_id == selected.id)
+        submissions = select(TaskSubmission.id).where(TaskSubmission.task_id == selected.id, TaskSubmission.session_repo_id == selected.session_repo_id)
+        commits = select(TaskSubmission.commit_sha).where(TaskSubmission.task_id == selected.id, TaskSubmission.session_repo_id == selected.session_repo_id)
         sources = [Review.submission_id.in_(submissions), Review.head_sha.in_(commits)]
         if selected.pull_request_id is not None:
             sources.append(Review.pull_request_id == selected.pull_request_id)
@@ -90,7 +90,7 @@ async def _resolve(db, session, target, review_id, saved):
         TaskSubmission, (TaskSubmission.task_id == WorkTaskRepository.id) & (TaskSubmission.session_repo_id == WorkTaskRepository.session_repo_id) & (TaskSubmission.commit_sha == review.head_sha),
     ).where(WorkTaskRepository.session_id == session.db_id, WorkTaskRepository.user_id == session.user_id)
     if selected is not None:
-        candidates = candidates.where(WorkTaskRepository.id == selected.id)
+        candidates = candidates.where(WorkTaskRepository.id == selected.id, WorkTaskRepository.session_repo_id == selected.session_repo_id)
     if review.plan_id is not None:
         candidates = candidates.where(WorkTaskRepository.plan_id == review.plan_id)
     if linked:
@@ -123,7 +123,7 @@ async def _resolve(db, session, target, review_id, saved):
             raise BindingError("CHECKOUT_MISSING", "原方案工作区记录缺失或分支不符，请核对。")
         base_sha = checkout.base_commit
     number = None
-    if task.pull_request_id is not None and task.plan_id is None:
+    if task.pull_request_id is not None and task.task.source == "pr":
         pull = await db.get(PullRequest, task.pull_request_id)
         if (pull is None or pull.state != "open" or (pull.platform, pull.repo_owner.lower(), pull.repo_name.lower())
                 != (task.git_platform, task.owner.lower(), task.repo.lower())):
@@ -154,10 +154,12 @@ async def bind_local_repair(manager, database, session, runtime, target, saved):
         )
     elif candidate.pr_number is not None:
         scoped, workspace = await manager.workspaces.prepare_pull(
-            session, runtime, number=candidate.pr_number, binding_id=candidate.binding_id,
+            session, runtime, number=candidate.pr_number, binding_id=candidate.binding_id, task_id=candidate.task_id,
         )
     else:
-        scoped, workspace = await manager.workspaces.prepare_repository(session, runtime, binding_id=candidate.binding_id)
+        async with database.session() as db:
+            row = await dao.get_task_by_id(db, session=session, task_id=candidate.task_id, session_repo_id=candidate.binding_id)
+        scoped, workspace = await manager.workspaces.prepare_checkout(session, runtime, row, existing=True)
     task = replace(
         workspace.task, task_id=candidate.task_id, plan_id=candidate.plan_id,
         pull_request_id=candidate.pull_request_id, pr_number=candidate.pr_number,

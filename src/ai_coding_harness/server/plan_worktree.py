@@ -1,4 +1,4 @@
-"""Build a Git worktree command for one plan/repository pair in a session sandbox."""
+"""Build a Git worktree command for one task/repository pair in a session sandbox."""
 
 import re
 import shlex
@@ -11,18 +11,18 @@ _SHA = re.compile(r"(?:[0-9a-f]{40}|[0-9a-f]{64})")
 @dataclass(frozen=True)
 class PlanWorktree:
     project_root: PurePosixPath
-    plan_id: int
+    task_id: int
     repository_id: int
 
     def __post_init__(self) -> None:
         if not self.project_root.is_absolute() or ".." in self.project_root.parts:
             raise ValueError("project_root must be an absolute, normalized sandbox path")
-        if any(type(value) is not int or value <= 0 for value in (self.plan_id, self.repository_id)):
-            raise ValueError("plan and repository IDs must be positive integers")
+        if any(type(value) is not int or value <= 0 for value in (self.task_id, self.repository_id)):
+            raise ValueError("task and repository IDs must be positive integers")
 
     @property
     def checkout(self) -> PurePosixPath:
-        return self.project_root / "plans" / f"plan-{self.plan_id}" / f"repo-{self.repository_id}"
+        return self.project_root / "tasks" / str(self.task_id) / str(self.repository_id)
 
     @property
     def repository(self) -> PurePosixPath:
@@ -30,7 +30,7 @@ class PlanWorktree:
 
     @property
     def branch(self) -> str:
-        return f"harness/plan-{self.plan_id}-repo-{self.repository_id}"
+        return f"harness/task-{self.task_id}-repo-{self.repository_id}"
 
     def ensure_command(self, base_commit: str, *, require_existing: bool = False) -> str:
         """Create once, or verify the existing checkout without changing its HEAD."""
