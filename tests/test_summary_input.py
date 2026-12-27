@@ -296,7 +296,7 @@ async def test_explicit_persistence_references_are_session_scoped_and_use_actual
     ))
     get_plan = AsyncMock(return_value=Plan(id=84, status="executing", updated_at=stamp))
     steps = AsyncMock(return_value=[PlanStep(plan_id=84, step_id="s1", status="running", evidence={"checks": [{"command": "pytest"}]})])
-    monkeypatch.setattr(summary_context, "get_task_by_id", get_task)
+    monkeypatch.setattr(summary_context, "get_task_repository", get_task)
     monkeypatch.setattr(summary_context, "get_plan", get_plan)
     monkeypatch.setattr(summary_context, "list_plan_steps", steps)
     db = SnapshotDatabase(review=Review(id=9, session_id=1), findings=[ReviewFinding(id=7, review_id=9, status="open")])

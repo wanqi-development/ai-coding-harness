@@ -29,7 +29,7 @@ from ai_coding_harness.agent.turn_context import (
 from ai_coding_harness.config import Settings
 from ai_coding_harness.core.codeplatform import Platform
 from ai_coding_harness.db import Database, dao
-from ai_coding_harness.db.models import TaskSubmission, WorkTaskRepository
+from ai_coding_harness.db.models import TaskSubmission, WorkTask, WorkTaskRepository
 from ai_coding_harness.server.pull_tracking import PullTracker
 from ai_coding_harness.tools.pr_client import PrClient, pull_state, pull_summary
 
@@ -451,9 +451,9 @@ def build_review_tools(ctx: ReviewContext) -> list[BaseTool]:
                 bound = current_task()
                 if stage == "local" and bound and bound.task_id and not version.dirty:
                     review.submission_id = await db.scalar(
-                        select(TaskSubmission.id).join(WorkTaskRepository, (WorkTaskRepository.id == TaskSubmission.task_id) & (WorkTaskRepository.session_repo_id == TaskSubmission.session_repo_id)).where(
-                            WorkTaskRepository.id == bound.task_id, WorkTaskRepository.session_id == active.session_id,
-                            WorkTaskRepository.session_repo_id == bound.session_repo_id, WorkTaskRepository.plan_id == plan_id,
+                        select(TaskSubmission.id).join(WorkTaskRepository, (WorkTaskRepository.task_id == TaskSubmission.task_id) & (WorkTaskRepository.session_repo_id == TaskSubmission.session_repo_id)).join(WorkTaskRepository.task).where(
+                            WorkTaskRepository.task_id == bound.task_id, WorkTask.session_id == active.session_id,
+                            WorkTaskRepository.session_repo_id == bound.session_repo_id, WorkTask.plan_id == plan_id,
                             WorkTaskRepository.latest_commit_sha == version.head_sha,
                             TaskSubmission.commit_sha == version.head_sha,
                         )

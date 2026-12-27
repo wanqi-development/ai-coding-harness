@@ -14,6 +14,7 @@ from ai_coding_harness.db.models import (
     Review,
     TaskSubmission,
     TaskSubmissionDelivery,
+    WorkTask,
     WorkTaskRepository,
 )
 from ai_coding_harness.session.workspace import Workspace
@@ -58,15 +59,18 @@ class RepairCandidate:
 async def _resolve(db, session, target, review_id, saved):
     selected = None
     if target.task_id is not None:
-        selected = await dao.get_task_by_id(db, session=session, task_id=target.task_id, session_repo_id=target.session_repo_id)
+        parent = await dao.get_task_by_id(db, session=session, task_id=target.task_id)
+        if parent is not None:
+            selected = next((row for row in parent.repositories if row.session_repo_id == target.session_repo_id
+                             or (target.session_repo_id is None and len(parent.repositories) == 1)), None)
         if selected is None:
             raise BindingError("TARGET_MISMATCH", "未找到本会话指定的任务。")
     query = select(Review).where(Review.session_id == session.db_id, Review.status == "completed")
     if review_id is not None:
         query = query.where(Review.id == review_id)
     elif selected is not None:
-        submissions = select(TaskSubmission.id).where(TaskSubmission.task_id == selected.id, TaskSubmission.session_repo_id == selected.session_repo_id)
-        commits = select(TaskSubmission.commit_sha).where(TaskSubmission.task_id == selected.id, TaskSubmission.session_repo_id == selected.session_repo_id)
+        submissions = select(TaskSubmission.id).where(TaskSubmission.task_id == selected.task_id, TaskSubmission.session_repo_id == selected.session_repo_id)
+        commits = select(TaskSubmission.commit_sha).where(TaskSubmission.task_id == selected.task_id, TaskSubmission.session_repo_id == selected.session_repo_id)
         sources = [Review.submission_id.in_(submissions), Review.head_sha.in_(commits)]
         if selected.pull_request_id is not None:
             sources.append(Review.pull_request_id == selected.pull_request_id)
@@ -86,13 +90,13 @@ async def _resolve(db, session, target, review_id, saved):
         linked.add(review.submission_id)
     if len(linked) > 1:
         raise BindingError("REVIEW_TARGET_AMBIGUOUS", "审查关联存在冲突，请核对记录。")
-    candidates = select(WorkTaskRepository, TaskSubmission).outerjoin(
-        TaskSubmission, (TaskSubmission.task_id == WorkTaskRepository.id) & (TaskSubmission.session_repo_id == WorkTaskRepository.session_repo_id) & (TaskSubmission.commit_sha == review.head_sha),
-    ).where(WorkTaskRepository.session_id == session.db_id, WorkTaskRepository.user_id == session.user_id)
+    candidates = select(WorkTaskRepository, TaskSubmission).join(WorkTaskRepository.task).outerjoin(
+        TaskSubmission, (TaskSubmission.task_id == WorkTaskRepository.task_id) & (TaskSubmission.session_repo_id == WorkTaskRepository.session_repo_id) & (TaskSubmission.commit_sha == review.head_sha),
+    ).where(WorkTask.session_id == session.db_id, WorkTask.user_id == session.user_id)
     if selected is not None:
-        candidates = candidates.where(WorkTaskRepository.id == selected.id, WorkTaskRepository.session_repo_id == selected.session_repo_id)
+        candidates = candidates.where(WorkTaskRepository.task_id == selected.task_id, WorkTaskRepository.session_repo_id == selected.session_repo_id)
     if review.plan_id is not None:
-        candidates = candidates.where(WorkTaskRepository.plan_id == review.plan_id)
+        candidates = candidates.where(WorkTask.plan_id == review.plan_id)
     if linked:
         candidates = candidates.where(TaskSubmission.id.in_(linked))
     elif review.pull_request_id is not None:
@@ -102,40 +106,44 @@ async def _resolve(db, session, target, review_id, saved):
     rows = (await db.execute(candidates.limit(2).with_for_update(of=WorkTaskRepository))).all()
     if len(rows) != 1:
         raise BindingError("REVIEW_TARGET_AMBIGUOUS", "审查无法关联唯一任务，请核对 task_id 及审查来源。")
-    task, submission = rows[0]
-    if (task.status not in dao.ACTIVE_TASK_STATUSES or task.session_repo_id not in session.repositories
-            or target.task_id not in (None, task.id) or target.plan_id not in (None, task.plan_id)
-            or target.session_repo_id not in (None, task.session_repo_id)
-            or (review.pull_request_id is not None and review.pull_request_id != task.pull_request_id)
-            or (submission is not None and (submission.branch, submission.base_ref) != (task.branch, task.base_ref))):
+    row, submission = rows[0]
+    parent = row.task
+    identity = row.identity
+    if (parent.status not in dao.ACTIVE_TASK_STATUSES or row.session_repo_id not in session.repositories
+            or target.task_id not in (None, row.task_id) or target.plan_id not in (None, parent.plan_id)
+            or target.session_repo_id not in (None, row.session_repo_id)
+            or (review.pull_request_id is not None and review.pull_request_id != row.pull_request_id)
+            or (submission is not None and (submission.branch, submission.base_ref) != (row.branch, row.base_ref))):
         raise BindingError("TARGET_MISMATCH", "请核对原任务、仓库、审查关联及分支。")
     open_pull_ids = list(await db.scalars(select(PullRequest.id).where(
-        PullRequest.platform == task.git_platform, func.lower(PullRequest.repo_owner) == task.owner.lower(),
-        func.lower(PullRequest.repo_name) == task.repo.lower(), PullRequest.state == "open",
-        PullRequest.head_ref == task.branch,
+        PullRequest.platform == identity.platform, func.lower(PullRequest.repo_owner) == identity.owner_key,
+        func.lower(PullRequest.repo_name) == identity.name_key, PullRequest.state == "open",
+        PullRequest.head_ref == row.branch,
     ).limit(10)))
-    if any(pull_id != task.pull_request_id for pull_id in open_pull_ids):
+    if any(pull_id != row.pull_request_id for pull_id in open_pull_ids):
         raise BindingError("OPEN_PR", "该任务分支存在未关联到任务的开放 PR，请先核对任务关联。")
     base_sha = ""
-    if task.plan_id is not None:
-        checkout = await db.get(PlanCheckout, (task.plan_id, task.session_repo_id))
-        if not checkout or checkout.base_ref != task.base_ref:
+    if parent.plan_id is not None:
+        checkout = await db.get(PlanCheckout, (parent.plan_id, row.session_repo_id))
+        if not checkout or checkout.base_ref != row.base_ref:
             raise BindingError("CHECKOUT_MISSING", "原方案工作区记录缺失或分支不符，请核对。")
         base_sha = checkout.base_commit
     number = None
-    if task.pull_request_id is not None and task.task.source == "pr":
-        pull = await db.get(PullRequest, task.pull_request_id)
-        if (pull is None or pull.state != "open" or (pull.platform, pull.repo_owner.lower(), pull.repo_name.lower())
-                != (task.git_platform, task.owner.lower(), task.repo.lower())):
-            raise BindingError("TARGET_MISMATCH", "任务关联的 PR 已结束或仓库不符。")
-        number = pull.number
-    submissions = await dao.submissions_for(db, task.id, task.session_repo_id)
+    if row.pull_request_id is not None:
+        pull = row.pull
+        if (pull is None or pull.source == dao.PR_SOURCE_UNKNOWN or pull.state != "open"
+                or (pull.platform, pull.repo_owner.lower(), pull.repo_name.lower())
+                != (identity.platform, identity.owner_key, identity.name_key)):
+            raise BindingError("TARGET_MISMATCH", "任务关联的 PR 来源不明、已结束或仓库不符。")
+        if pull.source == dao.PR_SOURCE_EXTERNAL:
+            number = pull.number
+    submissions = await dao.submissions_for(db, row.task_id, row.session_repo_id)
     candidate = RepairCandidate(
-        task.id, task.plan_id, task.session_repo_id, task.pull_request_id,
-        review.id, submission.id if submission else None, task.branch, task.base_ref,
-        base_sha, review.head_sha, review.code_revision, task.latest_commit_sha or review.head_sha, number,
+        row.task_id, parent.plan_id, row.session_repo_id, row.pull_request_id,
+        review.id, submission.id if submission else None, row.branch, row.base_ref,
+        base_sha, review.head_sha, review.code_revision, row.latest_commit_sha or review.head_sha, number,
     )
-    return candidate, dao.work_task_payload(task, submissions)
+    return candidate, dao.task_repository_payload(row, submissions)
 
 
 async def bind_local_repair(manager, database, session, runtime, target, saved):
@@ -158,7 +166,7 @@ async def bind_local_repair(manager, database, session, runtime, target, saved):
         )
     else:
         async with database.session() as db:
-            row = await dao.get_task_by_id(db, session=session, task_id=candidate.task_id, session_repo_id=candidate.binding_id)
+            row = await dao.get_task_repository(db, session=session, task_id=candidate.task_id, session_repo_id=candidate.binding_id)
         scoped, workspace = await manager.workspaces.prepare_checkout(session, runtime, row, existing=True)
     task = replace(
         workspace.task, task_id=candidate.task_id, plan_id=candidate.plan_id,

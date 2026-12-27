@@ -52,7 +52,7 @@ class _Database:
         raise AssertionError(f"Unexpected scalar query {statement}")
 
     async def scalar(self, query):
-        return self.task
+        return SimpleNamespace(repositories=[self.task])
 
     async def execute(self, query):
         return _Rows([(self.task, self.submission)])
@@ -79,17 +79,10 @@ def _fixture(open_pull_ids):
         code_revision="e" * 64,
     )
     task = SimpleNamespace(
-        task=SimpleNamespace(source="plan"),
-        id=21,
-        user_id=7,
-        session_id=48,
-        plan_id=88,
-        session_repo_id=20,
-        pull_request_id=37,
-        status="pr_open",
-        git_platform="github",
-        owner="owner",
-        repo="repo",
+        task=SimpleNamespace(id=21, user_id=7, session_id=48, plan_id=88, status="pr_open"),
+        task_id=21, session_repo_id=20, pull_request_id=37,
+        identity=SimpleNamespace(platform="github", owner_key="owner", name_key="repo"),
+        pull=SimpleNamespace(source="agent", state="open", platform="github", repo_owner="owner", repo_name="repo"),
         branch="plan-88",
         base_ref="main",
         latest_commit_sha="b" * 40,
@@ -115,7 +108,7 @@ def _fixture(open_pull_ids):
 async def test_review_repair_resolves_plan_task_even_when_task_has_open_pr(monkeypatch):
     database, session, target = _fixture([37])
     monkeypatch.setattr(dao, "submissions_for", _submissions)
-    monkeypatch.setattr(dao, "work_task_payload", lambda task, submissions: {"task_id": task.id})
+    monkeypatch.setattr(dao, "task_repository_payload", lambda row, submissions: {"task_id": row.task_id})
 
     candidate, payload = await _resolve(database, session, target, 19, saved=None)
 

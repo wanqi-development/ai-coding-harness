@@ -73,9 +73,9 @@ async def test_plan_paths_survive_rebinding_but_task_uses_current_binding(monkey
         binding = RepositoryBinding(binding_id, 6, "https://github.com/team/api", "github", "team", "api")
         session = Session(str(sid), sid, repositories={binding_id: binding})
         monkeypatch.setattr(manager, "_plan_checkout", AsyncMock(return_value=(binding, pinned)))
-        row = SimpleNamespace(session_repo_id=binding_id, plan_id=81, id=57, prepared=True,
+        row = SimpleNamespace(session_repo_id=binding_id, task=SimpleNamespace(plan_id=81, status="active"), task_id=57, id=57, prepared=True,
                               base_ref="main", base_commit=sha, branch="harness/task-57-repo-6", status="active")
-        for name in ("get_task_by_plan", "get_task_by_id"):
+        for name in ("get_task_by_plan", "get_task_repository"):
             monkeypatch.setattr("ai_coding_harness.db.dao." + name, AsyncMock(return_value=row))
         scoped, workspace = await manager.prepare_plan(session, runtime, 81)
         assert default_repo_dir(settings, scoped).endswith("/repos/repo-6")

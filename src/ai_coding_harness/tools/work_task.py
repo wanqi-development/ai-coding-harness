@@ -13,10 +13,7 @@ from pydantic import BaseModel, ConfigDict, Field, PositiveInt, model_validator
 
 from ai_coding_harness.agent.turn_context import TurnContext, current_task, current_turn
 from ai_coding_harness.db import Database, dao
-from ai_coding_harness.db.models import (
-    PullRequest,
-    WorkTaskRepository,
-)
+from ai_coding_harness.db.models import WorkTask
 from ai_coding_harness.infra.temporary_credentials import TemporaryCredentials
 from ai_coding_harness.server.output_run_context import current_execution_id
 from ai_coding_harness.session.context import Session
@@ -105,6 +102,14 @@ def _set_task(ctx: WorkTaskContext, payload: dict) -> None:
     previous = ctx.task
     if context.task is not None and previous is not context.task:
         return  # A tool assembled for a different workspace cannot replace the active binding.
+    if "repositories" in payload:
+        if not previous or previous.task_id != payload["task_id"]:
+            return
+        selected = next((row for row in payload["repositories"]
+                         if row["session_repo_id"] == previous.session_repo_id), None)
+        if selected is None:
+            return
+        payload = {**payload, **selected}
     directory = previous.repo_dir if previous else ctx.repo_dir
     if not directory:
         return
@@ -216,7 +221,7 @@ class CloseWorkTaskArgs(BaseModel):
     reason: str = Field(min_length=1, max_length=1000, description="关闭原因，记录用户授权和关闭目的。")
 
 
-async def _settle_closed_task(ctx: WorkTaskContext, task: WorkTaskRepository, payload: dict) -> bool:
+async def _settle_closed_task(ctx: WorkTaskContext, task: WorkTask, payload: dict) -> bool:
     """Revoke this turn's bound task and retry only that task's credential cleanup."""
     turn = current_turn()
     if turn and turn.task and turn.task.task_id == task.id:
@@ -255,34 +260,18 @@ def build_work_task_tools(ctx: WorkTaskContext) -> list[BaseTool]:
     async def getWorkTask(task_id: int | None = None, plan_id: int | None = None,
                           session_repo_id: int | None = None, pr_number: int | None = None) -> str:
         """只读查询本会话任务和仓库明细。无条件列出活跃任务，找不到返回空列表。"""
-        from ai_coding_harness.db.dao.work_tasks import _session_tasks
-
         turn = current_turn()
         if ctx.database is None or not ctx.session.user_id or (turn and (
                 turn.session.db_id != ctx.session.db_id or turn.session.user_id != ctx.session.user_id)):
             return "无法核对当前用户或会话。"
         if pr_number and not session_repo_id:
             return "查询 PR 必须指定会话仓库。"
-        query = _session_tasks(ctx.session)
-        if task_id:
-            query = query.where(WorkTaskRepository.task_id == task_id)
-        if plan_id:
-            query = query.where(WorkTaskRepository.plan_id == plan_id)
-        if session_repo_id:
-            query = query.where(WorkTaskRepository.session_repo_id == session_repo_id)
-        if pr_number:
-            query = query.join(PullRequest, PullRequest.id == WorkTaskRepository.pull_request_id).where(
-                PullRequest.number == pr_number)
-        if not (task_id or plan_id or pr_number):
-            query = query.where(WorkTaskRepository.status.in_(dao.ACTIVE_TASK_STATUSES))
         async with ctx.database.session() as db:
-            rows = await db.scalars(query.order_by(WorkTaskRepository.task_id.desc(), WorkTaskRepository.session_repo_id))
-            tasks = {}
-            for row in rows:
-                task = tasks.setdefault(row.id, {"task_id": row.id, "plan_id": row.plan_id, "title": row.title,
-                                                 "status": row.status, "source": row.task.source, "repositories": []})
-                task["repositories"].append(dao.work_task_payload(row, await dao.submissions_for(db, row.id, row.session_repo_id)))
-            return _json(list(tasks.values()))
+            tasks = await dao.list_work_tasks(
+                db, session=ctx.session, task_id=task_id, plan_id=plan_id,
+                session_repo_id=session_repo_id, pr_number=pr_number,
+            )
+            return _json([dao.work_task_payload(task, await dao.submissions_for(db, task.id)) for task in tasks])
 
     @tool(args_schema=OpenWorkTaskArgs)
     async def openWorkTask(target: OpenWorkTaskTarget, runtime: ToolRuntime = None) -> str:
@@ -363,8 +352,8 @@ def build_work_task_tools(ctx: WorkTaskContext) -> list[BaseTool]:
                 )
                 if result is None:
                     return f"提交记录未保存：当前仓库没有任务 #{task_id}。"
-                task, _ = result
-                payload = dao.work_task_payload(task, await dao.submissions_for(db, task.id, task.session_repo_id))
+                row, _ = result
+                payload = dao.task_repository_payload(row, await dao.submissions_for(db, row.task_id, row.session_repo_id))
         except ValueError as exc:
             return f"提交记录未保存：{exc}"
         _set_task(ctx, payload)
@@ -382,7 +371,10 @@ def build_work_task_tools(ctx: WorkTaskContext) -> list[BaseTool]:
         if active is None:
             return "任务未更新：当前轮次未绑定目标仓库。"
         ctx = active
-        if not ctx.matches(task_id):
+        turn = current_turn()
+        opened = (turn and not turn.binding_failed and not turn.target_scope.failure
+                  and turn.target_scope.task_id == task_id and not ctx.repository_only)
+        if not ctx.matches(task_id) and not (opened and status is None):
             return "任务未更新：任务与本轮绑定不一致。"
         allowed = {"active", "pr_open", "merged", "closed", "cancelled"}
         if status is not None and status not in allowed:
@@ -390,10 +382,7 @@ def build_work_task_tools(ctx: WorkTaskContext) -> list[BaseTool]:
         try:
             async with ctx.database.session() as db:
                 task = await dao.update_work_task(
-                    db,
-                    session=ctx.session,
-                    session_repo_id=ctx.session_repo_id,
-                    plan_id=ctx.plan_id,
+                    db, session=ctx.session,
                     task_id=task_id,
                     current_summary=current_summary,
                     title=title,
@@ -402,7 +391,7 @@ def build_work_task_tools(ctx: WorkTaskContext) -> list[BaseTool]:
                 )
                 if task is None:
                     return f"任务未更新：当前仓库没有任务 #{task_id}。"
-                payload = dao.work_task_payload(task, await dao.submissions_for(db, task.id, task.session_repo_id))
+                payload = dao.work_task_payload(task, await dao.submissions_for(db, task.id))
         except ValueError as exc:
             return _json({"ok": False, "code": "TASK_STATE_BLOCKED", "reason": str(exc), "task_id": task_id})
         if task.status not in dao.ACTIVE_TASK_STATUSES:
@@ -439,7 +428,7 @@ def build_work_task_tools(ctx: WorkTaskContext) -> list[BaseTool]:
                 task = await dao.get_task_by_id(db, session=ctx.session, task_id=task_id)
                 if task is None or task.status in dao.ACTIVE_TASK_STATUSES or task.finished_at is None:
                     raise ValueError("未能确认任务终态，请重新查询。")
-                payload = dao.work_task_payload(task, await dao.submissions_for(db, task.id, task.session_repo_id))
+                payload = dao.work_task_payload(task, await dao.submissions_for(db, task.id))
         except ValueError as exc:
             return _json({"ok": False, "code": "TASK_STATE_BLOCKED", "reason": str(exc), "task_id": task_id})
         cleanup = await _settle_closed_task(ctx, task, payload)

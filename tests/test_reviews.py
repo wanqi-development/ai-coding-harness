@@ -481,7 +481,7 @@ async def test_create_pr_uses_only_task_and_submission_from_current_session(
             assert task.id == task_id
             assert task.status == "pr_open"
             assert len(submissions) == 1
-            pull = await session.get(PullRequest, task.pull_request_id)
+            pull = await session.get(PullRequest, task.repositories[0].pull_request_id)
             assert pull is not None and pull.session_id == session_id
             pull.state = "merged"
 
@@ -527,12 +527,7 @@ async def test_create_pr_rejects_task_and_submission_ref_mismatch_before_remote(
                 merged_summary="完成实现",
             )
             # 模拟旧版本留下的坏数据：base 被写成了 head。
-            await dao.update_work_task(
-                session,
-                session=db.owner, session_repo_id=db.binding_id,
-                task_id=task.id,
-                base_ref="feature/x",
-            )
+            task.repositories[0].base_ref = "feature/x"
             task_id = task.id
 
         monkeypatch.setattr(git_mod, "build_git_client", lambda *_a, **_kw: _Client())

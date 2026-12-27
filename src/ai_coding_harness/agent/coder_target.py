@@ -25,11 +25,11 @@ class CoderTarget:
         """Read the current task and delivery order without claiming steps or restarting a plan."""
         task = self.task
         async with database.session() as db:
-            row = await dao.get_task_by_id(
+            row = await dao.get_task_repository(
                 db, session=session, task_id=task.task_id, session_repo_id=task.session_repo_id,
             )
-            if (row is None or row.status not in dao.ACTIVE_TASK_STATUSES or row.user_id != self.user_id
-                    or (row.plan_id, row.pull_request_id) != (task.plan_id, task.pull_request_id)
+            if (row is None or row.task.status not in dao.ACTIVE_TASK_STATUSES or row.task.user_id != self.user_id
+                    or (row.task.plan_id, row.pull_request_id) != (task.plan_id, task.pull_request_id)
                     or (row.branch or None, row.base_ref or None) != (task.branch, task.base_ref)):
                 raise ValueError("任务、关联 PR 或分支已变化，请重新核对工作区。")
             if task.plan_id is None or task.plan_read_only:

@@ -13,7 +13,7 @@ from ai_coding_harness.config import Settings
 from ai_coding_harness.core.interrupts import InterruptKind
 from ai_coding_harness.db import Database
 from ai_coding_harness.db.dao.work_tasks import active_credential_task
-from ai_coding_harness.db.models import SessionRepository, WorkTaskRepository
+from ai_coding_harness.db.models import SessionRepository, WorkTask, WorkTaskRepository
 from ai_coding_harness.infra.temporary_credentials import TemporaryCredentials
 from ai_coding_harness.server.interrupts import service as interrupts
 from ai_coding_harness.server.interrupts.handlers import credential_submission_matches
@@ -145,7 +145,7 @@ async def request_command_variables(
         return {**available, **values}, submission_key
 
 
-async def discard_task_credentials(store: TemporaryCredentials, database: Database, task: WorkTaskRepository) -> None:
+async def discard_task_credentials(store: TemporaryCredentials, database: Database, task: WorkTask) -> None:
     if task.user_id is None or task.session_id is None:
         return
     try:

@@ -97,8 +97,8 @@ async def test_local_repair_reuses_checkout_without_reopening_done_plan(tmp_path
         probe.return_value = version
         async with db.session() as sql:
             assert (await sql.get(Plan, 84)).status == "done"
-            assert (await dao.get_task_by_id(sql, session=db.owner, task_id=task_id)).branch == "plan"
-            (await dao.get_task_by_id(sql, session=db.owner, task_id=task_id)).latest_commit_sha = "c" * 40
+            assert (await dao.get_task_by_id(sql, session=db.owner, task_id=task_id)).repositories[0].branch == "plan"
+            (await dao.get_task_by_id(sql, session=db.owner, task_id=task_id)).repositories[0].latest_commit_sha = "c" * 40
         _, continued = await bind()
         assert continued.task.reviewed_sha == "b" * 40
 
@@ -112,7 +112,7 @@ async def test_repair_reuses_plan_workspace_after_task_is_linked_to_open_pr(tmp_
                 state="open", source=dao.PR_SOURCE_AGENT, head_ref="plan",
             )
             task = await dao.get_task_by_id(sql, session=db.owner, task_id=task_id)
-            task.pull_request_id = pull.id
+            task.repositories[0].pull_request_id = pull.id
             task.status = "pr_open"
 
         original = TaskContext(
@@ -258,7 +258,7 @@ async def test_repair_accepts_executing_plan_and_local_progress_without_push(tmp
         assert bound.task.progress_sha == "c" * 40
         async with db.session() as sql:
             assert (await sql.get(Plan, 84)).status == "executing"
-            assert (await dao.get_task_by_id(sql, session=db.owner, task_id=task_id)).latest_head_sha == "b" * 40
+            assert (await dao.get_task_by_id(sql, session=db.owner, task_id=task_id)).repositories[0].latest_head_sha == "b" * 40
 
 
 async def test_pr_review_without_plan_or_submission_reuses_pr_task_checkout(tmp_path, monkeypatch):
@@ -266,7 +266,7 @@ async def test_pr_review_without_plan_or_submission_reuses_pr_task_checkout(tmp_
         async with db.session() as sql:
             pull = await dao.upsert_pull_request(
                 sql, platform="gitee", owner="owner", repo="repo", number=7,
-                state="open", source=dao.PR_SOURCE_AGENT, head_ref="feature/existing",
+                state="open", source=dao.PR_SOURCE_EXTERNAL, head_ref="feature/existing",
             )
             task = await dao.create_work_task(
                 sql, session=db.owner, session_repo_id=db.binding_id, title="PR task",
@@ -308,7 +308,7 @@ async def test_alternative_identifiers_must_resolve_the_same_persisted_task(tmp_
                 sql, platform="gitee", owner="owner", repo="repo", number=7,
                 state="open", source=dao.PR_SOURCE_AGENT, head_ref="plan",
             )
-            (await dao.get_task_by_id(sql, session=db.owner, task_id=task_id)).pull_request_id = pull.id
+            (await dao.get_task_by_id(sql, session=db.owner, task_id=task_id)).repositories[0].pull_request_id = pull.id
         await select_target(db, db.owner, scope, pr_number=7, operation="deliver")
         assert scope.task_id == task_id
         with pytest.raises(BindingError):
@@ -326,7 +326,7 @@ async def test_resolved_pr_alias_keeps_the_plan_tasks_original_workspace(tmp_pat
                 sql, platform="gitee", owner="owner", repo="repo", number=7,
                 state="open", source=dao.PR_SOURCE_AGENT, head_ref="plan",
             )
-            (await dao.get_task_by_id(sql, session=db.owner, task_id=task_id)).pull_request_id = pull.id
+            (await dao.get_task_by_id(sql, session=db.owner, task_id=task_id)).repositories[0].pull_request_id = pull.id
         context = turn_context(session=db.owner)
         context.target_scope = TargetScope(task_id=task_id, session_repo_id=db.binding_id)
         tracker = SimpleNamespace(lookup=AsyncMock(return_value=({}, pull)))

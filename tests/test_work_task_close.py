@@ -57,7 +57,7 @@ async def test_unbound_closure_is_idempotent_and_preserves_other_tasks(tmp_path,
         async with db.session() as sql:
             assert (await sql.get(WorkTask, other_id)).status == "active"
             with pytest.raises(ValueError, match="重新激活"):
-                await dao.update_work_task(sql, session=owner, session_repo_id=db.binding_id,
+                await dao.update_work_task(sql, session=owner,
                                            task_id=task_id, status="active")
 
 
@@ -119,7 +119,7 @@ async def test_closure_and_generic_update_share_blockers(tmp_path, blocker):
             elif blocker == "pr":
                 pull = await dao.upsert_pull_request(sql, platform="gitee", owner="owner", repo="repo",
                                                      number=7, state="open", source=dao.PR_SOURCE_AGENT)
-                (await dao.get_task_by_id(sql, session=db.owner, task_id=task_id)).pull_request_id = pull.id
+                (await dao.get_task_by_id(sql, session=db.owner, task_id=task_id)).repositories[0].pull_request_id = pull.id
             elif blocker == "execution":
                 sql.add(ExecutionRun(id="other", session_id=db.owner.db_id, thread_id="thread", run_id="other",
                                      execution_type="chat", status="running", created_at=now))
@@ -131,8 +131,7 @@ async def test_closure_and_generic_update_share_blockers(tmp_path, blocker):
             async with db.session() as sql:
                 with pytest.raises(ValueError):
                     if generic:
-                        await dao.update_work_task(sql, session=db.owner, session_repo_id=db.binding_id,
-                                                   plan_id=84 if blocker == "plan" else None,
+                        await dao.update_work_task(sql, session=db.owner,
                                                    task_id=task_id, status="cancelled")
                     else:
                         await dao.close_work_task(sql, session=db.owner, task_id=task_id)
@@ -183,7 +182,7 @@ async def test_terminal_task_keeps_status_and_allows_metadata_updates(tmp_path, 
             task = await dao.close_work_task(sql, session=db.owner, task_id=task_id)
             assert task.status == status and task.finished_at == finished
         async with db.session() as sql:
-            task = await dao.update_work_task(sql, session=db.owner, session_repo_id=db.binding_id,
+            task = await dao.update_work_task(sql, session=db.owner,
                                                task_id=task_id, current_summary="补充历史摘要")
             assert task.current_summary == "补充历史摘要"
             assert task.status == status and task.finished_at == finished

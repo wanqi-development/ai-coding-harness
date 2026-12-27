@@ -12,7 +12,7 @@ from ai_coding_harness.db.models import (
     PlanRepository,
     PlanStep,
     SessionArchive,
-    WorkTaskRepository,
+    WorkTask,
 )
 from ai_coding_harness.sandbox.volumes import build_workspace_volume
 from ai_coding_harness.server.session_archive import ArchiveConflict
@@ -31,7 +31,7 @@ def validate_handoff(settings: Settings, source: AgentSession) -> None:
 
 
 async def transfer_workspace(
-    db: AsyncSession, source: AgentSession, entry: SessionArchive, rows: list[dict], tasks: list[WorkTaskRepository],
+    db: AsyncSession, source: AgentSession, entry: SessionArchive, rows: list[dict], tasks: list[WorkTask],
 ) -> AgentSession:
     if source.status != "archived" or entry.session_id != source.id or entry.successor_session_id or not tasks:
         raise ArchiveConflict("归档状态已变化，无法续接。")
@@ -62,22 +62,15 @@ async def transfer_workspace(
             for row in await db.scalars(select(model).where(model.plan_id.in_(plan_ids)).with_for_update()):
                 row.session_repo_id = remap(row.session_repo_id)
 
-    # Keep delivered stages with their plan so PR verification remains valid.
-    task_ids = {task.id for task in tasks}
-    related = await db.scalars(select(WorkTaskRepository).where(
-        WorkTaskRepository.id.in_(task_ids) | (WorkTaskRepository.plan_id.in_(plan_ids) & (WorkTaskRepository.session_id == source.id)),
-    ).with_for_update())
-    moved = []
-    for task in related:
-        target = remap(task.session_repo_id)
-        binding = old[task.session_repo_id]
-        if (task.user_id != source.user_id or task.session_id != source.id
-                or (task.git_platform, task.owner.lower(), task.repo.lower())
-                != (binding.platform, binding.owner, binding.name)):
-            raise ArchiveConflict(f"任务 #{task.id} 的会话或仓库不匹配。")
-        moved.append(task)
-        task.session_repo_id = target
-    for task in moved:
+    # Transfer all repositories of each task, including already delivered stages.
+    for task in tasks:
+        if task.user_id != source.user_id or task.session_id != source.id:
+            raise ArchiveConflict(f"任务 #{task.id} 的归属不匹配。")
+        for row in task.repositories:
+            target = remap(row.session_repo_id)
+            if row.identity.id != old[row.session_repo_id].repository_id:
+                raise ArchiveConflict(f"任务 #{task.id} 的仓库不匹配。")
+            row.session_repo_id = target
         task.session_id = child.id
     await db.flush()
     return child

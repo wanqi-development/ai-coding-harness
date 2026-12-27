@@ -13,7 +13,7 @@ from ai_coding_harness.agent.middleware.summary_input import SummaryInputs, orig
 from ai_coding_harness.agent.turn_context import TurnContext, current_turn
 from ai_coding_harness.db.dao.plans import get_plan
 from ai_coding_harness.db.dao.structured_plans import list_plan_steps
-from ai_coding_harness.db.dao.work_tasks import get_task_by_id
+from ai_coding_harness.db.dao.work_tasks import get_task_repository
 from ai_coding_harness.db.models import Review, ReviewFinding
 from ai_coding_harness.observability.logging import MAIN_AGENT
 
@@ -59,16 +59,16 @@ async def _load_summary_inputs(
         # No writes, latest-plan guessing, execution-token access or transactions during model calls.
         async with database.session() as db:
             if task and task.task_id:
-                row = await get_task_by_id(
+                row = await get_task_repository(
                     db, session=session, task_id=task.task_id, session_repo_id=task.session_repo_id,
                 )
                 records.append({
                     "source": "Persistence Snapshot", "record_type": "work_task",
                     "requested_id": task.task_id,
-                    "value": _fields(row, (
-                        "id title status requirement_summary current_summary plan_id branch base_ref "
-                        "latest_commit_sha pull_request_id updated_at"
-                    )) if row else None,
+                    "value": {
+                        **_fields(row.task, "id title status requirement_summary current_summary plan_id updated_at"),
+                        **_fields(row, "branch base_ref latest_commit_sha pull_request_id"),
+                    } if row else None,
                 })
             if plan_id:
                 plan = await get_plan(db, session_id=session.db_id, plan_id=plan_id)

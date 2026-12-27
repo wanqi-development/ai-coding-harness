@@ -12,7 +12,6 @@ from ai_coding_harness.db.dao.pull_requests import (
     PR_SOURCE_OWNED,
     PR_SOURCE_UNKNOWN,
 )
-from ai_coding_harness.db.dao.work_tasks import _session_tasks
 from ai_coding_harness.db.models import PlanRepository, PullRequest, WorkTaskRepository
 from ai_coding_harness.session.task_context import TaskOperation
 
@@ -30,9 +29,8 @@ class WorkTarget(BaseModel):
 
 
 async def repositories(db, session, task_id):
-    return list(await db.scalars(_session_tasks(session).where(
-        WorkTaskRepository.task_id == task_id,
-    ).order_by(WorkTaskRepository.session_repo_id)))
+    task = await dao.get_task_by_id(db, session=session, task_id=task_id)
+    return task.repositories if task else []
 
 
 async def open_task(manager, database, session, target, scope):
@@ -62,10 +60,8 @@ async def open_task(manager, database, session, target, scope):
             ).order_by(PlanRepository.position))
             if not key:
                 raise ValueError("方案没有绑定仓库。")
-            task_id = await db.scalar(select(WorkTaskRepository.task_id).where(
-                WorkTaskRepository.plan_id == plan_id, WorkTaskRepository.session_id == session.db_id,
-                WorkTaskRepository.user_id == session.user_id,
-            ))
+            parent = await dao.get_task_by_plan(db, session=session, plan_id=plan_id)
+            task_id = parent.id if parent else None
             if task_id is None and not scope.task_id:
                 if plan.status in {"done", "closed", "draft"}:
                     raise ValueError("当前方案状态不允许创建任务。")
@@ -86,9 +82,9 @@ async def open_task(manager, database, session, target, scope):
                 raise ValueError("PR 状态已变化。")
             linked = await db.scalar(select(WorkTaskRepository).where(WorkTaskRepository.pull_request_id == pull.id))
             if linked is not None:
-                if (linked.session_id, linked.user_id, linked.session_repo_id) != (session.db_id, session.user_id, key):
+                if (linked.task.session_id, linked.task.user_id, linked.session_repo_id) != (session.db_id, session.user_id, key):
                     raise ValueError("PR 原任务不属于当前用户、会话或仓库。")
-                task_id = linked.id
+                task_id = linked.task_id
             elif pull.source in PR_SOURCE_OWNED or pull.plan_id or scope.task_id:
                 raise ValueError("无法核对平台 PR 的原任务，拒绝另建任务。")
             else:
@@ -102,15 +98,16 @@ async def open_task(manager, database, session, target, scope):
                     requirement_summary=pull.title or f"PR #{number}", pull_request_id=pull.id,
                     branch=pull.head_ref, base_ref=pull.base_ref, status="pr_open",
                 )).id
-        rows = await repositories(db, session, task_id)
-        if not rows or rows[0].status not in dao.ACTIVE_TASK_STATUSES:
+        parent = await dao.get_task_by_id(db, session=session, task_id=task_id)
+        if not parent or not parent.repositories or parent.status not in dao.ACTIVE_TASK_STATUSES:
             raise ValueError("当前会话没有匹配的活跃任务。")
         if scope.task_id and task_id != scope.task_id:
             raise BindingError("TARGET_MISMATCH", "本轮不能切换到其他任务。")
-        result = {"task_id": task_id, "plan_id": rows[0].plan_id, "status": rows[0].status,
-                  "source": rows[0].task.source, "repositories": [
-                      {"session_repo_id": row.session_repo_id, "repo": row.repo, "prepared": row.prepared,
-                       "branch": row.branch, "delivery_status": row.delivery_status} for row in rows
+        result = {"task_id": parent.id, "plan_id": parent.plan_id, "status": parent.status,
+                  "repositories": [
+                      {"session_repo_id": row.session_repo_id, "repo": row.identity.name_key,
+                       "prepared": row.prepared, "branch": row.branch,
+                       "pr_state": row.pull.state if row.pull else None} for row in parent.repositories
                   ]}
     scope.task_id, scope.plan_id, scope.pr_number = task_id, None, None
     scope.session_repo_id = None
@@ -129,19 +126,21 @@ async def bind_work_target(manager, database, records, session, runtime, target:
         if key is None and len(rows) == 1:
             key = rows[0].session_repo_id
         row = next((item for item in rows if item.session_repo_id == key), None)
-        if row is None or row.status not in dao.ACTIVE_TASK_STATUSES:
+        if row is None or row.task.status not in dao.ACTIVE_TASK_STATUSES:
             raise ValueError("请指定属于当前任务的唯一 session_repo_id。")
-        plan_id = row.plan_id
+        plan_id = row.task.plan_id
         if target.operation == "deliver" and not row.prepared:
             raise ValueError("Git 操作只能复用已准备的任务工作区。")
-        if row.delivery_status in {"closed", "merged"} and target.operation != "verify":
+        if row.pull and row.pull.state in {"closed", "merged"} and target.operation != "verify":
             raise ValueError("该仓库的 PR 已结束。")
         number = None
-        if row.task.source == "pr":
-            pull = await db.get(PullRequest, row.pull_request_id)
-            if not pull or pull.state != "open":
-                raise ValueError("原 PR 不可用。")
-            number = pull.number
+        if row.pull_request_id is not None:
+            if not row.pull or row.pull.source == PR_SOURCE_UNKNOWN:
+                raise ValueError("无法核验关联 PR 的来源。")
+            if row.pull.source == PR_SOURCE_EXTERNAL:
+                if row.pull.state != "open":
+                    raise ValueError("原 PR 不可用。")
+                number = row.pull.number
         if saved and any(saved.get(k) != v for k, v in {
             "session_repo_id": key, "plan_id": plan_id, "pr_number": number, "branch": row.branch,
             "base_ref": row.base_ref, "pull_request_id": row.pull_request_id,
@@ -163,7 +162,7 @@ async def bind_work_target(manager, database, records, session, runtime, target:
         )
     elif number:
         scoped, workspace = await manager.workspaces.prepare_pull(
-            session, runtime, number=number, binding_id=key, task_id=row.id,
+            session, runtime, number=number, binding_id=key, task_id=row.task_id,
         )
     else:
         scoped, workspace = await manager.workspaces.prepare_checkout(
@@ -171,8 +170,8 @@ async def bind_work_target(manager, database, records, session, runtime, target:
         )
     prepared = workspace.task
     async with database.session() as db:
-        current = await dao.get_task_by_id(db, session=session, task_id=row.id, session_repo_id=key, lock=True)
-        if (not current or current.status not in dao.ACTIVE_TASK_STATUSES or current.plan_id != plan_id
+        current = await dao.get_task_repository(db, session=session, task_id=row.task_id, session_repo_id=key, lock=True)
+        if (not current or current.task.status not in dao.ACTIVE_TASK_STATUSES or current.task.plan_id != plan_id
                 or current.pull_request_id != row.pull_request_id or prepared.session_repo_id != key
                 or (number and prepared.pull_request_id != row.pull_request_id)
                 or (current.branch, current.base_ref) != (prepared.branch, prepared.base_ref)):
@@ -180,7 +179,7 @@ async def bind_work_target(manager, database, records, session, runtime, target:
         current.prepared = True
         await db.flush()
         await db.refresh(current)
-        payload = dao.work_task_payload(current, await dao.submissions_for(db, current.id, key))
+        payload = dao.task_repository_payload(current, await dao.submissions_for(db, current.task_id, key))
         if plan_id and execute:
             plan = await dao.get_plan(db, session_id=session.db_id, plan_id=plan_id, for_update=True)
             if plan is None or plan.status not in {"pending", "executing"}:
@@ -192,6 +191,6 @@ async def bind_work_target(manager, database, records, session, runtime, target:
             ):
                 raise ValueError("方案未能开始执行。")
             payload["plan_status"] = "executing"
-    bound = replace(prepared, task_id=row.id, plan_id=plan_id, operation=target.operation,
+    bound = replace(prepared, task_id=row.task_id, plan_id=plan_id, operation=target.operation,
                     pr_number=number, pull_request_id=row.pull_request_id)
     return scoped, workspace.with_task(bound, payload)

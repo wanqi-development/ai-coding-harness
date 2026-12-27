@@ -241,12 +241,12 @@ def build_pr_tools(
             if active_task is None or active_task.task_id != task_id:
                 return "创建 PR 被拒绝：任务与本轮绑定不一致。"
             async with work_task_ctx.database.session() as db:
-                task = await dao.get_task_by_id(
+                row = await dao.get_task_repository(
                     db, session=context.session, session_repo_id=active_task.session_repo_id, task_id=task_id,
                 )
-                if task is None or task.plan_id != active_task.plan_id:
+                if row is None or row.task.plan_id != active_task.plan_id:
                     return f"创建 PR 被拒绝：当前仓库没有任务 #{task_id}。"
-                submissions = await dao.submissions_for(db, task.id, task.session_repo_id)
+                submissions = await dao.submissions_for(db, row.task_id, row.session_repo_id)
                 if active_task.plan_id is not None:
                     if state is None or (
                         bound is None or bound.plan_id != active_task.plan_id
@@ -262,29 +262,29 @@ def build_pr_tools(
                     ):
                         return "创建 PR 被拒绝：当前仓库仍有步骤未验收。"
             if active_task.branch is not None and (
-                task.branch, task.base_ref
+                row.branch, row.base_ref
             ) != (active_task.branch, active_task.base_ref):
                 return "创建 PR 被拒绝：任务分支与当前方案工作区不一致。"
             if not submissions:
                 return "创建 PR 被拒绝：任务还没有 coder 提交记录。"
-            if not task.latest_head_sha or not task.latest_commit_sha:
+            if not row.latest_head_sha or not row.latest_commit_sha:
                 return "创建 PR 被拒绝：任务缺少已验证的 commit/head。"
-            if task.latest_head_sha != task.latest_commit_sha:
+            if row.latest_head_sha != row.latest_commit_sha:
                 return "创建 PR 被拒绝：最新提交还没有成功 push。"
-            if not task.branch or not task.base_ref:
+            if not row.branch or not row.base_ref:
                 return "创建 PR 被拒绝：任务缺少 branch/base_ref。"
             latest = submissions[-1]
             head = latest.branch.strip()
             base = latest.base_ref.strip()
             if not head or not base:
                 return "创建 PR 被拒绝：最新 submission 缺少 branch/base_ref。"
-            if task.branch != head or task.base_ref != base:
+            if row.branch != head or row.base_ref != base:
                 return (
                     "创建 PR 被拒绝：任务记录与最新 submission 的 branch/base 不一致"
-                    f"（task={task.branch!r}->{task.base_ref!r}，"
+                    f"（row={row.branch!r}->{row.base_ref!r}，"
                     f"submission={head!r}->{base!r}）。"
                 )
-            work_task_id = task.id
+            work_task_id = row.task_id
         if not head.strip() or not base.strip():
             return "创建 PR 被拒绝：缺少 head/base。"
         if head.strip() == base.strip():

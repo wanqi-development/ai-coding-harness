@@ -69,18 +69,18 @@ async def select_target(database, session, scope: TargetScope, **selection) -> N
     if previous and incoming and previous.keys() != incoming.keys():
         from sqlalchemy import select
 
-        from ai_coding_harness.db.models import PullRequest, WorkTaskRepository
+        from ai_coding_harness.db.models import PullRequest, WorkTask, WorkTaskRepository
 
         async def resolve(db, values, binding):
-            query = select(WorkTaskRepository.id, WorkTaskRepository.session_repo_id).where(
-                WorkTaskRepository.session_id == session.db_id, WorkTaskRepository.user_id == session.user_id,
+            query = select(WorkTaskRepository.task_id, WorkTaskRepository.session_repo_id).join(WorkTaskRepository.task).where(
+                WorkTask.session_id == session.db_id, WorkTask.user_id == session.user_id,
             )
             if binding is not None:
                 query = query.where(WorkTaskRepository.session_repo_id == binding)
             if "task_id" in values:
-                query = query.where(WorkTaskRepository.id == values["task_id"])
+                query = query.where(WorkTaskRepository.task_id == values["task_id"])
             elif "plan_id" in values:
-                query = query.where(WorkTaskRepository.plan_id == values["plan_id"])
+                query = query.where(WorkTask.plan_id == values["plan_id"])
             else:
                 query = query.join(PullRequest, PullRequest.id == WorkTaskRepository.pull_request_id).where(
                     PullRequest.number == values["pr_number"],

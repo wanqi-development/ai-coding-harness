@@ -89,13 +89,12 @@ async def test_plan_task_scope_separates_same_repo_and_direct_tasks(tmp_path):
         ) for pid in (plans[0].id, plans[1].id, None)]
         for plan, expected in zip(plans, tasks[:2], strict=True):
             task = await dao.get_task_by_plan(
-                sql, session=db.owner, session_repo_id=db.binding_id, plan_id=plan.id,
+                sql, session=db.owner, plan_id=plan.id,
             )
             assert task is expected
             assert await dao.get_task_by_id(sql, session=db.owner, task_id=expected.id) is expected
-            assert await dao.update_work_task(
-                sql, session=db.owner, session_repo_id=db.binding_id, task_id=expected.id, status="closed",
-            ) is None
+            with pytest.raises(ValueError, match="方案尚未结束"):
+                await dao.update_work_task(sql, session=db.owner, task_id=expected.id, status="closed")
         assert await dao.list_repository_tasks(
             sql, session=db.owner, session_repo_id=db.binding_id,
         ) == [tasks[-1]]
@@ -121,7 +120,7 @@ async def test_query_does_not_create_and_document_is_independent(tmp_path):
         assert first.target_scope.task_id is None
         doc = {"document": {"session_repo_ids": [db.binding_id], "requirement": "更新 README"}}
         one = await _invoke(db, first, "openWorkTask", target=doc)
-        assert one["source"] == "document" and not one["repositories"][0]["prepared"]
+        assert "source" not in one and one["plan_id"] is None and not one["repositories"][0]["prepared"]
         assert first.task is None
         assert (await _invoke(db, first, "openWorkTask", target=doc))["code"] == "TARGET_MISMATCH"
         other = _context(db)
@@ -160,7 +159,7 @@ async def test_pr_ownership_and_reuse(tmp_path, source):
             opened = await _invoke(db, turn, "openWorkTask", target=target)
             assert opened["task_id"] == original.id
         else:
-            assert opened["source"] == "pr"
+            assert "source" not in opened and opened["repositories"][0]["pr_state"] == "open"
         later = await _invoke(db, _context(db, manager), "openWorkTask", target=target)
         assert later["task_id"] == opened["task_id"]
         assert len(await _invoke(db, turn, "getWorkTask", **target)) == 1
@@ -183,6 +182,9 @@ async def test_multi_document_prepares_only_requested_repository_and_restores(tm
         keys = list(db.owner.repositories)
         doc = {"document": {"session_repo_ids": keys, "requirement": "更新 API 文档"}}
         task_id = (await _invoke(db, turn, "openWorkTask", target=doc))["task_id"]
+        updated = await _invoke(db, turn, "updateWorkTask", task_id=task_id, title="API 文档")
+        assert updated["title"] == "API 文档" and len(updated["repositories"]) == 2
+        assert turn.task is None
         missing = await _invoke(db, turn, "startTaskWork", task_id=task_id)
         assert "session_repo_id" in missing["reason"]
         sandbox.run.assert_not_called()
@@ -214,7 +216,7 @@ async def test_plan_only_opens_and_does_not_start(tmp_path):
             sql.add(PlanRepository(plan_id=57, session_repo_id=db.binding_id, position=1))
         turn = _context(db)
         opened = await _invoke(db, turn, "openWorkTask", target={"plan_id": 57})
-        assert opened["source"] == "plan" and turn.plan.confirmed_plan_id is None
+        assert opened["plan_id"] == 57 and turn.plan.confirmed_plan_id is None
         assert await _invoke(db, _context(db), "openWorkTask", target={"plan_id": 57}) == opened
         async with db.session() as sql:
             assert (await sql.get(Plan, 57)).status == "failed"

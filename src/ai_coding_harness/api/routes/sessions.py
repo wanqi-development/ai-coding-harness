@@ -431,7 +431,8 @@ async def archive_preflight(session_id: str, request: Request) -> ArchivePreflig
             task_version=archive_task_version(tasks),
             tasks=[ArchiveTaskItem(
                 task_id=task.id, title=task.title, summary=task.current_summary or task.requirement_summary,
-                repository=f"{task.owner}/{task.repo}", branch=task.branch, status=task.status,
+                repository="、".join(f"{r.identity.owner_key}/{r.identity.name_key}" for r in task.repositories),
+                branch="、".join(r.branch or "未绑定分支" for r in task.repositories), status=task.status,
             ) for task in tasks],
         )
 

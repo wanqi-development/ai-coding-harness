@@ -143,22 +143,25 @@ class WorkspaceManager:
             delivery_only=delivery_only, resume_approval=resume_approval,
         )
         async with self._db.session() as db:
-            row = await dao.get_task_by_plan(db, session=session, plan_id=plan_id, session_repo_id=binding.id)
-            if row is None:
+            task = await dao.get_task_by_plan(db, session=session, plan_id=plan_id)
+            if task is None:
                 if delivery_only or resume_approval:
                     raise ValueError("该仓库没有已准备的任务。")
-                row = await dao.create_work_task(
+                task = await dao.create_work_task(
                     db, session=session, plan_id=plan_id, session_repo_id=binding.id,
                     title=f"方案 #{plan_id}", requirement_summary=f"方案 #{plan_id}",
                 )
+            row = await dao.get_task_repository(db, session=session, task_id=task.id, session_repo_id=binding.id)
+            if row is None or row.task.status not in dao.ACTIVE_TASK_STATUSES:
+                raise ValueError("该方案没有匹配的活跃任务仓库。")
         return await self.prepare_checkout(session, runtime, row, pinned=pinned,
                                            existing=delivery_only or resume_approval)
 
     async def prepare_checkout(self, session, runtime, row, *, pinned=None, existing=False):
         binding = session.get_repository(row.session_repo_id)
         scoped = session.for_repository(binding.id)
-        plan_id = row.plan_id
-        worktree = PlanWorktree(self._root, row.id, binding.repository_id)
+        plan_id = row.task.plan_id
+        worktree = PlanWorktree(self._root, row.task_id, binding.repository_id)
         if row.prepared:
             pinned = row
         if existing and pinned is None:
@@ -189,8 +192,8 @@ class WorkspaceManager:
         if checked.exit_code != 0:
             raise ValueError("无法创建或验证方案 worktree。")
         async with self._db.session() as db:
-            current = await dao.get_task_by_id(db, session=session, task_id=row.id, session_repo_id=binding.id, lock=True)
-            if (current is None or current.status not in dao.ACTIVE_TASK_STATUSES or current.plan_id != plan_id
+            current = await dao.get_task_repository(db, session=session, task_id=row.task_id, session_repo_id=binding.id, lock=True)
+            if (current is None or current.task.status not in dao.ACTIVE_TASK_STATUSES or current.task.plan_id != plan_id
                     or current.branch not in ("", worktree.branch) or current.base_ref not in ("", base_ref)
                     or current.base_commit not in ("", base_commit)):
                 raise ValueError("准备期间任务或工作区基准已变化。")
@@ -200,7 +203,7 @@ class WorkspaceManager:
                 db.add(PlanCheckout(plan_id=plan_id, session_repo_id=binding.id, base_ref=base_ref, base_commit=base_commit))
         task = TaskContext(
             session.db_id, binding.id, worktree.checkout.as_posix(),
-            task_id=row.id, plan_id=plan_id, branch=worktree.branch, base_ref=base_ref,
+            task_id=row.task_id, plan_id=plan_id, branch=worktree.branch, base_ref=base_ref,
         )
         return scoped, self._workspace(runtime, task)
 

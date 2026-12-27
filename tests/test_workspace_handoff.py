@@ -31,17 +31,17 @@ async def test_handoff_maps_reordered_repositories_and_keeps_delivered_stage(mon
     ]))
     plan = Row(id=79, session_id=1)
     link, step, checkout = (Row(session_repo_id=k) for k in (10, 11, 10))
-    common = dict(user_id=7, session_id=1, plan_id=79, git_platform="github", owner="org")
-    task = Row(id=4, session_repo_id=10, repo="api", **common)
-    done = Row(id=5, session_repo_id=11, repo="web", status="completed", **common)
+    api = Row(session_repo_id=10, identity=Row(id=100))
+    done = Row(session_repo_id=11, identity=Row(id=101), pull_request_id=5)
+    task = Row(id=4, user_id=7, session_id=1, plan_id=79, repositories=[api, done])
     db = AsyncMock()
-    db.scalars.side_effect = [[plan], [link], [step], [checkout], [task, done]]
+    db.scalars.side_effect = [[plan], [link], [step], [checkout]]
     assert await handoff.transfer_workspace(db, source, entry, [], [task]) is child
     assert child.workspace_id == "ws"
-    assert entry.successor_session_id == plan.session_id == task.session_id == done.session_id == 2
-    assert task.session_repo_id == link.session_repo_id == checkout.session_repo_id == 21
+    assert entry.successor_session_id == plan.session_id == task.session_id == 2
+    assert api.session_repo_id == link.session_repo_id == checkout.session_repo_id == 21
     assert done.session_repo_id == step.session_repo_id == 20
-    assert done.status == "completed" and task.plan_id == 79
+    assert done.pull_request_id == 5 and task.plan_id == 79
     with pytest.raises(ArchiveConflict):
         await handoff.transfer_workspace(db, source, entry, [], [task])
     handoff.create_context_branch.assert_awaited_once()
@@ -50,6 +50,7 @@ async def test_handoff_maps_reordered_repositories_and_keeps_delivered_stage(mon
 async def test_repeated_archive_returns_existing_successor(monkeypatch):
     from contextlib import asynccontextmanager
     from uuid import uuid4
+
     from ai_coding_harness.api.routes import sessions
 
     @asynccontextmanager

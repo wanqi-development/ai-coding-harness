@@ -35,8 +35,7 @@ from sqlalchemy import (
     true as sa_true,
 )
 from sqlalchemy.dialects.postgresql import JSONB
-from sqlalchemy.ext.associationproxy import association_proxy
-from sqlalchemy.orm import Mapped, mapped_column, relationship, synonym
+from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from ai_coding_harness.db.base import Base
 
@@ -597,7 +596,6 @@ class WorkTask(Base):
     __tablename__ = "work_tasks"
     __table_args__ = (UniqueConstraint("plan_id", name="work_tasks_plan_uq"),)
 
-    source: Mapped[str] = mapped_column(Text, nullable=False, server_default="document")
     repositories: Mapped[list[WorkTaskRepository]] = relationship(
         back_populates="task", cascade="all, delete-orphan", order_by="WorkTaskRepository.session_repo_id",
     )
@@ -656,22 +654,17 @@ class WorkTaskRepository(Base):
 
     task_id: Mapped[int] = mapped_column(ForeignKey("work_tasks.id", ondelete="CASCADE"), primary_key=True)
     session_repo_id: Mapped[int] = mapped_column(ForeignKey("session_repositories.id"), primary_key=True)
-    id = synonym("task_id")
+    identity: Mapped[RepositoryIdentity] = relationship(
+        secondary="session_repositories", viewonly=True, uselist=False, lazy="joined", innerjoin=True,
+    )
+    pull: Mapped[PullRequest | None] = relationship(lazy="selectin")
     task: Mapped[WorkTask] = relationship(back_populates="repositories", lazy="joined", innerjoin=True)
     prepared: Mapped[bool] = mapped_column(Boolean, server_default=sa_false())
     base_commit: Mapped[str] = mapped_column(Text, server_default="")
-    delivery_status: Mapped[str] = mapped_column(Text, server_default="active")
-    user_id = association_proxy("task", "user_id")
-    session_id = association_proxy("task", "session_id")
-    plan_id = association_proxy("task", "plan_id")
-    title = association_proxy("task", "title")
-    requirement_summary = association_proxy("task", "requirement_summary")
-    current_summary = association_proxy("task", "current_summary")
-    status = association_proxy("task", "status")
-    finished_at = association_proxy("task", "finished_at")
-    git_platform: Mapped[str] = mapped_column(Text, nullable=False, comment="代码平台")
-    owner: Mapped[str] = mapped_column(Text, nullable=False, comment="仓库 owner")
-    repo: Mapped[str] = mapped_column(Text, nullable=False, comment="仓库名")
+    # a312ce05f197 still requires these columns on INSERT. Remove with the drop-column migration.
+    _legacy_platform: Mapped[str] = mapped_column("git_platform", Text, deferred=True)
+    _legacy_owner: Mapped[str] = mapped_column("owner", Text, deferred=True)
+    _legacy_repo: Mapped[str] = mapped_column("repo", Text, deferred=True)
     branch: Mapped[str] = mapped_column(
         Text, nullable=False, server_default="", comment="任务工作分支"
     )

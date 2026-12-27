@@ -104,6 +104,9 @@ class WorkTaskBindingMiddleware(AgentMiddleware, MiddlewareProvider):
         if turn is None:
             turn = getattr(request.runtime, "context", None)
         turn = turn if isinstance(turn, TurnContext) else None
+        if (name == "updateWorkTask" and turn and not turn.binding_failed
+                and turn.target_scope.task_id and not turn.target_scope.failure):
+            return await handler(request)
         task = turn.task if turn else None
         if (task is None or task.session_repo_id is None
                 or (turn is not None and turn.binding_failed)
