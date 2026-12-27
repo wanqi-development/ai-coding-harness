@@ -66,7 +66,7 @@ async def test_closure_uses_task_argument_after_main_agent_confirms_authorizatio
     assert result["ok"] and result["task_id"] == 21
     assert close.await_args.kwargs["task_id"] == 21
     assert close.await_args.kwargs["session"] is session
-    lookup.assert_awaited_once()
+    assert lookup.await_count == 2
 
 
 @pytest.mark.parametrize("repository_only,reason", [(True, "confirmed"), (False, "   ")])
@@ -86,7 +86,7 @@ async def test_closure_preserves_persisted_lifecycle_and_ownership_rejection(mon
         close.side_effect = response if isinstance(response, Exception) else None
         result = json.loads(await tool.ainvoke({"task_id": 21, "reason": "confirmed"}, config=tool_config(context)))
         assert result["ok"] is False and result["code"] == "TASK_STATE_BLOCKED"
-    lookup.assert_not_awaited()
+    assert lookup.await_count == 2
 
 
 @pytest.mark.parametrize("task_id", [0, -1])

@@ -100,7 +100,7 @@ def pull_state(pull: Mapping[str, Any]) -> str:
     中文标签显示在记忆里）。改这里必须同时看那边 —— 两处判定不一致，就会出现「面板说还
     开着、闸门说没有」这种自相矛盾，而那正是最难查的一类 bug。
     """
-    if pull.get("merged_at"):
+    if pull.get("merged_at") or pull.get("merged") is True:
         return PULL_MERGED
     state = str(pull.get("state") or "").strip().lower()
     if state == "merged":
@@ -238,10 +238,7 @@ async def find_open_pull(
     用列表接口在本地过滤，而非依赖平台的 ``head``/``base`` 查询参数 ——
     两边对 ``owner:branch`` 形式的接受度不一致，本地过滤结果确定。
     """
-    try:
-        pulls = await all_pages_or_raise(client, repo, state="open", limit=100)
-    except PrLookupError:
-        return None  # 未配置 token 等，交由后续创建流程报错
+    pulls = await all_pages_or_raise(client, repo, state="open", limit=100)
     this_repo = repo.full_name
     for pull in pulls:
         if (pull.get("head") or {}).get("ref") != head:

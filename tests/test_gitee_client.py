@@ -129,11 +129,11 @@ async def test_pull_without_head_repo_counts_as_this_repo() -> None:
     assert found is not None and found["number"] == 7
 
 
-async def test_returns_none_when_listing_fails() -> None:
-    """未配置 token 等情况下列表接口返回 error 字典，视为查不到而不是抛错。"""
+async def test_lookup_failure_blocks_duplicate_creation() -> None:
     client, _ = make_client({"error": "Gitee access token 未配置"})
 
-    assert await client.find_open_pull(head="feature/x", base="master") is None
+    with pytest.raises(PrLookupError, match="未配置"):
+        await client.find_open_pull(head="feature/x", base="master")
 
 
 async def test_open_pulls_asks_for_the_open_state_and_returns_the_list() -> None:
@@ -220,8 +220,7 @@ async def test_pulls_raises_on_an_error_payload(entry: str) -> None:
 
 @pytest.mark.parametrize("entry", ["open_pulls", "all_pulls"])
 async def test_pulls_raises_on_http_failure(entry: str) -> None:
-    """``find_open_pull`` 容忍的 HTTP 失败，在「写不写记忆」这个用途上必须抛出来：
-    空列表会被读成「没有未关闭的 PR」，而事实是没查成。两个入口共用这条纪律。"""
+    """列表请求失败时不能把空列表作为成功结果。"""
     error = httpx.HTTPStatusError(
         "boom",
         request=httpx.Request("GET", "https://gitee.com/api/v5/repos/acme/demo/pulls"),
@@ -355,7 +354,7 @@ async def test_token_travels_only_in_header(name, call, method, path) -> None:
 
     def handler(request: httpx.Request) -> httpx.Response:
         captured.append(request)
-        return httpx.Response(200, json={})
+        return httpx.Response(200, json=[] if name == "find_open_pull" else {})
 
     client = GiteeClient(
         "https://gitee.com/api/v5",

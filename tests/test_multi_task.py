@@ -1,5 +1,7 @@
 """Repository boundaries and aggregate delivery of a single task."""
 
+from datetime import UTC, datetime
+
 from ai_coding_harness.db import dao
 from ai_coding_harness.db.dao.pull_requests import upsert_pull_request
 from ai_coding_harness.db.models import WorkTask
@@ -25,7 +27,8 @@ async def test_two_repositories_same_sha_and_independent_delivery(tmp_path):
                     base_ref="main", commit_sha="a" * 40, head_sha="a" * 40, summary="docs",
                 )
                 pull = await upsert_pull_request(db, platform="gitee", owner="owner", repo=binding.name,
-                                                 number=5, state="open", source="agent")
+                                                 number=5, state="open", source="agent",
+                                                 remote_updated_at=datetime(2026, 1, 1, tzinfo=UTC))
                 await dao.link_work_task_pull(
                     db, session=session, session_repo_id=key, task_id=task_id, pull_request_id=pull.id,
                 )
@@ -44,7 +47,7 @@ async def test_two_repositories_same_sha_and_independent_delivery(tmp_path):
         for key in ids:
             async with database.session() as db:
                 await upsert_pull_request(db, platform="gitee", owner="owner", repo=session.repositories[key].name,
-                                          number=5, state="merged")
+                                          number=5, state="merged", remote_updated_at=datetime(2026, 1, 2, tzinfo=UTC))
                 row = await db.get(WorkTask, task_id)
                 assert row.status == ("merged" if key == ids[-1] else "active")
 

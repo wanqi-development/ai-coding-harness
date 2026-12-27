@@ -32,6 +32,7 @@ from ai_coding_harness.db.models import AgentSession, Plan, PlanCheckout, PlanSt
 from ai_coding_harness.server.interrupts import service as interrupts
 from ai_coding_harness.server.output_run_context import current_logical_run
 from ai_coding_harness.server.plan_delivery import list_repository_stages, next_repository_stage
+from ai_coding_harness.server.pull_tracking import refresh_task_pulls
 from ai_coding_harness.session.context import Session
 from ai_coding_harness.session.task_context import TaskContext
 from ai_coding_harness.tools.context import get_thread_id
@@ -612,6 +613,11 @@ def build_structured_plan_tools(
             "fail": ("executing", "failed"),
         }
         expected, status = transition[action]
+        if action == "complete":
+            try:
+                await refresh_task_pulls(database, session, plan_id=plan_id, settings=settings)
+            except ValueError as exc:
+                return str(exc)
         async with database.session() as db:
             plan = await dao.get_plan(db, session_id=session.db_id, plan_id=plan_id, for_update=True)
             if plan is None:
@@ -649,6 +655,10 @@ def build_structured_plan_tools(
     @tool(args_schema=GetPlanDeliveryArgs)
     async def getPlanDelivery(plan_id: int) -> str:
         """查看本会话方案的合并顺序、各仓验收和 PR 状态，以及下一段目标。"""
+        try:
+            await refresh_task_pulls(database, session, plan_id=plan_id, settings=settings)
+        except ValueError as exc:
+            return str(exc)
         async with database.session() as db:
             plan = await dao.get_plan(db, session_id=session.db_id, plan_id=plan_id)
             if plan is None:

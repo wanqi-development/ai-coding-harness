@@ -12,6 +12,7 @@ from weakref import WeakValueDictionary
 import httpx
 from deepagents.backends import StoreBackend
 from langgraph.store.base import BaseStore
+from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 
 from ai_coding_harness.backends.composite import (
@@ -22,7 +23,8 @@ from ai_coding_harness.backends.composite import (
 from ai_coding_harness.config import Settings
 from ai_coding_harness.core.codeplatform import RepoSpec
 from ai_coding_harness.db import Database, dao
-from ai_coding_harness.db.models import PullRequest
+from ai_coding_harness.db.dao.pull_requests import PullConflict
+from ai_coding_harness.db.models import PullRequest, WorkTask
 from ai_coding_harness.server.pr_workspace import PullSyncResult, pull_head, sync_pull_workspace
 from ai_coding_harness.tools.pr_client import PrClient, PrLookupError, pull_state, pull_summary
 
@@ -33,7 +35,8 @@ _memory_locks: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
 
 def _timestamp(value: Any) -> datetime | None:
     try:
-        return datetime.fromisoformat(str(value))
+        stamp = datetime.fromisoformat(str(value))
+        return stamp if stamp.tzinfo else None
     except ValueError:
         return None
 
@@ -47,7 +50,7 @@ def _number(raw: dict) -> int:
 
 @dataclass(frozen=True)
 class PullTracker:
-    settings: Settings
+    settings: Settings | None
     database: Database
     repo: RepoSpec
     session_id: int
@@ -57,7 +60,7 @@ class PullTracker:
     repo_url: str = ""
     repo_dir: str | None = None
 
-    async def lookup(self, number: int) -> tuple[dict, PullRequest]:
+    async def _fetch(self, number: int) -> dict:
         """Read the exact PR in this session's repository; refresh the local mirror."""
         try:
             raw = await self.client.get_pull(owner=self.repo.owner, repo=self.repo.repo, number=number)
@@ -68,6 +71,10 @@ class PullTracker:
         state = pull_state(raw)
         if state not in {"open", "closed", "merged"}:
             raise PrLookupError(f"PR #{number} 的平台状态不明确，请稍后重试。")
+        return raw
+
+    async def lookup(self, number: int) -> tuple[dict, PullRequest]:
+        raw = await self._fetch(number)
         return raw, await self.record(raw)
 
     async def record(
@@ -77,6 +84,8 @@ class PullTracker:
         number = _number(raw)
         if number <= 0:
             raise PrLookupError("平台返回的 PR 编号无效。")
+        if pull_state(raw) not in {"open", "closed", "merged"}:
+            raise PrLookupError("平台返回的 PR 状态无效。")
         summary = pull_summary(raw)
         head_ref, head_sha = pull_head(raw)
         base = raw.get("base")
@@ -91,28 +100,32 @@ class PullTracker:
             "remote_updated_at": _timestamp(raw.get("updated_at")),
             "mark_synced": mark_synced and bool(head_sha),
         }
-        try:
-            async with self.database.session() as db:
-                row = await dao.upsert_pull_request(db, **fields)
-        except IntegrityError:
-            # A concurrent lookup or creation may have inserted the same PR first.
-            async with self.database.session() as db:
-                row = await dao.upsert_pull_request(db, **fields)
-        if self.store is not None:
+        for attempt in range(3):
+            try:
+                async with self.database.session() as db:
+                    row = await dao.upsert_pull_request(db, **fields)
+                    if (row.state != fields["state"] or (row.remote_updated_at and fields["remote_updated_at"]
+                            and row.remote_updated_at > fields["remote_updated_at"])):
+                        raise PrLookupError(f"PR #{number} 快照已过期，保留原状态。")
+                break
+            except PullConflict as exc:
+                # The transaction has released its locks before any network I/O.
+                check = await self._fetch(number)
+                if (attempt == 2 or pull_state(check) != fields["state"] or pull_head(check) != pull_head(raw)):
+                    raise PrLookupError(f"PR #{number} 两次核验结果不一致，保留原状态。") from exc
+                fields["confirmed_version"] = exc.version
+                fields["remote_updated_at"] = _timestamp(check.get("updated_at"))
+            except IntegrityError as exc:
+                if attempt == 2:
+                    raise PrLookupError(f"PR #{number} 登记冲突。") from exc
+            except ValueError as exc:
+                raise PrLookupError(str(exc)) from exc
+        if self.store is not None and self.settings is not None:
             try:
                 await self._sync_memory(raw)
             except Exception:
                 logger.exception("同步 PR #%s 的仓库记忆失败", number)
         return row
-
-    async def observe(self, raw: dict) -> None:
-        """An explicit read remains available if the mirror or memory store fails."""
-        if pull_state(raw) == "unknown":
-            return
-        try:
-            await self.record(raw)
-        except Exception:
-            logger.exception("更新 PR 镜像失败：#%s", _number(raw))
 
     async def sync_workspace(self, raw: dict, pull_id: int) -> PullSyncResult:
         if self.runtime is None or self.repo_dir is None:
@@ -147,3 +160,47 @@ class PullTracker:
                 backend, path, index_path=index, owner=owner, repo=repo, pulls=(raw,),
                 now=now, partial=True,
             )
+
+
+async def refresh_task_pulls(database, session, *, task_id=None, plan_id=None, factory=None, settings=None):
+    """Read owned links locally, release the transaction, then refresh the exact PRs."""
+    async with database.session() as db:
+        if task_id is None:
+            task_id = await db.scalar(select(WorkTask.id).where(
+                WorkTask.session_id == session.db_id, WorkTask.plan_id == plan_id,
+            ))
+            if task_id is None:
+                return None
+        task = await dao.get_task_by_id(db, session=session, task_id=task_id)
+        if not task or task.status != "active":
+            return None
+        links = {r.session_repo_id: r.pull_request_id for r in task.repositories}
+        pending = []
+        for row in task.repositories:
+            if row.pull_request_id is None:
+                continue
+            pull = row.pull
+            scoped = session.for_repository(row.session_repo_id)
+            repo = scoped.repo
+            if not pull or not repo or (pull.platform, pull.repo_owner.lower(), pull.repo_name.lower()) != (
+                repo.platform.value, repo.owner.lower(), repo.repo.lower(),
+            ):
+                raise ValueError("任务关联的 PR 与仓库不一致。")
+            if pull.state != "merged":
+                pending.append((scoped, pull.number, pull.id))
+    for scoped, number, pull_id in pending:
+        if factory:
+            tracker = factory(scoped)
+        else:
+            from ai_coding_harness.tools.git import build_git_client
+
+            if settings is None:
+                raise ValueError("无法核验 PR，缺少平台配置。")
+            tracker = PullTracker(settings, database, scoped.repo, scoped.db_id, build_git_client(settings, scoped.repo))
+        try:
+            _, refreshed = await tracker.lookup(number)
+        except PrLookupError as exc:
+            raise ValueError(str(exc)) from exc
+        if refreshed.id != pull_id:
+            raise ValueError("PR 关联已变化，请重新核验。")
+    return links

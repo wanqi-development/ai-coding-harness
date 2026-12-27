@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-
 import asyncio
 import codecs
 import hashlib
@@ -19,7 +18,10 @@ from fastapi.responses import FileResponse, Response, StreamingResponse
 from pydantic import BaseModel
 
 from ai_coding_harness.api.routes.sessions import (
-    _archive_source, _target_binding, get_memory, get_memory_document,
+    _archive_source,
+    _target_binding,
+    get_memory,
+    get_memory_document,
 )
 from ai_coding_harness.api.session_lookup import current_user_id, resolve_session
 from ai_coding_harness.db import dao
@@ -33,8 +35,6 @@ from ai_coding_harness.infra.repo_cache import (
 )
 from ai_coding_harness.safety.redact import redact, secret_terms
 from ai_coding_harness.server.pull_tracking import PullTracker
-from ai_coding_harness.server.turn.common import WORKSPACE_ERROR_MESSAGE
-from ai_coding_harness.session.manager import WorkspaceError
 from ai_coding_harness.server.resources import (
     IMAGE_TYPES,
     PREVIEW_BYTES,
@@ -48,9 +48,14 @@ from ai_coding_harness.server.resources import (
     relative_path,
     workspace_path,
 )
-from ai_coding_harness.server.turn.common import _CHANGES_MAX_FILES, load_plan_payload
+from ai_coding_harness.server.turn.common import (
+    _CHANGES_MAX_FILES,
+    WORKSPACE_ERROR_MESSAGE,
+    load_plan_payload,
+)
+from ai_coding_harness.session.manager import WorkspaceError
 from ai_coding_harness.tools.git import build_git_client
-from ai_coding_harness.tools.pr_client import pull_summary
+from ai_coding_harness.tools.pr_client import PrLookupError, pull_summary
 
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/sessions", tags=["resources"])
@@ -356,13 +361,14 @@ async def read_resource(
         if kind == "pr":
             number = _number(name)
             client = build_git_client(settings, session.repo)
-            raw = await client.get_pull(owner=session.repo.owner, repo=session.repo.repo, number=number)
-            if not isinstance(raw, dict) or raw.get("error"):
-                raise ResourceError("无法读取该 PR。", 502)
-            await PullTracker(
+            tracker = PullTracker(
                 settings, db, session.repo, session.db_id, client,
                 store=getattr(request.app.state, "store", None),
-            ).observe(raw)
+            )
+            try:
+                raw, _ = await tracker.lookup(number)
+            except PrLookupError as exc:
+                raise ResourceError(str(exc), 502) from exc
             pull = pull_summary(raw)
             base, head = raw.get("base") or {}, raw.get("head") or {}
             base_sha, head_sha = base.get("sha"), head.get("sha")

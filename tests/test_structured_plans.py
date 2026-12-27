@@ -62,9 +62,9 @@ async def plans(tmp_path):
         await database.dispose()
 
 
-def _tools(database, session_id, *, reader="planner", bindings=()):
+def _tools(database, session_id, *, reader="planner", bindings=(), user_id=None):
     session = Session(
-        public_id=str(session_id), db_id=session_id,
+        public_id=str(session_id), db_id=session_id, user_id=user_id,
         repositories={b.id: b for b in bindings},
     )
     return {
@@ -1107,7 +1107,7 @@ async def test_repository_delivery_requires_verified_steps_before_pr(plans, monk
             url="https://gitee.com/team/frontend",
         )
         backend, frontend = await list_bindings(db, session_id)
-    tools = _tools(database, session_id)
+    tools = _tools(database, session_id, bindings=(backend, frontend), user_id=1)
     draft = await tools["create_plan"].ainvoke({
         "title": "前后端变更", "content": "后端契约先交付",
         "steps": [
@@ -1149,6 +1149,8 @@ async def test_repository_delivery_requires_verified_steps_before_pr(plans, monk
     first_session, first_runtime = await workspaces.prepare_plan(session, runtime, 1)
     assert (first_session.repo.repo, first_runtime.task.session_repo_id) == ("backend", backend.id)
 
+    snapshots = {}
+
     async def deliver(binding, repo_name, step_id):
         from ai_coding_harness.agent.coder_target import CoderTarget
         from ai_coding_harness.session.task_context import TaskContext
@@ -1165,7 +1167,9 @@ async def test_repository_delivery_requires_verified_steps_before_pr(plans, monk
             "number": 7, "state": "open", "html_url": f"{repo.web_url}/pulls/7",
             "head": {"ref": branch, "sha": sha}, "base": {"ref": "main"}, "title": "change",
         }
+        snapshots[repo_name] = remote
         client = SimpleNamespace(
+            get_pull=AsyncMock(side_effect=lambda **kw: snapshots[kw["repo"]]),
             find_open_pull=AsyncMock(return_value=None), create_pr=AsyncMock(return_value=remote),
         )
         monkeypatch.setattr(git, "build_git_client", lambda *_: client)

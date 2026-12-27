@@ -16,7 +16,6 @@ import httpx
 from deepagents.backends.protocol import BackendProtocol
 from langchain_core.tools import BaseTool, tool
 from sqlalchemy import select
-from sqlalchemy.exc import IntegrityError
 
 from ai_coding_harness.agent.pr_state import PrReviewTarget, PrState
 from ai_coding_harness.agent.turn_context import (
@@ -27,11 +26,11 @@ from ai_coding_harness.agent.turn_context import (
     current_turn,
 )
 from ai_coding_harness.config import Settings
-from ai_coding_harness.core.codeplatform import Platform
+from ai_coding_harness.core.codeplatform import Platform, RepoSpec
 from ai_coding_harness.db import Database, dao
 from ai_coding_harness.db.models import TaskSubmission, WorkTask, WorkTaskRepository
 from ai_coding_harness.server.pull_tracking import PullTracker
-from ai_coding_harness.tools.pr_client import PrClient, pull_state, pull_summary
+from ai_coding_harness.tools.pr_client import PrClient, PrLookupError
 
 SAVE_REVIEW_TOOL = "save_review"
 _COMMIT_SHA = re.compile(r"[0-9a-f]{40}")
@@ -114,30 +113,6 @@ fi
 """
 
 
-async def _register_review_pr(
-    ctx: ReviewContext, number: int, pull: dict, base_ref: str, head_ref: str, head_sha: str
-) -> int:
-    if ctx.pull_tracker is not None:
-        return (await ctx.pull_tracker.record(pull)).id
-    key = {"platform": ctx.platform, "owner": ctx.owner, "repo": ctx.repo, "number": number}
-    async with ctx.database.session() as db:
-        row = await dao.get_pull_request(db, **key)
-        if row is None:
-            summary = pull_summary(pull)
-            try:
-                async with db.begin_nested():
-                    row = await dao.upsert_pull_request(
-                        db, **key, title=summary["title"], url=summary["url"],
-                        author=summary["author"], state=pull_state(pull),
-                        base_ref=base_ref, head_ref=head_ref, head_sha=head_sha,
-                    )
-            except IntegrityError:
-                row = await dao.get_pull_request(db, **key)
-                if row is None:
-                    raise
-        return row.id
-
-
 async def cleanup_pr_review_snapshots(
     backend: BackendProtocol, state: PrState
 ) -> None:
@@ -156,8 +131,12 @@ async def _prepare_review_target(
     ctx: ReviewContext, state: PrState, number: int, client: PrClient
 ) -> PrReviewTarget:
     try:
-        pull = await client.get_pull(owner=ctx.owner, repo=ctx.repo, number=number)
-    except httpx.HTTPError:
+        tracker = ctx.pull_tracker or PullTracker(
+            ctx.settings, ctx.database, RepoSpec(owner=ctx.owner, repo=ctx.repo, platform=Platform(ctx.platform)),
+            ctx.session_id, client,
+        )
+        pull, tracked = await tracker.lookup(number)
+    except (httpx.HTTPError, PrLookupError):
         raise ReviewTargetError(f"无法读取 PR #{number}，请检查仓库权限和代码平台连接。") from None
     if "error" in pull:
         raise ReviewTargetError(f"无法读取 PR #{number}，请检查仓库权限和代码平台连接。")
@@ -174,7 +153,7 @@ async def _prepare_review_target(
     if code:
         raise ReviewTargetError(f"PR #{number} 的精确提交无法读取，审查未开始。")
     base_ref, head_ref = str(base.get("ref") or base_sha), str(head.get("ref") or head_sha)
-    pull_id = await _register_review_pr(ctx, number, pull, base_ref, head_ref, head_sha)
+    pull_id = tracked.id
     return PrReviewTarget(pull_id, base_ref, base_sha, head_ref, head_sha, directory)
 
 

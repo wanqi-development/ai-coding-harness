@@ -222,9 +222,12 @@ async def close_locked_task(db: AsyncSession, task: WorkTask, execution_id: str 
 
 async def close_work_task(
     db: AsyncSession, *, session: Session, task_id: int, execution_id: str | None = None,
+    expected_links: dict[int, int | None] | None = None,
 ) -> WorkTask | None:
     task = await get_task_by_id(db, session=session, task_id=task_id, lock=True)
     if task is not None:
+        if expected_links is not None and {r.session_repo_id: r.pull_request_id for r in task.repositories} != expected_links:
+            raise ValueError("核验期间任务 PR 关联已变化，请重新确认。")
         await close_locked_task(db, task, execution_id)
     return task
 
@@ -342,7 +345,10 @@ async def create_work_task(
 
 
 async def reconcile_delivery(db: AsyncSession, task_id: int) -> None:
-    parent = await db.get(WorkTask, task_id, with_for_update=True, populate_existing=True)
+    parent = await db.scalar(
+        select(WorkTask).where(WorkTask.id == task_id).options(selectinload(WorkTask.repositories))
+        .with_for_update().execution_options(populate_existing=True)
+    )
     if parent is None or parent.status not in ACTIVE_TASK_STATUSES:
         return
     states = list(await db.scalars(select(PullRequest.state).select_from(WorkTaskRepository).outerjoin(
@@ -470,10 +476,13 @@ async def link_work_task_pull(
         return None
     if row.task.status not in ACTIVE_TASK_STATUSES:
         raise ValueError("已结束任务不能修改工作目标。")
+    if row.pull_request_id not in (None, pull_request_id):
+        raise ValueError("该仓库已关联其他 PR，不能替换。")
     identity = row.identity
     await _validate_pull(db, pull_request_id, identity.platform, identity.owner_key, identity.name_key)
     row.pull_request_id = pull_request_id
     await db.flush()
+    await reconcile_delivery(db, task_id)
     await db.refresh(row)
     return row
 

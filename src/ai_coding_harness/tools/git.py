@@ -29,7 +29,7 @@ from ai_coding_harness.core.codeplatform import (
 from ai_coding_harness.db import Database, dao
 from ai_coding_harness.server.git_receipts import reconcile_git
 from ai_coding_harness.server.plan_delivery import list_repository_stages
-from ai_coding_harness.server.pull_tracking import PullTracker
+from ai_coding_harness.server.pull_tracking import PullTracker, refresh_task_pulls
 from ai_coding_harness.tools.gitee_client import GiteeClient
 from ai_coding_harness.tools.github_client import GitHubClient
 from ai_coding_harness.tools.pr_client import (
@@ -38,7 +38,6 @@ from ai_coding_harness.tools.pr_client import (
     _format_pr,
     _format_pr_comments,
     _format_pr_list,
-    pull_state,
 )
 from ai_coding_harness.tools.work_task import WorkTaskContext
 
@@ -242,7 +241,21 @@ def build_pr_tools(
             if active_task is None or active_task.task_id != task_id:
                 return "创建 PR 被拒绝：任务与本轮绑定不一致。"
             try:
+                links = await refresh_task_pulls(work_task_ctx.database, context.session,
+                                                 task_id=task_id, settings=settings)
+                if links and links.get(active_task.session_repo_id):
+                    async with work_task_ctx.database.session() as db:
+                        row = await dao.get_task_repository(
+                            db, session=context.session, session_repo_id=active_task.session_repo_id, task_id=task_id,
+                        )
+                        if row is None or not row.pull or row.pull.id != links[active_task.session_repo_id]:
+                            return "创建 PR 被拒绝：关联 PR 已变化。"
+                        if row.pull.state != "open":
+                            return f"关联 PR #{row.pull.number} 已结束，不自动创建替代 PR。"
+                        return f"PR 已存在，直接复用：{row.pull.url}（编号 {row.pull.number}，未新建）"
                 await reconcile_git(work_task_ctx.database, context, remote=True)
+            except ValueError as exc:
+                return f"创建 PR 被拒绝：{exc}"
             except Exception:  # noqa: BLE001 - fail closed without exposing credentials
                 return "创建 PR 被拒绝：无法核验工作区和远端提交，请先补记 Git 回执。"
             async with work_task_ctx.database.session() as db:
@@ -301,12 +314,8 @@ def build_pr_tools(
             )
         try:
             existing = await active_client.find_open_pull(head=head, base=base)
-        except httpx.HTTPStatusError as exc:
-            # 查重失败不阻断创建：平台自身会拦截重复 PR，这里只是少一次友好提示。
-            logger.warning(
-                "查询已有 PR 失败，直接创建：HTTP %s", exc.response.status_code
-            )
-            existing = None
+        except (httpx.HTTPError, PrLookupError):
+            return "查询已有 PR 失败，未创建新 PR。"
         data = existing
         if data is None:
             try:
@@ -427,22 +436,20 @@ def build_pr_tools(
         except ValueError:
             number = None
         if number is not None:
-            target = build_git_client(
-                settings, _spec_for(settings, active_repo, platform, owner, name)
-            )
             try:
-                data = await target.get_pull(owner=owner, repo=name, number=number)
-            except httpx.HTTPStatusError as exc:
-                return f"获取 PR 失败：HTTP {exc.response.status_code} {exc.response.text[:300]}"
-            if isinstance(data, dict) and "error" in data:
-                return f"获取 PR 失败：{data['error']}"
-            if (
-                active_tracker is not None and platform is active_repo.platform
-                and owner.casefold() == active_repo.owner.casefold()
-                and name.casefold() == active_repo.repo.casefold()
-                and isinstance(data, dict)
-            ):
-                await active_tracker.observe(data)
+                if (active_tracker is not None and platform is active_repo.platform
+                        and owner.casefold() == active_repo.owner.casefold()
+                        and name.casefold() == active_repo.repo.casefold()):
+                    data, _ = await active_tracker.lookup(number)
+                else:
+                    target = build_git_client(settings, _spec_for(settings, active_repo, platform, owner, name))
+                    data = await target.get_pull(owner=owner, repo=name, number=number)
+            except PrLookupError as exc:
+                return f"获取 PR 失败：{exc}"
+            except httpx.HTTPError:
+                return "获取 PR 失败，请检查平台连接和权限。"
+            if not isinstance(data, dict) or data.get("error") or str(data.get("number")) != str(number):
+                return "获取 PR 失败：平台未返回指定 PR。"
             return _format_pr(data)
 
         # 2) 仓库 → PR 列表
@@ -476,6 +483,13 @@ def build_pr_tools(
         _active_repo, active_client, active_tracker = active_target()
         if active_client is None:
             return "当前轮次没有匹配的仓库工作区，PR 工具未执行。"
+        if active_tracker is not None:
+            try:
+                _, current = await active_tracker.lookup(number)
+            except PrLookupError as exc:
+                return f"关闭 PR 失败：{exc}"
+            if current.state != "open":
+                return f"PR #{number} 已结束（{current.state}），未重复关闭。"
         if comment.strip():
             try:
                 posted = await active_client.comment_pr(number=number, body=comment)
@@ -493,9 +507,12 @@ def build_pr_tools(
         if isinstance(data, dict) and "error" in data:
             return f"关闭 PR 失败：{data['error']}"
         if active_tracker is not None:
-            await active_tracker.observe({
-                **data, "number": number, "state": "merged" if pull_state(data) == "merged" else "closed",
-            })
+            try:
+                _, current = await active_tracker.lookup(number)
+            except PrLookupError as exc:
+                return f"已发送关闭请求，PR #{number} 状态待核验：{exc}"
+            if current.state != "closed":
+                return f"已发送关闭请求，PR #{number} 当前状态为 {current.state}。"
         return f"PR #{number} 已关闭"
 
     return [create_pr, comment_pr, list_pr_comments, get_pr_info, close_pr]

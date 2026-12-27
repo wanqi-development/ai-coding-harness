@@ -16,6 +16,7 @@ from ai_coding_harness.db import Database, dao
 from ai_coding_harness.db.models import WorkTask
 from ai_coding_harness.infra.temporary_credentials import TemporaryCredentials
 from ai_coding_harness.server.output_run_context import current_execution_id
+from ai_coding_harness.server.pull_tracking import refresh_task_pulls
 from ai_coding_harness.session.context import Session
 from ai_coding_harness.session.task_context import TaskContext
 from ai_coding_harness.tools.command_credentials import discard_task_credentials
@@ -335,9 +336,11 @@ def build_work_task_tools(ctx: WorkTaskContext) -> list[BaseTool]:
         if not reason.strip():
             return _json({"ok": False, "code": "INVALID_CLOSE_REQUEST", "reason": "关闭原因不能为空。"})
         try:
+            links = await refresh_task_pulls(ctx.database, ctx.session, task_id=task_id, settings=ctx.settings)
             async with ctx.database.session() as db:
                 task = await dao.close_work_task(
                     db, session=ctx.session, task_id=task_id, execution_id=current_execution_id.get(),
+                    expected_links=links,
                 )
                 if task is None:
                     raise ValueError("当前用户及会话下未找到该任务。")

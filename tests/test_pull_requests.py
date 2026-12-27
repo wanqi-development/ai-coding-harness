@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from datetime import UTC, datetime
 from types import SimpleNamespace
 
 from ai_coding_harness.db import dao
@@ -52,6 +53,7 @@ async def test_new_agent_pull_starts_at_the_synced_head() -> None:
 
 async def test_external_source_is_never_silently_adopted() -> None:
     existing = SimpleNamespace(
+        id=None, last_synced_at=None,
         platform="gitee",
         repo_owner="acme",
         repo_name="demo",
@@ -68,7 +70,7 @@ async def test_external_source_is_never_silently_adopted() -> None:
         session_id=None,
         plan_id=None,
         remote_created_at=None,
-        remote_updated_at=None,
+        remote_updated_at=datetime(2026, 1, 1, tzinfo=UTC),
     )
     db = _Db(existing)
 
@@ -81,6 +83,7 @@ async def test_external_source_is_never_silently_adopted() -> None:
         title="same",
         state="open",
         head_sha="b" * 40,
+        remote_updated_at=datetime(2026, 1, 2, tzinfo=UTC),
         source=dao.PR_SOURCE_AGENT,
         session_id=3,
         plan_id=57,

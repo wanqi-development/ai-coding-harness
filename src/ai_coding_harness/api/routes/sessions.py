@@ -70,6 +70,7 @@ from ai_coding_harness.server.archive_storage import (
 )
 from ai_coding_harness.server.gateway_runs import GatewayRunHub
 from ai_coding_harness.server.interrupts import service as interrupts
+from ai_coding_harness.server.pull_tracking import refresh_task_pulls
 from ai_coding_harness.server.service import WORKSPACE_ERROR_MESSAGE
 from ai_coding_harness.server.session_archive import (
     ArchiveConflict,
@@ -451,6 +452,18 @@ async def archive_session(
     session_id = str(source.public_id)
     if source.status == "archived":
         return await get_archive(session_id, request)
+    if abandon:
+        session = await resolve_session(request, session_id)
+        async with state.database.session() as db:
+            candidates = await unfinished_session_tasks(db, session_id=source.id, user_id=source.user_id)
+            if not candidates or archive_task_version(candidates) != abandon:
+                raise HTTPException(409, "未完成任务已变化，请重新确认归档。")
+        try:
+            for candidate in candidates:
+                await refresh_task_pulls(state.database, session, task_id=candidate.id,
+                                         factory=state.manager.workspaces.pull_tracker)
+        except ValueError as exc:
+            raise HTTPException(409, str(exc)) from exc
     async with session_mutation(request, session_id) as db:
         source = await db.get(AgentSession, source.id, with_for_update=True)
         if source is None or source.status != "active" or source.user_id != current_user_id(request):

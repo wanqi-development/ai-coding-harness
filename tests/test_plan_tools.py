@@ -265,7 +265,7 @@ class TestRoundStateCapture:
 
         async def fake_upsert(db, **kwargs):
             seen.update(kwargs)
-            return _plan(id=1)
+            return _plan(id=1, state=kwargs["state"], remote_updated_at=None)
 
         monkeypatch.setattr(git_mod, "build_git_client", lambda *_a, **_kw: _Client())
         monkeypatch.setattr(git_mod.dao, "upsert_pull_request", fake_upsert)

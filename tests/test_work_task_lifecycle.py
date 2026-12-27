@@ -121,6 +121,7 @@ async def test_repair_reuses_plan_workspace_after_task_is_linked_to_open_pr(tmp_
         workspace = Workspace(None, None, original)
         prepare = AsyncMock(return_value=(db.owner, workspace))
         manager = SimpleNamespace(workspaces=SimpleNamespace(prepare_plan=prepare))
+        manager.workspaces.pull_tracker = lambda _: SimpleNamespace(lookup=AsyncMock(return_value=({}, pull)))
         version = CodeVersion("main", "a" * 40, "plan", "b" * 40, "e" * 64, False)
         probe = AsyncMock(return_value=version)
         monkeypatch.setattr("ai_coding_harness.server.turn.local_repair.read_workspace_head", probe)
@@ -293,6 +294,7 @@ async def test_pr_review_without_plan_or_submission_reuses_pr_task_checkout(tmp_
         ))
         prepare = AsyncMock(return_value=(db.owner, workspace))
         manager = SimpleNamespace(workspaces=SimpleNamespace(prepare_pull=prepare))
+        manager.workspaces.pull_tracker = lambda _: SimpleNamespace(lookup=AsyncMock(return_value=({}, pull)))
         monkeypatch.setattr("ai_coding_harness.server.turn.local_repair.read_workspace_head", AsyncMock(
             return_value=CodeVersion("main", "a" * 40, "feature/existing", "c" * 40, "f" * 64, True),
         ))

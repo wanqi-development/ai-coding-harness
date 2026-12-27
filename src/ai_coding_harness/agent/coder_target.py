@@ -32,6 +32,8 @@ class CoderTarget:
                     or (row.task.plan_id, row.pull_request_id) != (task.plan_id, task.pull_request_id)
                     or (row.branch or None, row.base_ref or None) != (task.branch, task.base_ref)):
                 raise ValueError("任务、关联 PR 或分支已变化，请重新核对工作区。")
+            if row.pull_request_id is not None and (not row.pull or row.pull.state != "open"):
+                raise ValueError("关联 PR 已结束或无法核验，请重新核对工作区。")
             if task.plan_id is None or task.plan_read_only:
                 return
             plan = await dao.get_plan(db, session_id=task.session_id, plan_id=task.plan_id)
