@@ -145,12 +145,7 @@ class WorkspaceManager:
         async with self._db.session() as db:
             task = await dao.get_task_by_plan(db, session=session, plan_id=plan_id)
             if task is None:
-                if delivery_only or resume_approval:
-                    raise ValueError("该仓库没有已准备的任务。")
-                task = await dao.create_work_task(
-                    db, session=session, plan_id=plan_id, session_repo_id=binding.id,
-                    title=f"方案 #{plan_id}", requirement_summary=f"方案 #{plan_id}",
-                )
+                raise ValueError("该方案没有已打开的任务，请先调用 openWorkTask。")
             row = await dao.get_task_repository(db, session=session, task_id=task.id, session_repo_id=binding.id)
             if row is None or row.task.status not in dao.ACTIVE_TASK_STATUSES:
                 raise ValueError("该方案没有匹配的活跃任务仓库。")

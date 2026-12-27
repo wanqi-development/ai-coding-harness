@@ -74,7 +74,9 @@ class TurnExecutionScope:
                 started = await transition(
                     db, execution_id=execution_id, session_id=session.db_id,
                     expected=(ExecutionStatus.RUNNING,), status=ExecutionStatus.RUNNING,
-                    project=project, intent=execution.intent, task_id=task_id,
+                    project=project, intent=execution.intent,
+                    # A retried worker may already have opened a document task before it stopped.
+                    **({"task_id": task_id} if task_id is not None else {}),
                 )
         except Exception:
             logger.warning("Could not update execution record %s", execution_id, exc_info=True)

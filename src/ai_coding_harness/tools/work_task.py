@@ -275,7 +275,7 @@ def build_work_task_tools(ctx: WorkTaskContext) -> list[BaseTool]:
 
     @tool(args_schema=OpenWorkTaskArgs)
     async def openWorkTask(target: OpenWorkTaskTarget, runtime: ToolRuntime = None) -> str:
-        """只创建或复用并绑定任务，不启动方案，不授予写权限。"""
+        """唯一创建或复用并绑定任务的入口。目标明确时直接打开，目标不明确先用 getWorkTask 查询。不启动方案，不授予写权限。"""
         return await dispatch(runtime, target=target.model_dump(exclude_none=True))
 
     @tool(args_schema=RepositoryArgs)

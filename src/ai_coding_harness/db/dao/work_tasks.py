@@ -307,10 +307,6 @@ async def create_work_task(
     if pull_request_id is not None:
         await _validate_pull(db, pull_request_id, identity.platform, identity.owner_key, identity.name_key)
     if plan_id is not None:
-        await db.get(Plan, plan_id, with_for_update=True)
-        prior = await get_task_by_plan(db, session=session, plan_id=plan_id)
-        if prior is not None:
-            return prior
         repository_ids = list(await db.scalars(select(PlanRepository.session_repo_id).where(
             PlanRepository.plan_id == plan_id,
         )))

@@ -202,19 +202,28 @@ async def test_repair_rejects_unavailable_or_ambiguous_candidate(tmp_path, chang
                     state="open", source=dao.PR_SOURCE_AGENT, head_ref="plan",
                 )
             else:
+                # Two independent tasks can contain the same SHA. A plan cannot own two tasks.
+                (await sql.get(Review, 11)).plan_id = None
                 other = await dao.create_work_task(
-                    sql, session=db.owner, session_repo_id=db.binding_id, plan_id=84,
+                    sql, session=db.owner, session_repo_id=db.binding_id,
                     title="duplicate", requirement_summary="ambiguous", branch="plan", base_ref="main",
                 )
                 await dao.append_task_submission(
-                    sql, session=db.owner, session_repo_id=db.binding_id, plan_id=84, task_id=other.id,
+                    sql, session=db.owner, session_repo_id=db.binding_id, task_id=other.id,
                     commit_sha="b" * 40, head_sha="b" * 40, branch="plan", base_ref="main",
                     summary="duplicate", merged_summary="duplicate",
                 )
         target = WorkTarget(task_id=None if change == "ambiguous" else task_id, review_id=11,
                             operation="repair")
-        with pytest.raises(ValueError):
-            await bind_work_target(None, db, None, db.owner, object(), target)
+        if change == "ambiguous":
+            from ai_coding_harness.server.turn.local_repair import _resolve
+
+            async with db.session() as sql:
+                with pytest.raises(ValueError, match="唯一任务"):
+                    await _resolve(sql, db.owner, target, 11, None)
+        else:
+            with pytest.raises(ValueError):
+                await bind_work_target(None, db, None, db.owner, object(), target)
 
 
 async def test_new_clean_reviews_keep_their_submission_link(tmp_path, monkeypatch):

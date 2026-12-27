@@ -73,7 +73,7 @@ async def test_bound_plan_can_claim_steps_without_separate_start(initial_status,
                 requirement_summary="existing", base_ref="main", branch="",
             )
             task_id = original.id
-            original.branch = f"harness/task-{task_id}-repo-{binding.repository_id}"
+            original.repositories[0].branch = f"harness/task-{task_id}-repo-{binding.repository_id}"
 
         # PlanCheckout already pins the base. Only worktree validation calls the sandbox.
         sandbox = SimpleNamespace(run=AsyncMock(return_value=SimpleNamespace(exit_code=0 if checkout_ok else 1)))
@@ -88,7 +88,7 @@ async def test_bound_plan_can_claim_steps_without_separate_start(initial_status,
 
             runtime = Workspace(sandbox, runtime.backend, TaskContext(
                 session.db_id, binding.id, f"/ai_coding/project/tasks/{task_id}/{binding.repository_id}", task_id=task_id,
-                plan_id=84, operation="execute", branch=original.branch, base_ref="main",
+                plan_id=84, operation="execute", branch=original.repositories[0].branch, base_ref="main",
             ))
             session = session.for_repository(binding.id)
             target = WorkTarget(task_id=task_id, operation=operation)

@@ -1052,6 +1052,14 @@ async def test_prepare_plan_execution_reuses_sandbox_and_pins_repository_and_bas
     with pytest.raises(ValueError, match="方案目标仓库"):
         await workspaces.prepare_plan(session, shared, empty["plan_id"])
     sandbox.run.assert_not_awaited()
+    with pytest.raises(ValueError, match="openWorkTask"):
+        await workspaces.prepare_plan(session, shared, 1)
+    sandbox.run.assert_not_awaited()
+    async with database.session() as db:
+        assert await dao.get_task_by_plan(db, session=session, plan_id=1) is None
+        for pid in (1, 2):
+            await dao.create_work_task(db, session=session, session_repo_id=binding.id, plan_id=pid,
+                                       title="feature", requirement_summary="scope")
     _, first = await workspaces.prepare_plan(session, shared, 1)
     _, second = await workspaces.prepare_plan(session, shared, 2)
     assert first.sandbox is second.sandbox is shared.sandbox
@@ -1135,6 +1143,9 @@ async def test_repository_delivery_requires_verified_steps_before_pr(plans, monk
     ]))
     workspaces = WorkspaceManager(settings=Settings(_env_file=None), database=database, store=None, safety=None)
     runtime = SandboxRuntime(sandbox=sandbox, backend=object())
+    async with database.session() as db:
+        await dao.create_work_task(db, session=session, session_repo_id=backend.id, plan_id=1,
+                                   title="delivery", requirement_summary="change")
     first_session, first_runtime = await workspaces.prepare_plan(session, runtime, 1)
     assert (first_session.repo.repo, first_runtime.task.session_repo_id) == ("backend", backend.id)
 
@@ -1143,10 +1154,7 @@ async def test_repository_delivery_requires_verified_steps_before_pr(plans, monk
         from ai_coding_harness.session.task_context import TaskContext
         branch = f"harness/task-{first_runtime.task.task_id}-repo-{binding.repository_id}"
         async with database.session() as db:
-            task = await dao.create_work_task(
-                db, session=session, session_repo_id=binding.id, plan_id=1, title=repo_name, requirement_summary="change",
-                branch=branch, base_ref="main",
-            )
+            task = await dao.get_task_by_plan(db, session=session, plan_id=1)
             await dao.append_task_submission(
                 db, session=session, session_repo_id=binding.id, plan_id=1, task_id=task.id, commit_sha=sha, head_sha=sha,
                 branch=branch, base_ref="main", summary="change", merged_summary="change",

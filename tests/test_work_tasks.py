@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -248,3 +249,57 @@ async def test_document_replay_only_creates_one_task(tmp_path):
         assert json.loads(result)["task_id"] > 0
         assert await run(turn, values, call_id="open", terms=()) == result
         assert len(await _invoke(db, turn, "getWorkTask")) == 1
+
+
+@pytest.mark.parametrize("kind", ["plan", "pr", "document"])
+async def test_concurrent_open_and_worker_replay(tmp_path, kind):
+    from datetime import UTC, datetime
+
+    from sqlalchemy import func, select
+
+    from ai_coding_harness.db.models import ExecutionRun, Plan, PlanRepository, WorkTask
+    from ai_coding_harness.server.output_run_context import current_execution_id
+
+    async with _database(tmp_path) as (db, _):
+        manager = None
+        async with db.session() as sql:
+            if kind == "plan":
+                sql.add(Plan(id=70, session_id=db.owner.db_id, status="pending", content="test"))
+                await sql.flush()
+                sql.add(PlanRepository(plan_id=70, session_repo_id=db.binding_id, position=1))
+                target = {"plan_id": 70}
+            elif kind == "pr":
+                pull = await dao.upsert_pull_request(
+                    sql, platform="gitee", owner="owner", repo="repo", number=27, state="open",
+                    source="external", head_ref="feature/test", base_ref="main", head_sha="a" * 40,
+                )
+                tracker = SimpleNamespace(lookup=AsyncMock(return_value=({}, pull)))
+                manager = SimpleNamespace(workspaces=SimpleNamespace(pull_tracker=lambda _: tracker))
+                target = {"session_repo_id": db.binding_id, "pr_number": 27}
+            else:
+                sql.add(ExecutionRun(id="request", session_id=db.owner.db_id, thread_id="thread", run_id="run",
+                                     execution_type="chat", status="running", created_at=datetime.now(UTC)))
+                target = {"document": {"session_repo_ids": [db.binding_id], "requirement": "docs"}}
+
+        async def open_once():
+            turn = _context(db, manager)
+            return await _invoke(db, turn, "openWorkTask", target=target)
+
+        token = current_execution_id.set("request" if kind == "document" else None)
+        try:
+            first, second = await asyncio.gather(open_once(), open_once())
+            assert first["task_id"] == second["task_id"]
+            assert not first["repositories"][0]["prepared"]
+            if kind == "document":
+                target["document"]["requirement"] = "changed"
+                assert (await open_once())["code"] == "TARGET_MISMATCH"
+                target["document"]["requirement"] = "docs"
+            async with db.session() as sql:
+                row = await sql.get(WorkTask, first["task_id"])
+                row.status = "closed"
+                row.finished_at = datetime.now(UTC)
+            assert not (await open_once())["ok"]
+            async with db.session() as sql:
+                assert await sql.scalar(select(func.count()).select_from(WorkTask)) == 1
+        finally:
+            current_execution_id.reset(token)

@@ -17,7 +17,8 @@ from ai_coding_harness.session.sandbox_runtime import SandboxRuntime
 from ai_coding_harness.session.workspace import Workspace
 
 from .records import TurnRecords
-from .task_target import WorkTarget, bind_work_target, open_task
+from .task_target import WorkTarget, bind_work_target
+from .work_task_service import open_task
 
 logger = logging.getLogger(__name__)
 
