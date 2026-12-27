@@ -189,6 +189,15 @@ async def bind_local_repair(manager, database, session, runtime, target, saved):
         verified, payload = await _resolve(db, session, target, candidate.review_id, saved)
         if verified != candidate:
             raise BindingError("TARGET_MISMATCH", "核对工作区期间任务或审查关联已变化。")
+        if candidate.pr_number is not None:
+            row = await dao.get_task_repository(
+                db, session=session, task_id=candidate.task_id, session_repo_id=candidate.binding_id, lock=True,
+            )
+            if not row or row.task.status != "active" or row.pull_request_id != candidate.pull_request_id:
+                raise BindingError("TARGET_MISMATCH", "原 PR 任务已变化。")
+            row.base_commit = row.base_commit or candidate.reviewed_sha
+            row.prepared = True
+            payload.update(base_commit=row.base_commit, prepared=True)
     return scoped, workspace.with_task(task, payload)
 
 

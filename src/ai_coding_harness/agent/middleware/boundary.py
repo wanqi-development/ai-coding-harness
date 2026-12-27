@@ -45,9 +45,11 @@ from ai_coding_harness.safety.git_approval import (
 from ai_coding_harness.safety.git_policy import (
     configured_protected_branches,
     evaluate_git_command,
+    git_actions,
 )
 from ai_coding_harness.safety.permissions import CommandSafety
 from ai_coding_harness.safety.policy import AgentPolicy, policy_for
+from ai_coding_harness.server.git_receipts import reconcile_git
 from ai_coding_harness.server.interrupts import service as interrupts
 from ai_coding_harness.session.workspace import workspace_directory, workspace_task
 from ai_coding_harness.tools.context import get_configurable
@@ -84,13 +86,13 @@ class BoundaryMiddleware(AgentMiddleware, MiddlewareProvider):
             return cls(policy)
         if context.needs_repository:
             business_tools = {
-                "recordTaskSubmission", "updateWorkTask",
+                "updateWorkTask",
                 "get_pr_info", "list_pr_comments", "create_pr", "comment_pr", "close_pr",
             } if context.is_main and context.profile.can_deliver else set()
             policy = replace(policy, writes_project=False, write_roots=(), hidden_tools=policy.hidden_tools | {
                 "execute", "ls", "read_file", "glob", "grep", "edit_file", "write_file",
                 "sync_repo_code", "getExecutionEnvironment", "read_repo_memory", "save_repo_memory",
-                "recordTaskSubmission", "updateWorkTask",
+                "updateWorkTask",
                 "get_pr_info", "list_pr_comments", "create_pr", "comment_pr", "close_pr",
             } - business_tools)
         approval = GitApprovalContext(
@@ -151,13 +153,13 @@ class BoundaryMiddleware(AgentMiddleware, MiddlewareProvider):
         )
         if needs_repository:
             business_tools = {
-                "recordTaskSubmission", "updateWorkTask",
+                "updateWorkTask",
                 "get_pr_info", "list_pr_comments", "create_pr", "comment_pr", "close_pr",
             } if self._is_main and self._can_deliver else set()
             policy = replace(policy, writes_project=False, write_roots=(), hidden_tools=policy.hidden_tools | {
                 "execute", "ls", "read_file", "glob", "grep", "edit_file", "write_file",
                 "sync_repo_code", "getExecutionEnvironment", "read_repo_memory", "save_repo_memory",
-                "recordTaskSubmission", "updateWorkTask",
+                "updateWorkTask",
                 "get_pr_info", "list_pr_comments", "create_pr", "comment_pr", "close_pr",
             } - business_tools)
         approval = None
@@ -222,7 +224,7 @@ class BoundaryMiddleware(AgentMiddleware, MiddlewareProvider):
             return self._tool_error(request, "请先单独调用 openWorkTask 绑定工作区，再执行其他工具。")
         if turn and turn.binding_failed and policy.name != "qa" and name in {
             "task", "execute", "write_file", "edit_file", "create_pr", "comment_pr",
-            "close_pr", "recordTaskSubmission", "updateWorkTask", "invalidateTaskEnv",
+            "close_pr", "updateWorkTask", "invalidateTaskEnv",
         }:
             return self._tool_error(request, "目标工作区绑定失败，请先用 openWorkTask 重新绑定。")
         if (policy.name == "coder" and turn and turn.task and turn.task.operation == "deliver"
@@ -245,7 +247,16 @@ class BoundaryMiddleware(AgentMiddleware, MiddlewareProvider):
                     )
                     if git.level == "deny":
                         reason = git.reason
-                    elif git.level == "approval":
+                    elif policy.name == "coder" and isinstance(turn, TurnContext) and turn.task and turn.task.task_id:
+                        actions = git_actions(command)
+                        if actions & {"commit", "push", "merge", "cherry-pick", "rebase", "revert", "ls-remote"}:
+                            original = handler
+
+                            async def tracked(req):
+                                return await self._tracked_git(req, original, turn, actions)
+
+                            handler = tracked
+                    if reason is None and git.level == "approval":
                         return await self._approval_result(
                             request,
                             handler,
@@ -261,6 +272,28 @@ class BoundaryMiddleware(AgentMiddleware, MiddlewareProvider):
             tool_call_id=call.get("id") or "",
             status="error",
         )
+
+    async def _tracked_git(self, request, handler, turn, actions):
+        # Ordinary execution and consumed approvals enter here. Interrupts propagate unchanged.
+        remote = bool(actions & {"push", "ls-remote"})
+        try:
+            before = await reconcile_git(self._database, turn, remote=remote)
+        except Exception:  # noqa: BLE001 - avoid exposing sandbox or DB credentials
+            return self._tool_error(request, "任务工作区或 Git 回执无法核验，命令未执行。请检查绑定和远端。")
+        result = await handler(request)
+        try:
+            after = await reconcile_git(self._database, turn, remote=remote)
+        except Exception:  # noqa: BLE001 - preserve the original result on receipt failure
+            note = "命令已调用，Git 回执待补记。请用 git ls-remote origin 重新核验，禁止为补记重复 commit 或 push。"
+        else:
+            note = f"任务提交 {after['latest_commit_sha'] or '无'}"
+            if remote:
+                note += f"，远端分支 HEAD {after['latest_head_sha'] or '不存在'}"
+            elif before["latest_commit_sha"] == after["latest_commit_sha"]:
+                note += "（未变化）"
+        if isinstance(result, ToolMessage):
+            return result.model_copy(update={"content": result.text + "\n" + note})
+        return result
 
     async def _approval_result(
         self,

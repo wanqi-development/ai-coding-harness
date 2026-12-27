@@ -515,6 +515,20 @@ def _workspace_inspection(parsed: _ParsedGit, root: str, cwd: str) -> bool:
     }
 
 
+def git_actions(command: str) -> set[str]:
+    """Use the policy parser, including chained commands and shell wrappers."""
+    actions = set()
+    pending = list(_segments(command))
+    while pending:
+        segment = pending.pop()
+        for nested in _nested_commands(segment):
+            if nested != segment:
+                pending.extend(_segments(nested))
+            elif parsed := _parse_git(segment):
+                actions.add(parsed.subcommand)
+    return actions
+
+
 def evaluate_git_command(
     command: str,
     *,

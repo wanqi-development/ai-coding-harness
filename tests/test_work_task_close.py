@@ -101,7 +101,7 @@ async def test_closure_enforces_user_session_and_terminal_write_guards(tmp_path)
                 await dao.append_task_submission(
                     sql, session=db.owner, session_repo_id=db.binding_id, task_id=task_id,
                     commit_sha="a" * 40, head_sha="a" * 40, branch="task", base_ref="main",
-                    summary="late", merged_summary="late",
+                    summary="late",
                 )
 
 

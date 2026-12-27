@@ -135,7 +135,7 @@ def test_main_can_read_and_post_pr_comments():
         "updatePlanStatus",
         "save_repo_memory",
         "read_repo_memory",
-        "prepareTaskRepository", "startTaskGit", "startTaskWork", "openWorkTask", "recordTaskSubmission", "updateWorkTask",
+        "prepareTaskRepository", "startTaskGit", "startTaskWork", "openWorkTask", "updateWorkTask",
         "closeWorkTask", "listPlanRepositories", "latestReview", "getWorkTask", "inspectRepository",
     ]
 

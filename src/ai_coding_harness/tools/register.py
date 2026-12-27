@@ -83,7 +83,6 @@ _FORM_TOOLS: dict[str, tuple[str, ...]] = {
         "prepareTaskRepository",
         "startTaskGit", "startTaskWork",
         "openWorkTask",
-        "recordTaskSubmission",
         "updateWorkTask",
         "closeWorkTask",
     ),

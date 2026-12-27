@@ -22,6 +22,7 @@ from deepagents.backends.protocol import (
 from deepagents.backends.sandbox import BaseSandbox
 
 from ai_coding_harness.safety.command_redaction import redact_command_text, redact_command_values
+from ai_coding_harness.safety.git_policy import git_actions
 from ai_coding_harness.safety.permissions import CommandSafety
 from ai_coding_harness.sandbox.proxy import OpenSandboxProxy
 from ai_coding_harness.sandbox.types import CommandResult
@@ -68,6 +69,8 @@ class OpenSandboxBackend(BaseSandbox):
         if cwd is not None:
             options["cwd"] = cwd
         if not envs:
+            if isinstance(self._sandbox, OpenSandboxProxy) and git_actions(command) & {"commit", "push"}:
+                options["allow_replay"] = False
             result = await self._sandbox.run(command, **options)
             return ExecuteResponse(output=_combined_output(result), exit_code=result.exit_code)
 
@@ -76,7 +79,7 @@ class OpenSandboxBackend(BaseSandbox):
                 options["allow_replay"] = False
             try:
                 result = await self._sandbox.run(command, envs=envs, **options)
-            except Exception as exc:
+            except Exception as exc:  # noqa: BLE001 - redact SDK exceptions
                 # Keep the SDK exception and request out of the tool/graph state.
                 error = redact_command_text(f"沙箱命令执行失败（{type(exc).__name__}）：{exc}")
             else:

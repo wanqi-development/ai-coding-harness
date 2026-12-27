@@ -400,6 +400,9 @@ async def test_create_pr_uses_only_task_and_submission_from_current_session(
     monkeypatch: pytest.MonkeyPatch,
     existing: bool,
 ) -> None:
+    from unittest.mock import AsyncMock
+
+    monkeypatch.setattr("ai_coding_harness.tools.git.reconcile_git", AsyncMock())
     calls: list[str] = []
     pull_data = {"number": 8, "state": "open", "html_url": "https://example/pr/8"}
 
@@ -432,7 +435,6 @@ async def test_create_pr_uses_only_task_and_submission_from_current_session(
                 branch="feature/x",
                 base_ref="master",
                 summary="完成实现",
-                merged_summary="完成实现",
             )
             task_id = task.id
             resumed = AgentSession(public_id=uuid.uuid4(), user_id=1)
@@ -499,6 +501,9 @@ async def test_create_pr_rejects_task_and_submission_ref_mismatch_before_remote(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    from unittest.mock import AsyncMock
+
+    monkeypatch.setattr("ai_coding_harness.tools.git.reconcile_git", AsyncMock())
     calls: list[str] = []
 
     class _Client:
@@ -524,7 +529,6 @@ async def test_create_pr_rejects_task_and_submission_ref_mismatch_before_remote(
                 branch="feature/x",
                 base_ref="main",
                 summary="完成实现",
-                merged_summary="完成实现",
             )
             # 模拟旧版本留下的坏数据：base 被写成了 head。
             task.repositories[0].base_ref = "feature/x"

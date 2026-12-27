@@ -79,8 +79,7 @@
 - **本轮改动与耗时**：新交付按 `create_pr` 的 base/head、已有 PR 按目标 PR 的 base/head
   在本地代码缓存里计算文件清单；执行耗时写入 assistant 记录，实时与刷新回放都显示同一份。
 - **Coder 与主控分工**：coder 负责修改、验证、commit、push，并回报 `task_id`、commit/head、
-  branch/base、本次摘要、changed_files 与验证结果；主控用 `recordTaskSubmission` 保存不可变
-  submission，并把本次摘要合并到任务累计摘要。`create_pr` 只在主控手里。
+  branch/base、本次摘要、changed_files 与验证结果；系统从 Git 自动登记提交和远端分支 HEAD，主控负责累计摘要。`create_pr` 只在主控手里。
 - **本地审查与交付**：reviewer 调用 `save_review` 持久化审查；review 是建议，不是 PR 门禁。
   主控结合当前 work task、完整对话交付目标和最近结果判断是继续修改还是交付 PR；
   目标明确后从 work task 读取 branch/base 创建或复用 PR，随后 reviewer 可对最终 PR Diff

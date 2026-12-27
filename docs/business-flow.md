@@ -156,7 +156,7 @@ flowchart LR
     Q -->|"有未执行的方案"| C
     Q -->|"没有"| P
     C["coder：按方案改 → 自测<br/>commit → push → 回报 submission"]
-    C --> M["主控：recordTaskSubmission<br/>合并累计摘要"]
+    C --> M["系统核验并登记 Git 提交"]
     M --> R["reviewer：读 diff → 分级 findings<br/>save_review(stage=local)"]
     R --> S["主控：展示改动、验证与 findings"]
     S --> T{"用户决定"}
@@ -257,7 +257,7 @@ sequenceDiagram
     end
     SUB->>SBX: 改文件 / 跑测试 / commit / push
     SUB-->>SVC: 回报 task_id、commit/head、changed_files、验证与本次摘要
-    SVC->>DB: recordTaskSubmission（合并累计摘要）
+    SVC->>DB: 自动登记已核验的 Git 提交
     SVC->>SUB: task → reviewer
     SUB->>DB: save_review(stage=local，代码版本指纹 + findings)
     SUB-->>SVC: 回报改动、验证、findings、review_id

@@ -27,6 +27,7 @@ from ai_coding_harness.core.codeplatform import (
     parse_repo_url,
 )
 from ai_coding_harness.db import Database, dao
+from ai_coding_harness.server.git_receipts import reconcile_git
 from ai_coding_harness.server.plan_delivery import list_repository_stages
 from ai_coding_harness.server.pull_tracking import PullTracker
 from ai_coding_harness.tools.gitee_client import GiteeClient
@@ -240,6 +241,10 @@ def build_pr_tools(
             active_task = context.task
             if active_task is None or active_task.task_id != task_id:
                 return "创建 PR 被拒绝：任务与本轮绑定不一致。"
+            try:
+                await reconcile_git(work_task_ctx.database, context, remote=True)
+            except Exception:  # noqa: BLE001 - fail closed without exposing credentials
+                return "创建 PR 被拒绝：无法核验工作区和远端提交，请先补记 Git 回执。"
             async with work_task_ctx.database.session() as db:
                 row = await dao.get_task_repository(
                     db, session=context.session, session_repo_id=active_task.session_repo_id, task_id=task_id,
@@ -273,7 +278,9 @@ def build_pr_tools(
                 return "创建 PR 被拒绝：最新提交还没有成功 push。"
             if not row.branch or not row.base_ref:
                 return "创建 PR 被拒绝：任务缺少 branch/base_ref。"
-            latest = submissions[-1]
+            latest = next((s for s in submissions if s.commit_sha == row.latest_commit_sha), None)
+            if latest is None or latest.head_sha != latest.commit_sha:
+                return "创建 PR 被拒绝：最新提交缺少推送证据。"
             head = latest.branch.strip()
             base = latest.base_ref.strip()
             if not head or not base:

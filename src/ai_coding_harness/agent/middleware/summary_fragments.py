@@ -17,7 +17,7 @@ def _stage_completed(call: dict, result: ToolMessage) -> bool:
     if result.status == "error":
         return False
     args, name, text = call["args"], call["name"], result.text
-    if name in {"closeWorkTask", "recordTaskSubmission", "bind_and_publish_skill"}:
+    if name in {"closeWorkTask", "bind_and_publish_skill"}:
         payload = _receipt(text)
         if name == "bind_and_publish_skill":
             return bool(
@@ -26,12 +26,7 @@ def _stage_completed(call: dict, result: ToolMessage) -> bool:
             )
         if not args.get("task_id") or payload.get("task_id") != args["task_id"]:
             return False
-        if name == "closeWorkTask":
-            return payload.get("ok") is True and payload.get("status") in {"closed", "cancelled", "merged"}
-        return (
-            bool(args.get("commit_sha"))
-            and payload.get("latest_commit_sha") == args["commit_sha"]
-        )
+        return payload.get("ok") is True and payload.get("status") in {"closed", "merged"}
     if name == "save_review":
         return bool(re.match(r"^审查已保存：review_id=[1-9]\d*，", text))
     if name == "updatePlanStatus":

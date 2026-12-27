@@ -239,7 +239,6 @@ _POLICIES: dict[str, ToolAuditPolicy] = {
     "inspectRepository": _WORK_TASK,
     "closeWorkTask": _WORK_TASK,
     "updateWorkTask": _WORK_TASK,
-    "recordTaskSubmission": _WORK_TASK,
 }
 
 

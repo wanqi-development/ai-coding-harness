@@ -188,24 +188,6 @@ class StartWorkArgs(TaskRepositoryArgs):
     review_id: PositiveInt | None = Field(None, description="仅修复已有审查时指定对应审查编号")
 
 
-class RecordSubmissionArgs(BaseModel):
-    task_id: int = Field(description="openWorkTask 返回的任务 ID。")
-    commit_sha: str = Field(description="本次提交的完整 Git SHA。")
-    head_sha: str = Field(default="", description="已核验的远端任务分支 HEAD SHA。仅本地提交时可省略，不代表已推送。")
-    branch: str = Field(description="本地任务分支名，也是 PR 的源分支。")
-    base_ref: str = Field(description="PR 的合并目标分支，须与任务基准一致且与 branch 不同。")
-    summary: str = Field(description="本次提交的改动摘要。")
-    merged_summary: str = Field(description="合并此前提交与本次改动后的整个任务摘要。")
-    changed_files: list[str] | None = Field(
-        default=None,
-        description="本次提交涉及的仓库相对文件路径。",
-    )
-    verification: list[str] | None = Field(
-        default=None,
-        description="已完成的测试、构建或其他核验及其结果。",
-    )
-
-
 class UpdateWorkTaskArgs(BaseModel):
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
 
@@ -304,65 +286,6 @@ def build_work_task_tools(ctx: WorkTaskContext) -> list[BaseTool]:
         return await dispatch(runtime, task_id=task_id, session_repo_id=session_repo_id, review_id=review_id,
                               operation="repair" if review_id else "execute")
 
-    @tool(args_schema=RecordSubmissionArgs)
-    async def recordTaskSubmission(
-        task_id: int,
-        commit_sha: str,
-        branch: str,
-        base_ref: str,
-        summary: str,
-        merged_summary: str,
-        head_sha: str = "",
-        changed_files: list[str] | None = None,
-        verification: list[str] | None = None,
-    ) -> str:
-        """Persist coder's commit/push result and update the cumulative task summary."""
-        active = snapshot()
-        if active is None:
-            return "提交记录未保存：当前轮次未绑定目标仓库。"
-        ctx = active
-        if not ctx.matches(task_id) or ctx.task.operation == "verify":
-            return "提交记录未保存：任务与本轮绑定不一致。"
-        values = {
-            "commit_sha": commit_sha.strip(),
-            "branch": branch.strip(),
-            "summary": summary.strip(),
-            "merged_summary": merged_summary.strip(),
-        }
-        missing = [key for key, value in values.items() if not value]
-        if missing:
-            return "提交记录未保存：缺少 " + "、".join(missing)
-        if ctx.branch is not None and (values["branch"], base_ref.strip()) != (
-            ctx.branch,
-            ctx.base_ref,
-        ):
-            return "提交记录与本轮方案工作区的分支不一致。"
-        try:
-            async with ctx.database.session() as db:
-                result = await dao.append_task_submission(
-                    db,
-                    session=ctx.session,
-                    session_repo_id=ctx.session_repo_id,
-                    plan_id=ctx.plan_id,
-                    task_id=task_id,
-                    commit_sha=values["commit_sha"],
-                    head_sha=head_sha.strip(),
-                    branch=values["branch"],
-                    base_ref=base_ref.strip(),
-                    summary=values["summary"],
-                    merged_summary=values["merged_summary"],
-                    changed_files=changed_files or [],
-                    verification=verification or [],
-                )
-                if result is None:
-                    return f"提交记录未保存：当前仓库没有任务 #{task_id}。"
-                row, _ = result
-                payload = dao.task_repository_payload(row, await dao.submissions_for(db, row.task_id, row.session_repo_id))
-        except ValueError as exc:
-            return f"提交记录未保存：{exc}"
-        _set_task(ctx, payload)
-        return _json(payload)
-
     @tool(args_schema=UpdateWorkTaskArgs)
     async def updateWorkTask(
         task_id: int,
@@ -433,7 +356,7 @@ def build_work_task_tools(ctx: WorkTaskContext) -> list[BaseTool]:
             "credentials_cleanup_requested": cleanup,
         })
 
-    return [getWorkTask, openWorkTask, inspectRepository, prepareTaskRepository, startTaskGit, startTaskWork, recordTaskSubmission, updateWorkTask, closeWorkTask]
+    return [getWorkTask, openWorkTask, inspectRepository, prepareTaskRepository, startTaskGit, startTaskWork, updateWorkTask, closeWorkTask]
 
 
 __all__ = ["WorkTaskContext", "build_work_task_tools"]

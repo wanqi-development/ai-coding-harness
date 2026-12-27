@@ -87,6 +87,10 @@ async def bind_work_target(manager, database, records, session, runtime, target:
                 or (number and prepared.pull_request_id != row.pull_request_id)
                 or (current.branch, current.base_ref) != (prepared.branch, prepared.base_ref)):
             raise ValueError("任务、分支或关联 PR 已变化。")
+        if number and not current.base_commit:
+            if not current.pull or not current.pull.head_sha:
+                raise ValueError("无法确认外部 PR 的初始提交。")
+            current.base_commit = current.pull.head_sha
         current.prepared = True
         await db.flush()
         await db.refresh(current)

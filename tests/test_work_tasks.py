@@ -193,9 +193,6 @@ async def test_multi_document_prepares_only_requested_repository_and_restores(tm
             assert turn.task.session_repo_id == key
             rows = await _invoke(db, turn, "getWorkTask", task_id=task_id)
             assert sum(row["prepared"] for row in rows[0]["repositories"]) == n + 1
-            receipt = await _invoke(db, turn, "recordTaskSubmission", task_id=task_id, commit_sha=sha,
-                                    branch=payload["branch"], base_ref="main", summary="README", merged_summary="docs")
-            assert receipt["latest_commit_sha"] == sha and not receipt["latest_head_sha"]
         git = await _invoke(db, turn, "startTaskGit", task_id=task_id, session_repo_id=keys[-1])
         assert git["task_id"] == turn.task.task_id and turn.task.operation == "deliver"
         snapshot = turn.task.checkpoint()

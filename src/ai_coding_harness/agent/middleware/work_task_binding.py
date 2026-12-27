@@ -22,9 +22,9 @@ from ai_coding_harness.db.dao.work_tasks import list_session_task_candidates
 
 REPOSITORY_BUSINESS_TOOLS = frozenset({
     "create_pr", "comment_pr", "close_pr", "get_pr_info", "list_pr_comments",
-    "recordTaskSubmission", "updateWorkTask",
+    "updateWorkTask",
 })
-TASK_BUSINESS_TOOLS = frozenset({"create_pr", "recordTaskSubmission", "updateWorkTask"})
+TASK_BUSINESS_TOOLS = frozenset({"create_pr", "updateWorkTask"})
 
 
 def binding_required(arguments: Mapping[str, Any], turn: TurnContext | None = None) -> str:

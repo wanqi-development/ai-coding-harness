@@ -395,7 +395,6 @@ class TestMainTools:
         for name in (
             "getWorkTask", "prepareTaskRepository", "startTaskWork",
             "openWorkTask",
-            "recordTaskSubmission",
             "updateWorkTask",
         ):
             assert name in names
@@ -456,7 +455,7 @@ class TestPrompts:
         assert "## 你的职责" in prompt
         assert "## 编码形态工作流程" not in prompt
         assert "openWorkTask" in prompt
-        assert "recordTaskSubmission" in prompt
+        assert "recordTaskSubmission" not in prompt
         assert "本轮意图：" not in prompt
 
     def test_subagent_prompts_remain_distinct(self) -> None:

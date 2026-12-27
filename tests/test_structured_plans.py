@@ -1157,7 +1157,7 @@ async def test_repository_delivery_requires_verified_steps_before_pr(plans, monk
             task = await dao.get_task_by_plan(db, session=session, plan_id=1)
             await dao.append_task_submission(
                 db, session=session, session_repo_id=binding.id, plan_id=1, task_id=task.id, commit_sha=sha, head_sha=sha,
-                branch=branch, base_ref="main", summary="change", merged_summary="change",
+                branch=branch, base_ref="main", summary="change",
                 changed_files=["src/change.py"], verification=["tests passed"],
             )
         repo = RepoSpec(owner="team", repo=repo_name)
@@ -1169,6 +1169,7 @@ async def test_repository_delivery_requires_verified_steps_before_pr(plans, monk
             find_open_pull=AsyncMock(return_value=None), create_pr=AsyncMock(return_value=remote),
         )
         monkeypatch.setattr(git, "build_git_client", lambda *_: client)
+        monkeypatch.setattr(git, "reconcile_git", AsyncMock())
         pr = next(tool for tool in git.build_pr_tools(
             Settings(_env_file=None), repo, database=database, session_id=session_id,
             work_task_ctx=WorkTaskContext(database, session),

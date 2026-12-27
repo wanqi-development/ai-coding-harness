@@ -384,7 +384,6 @@ async def append_task_submission(
     branch: str,
     base_ref: str,
     summary: str,
-    merged_summary: str,
     changed_files: list[Any] | None = None,
     verification: list[Any] | None = None,
 ) -> tuple[WorkTaskRepository, TaskSubmission] | None:
@@ -442,9 +441,12 @@ async def append_task_submission(
     db.add(submission)
     row.branch = task_branch
     row.base_ref = base_ref
-    row.latest_commit_sha = commit_sha
-    if head_sha:
-        row.latest_head_sha = head_sha
+    # Insertion order cannot establish recency. Only a verified checkout snapshot
+    # may advance an existing candidate, even when an older receipt arrives first.
+    if not row.latest_commit_sha:
+        row.latest_commit_sha = commit_sha
+        if head_sha:
+            row.latest_head_sha = head_sha
     await db.flush()
     # ``updated_at`` uses a server-side onupdate. Refresh while still inside
     # the async session so serializing the payload never triggers lazy I/O.

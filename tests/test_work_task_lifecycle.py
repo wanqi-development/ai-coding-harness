@@ -48,7 +48,7 @@ async def _candidate(db):
         _, submission = await dao.append_task_submission(
             sql, session=db.owner, session_repo_id=db.binding_id, task_id=task.id, plan_id=84,
             commit_sha="b" * 40, head_sha="b" * 40, base_ref="main", branch="plan",
-            summary="candidate", merged_summary="done",
+            summary="candidate",
         )
         sql.add(Review(id=11, session_id=db.owner.db_id, plan_id=84, stage="local", status="completed",
                        base_ref="main", base_sha="a" * 40, head_ref="b" * 40, head_sha="b" * 40,
@@ -211,7 +211,7 @@ async def test_repair_rejects_unavailable_or_ambiguous_candidate(tmp_path, chang
                 await dao.append_task_submission(
                     sql, session=db.owner, session_repo_id=db.binding_id, task_id=other.id,
                     commit_sha="b" * 40, head_sha="b" * 40, branch="plan", base_ref="main",
-                    summary="duplicate", merged_summary="duplicate",
+                    summary="duplicate",
                 )
         target = WorkTarget(task_id=None if change == "ambiguous" else task_id, review_id=11,
                             operation="repair")
@@ -250,7 +250,7 @@ async def test_repair_accepts_executing_plan_and_local_progress_without_push(tmp
             await dao.append_task_submission(
                 sql, session=db.owner, session_repo_id=db.binding_id, task_id=task_id, plan_id=84,
                 commit_sha="c" * 40, head_sha="", base_ref="main", branch="plan",
-                summary="fix one", merged_summary="fix one",
+                summary="fix one",
             )
         workspace = Workspace(None, None, TaskContext(
             db.owner.db_id, db.binding_id, "/verified", task_id=task_id, plan_id=84,
@@ -345,25 +345,3 @@ async def test_resolved_pr_alias_keeps_the_plan_tasks_original_workspace(tmp_pat
                                          call_id="alias", terms=())
         assert json.loads(result)["task_id"] == task_id
         assert context.target_scope.task_id == task_id and context.target_scope.pr_number is None
-
-
-async def test_local_submission_receipt_and_push_are_independent_and_idempotent(tmp_path):
-    async with _database(tmp_path) as (db, _):
-        task_id, _ = await _candidate(db)
-        task = TaskContext(db.owner.db_id, db.binding_id, "/verified", task_id=task_id,
-                           plan_id=84, branch="plan", base_ref="main")
-        ctx = turn_context(task=task, session=db.owner)
-        from ai_coding_harness.tools.work_task import WorkTaskContext, build_work_task_tools
-
-        record = next(t for t in build_work_task_tools(WorkTaskContext(db, db.owner)) if t.name == "recordTaskSubmission")
-        args = {"task_id": task_id, "commit_sha": "c" * 40, "branch": "plan", "base_ref": "main",
-                "summary": "fix one", "merged_summary": "all fixes"}
-        local = json.loads(await record.ainvoke(args, config=tool_config(ctx)))
-        assert local["latest_commit_sha"] == "c" * 40 and local["latest_head_sha"] == "b" * 40
-        pushed = json.loads(await record.ainvoke({**args, "head_sha": "c" * 40}, config=tool_config(ctx)))
-        assert len(pushed["submissions"]) == 2 and pushed["latest_head_sha"] == "c" * 40
-        repeated = json.loads(await record.ainvoke(args, config=tool_config(ctx)))
-        assert repeated["latest_head_sha"] == "c" * 40
-        # A delayed receipt for the previous commit cannot move the candidate backwards.
-        old = json.loads(await record.ainvoke({**args, "commit_sha": "b" * 40}, config=tool_config(ctx)))
-        assert old["latest_commit_sha"] == "c" * 40 and old["latest_head_sha"] == "c" * 40

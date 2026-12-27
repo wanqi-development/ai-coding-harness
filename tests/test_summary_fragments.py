@@ -49,8 +49,6 @@ def test_complete_turns_take_precedence_over_internal_tool_batches():
     ("updatePlanStatus", {"plan_id": 84, "action": "publish"}, "方案 #84 已发布。请用户查看"),
     ("updatePlanStatus", {"plan_id": 84, "action": "complete"}, "方案 84 状态已更新为 done。"),
     ("closeWorkTask", {"task_id": 19}, {"ok": True, "task_id": 19, "status": "closed"}),
-    ("recordTaskSubmission", {"task_id": 19, "commit_sha": "abc"},
-     {"task_id": 19, "latest_commit_sha": "abc"}),
 ])
 def test_stage_requires_positive_receipt_and_complete_parallel_batch(name, args, receipt):
     history = batch(name, args, receipt, parallel=True)

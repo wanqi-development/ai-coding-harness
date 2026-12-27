@@ -22,7 +22,7 @@ async def test_two_repositories_same_sha_and_independent_delivery(tmp_path):
             for key, binding in session.repositories.items():
                 await dao.append_task_submission(
                     db, session=session, session_repo_id=key, task_id=task_id, branch=f"feature/{key}",
-                    base_ref="main", commit_sha="a" * 40, head_sha="a" * 40, summary="docs", merged_summary="docs",
+                    base_ref="main", commit_sha="a" * 40, head_sha="a" * 40, summary="docs",
                 )
                 pull = await upsert_pull_request(db, platform="gitee", owner="owner", repo=binding.name,
                                                  number=5, state="open", source="agent")
