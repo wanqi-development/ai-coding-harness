@@ -25,7 +25,11 @@ from ai_coding_harness.agent.middleware.base import MiddlewareContext, Middlewar
 from ai_coding_harness.agent.middleware.logging import current_model_route, model_name
 from ai_coding_harness.observability.execution_audit import current_recorder, parent_call
 from ai_coding_harness.observability.run_log import usage_numbers
-from ai_coding_harness.observability.tool_audit_policy import tool_evidence, tool_failure_evidence
+from ai_coding_harness.observability.tool_audit_policy import (
+    PREFERENCE_TOOLS,
+    tool_evidence,
+    tool_failure_evidence,
+)
 from ai_coding_harness.safety.redact import redact
 
 
@@ -35,6 +39,12 @@ def error_detail(exc: BaseException, terms: tuple[str, ...]) -> dict[str, Any]:
     if isinstance(code, int):
         data["status_code"] = code
     return data
+
+
+def _tool_error_detail(name: str, exc: BaseException, terms: tuple[str, ...]) -> dict[str, Any]:
+    if name in PREFERENCE_TOOLS:
+        return {"error_type": type(exc).__name__}
+    return error_detail(exc, terms)
 
 
 def _error_status(exc: BaseException) -> str:
@@ -97,7 +107,7 @@ class ExecutionAuditMiddleware(AgentMiddleware, MiddlewareProvider):
                 duration_ms=round((time.monotonic() - started) * 1000),
                 detail={
                     **input_detail,
-                    **error_detail(exc, audit.terms),
+                    **_tool_error_detail(name, exc, audit.terms),
                     **(exc.extra if isinstance(exc, TurnStop) else {}),
                 },
                 full=None,
@@ -111,7 +121,7 @@ class ExecutionAuditMiddleware(AgentMiddleware, MiddlewareProvider):
         except Exception as exc:  # noqa: BLE001 - audit extraction must not mask the tool result
             status, detail, full = (
                 "unavailable",
-                {**input_detail, **error_detail(exc, audit.terms)},
+                {**input_detail, **_tool_error_detail(name, exc, audit.terms)},
                 None,
             )
         turn = getattr(request.runtime, "context", None)

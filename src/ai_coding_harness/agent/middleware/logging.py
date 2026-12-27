@@ -28,6 +28,7 @@ from ai_coding_harness.agent.middleware.base import MiddlewareContext, Middlewar
 from ai_coding_harness.agent.turn_context import TurnAccounting, current_turn
 from ai_coding_harness.observability.logging import MAIN_AGENT
 from ai_coding_harness.observability.run_log import usage_numbers
+from ai_coding_harness.observability.tool_audit_policy import PREFERENCE_TOOLS
 from ai_coding_harness.safety.redact import redact
 from ai_coding_harness.tools.context import get_configurable, get_redact_terms
 
@@ -161,7 +162,8 @@ class LoggingMiddleware(AgentMiddleware, MiddlewareProvider):
         name = str(call.get("name") or "<unknown>")
         call_id = str(call.get("id") or request.runtime.tool_call_id or "")
         terms = get_redact_terms()
-        args = self._safe(call.get("args", {}), self.arg_limit, terms)
+        private = name in PREFERENCE_TOOLS
+        args = "<private>" if private else self._safe(call.get("args", {}), self.arg_limit, terms)
         limit = self.delegation_result_limit if name == "task" else self.result_limit
         started = time.perf_counter()
         turn = current_turn()
@@ -172,7 +174,7 @@ class LoggingMiddleware(AgentMiddleware, MiddlewareProvider):
         def write(status: str, output: Any = "", *, stack: str = "") -> None:
             elapsed = (time.perf_counter() - started) * 1000
             try:
-                summary = self._safe(output, limit, terms)
+                summary = "<private>" if private else self._safe(output, limit, terms)
             except Exception:  # noqa: BLE001 -- logging must never fail the tool call
                 summary = "<result unavailable>"
             logger.log(
@@ -194,7 +196,7 @@ class LoggingMiddleware(AgentMiddleware, MiddlewareProvider):
         except (GraphBubbleUp, TurnStop):
             raise
         except Exception as exc:  # noqa: BLE001 -- preserve sibling tool results
-            detail, stack = _exception_details(exc, terms)
+            detail, stack = (type(exc).__name__, "") if private else _exception_details(exc, terms)
             write("error", detail, stack=stack)
             return ToolMessage(
                 content=f"工具 {call.get('name')} 执行失败：{detail}",

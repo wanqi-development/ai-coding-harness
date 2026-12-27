@@ -291,6 +291,20 @@ async def test_repeat_guard_records_blocked_arguments_before_tool_body():
     assert finishes[-1].kwargs["detail"]["repeats"] == 3
 
 
+@pytest.mark.parametrize("name", ["get_user_preferences", "save_user_preference", "delete_user_preference"])
+def test_preference_audit_keeps_metadata_only(name):
+    args = {"key": "git.branch", "content": "private-input"}
+    for payload in ({"status": "read", "entries": [{"content": "private-body"}]}, "private-error"):
+        message = ToolMessage(content=json.dumps(payload), tool_call_id="pref")
+        status, detail, full = tool_evidence(name, args, message, (), call_id="pref")
+        assert full is None and "private-" not in str(detail)
+        assert detail["input"] == {"mode": "key", "key": "git.branch"}
+        if isinstance(payload, dict):
+            assert detail["output"] == {"status": "read", "entry_count": 1, "cached": True}
+        else:
+            assert status == "rejected"
+
+
 def test_tool_policies_keep_full_content_only_where_configured():
     read = ToolMessage(content="private file contents", tool_call_id="read")
     status, summary, full = tool_evidence(

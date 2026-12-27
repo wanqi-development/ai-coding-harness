@@ -39,6 +39,25 @@ def _request(*, name="execute", args=None):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("name", ["get_user_preferences", "save_user_preference", "delete_user_preference"])
+async def test_preference_body_is_private_even_on_exception(caplog, name):
+    caplog.set_level(logging.INFO, logger=_LOGGER)
+    middleware = LoggingMiddleware(agent="main", arg_limit=200, result_limit=200)
+    request = _request(name=name, args={"key": "git.branch", "content": "private-input"})
+
+    async def handler(request):
+        return ToolMessage(content="private-result", tool_call_id="call-1", name=name)
+
+    async def fail(request):
+        raise ValueError("private-failure")
+
+    assert (await middleware.awrap_tool_call(request, handler)).content == "private-result"
+    failure = await middleware.awrap_tool_call(request, fail)
+    assert failure.status == "error" and "private-failure" not in failure.text
+    assert name in caplog.text and "private-" not in caplog.text
+
+
+@pytest.mark.asyncio
 async def test_tool_is_logged_once_with_input_output_and_duration(caplog):
     caplog.set_level(logging.INFO, logger=_LOGGER)
     middleware = LoggingMiddleware(agent="coder", arg_limit=200, result_limit=200)

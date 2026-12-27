@@ -11,6 +11,7 @@ from typing import Any, Protocol
 from langchain_core.messages import ToolMessage
 from langgraph.types import Command
 
+from ai_coding_harness.backends.user_preferences import valid_preference_key
 from ai_coding_harness.observability.execution_audit import sanitize
 
 _PREVIEW_CHARS = 800
@@ -91,6 +92,42 @@ class DefaultAuditPolicy:
 
     def classify(self, output: Any, metadata: dict[str, Any]) -> str:
         return "success"
+
+
+class PreferenceAuditPolicy(DefaultAuditPolicy):
+    """Only retain allowlisted fields, even when the tool returns an error."""
+
+    def capture_input(self, args: Any) -> dict[str, Any]:
+        key = args.get("key") if isinstance(args, dict) else None
+        if key is None:
+            return {"mode": "directory"}
+        if valid_preference_key(key):
+            return {"mode": "key", "key": key}
+        return {"mode": "invalid"}
+
+    def capture_output(self, result: ToolResult) -> dict[str, Any]:
+        try:
+            payload = json.loads(result.content) if isinstance(result.content, str) else result.content
+        except ValueError:
+            return {"status": "invalid"}
+        if not isinstance(payload, dict):
+            return {"status": "invalid"}
+        status = payload.get("status")
+        if status not in ("directory", "read", "already_loaded", "unknown", "unavailable"):
+            if payload.get("effective") == "next_turn":
+                return {"status": "deleted" if payload.get("deleted") is True else "saved"}
+            return {"status": "invalid"}
+        entries = payload.get("keys" if status == "directory" else "entries")
+        return {
+            "status": status, "entry_count": len(entries) if isinstance(entries, list) else 0,
+            "cached": status in ("read", "already_loaded", "directory"),
+        }
+
+    def capture_metadata(self, output: Any) -> dict[str, Any]:
+        return output
+
+    def classify(self, output: Any, metadata: dict[str, Any]) -> str:
+        return "rejected" if metadata["status"] in ("unknown", "unavailable", "invalid", "already_loaded") else "success"
 
 
 class TaskAuditPolicy(DefaultAuditPolicy):
@@ -180,7 +217,10 @@ _READ = FileReadAuditPolicy()
 _SEARCH = SearchAuditPolicy()
 _WRITE = FileWriteAuditPolicy()
 _WORK_TASK = WorkTaskAuditPolicy()
+PREFERENCE_TOOLS = frozenset({"get_user_preferences", "save_user_preference", "delete_user_preference"})
+_PREFERENCE = PreferenceAuditPolicy()
 _POLICIES: dict[str, ToolAuditPolicy] = {
+    **dict.fromkeys(PREFERENCE_TOOLS, _PREFERENCE),
     "task": TaskAuditPolicy(),
     "get_plan": PlanStepAuditPolicy(),
     "readPlanStep": PlanStepAuditPolicy(),  # Historical tool receipts.
