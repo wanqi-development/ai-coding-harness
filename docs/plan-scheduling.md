@@ -10,7 +10,7 @@
 
 ## 领取与回写
 
-用户确认重试失败方案后，主控通过 `openWorkTask(operation="execute")` 绑定原方案或原任务。上文已明确失败方案和解除阻塞后的重试范围时，可承接用户的简短确认。普通 `resume` 不重置失败步骤，已获授权时主控可在本轮改用 `execute`。失败证据归档后，失败步骤回到 `pending`，已完成步骤保持不变。工作区与任务核验成功后，方案在派发 Coder 前进入 `executing`。同轮重新绑定原实施任务也会核对并启动方案。仅验证、交付和审批恢复不触发重试。
+用户确认重试失败方案后，主控用 `openWorkTask` 打开原任务，再调用 `startTaskWork`。需要重新规划的步骤须先修订。失败证据归档后，失败步骤回到 pending，已完成步骤保持不变。本轮失败次数不会因重新打开或修订清零，第三次失败即停止。核验、交付和审批恢复不触发重试。
 
 1. 从目录的 `ready` 或 `retryable` 中选一个候选步骤。候选列表不预占额度。
 2. 用 `recordPlanStep(status="running")` 领取。程序在方案锁内重新检查前置产物、仓库、资源和并发上限。仅在收到 `execution_token` 后开始修改。
@@ -51,7 +51,7 @@
 
 ### 已完成方案的本地审查修复
 
-经用户明确授权，Coding 主控用 `openWorkTask(relation="same", operation="repair", task_id=…, review_id=…, requirement_summary=…)`。
+经用户明确授权，Coding 主控用 `openWorkTask` 复用任务，再调用 `startTaskWork(task_id=…, review_id=…)`，多仓时须指定会话仓库编号。
 只有本地审查对应原任务的最新候选时才允许修复。新审查直接关联已登记的干净提交，历史记录优先采用已有交付关联，
 否则要求本会话、方案和完整提交 SHA 唯一匹配。工作区必须存在且与原基线、分支和审查版本一致。
 该入口允许委派 Coder 修复和验证，方案保持 done，步骤与次数不变。提交、推送及 PR 仍须另外获授权。

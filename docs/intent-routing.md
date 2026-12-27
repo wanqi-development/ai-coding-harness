@@ -78,25 +78,11 @@ QA 和 Coding 的提示词按职责选择 `handoffTask` 的目标意图。独立
 
 ## 任务绑定与委派
 
-`openWorkTask` 的 `change_kind` 使用显式枚举，由模型结合用户要求判断。
+正式审查归 Coding，委派只读 Reviewer 取证并保存结论。普通 PR 评论查询归 QA。QA、Plan、Coding 允许相互转交，沿用原始用户授权。技能管理独立。
 
-| 场景 | 参数与处理 |
-| --- | --- |
-| 新功能、独立新 Bug 修复 | 默认 `change_kind="code"`，须先形成并确认方案，再提供 `plan_id` 和 `operation="execute"` |
-| 原任务范围内回归 | `relation="same"`、明确的任务目标和 `operation="execute"`，继续核对活跃状态及工作区 |
-| PR 修复 | `pr_number`、`session_repo_id`、`relation="same"`、`operation="execute"` |
-| 本地审查修复 | 沿用 `task_id`、`review_id`、`relation="same"`、`operation="repair"` 的既有契约 |
-| 纯文档新任务 | `change_kind="documentation"`、`relation="new"`、`operation="execute"` 及目标仓库 |
-| 纯 Git 新任务 | `change_kind="git"`、`relation="new"` 及目标仓库，按用户授权选择 execute 或 deliver |
-| 普通仓库诊断 | `operation="verify"` 只绑定仓库，由主控诊断，不创建普通代码任务 |
+主控和子角色各自的工具清单固定，缺少上下文时由调用入口说明前置条件。`getWorkTask` 只查询，`openWorkTask` 只建立任务身份。各目标的创建与复用规则见[任务工作区方案](task-workspace-design.md)。
 
-新建无方案代码任务在工具入口和实际工作区绑定入口均被拒绝。原任务冲突、方案与 PR 归属、固定工作区和 Git 审批继续按已有规则验证。
-
-Coder 委派要求真实绑定的任务，绑定失败、目标范围校验失败、方案等待用户确认或当前仅为 verify 时均被拒绝。此检查覆盖缺少消息历史的调用。当前轮次刚发布待确认方案时，工具调用及中断重放也不能通过重新绑定 execute/resume 开始实施。
-
-已有任务重新绑定时保留请求的 operation。方案工作区从 verify/deliver 改为实施时，重新检查方案状态和可执行仓库阶段，完成方案仍不能重新实施。
-
-`change_kind`、`relation`、`operation` 和确认方案的选择仍依赖模型理解语义与授权。结构检查无法独立证明用户的自然语言授权，也无法识别模型把代码误标为文档的所有情况。命令边界沿用既有静态分析，间接执行和动态路径仍有已知局限。
+新功能和独立 Bug 修复须先规划。方案发布当轮不能通过重新打开任务获得执行授权。工作区准备失败、未明确授权、等待用户确认、只读核验或目标校验失败时均不得派发 Coder。
 
 ## 主待办 ID 与委派校验
 

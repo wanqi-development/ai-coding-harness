@@ -124,13 +124,7 @@ Watchdog 负责续期。丢失执行租约时，Worker 中止正在执行的任�
 
 ## 三、PR 同步与任务冲突
 
-轮前读取当前代码任务和会话历史。写代码前，主控调用 `openWorkTask` 给出
-`same / new / unclear`。没有活跃任务就可以登记新需求。已有活跃任务绑定 PR 时，
-`new` 按该 PR 编号核对远端状态，远端合并或关闭后可登记新任务。
-
-`same` 续接当前任务绑定的 PR，或使用用户指定的 `pr_number`。工具查询这一个 PR 后，
-在派发 Coder 之前按已核对的 `head_sha` 安全同步工作区。创建、关闭和定点读取 PR 时
-同步对应的本地记录与仓库记忆。`MemoryMiddleware` 加载已有记忆。
+主控通过 `getWorkTask` 核对任务。`openWorkTask` 按方案或 PR 归属复用任务，独立文档变更新建任务。独立 Git 操作只复用已有任务。打开任务不修改方案执行状态。详见[任务工作区方案](task-workspace-design.md)。
 
 ### Git 中断审批
 
@@ -249,8 +243,9 @@ sequenceDiagram
         LLM-->>SVC: 正文 / 工具调用
         SVC->>TOOL: 执行工具（脱敏、错误兜底）
     end
-    SVC->>TOOL: openWorkTask(relation=same/new/unclear)
-    TOOL->>DB: 新建或绑定 work task；续接时按目标 PR 安全同步
+    SVC->>TOOL: openWorkTask(target)
+    TOOL->>DB: 创建或复用任务并返回仓库清单
+    SVC->>TOOL: startTaskWork(task_id, session_repo_id)
     SVC->>TOOL: get_unexecuted_plan（主控先查有没有可执行的方案）
     alt 有未执行的方案
         SVC->>SUB: task → coder

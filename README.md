@@ -11,8 +11,7 @@
 - 意图识别覆盖 `qa / plan / coding / review / skill-manager`，当前 PR 状态不改写意图。路由与修改授权分别判断。
 - 三种主形态：`qa`、`plan`、`orchestrate`；coding 挂 planner / coder / reviewer 三个子智能体。
 - 代码任务持久化：每次开始写代码前由主控建立或绑定数据库中的 work task；同一任务的 coder
-  提交、累计摘要、分支与 PR 都归在同一条任务下。明显的新需求必须等当前任务创建并合并 PR
-  后再开始。
+  提交、累计摘要、分支与 PR 都归在同一条任务下。独立需求使用各自的任务工作区。
 - PR 感知：轮首读取最近 10 条 PR 用于记忆，另分页读取全部 open PR；PR 归属、方案关联和
   工作区同步水位持久化在 `pull_requests` 表。
 - 版本化审查：reviewer 的结论独立落库并绑定目标分支 + 工作区 diff 指纹；审查只向用户
@@ -54,7 +53,6 @@
 | `qa` | `qa` | 现有代码和功能分析、平台执行诊断、技术问答、普通问答，可保存经过验证的分析记忆 |
 | `plan` | `plan` | 新需求澄清、补充或变更需求、独立新 Bug 的修复规划和方案管理，仓库保持只读 |
 | `coding` | `orchestrate` | 主控直接诊断目标项目问题，编排已确认方案执行、原任务回归、PR/Review 修复、明确文档修改和 Git 交付，仓库及 Git 写操作交 Coder |
-| `review` | `orchestrate` | 使用只读审查权限派发 reviewer，保存并汇报审查结论 |
 | `skill-manager` | `skill-creator` | 技能设计、依赖准备、创建、更新、测试、发布和角色分配 |
 
 新功能和独立新 Bug 的修复先进入 Plan。只要求查原因时，Coding 主控诊断后报告。回答「支持」「选 A」只补充原问题，方案确认和实施授权仍需核对。完整边界、用例及分步实施状态见 [意图路由与角色职责](docs/intent-routing.md)。
@@ -62,15 +60,13 @@
 约束：
 
 - 分类阶段始终看全部真实意图，不按 PR 状态收窄候选。`qa` 在任何 PR 状态下都能执行。
-- 写代码前必须由主控调用 `openWorkTask` 绑定目标。新功能和独立新 Bug 修复须先确认方案，
-  再提供 `plan_id` 和 `operation="execute"`。原任务范围内的回归用 `same` 续接，PR 修复和
-  本地审查修复沿用各自入口。无方案的新任务只接受明确的纯文档或纯 Git 操作，分别填写
-  `change_kind="documentation"` 或 `"git"`。未结束任务的冲突检查继续生效。
-- 只诊断普通仓库时，`operation="verify"` 只绑定仓库，不创建普通代码任务，也不能派 Coder。
-  主控保留读取、测试和构建能力，直接仓库写入和 Git 写命令由角色边界拦截并交给 Coder。
+- 先用 `getWorkTask` 只读核对已有任务。`openWorkTask` 按任务、方案、PR 或独立文档需求打开任务。
+  纯 Git 操作复用原任务。业务写入只能在 `tasks/{task_id}/{repository_id}` 下进行。
+  同一任务可覆盖多个仓库，每个仓库按需准备。全部仓库的 PR 都合并后，任务才记为已合并。
+- 基础仓库使用 `inspectRepository` 同步与只读分析。用户授权实施后由 `startTaskWork` 核对方案和任务。
+  详细契约与验收条件见[任务工作区方案](docs/task-workspace-design.md)。
 - 非本 Harness 登记的 open PR 不自动阻塞编码；它们只作为仓库快照提示。真正是否冲突看当前
   work task 与用户这轮需求。
-- `review` 意图复用 `orchestrate` 主形态，只挂 reviewer，按只读审查权限运行。
 - `qa` 可写经过代码验证的分析文档；`plan`、planner、coder、reviewer 只读。
   coding 主控还可写当前缺口和长期约束。
 - **方案执行状态自动恢复**：coding 主控、planner、coder 进入时会把上一轮遗留的
@@ -91,7 +87,7 @@
   再做一次 `stage=pr` 审查。合并仍由用户手工完成。
 - **纯文档直做**：任务只新增 / 修改 `AGENTS.md`、README、`docs/` 或其他 `.md` / `.mdx` /
   `.rst` / `.adoc`，且不涉及源码、测试、配置、依赖或构建文件时，coding 主控只维护任务清单并
-  以 `change_kind="documentation"`、`operation="execute"` 绑定任务后派 coder；不查询或创建
+  以 `document` 目标打开任务，调用 `startTaskWork` 后派 coder；不查询或创建
   方案，不派 planner，但仍派 reviewer 保存本地审查。
 - coder 从 `docs/<主题>` 分支修改文档，校验链接、路径、命令与仓库事实；主控按当前交付目标
   决定是否创建 PR。
@@ -119,7 +115,7 @@ QA 和 Coding 主控可通过 `handoffTask` 指定职责匹配的目标意图，
 
 ## 中间件
 
-`agent/middleware/assembly.py` 中的 `MIDDLEWARE_CONFIG` 按 `profile.form` 配置有序的中间件列表。QA、Plan、Orchestrate、Skill Creator 各有一份配置。Coding 和 Review 共用 Orchestrate，权限由 `review_only` 区分。
+`agent/middleware/assembly.py` 中的 `MIDDLEWARE_CONFIG` 按 `profile.form` 配置有序的中间件列表。QA、Plan、Orchestrate、Skill Creator 各有一份配置。正式审查由 Coding 委派只读 Reviewer，普通 PR 评论查询归 QA。
 
 主控和子智能体各自创建 `MiddlewareContext` 和中间件实例，共用 `SessionManager` 的 `MiddlewareServices`。新增中间件时，在对应形态的列表里注册类。需要按角色或运行环境筛选时实现 `should_load()`，有构造参数时实现 `build()`。第三方中间件和已有工厂通过 `adapters.py` 接入。
 
