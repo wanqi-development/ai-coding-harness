@@ -119,7 +119,7 @@ async def test_closure_and_generic_update_share_blockers(tmp_path, blocker):
             elif blocker == "pr":
                 pull = await dao.upsert_pull_request(sql, platform="gitee", owner="owner", repo="repo",
                                                      number=7, state="open", source=dao.PR_SOURCE_AGENT)
-                task.pull_request_id = pull.id
+                (await dao.get_task_by_id(sql, session=db.owner, task_id=task_id)).pull_request_id = pull.id
             elif blocker == "execution":
                 sql.add(ExecutionRun(id="other", session_id=db.owner.db_id, thread_id="thread", run_id="other",
                                      execution_type="chat", status="running", created_at=now))

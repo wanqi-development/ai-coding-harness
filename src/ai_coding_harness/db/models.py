@@ -35,7 +35,8 @@ from sqlalchemy import (
     true as sa_true,
 )
 from sqlalchemy.dialects.postgresql import JSONB
-from sqlalchemy.orm import Mapped, mapped_column, relationship
+from sqlalchemy.ext.associationproxy import association_proxy
+from sqlalchemy.orm import Mapped, mapped_column, relationship, synonym
 
 from ai_coding_harness.db.base import Base
 
@@ -591,27 +592,15 @@ class PullRequest(Base):
 
 
 class WorkTask(Base):
-    """A user-visible coding task spanning one or more coder submissions.
-
-    The main agent owns the task lifecycle and cumulative summary. Coder writes
-    immutable ``TaskSubmission`` rows after each commit/push.
-    """
+    """One requirement shared by all its repository checkouts."""
 
     __tablename__ = "work_tasks"
-    __table_args__ = (
-        Index(
-            "work_tasks_user_repo_status_idx",
-            "user_id",
-            "git_platform",
-            "owner",
-            "repo",
-            "status",
-        ),
-        Index("work_tasks_pr_idx", "pull_request_id"),
-        Index("work_tasks_plan_repo_idx", "plan_id", "git_platform", "owner", "repo"),
-        {"comment": "代码任务：主控维护的累计需求、分支和交付状态"},
-    )
+    __table_args__ = (UniqueConstraint("plan_id", name="work_tasks_plan_uq"),)
 
+    source: Mapped[str] = mapped_column(Text, nullable=False, server_default="document")
+    repositories: Mapped[list[WorkTaskRepository]] = relationship(
+        back_populates="task", cascade="all, delete-orphan", order_by="WorkTaskRepository.session_repo_id",
+    )
     id: Mapped[int] = mapped_column(
         _AUTO_BIGINT, primary_key=True, autoincrement=True, comment="主键"
     )
@@ -620,19 +609,12 @@ class WorkTask(Base):
         ForeignKey("users.id", ondelete="SET NULL"),
         comment="所属用户；没有归属的历史任务保留为 NULL",
     )
-    git_platform: Mapped[str] = mapped_column(Text, nullable=False, comment="代码平台")
     plan_id: Mapped[int | None] = mapped_column(
         BigInteger, ForeignKey("plans.id", ondelete="RESTRICT"), nullable=True,
     )
     session_id: Mapped[int | None] = mapped_column(
         BigInteger, ForeignKey("sessions.id", ondelete="SET NULL"), index=True,
     )
-    session_repo_id: Mapped[int | None] = mapped_column(
-        BigInteger, ForeignKey("session_repositories.id", ondelete="SET NULL"), index=True,
-        comment="创建任务的会话仓库；无法定位的历史任务保留为 NULL",
-    )
-    owner: Mapped[str] = mapped_column(Text, nullable=False, comment="仓库 owner")
-    repo: Mapped[str] = mapped_column(Text, nullable=False, comment="仓库名")
     title: Mapped[str] = mapped_column(
         Text, nullable=False, server_default="", comment="任务标题"
     )
@@ -651,6 +633,45 @@ class WorkTask(Base):
         server_default="active",
         comment="active / pr_open / merged / closed / cancelled",
     )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now(), comment="创建时间"
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        server_default=func.now(),
+        onupdate=func.now(),
+        comment="更新时间",
+    )
+    finished_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True, comment="结束时间"
+    )
+
+
+class WorkTaskRepository(Base):
+    """A repository scoped view of one task. The composite key is also used by submissions."""
+
+    __tablename__ = "work_task_repositories"
+    __table_args__ = (UniqueConstraint("pull_request_id", name="work_task_pull_uq"),)
+
+    task_id: Mapped[int] = mapped_column(ForeignKey("work_tasks.id", ondelete="CASCADE"), primary_key=True)
+    session_repo_id: Mapped[int] = mapped_column(ForeignKey("session_repositories.id"), primary_key=True)
+    id = synonym("task_id")
+    task: Mapped[WorkTask] = relationship(back_populates="repositories", lazy="joined", innerjoin=True)
+    prepared: Mapped[bool] = mapped_column(Boolean, server_default=sa_false())
+    base_commit: Mapped[str] = mapped_column(Text, server_default="")
+    delivery_status: Mapped[str] = mapped_column(Text, server_default="active")
+    user_id = association_proxy("task", "user_id")
+    session_id = association_proxy("task", "session_id")
+    plan_id = association_proxy("task", "plan_id")
+    title = association_proxy("task", "title")
+    requirement_summary = association_proxy("task", "requirement_summary")
+    current_summary = association_proxy("task", "current_summary")
+    status = association_proxy("task", "status")
+    finished_at = association_proxy("task", "finished_at")
+    git_platform: Mapped[str] = mapped_column(Text, nullable=False, comment="代码平台")
+    owner: Mapped[str] = mapped_column(Text, nullable=False, comment="仓库 owner")
+    repo: Mapped[str] = mapped_column(Text, nullable=False, comment="仓库名")
     branch: Mapped[str] = mapped_column(
         Text, nullable=False, server_default="", comment="任务工作分支"
     )
@@ -679,9 +700,6 @@ class WorkTask(Base):
         onupdate=func.now(),
         comment="更新时间",
     )
-    finished_at: Mapped[datetime | None] = mapped_column(
-        DateTime(timezone=True), nullable=True, comment="结束时间"
-    )
 
 
 class TaskSubmission(Base):
@@ -690,9 +708,13 @@ class TaskSubmission(Base):
     __tablename__ = "task_submissions"
     __table_args__ = (
         UniqueConstraint(
-            "task_id",
+            "task_id", "session_repo_id",
             "commit_sha",
             name="task_submissions_task_commit_uq",
+        ),
+        ForeignKeyConstraint(
+            ["task_id", "session_repo_id"], ["work_task_repositories.task_id", "work_task_repositories.session_repo_id"],
+            ondelete="CASCADE", onupdate="CASCADE", name="submission_repository_fk",
         ),
         Index("task_submissions_task_created_idx", "task_id", "created_at"),
         {"comment": "代码任务提交：coder 每次 commit/push 的不可变记录"},
@@ -707,6 +729,7 @@ class TaskSubmission(Base):
         nullable=False,
         comment="所属任务",
     )
+    session_repo_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
     commit_sha: Mapped[str] = mapped_column(
         Text, nullable=False, comment="本地提交 SHA"
     )

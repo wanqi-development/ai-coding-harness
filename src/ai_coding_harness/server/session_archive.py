@@ -24,7 +24,7 @@ from ai_coding_harness.db.models import (
     SessionArchive,
     SessionRecord,
     SessionRecordDetail,
-    WorkTask,
+    WorkTaskRepository,
 )
 from ai_coding_harness.server.archive_storage import (
     ObjectStore,
@@ -37,34 +37,34 @@ CHUNK_RECORDS = 100
 
 async def unfinished_session_tasks(
     db: AsyncSession, *, session_id: int, user_id: int | None, lock: bool = False,
-) -> list[WorkTask]:
+) -> list[WorkTaskRepository]:
     """Use recorded ownership, never infer it just from a shared repository."""
     from sqlalchemy import and_, or_
 
     known_plan = select(Plan.id).where(Plan.session_id == session_id)
     audit_here = select(ExecutionRun.id).where(
-        ExecutionRun.task_id == WorkTask.id, ExecutionRun.session_id == session_id,
+        ExecutionRun.task_id == WorkTaskRepository.id, ExecutionRun.session_id == session_id,
     ).exists()
     audit_elsewhere = select(ExecutionRun.id).where(
-        ExecutionRun.task_id == WorkTask.id, ExecutionRun.session_id != session_id,
+        ExecutionRun.task_id == WorkTaskRepository.id, ExecutionRun.session_id != session_id,
     ).exists()
-    query = select(WorkTask).where(
-        WorkTask.user_id == user_id, WorkTask.status.in_(("active", "pr_open")),
+    query = select(WorkTaskRepository).where(
+        WorkTaskRepository.user_id == user_id, WorkTaskRepository.status.in_(("active", "pr_open")),
         ~select(PullRequest.id).where(
-            PullRequest.id == WorkTask.pull_request_id, PullRequest.state.in_(("merged", "closed")),
+            PullRequest.id == WorkTaskRepository.pull_request_id, PullRequest.state.in_(("merged", "closed")),
         ).exists(),
         or_(
-            WorkTask.plan_id.in_(known_plan),
-            and_(WorkTask.plan_id.is_(None), or_(
-                WorkTask.session_id == session_id,
-                and_(WorkTask.session_id.is_(None), audit_here, ~audit_elsewhere),
+            WorkTaskRepository.plan_id.in_(known_plan),
+            and_(WorkTaskRepository.plan_id.is_(None), or_(
+                WorkTaskRepository.session_id == session_id,
+                and_(WorkTaskRepository.session_id.is_(None), audit_here, ~audit_elsewhere),
             )),
         ),
-    ).order_by(WorkTask.id)
+    ).order_by(WorkTaskRepository.id)
     return list(await db.scalars(query.with_for_update() if lock else query))
 
 
-def archive_task_version(tasks: list[WorkTask]) -> str:
+def archive_task_version(tasks: list[WorkTaskRepository]) -> str:
     payload = [(task.id, task.status, task.updated_at.isoformat(), task.pull_request_id) for task in tasks]
     return hashlib.sha256(json.dumps(payload).encode()).hexdigest()
 

@@ -151,6 +151,14 @@ async def upsert_pull_request(
     elif synced_head_sha is not None:
         row.synced_head_sha = synced_head_sha
     await db.flush()
+    if row.state in {"closed", "merged", "open"}:
+        from ai_coding_harness.db.models import WorkTaskRepository
+
+        from .work_tasks import reconcile_delivery
+
+        task_id = await db.scalar(select(WorkTaskRepository.task_id).where(WorkTaskRepository.pull_request_id == row.id))
+        if task_id:
+            await reconcile_delivery(db, task_id)
     return row
 
 

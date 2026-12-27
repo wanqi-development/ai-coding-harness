@@ -14,7 +14,7 @@ from ai_coding_harness.db.models import (
     Review,
     TaskSubmission,
     TaskSubmissionDelivery,
-    WorkTask,
+    WorkTaskRepository,
 )
 from ai_coding_harness.session.workspace import Workspace
 
@@ -86,20 +86,20 @@ async def _resolve(db, session, target, review_id, saved):
         linked.add(review.submission_id)
     if len(linked) > 1:
         raise BindingError("REVIEW_TARGET_AMBIGUOUS", "审查关联存在冲突，请核对记录。")
-    candidates = select(WorkTask, TaskSubmission).outerjoin(
-        TaskSubmission, (TaskSubmission.task_id == WorkTask.id) & (TaskSubmission.commit_sha == review.head_sha),
-    ).where(WorkTask.session_id == session.db_id, WorkTask.user_id == session.user_id)
+    candidates = select(WorkTaskRepository, TaskSubmission).outerjoin(
+        TaskSubmission, (TaskSubmission.task_id == WorkTaskRepository.id) & (TaskSubmission.session_repo_id == WorkTaskRepository.session_repo_id) & (TaskSubmission.commit_sha == review.head_sha),
+    ).where(WorkTaskRepository.session_id == session.db_id, WorkTaskRepository.user_id == session.user_id)
     if selected is not None:
-        candidates = candidates.where(WorkTask.id == selected.id)
+        candidates = candidates.where(WorkTaskRepository.id == selected.id)
     if review.plan_id is not None:
-        candidates = candidates.where(WorkTask.plan_id == review.plan_id)
+        candidates = candidates.where(WorkTaskRepository.plan_id == review.plan_id)
     if linked:
         candidates = candidates.where(TaskSubmission.id.in_(linked))
     elif review.pull_request_id is not None:
-        candidates = candidates.where(WorkTask.pull_request_id == review.pull_request_id)
+        candidates = candidates.where(WorkTaskRepository.pull_request_id == review.pull_request_id)
     else:
         candidates = candidates.where(TaskSubmission.id.is_not(None))
-    rows = (await db.execute(candidates.limit(2).with_for_update(of=WorkTask))).all()
+    rows = (await db.execute(candidates.limit(2).with_for_update(of=WorkTaskRepository))).all()
     if len(rows) != 1:
         raise BindingError("REVIEW_TARGET_AMBIGUOUS", "审查无法关联唯一任务，请核对 task_id 及审查来源。")
     task, submission = rows[0]
@@ -129,7 +129,7 @@ async def _resolve(db, session, target, review_id, saved):
                 != (task.git_platform, task.owner.lower(), task.repo.lower())):
             raise BindingError("TARGET_MISMATCH", "任务关联的 PR 已结束或仓库不符。")
         number = pull.number
-    submissions = await dao.submissions_for(db, task.id)
+    submissions = await dao.submissions_for(db, task.id, task.session_repo_id)
     candidate = RepairCandidate(
         task.id, task.plan_id, task.session_repo_id, task.pull_request_id,
         review.id, submission.id if submission else None, task.branch, task.base_ref,

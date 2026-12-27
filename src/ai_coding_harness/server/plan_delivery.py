@@ -10,7 +10,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from ai_coding_harness.db.dao.plan_repositories import list_plan_repository_ids
 from ai_coding_harness.db.dao.session_repositories import RepositoryBinding, list_bindings
 from ai_coding_harness.db.dao.structured_plans import list_plan_steps
-from ai_coding_harness.db.models import PlanStep, PullRequest, WorkTask
+from ai_coding_harness.db.models import PlanStep, PullRequest, WorkTaskRepository
 
 
 @dataclass(frozen=True)
@@ -56,14 +56,14 @@ async def list_repository_stages(
     if any(binding_id not in by_id for binding_id in order):
         raise ValueError("方案仓库绑定缺失或不属于当前会话。")
     pulls = (await db.execute(
-        select(WorkTask, PullRequest)
-        .join(PullRequest, PullRequest.id == WorkTask.pull_request_id)
+        select(WorkTaskRepository, PullRequest)
+        .join(PullRequest, PullRequest.id == WorkTaskRepository.pull_request_id)
         .where(
-            WorkTask.plan_id == plan_id,
+            WorkTaskRepository.plan_id == plan_id,
             PullRequest.plan_id == plan_id,
             PullRequest.state.in_(("open", "merged")),
         )
-        .order_by(WorkTask.id.desc())
+        .order_by(WorkTaskRepository.id.desc())
     )).all()
     result = []
     for binding_id in order:

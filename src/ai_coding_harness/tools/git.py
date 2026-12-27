@@ -246,7 +246,7 @@ def build_pr_tools(
                 )
                 if task is None or task.plan_id != active_task.plan_id:
                     return f"创建 PR 被拒绝：当前仓库没有任务 #{task_id}。"
-                submissions = await dao.submissions_for(db, task.id)
+                submissions = await dao.submissions_for(db, task.id, task.session_repo_id)
                 if active_task.plan_id is not None:
                     if state is None or (
                         bound is None or bound.plan_id != active_task.plan_id

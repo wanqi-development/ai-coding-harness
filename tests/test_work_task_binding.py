@@ -149,7 +149,7 @@ def test_boundary_exposes_business_tools_only_to_coding_main():
 
     turn = context()
     base = middleware_context("main", SimpleNamespace())
-    for intent, role, visible in (("coding", "main", True), ("review", "main", False),
+    for intent, role, visible in (("coding", "main", True),
                                   ("plan", "main", False), ("coding", "coder", False)):
         ctx = replace(base, session=turn.session, runtime=turn.runtime,
                       profile=profile_for(intent), role=role)

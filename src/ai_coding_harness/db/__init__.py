@@ -21,6 +21,7 @@ from ai_coding_harness.db.models import (
     User,
     UserIdentity,
     WorkTask,
+    WorkTaskRepository,
 )
 
 __all__ = [
@@ -44,4 +45,5 @@ __all__ = [
     "User",
     "UserIdentity",
     "WorkTask",
+    "WorkTaskRepository",
 ]

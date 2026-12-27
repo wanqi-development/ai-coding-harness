@@ -6,7 +6,13 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from ai_coding_harness.config import Settings
 from ai_coding_harness.db.dao.session_repositories import list_bindings
 from ai_coding_harness.db.models import (
-    AgentSession, Plan, PlanCheckout, PlanRepository, PlanStep, SessionArchive, WorkTask,
+    AgentSession,
+    Plan,
+    PlanCheckout,
+    PlanRepository,
+    PlanStep,
+    SessionArchive,
+    WorkTaskRepository,
 )
 from ai_coding_harness.sandbox.volumes import build_workspace_volume
 from ai_coding_harness.server.session_archive import ArchiveConflict
@@ -25,7 +31,7 @@ def validate_handoff(settings: Settings, source: AgentSession) -> None:
 
 
 async def transfer_workspace(
-    db: AsyncSession, source: AgentSession, entry: SessionArchive, rows: list[dict], tasks: list[WorkTask],
+    db: AsyncSession, source: AgentSession, entry: SessionArchive, rows: list[dict], tasks: list[WorkTaskRepository],
 ) -> AgentSession:
     if source.status != "archived" or entry.session_id != source.id or entry.successor_session_id or not tasks:
         raise ArchiveConflict("归档状态已变化，无法续接。")
@@ -58,9 +64,10 @@ async def transfer_workspace(
 
     # Keep delivered stages with their plan so PR verification remains valid.
     task_ids = {task.id for task in tasks}
-    related = await db.scalars(select(WorkTask).where(
-        WorkTask.id.in_(task_ids) | (WorkTask.plan_id.in_(plan_ids) & (WorkTask.session_id == source.id)),
+    related = await db.scalars(select(WorkTaskRepository).where(
+        WorkTaskRepository.id.in_(task_ids) | (WorkTaskRepository.plan_id.in_(plan_ids) & (WorkTaskRepository.session_id == source.id)),
     ).with_for_update())
+    moved = []
     for task in related:
         target = remap(task.session_repo_id)
         binding = old[task.session_repo_id]
@@ -68,7 +75,9 @@ async def transfer_workspace(
                 or (task.git_platform, task.owner.lower(), task.repo.lower())
                 != (binding.platform, binding.owner, binding.name)):
             raise ArchiveConflict(f"任务 #{task.id} 的会话或仓库不匹配。")
-        task.session_id = child.id
+        moved.append(task)
         task.session_repo_id = target
+    for task in moved:
+        task.session_id = child.id
     await db.flush()
     return child

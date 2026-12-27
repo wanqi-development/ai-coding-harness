@@ -149,7 +149,7 @@ async def _task_payload(database, session, workspace, target, selected_pull_id, 
                 raise ValueError("找不到与目标工作区匹配的任务。")
             if (task.branch, task.base_ref) != (prepared.branch, prepared.base_ref):
                 raise ValueError("任务分支与目标工作区不匹配。")
-        payload = dao.work_task_payload(task, await dao.submissions_for(db, task.id)) if task is not None else None
+        payload = dao.work_task_payload(task, await dao.submissions_for(db, task.id, task.session_repo_id)) if task is not None else None
         if execution_plan is not None and execution_plan.format_version == STRUCTURED_FORMAT:
             if execution_plan.status == "pending" and not await dao.set_plan_status(
                 db, execution_plan.id, "executing", session_id=session.db_id,
