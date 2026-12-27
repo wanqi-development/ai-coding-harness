@@ -117,7 +117,7 @@ class _ToolScript(_Recorder):
         return ChatResult(generations=[ChatGeneration(message=AIMessage(content="", tool_calls=calls))])
 
 
-async def test_budget_counts_rejected_main_requests_and_stops_inside_subagent():
+async def test_budget_counts_rejected_main_requests_and_stops_inside_subagent(logical_turn_id):
     executed = []
 
     @tool
@@ -130,11 +130,11 @@ async def test_budget_counts_rejected_main_requests_and_stops_inside_subagent():
     limits = Settings(_env_file=None, turn_tool_call_limit=3, turn_tool_call_warning=2)
     context.guard.last_validation = "mvn test（退出码 0）"
     delegation = {
-        "name": "task", "args": {"subagent_type": "reviewer", "description": "Run the probe"},
+        "name": "task", "args": {"subagent_type": "reviewer", "description": "Run the probe", "parent_todo_id": "r1"},
     }
     model = _ToolScript(script=[
         delegation,  # Rejected before execution, since there is no todo yet.
-        {"name": "write_todos", "args": {"todos": [{"content": "Review", "status": "in_progress"}]}},
+        {"name": "write_todos", "args": {"todos": [{"id": "r1", "content": "Review", "status": "in_progress"}]}},
         delegation,
     ])
     reviewer = _ToolScript(script=[{"name": "record_probe", "args": {}}])
@@ -161,7 +161,7 @@ async def test_budget_counts_rejected_main_requests_and_stops_inside_subagent():
     }
 
 
-async def test_agent_limit_applies_per_delegation_and_main_keeps_its_own_budget():
+async def test_agent_limit_applies_per_delegation_and_main_keeps_its_own_budget(logical_turn_id):
     executed = []
 
     @tool
@@ -175,12 +175,13 @@ async def test_agent_limit_applies_per_delegation_and_main_keeps_its_own_budget(
         for label in ["first", "blocked-first", "second", "blocked-second"]
     ])
     main_calls = []
-    for description in ["First review", "Second review"]:
+    for todo_id, description in [("r1", "First review"), ("r2", "Second review")]:
         main_calls.extend([
             {"name": "write_todos", "args": {"todos": [
-                {"content": description, "status": "in_progress"},
+                {"id": todo_id, "content": description, "status": "in_progress"},
             ]}},
-            {"name": "task", "args": {"subagent_type": "reviewer", "description": description}},
+            {"name": "task", "args": {"subagent_type": "reviewer", "description": description,
+                                      "parent_todo_id": todo_id}},
         ])
     main_calls.append({"name": "probe", "args": {"label": "blocked-main"}})
     context = turn_context()
