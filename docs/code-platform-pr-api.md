@@ -1,11 +1,13 @@
 # 代码平台 PR 接口速查（Gitee / GitHub）
 
 > **本文件仅供人查阅，不会注入沙箱。**
-> 智能体**一律通过 `create_pr` / `comment_pr` / `get_pr_info` / `close_pr` 工具**
+> 智能体**一律通过 `create_pr` / `comment_pr` / `get_pr_info` / `list_pr_comments` / `close_pr` 工具**
 > 操作 PR，禁止自行拼接凭据调平台 API。**PR 合并由人工在平台上处理，平台不提供合并工具**
 > （下方「合并 PR」一节仅供人查阅接口细节）。原先这份文档放在
 > `../sandbox/skills/code-review/references/` 下会被推进沙箱，模型读到「token 放 body 直接调
 > API」后试图绕开工具白名单，故移出。
+
+会话仓库选择与权限校验见[纯平台操作与工作区边界](pull-request-registry.md#纯平台操作与工作区边界)。
 
 工具层两个平台是**同一套**（工具名与入参相同），平台由仓库地址判定；差异封装在
 `tools/gitee_client.py` / `tools/github_client.py`。下面先列 Gitee，再列 GitHub 的差异点。
