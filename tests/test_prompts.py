@@ -194,6 +194,7 @@ class TestCoding:
         duties = CODING_PROMPT.split("## 你的职责\n", 1)[1].split("\n## ", 1)[0]
         implementation = duties.split("- **处理实施阻塞**", 1)[0]
         assert "`openWorkTask`" in implementation
+        assert all(f'action="{action}"' in implementation for action in ("confirm", "start", "retry"))
         assert "startTaskWork" in implementation and "保留已完成步骤" in implementation
         from ai_coding_harness.tools.work_task import OpenWorkTaskArgs
 
@@ -210,8 +211,8 @@ class TestCoding:
         assert "confirmRevisedPlan" not in duties
         assert "用 `create_plan` 按原编号修正" in blockers
         assert "修正后仍为 executing" in blockers
-        assert "修正回到 pending 后" in blockers
-        assert "沿用原编号和已有授权" in blockers
+        assert "等用户确认新版本" in blockers
+        assert "等用户授权重试" in blockers
         assert "startTaskWork" in blockers
         assert "resetPlanStatus" not in blockers
         assert "**环境前置条件缺失**" in blockers and "等用户选择" in blockers

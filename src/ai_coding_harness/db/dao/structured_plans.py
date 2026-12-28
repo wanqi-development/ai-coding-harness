@@ -133,22 +133,6 @@ async def progress(db: AsyncSession, plan_id: int) -> dict[str, int]:
     return {"total": sum(counts.values()), **{k: counts.get(k, 0) for k in ("pending", "running", "done", "failed")}}
 
 
-async def confirm_plan(
-    db: AsyncSession, *, session_id: int, plan_id: int
-) -> bool:
-    result = await db.execute(
-        update(Plan)
-        .where(
-            Plan.id == plan_id,
-            Plan.session_id == session_id,
-            Plan.format_version == STRUCTURED_FORMAT,
-            Plan.status == AWAITING_CONFIRMATION,
-        )
-        .values(status="pending", updated_at=_now())
-    )
-    return bool(result.rowcount)
-
-
 def reset_failed_step(step: PlanStep, *, reset_at: str) -> None:
     """Open a fresh attempt while retaining evidence from the previous attempts."""
     evidence = dict(step.evidence or {})

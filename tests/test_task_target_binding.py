@@ -32,7 +32,7 @@ from tests.postgres_database import PostgresTestDatabase, postgres_url
     ("pending", "execute", True, True),
 ], ids=["retry-failed", "resume-already-reset", "preserve-pending-on-bind-failure",
         "retry-same-bound-task", "start-repaired-bound-plan"])
-async def test_bound_plan_can_claim_steps_without_separate_start(initial_status, operation, checkout_ok, already_bound):
+async def test_only_explicit_start_allows_plan_checkout_and_step_claims(initial_status, operation, checkout_ok, already_bound):
     import json
 
     from ai_coding_harness.server.turn.task_target import WorkTarget, bind_work_target
@@ -93,7 +93,7 @@ async def test_bound_plan_can_claim_steps_without_separate_start(initial_status,
             session = session.for_repository(binding.id)
             target = WorkTarget(task_id=task_id, operation=operation)
         if initial_status == "failed":
-            with pytest.raises(ValueError, match="startTaskWork"):
+            with pytest.raises(ValueError, match="未处于执行状态"):
                 await bind_work_target(
                     manager, database, records, session, runtime, target.model_copy(update={"operation": "resume"}),
                 )
@@ -101,6 +101,20 @@ async def test_bound_plan_can_claim_steps_without_separate_start(initial_status,
                 assert (await db.get(Plan, 84)).status == "failed"
                 assert (await db.get(PlanStep, (84, "Acceptance"))).evidence == bygone
             sandbox.run.assert_not_awaited()
+        with pytest.raises(ValueError, match="未处于执行状态"):
+            await bind_work_target(manager, database, records, session, runtime, target)
+        from ai_coding_harness.server.turn.work_task_service import open_task
+
+        turn = turn_context(session=session)
+        await open_task(manager, database, session, {"plan_id": 84}, turn.target_scope)
+        status = next(t for t in build_plan_tools(database, session, settings) if t.name == "updatePlanStatus")
+        if initial_status == "failed":
+            assert "已更新为 pending" in await status.ainvoke(
+                {"plan_id": 84, "action": "retry"}, config=tool_config(turn),
+            )
+        assert "已更新为 executing" in await status.ainvoke(
+            {"plan_id": 84, "action": "start"}, config=tool_config(turn),
+        )
         if checkout_ok:
             scoped, workspace = await bind_work_target(manager, database, records, session, runtime, target)
             assert workspace.task.task_id == task_id and workspace.task.operation == operation
@@ -129,7 +143,7 @@ async def test_bound_plan_can_claim_steps_without_separate_start(initial_status,
         async with database.session() as db:
             plan = await db.get(Plan, 84)
             step = await db.get(PlanStep, (84, "Acceptance"))
-            assert (plan.status, bool(plan.started_at)) == (("executing", True) if checkout_ok else ("pending", False))
+            assert (plan.status, bool(plan.started_at)) == ("executing", True)
             assert (step.status, bool(step.execution_token)) == (("running", True) if checkout_ok else ("pending", False))
             assert step.evidence["reset_history"][0]["evidence"] == bygone
             done = await db.get(PlanStep, (84, "Build"))

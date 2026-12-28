@@ -33,11 +33,11 @@ async def _plan_task(db, session, plan_id, bound_id):
     task = await dao.get_task_by_plan(db, session=session, plan_id=plan_id)
     if task is not None:
         if {row.session_repo_id for row in task.repositories} != set(keys):
-            raise ValueError("方案与原任务的仓库范围不一致，请核对。")
+            raise ValueError("方案与原任务的仓库范围不一致。")
         return task
     if bound_id:
         raise BindingError("TARGET_MISMATCH", "本轮不能切换到其他任务。")
-    if plan.status not in {"pending", "executing", "failed"}:
+    if plan.status not in {"awaiting_confirmation", "pending", "executing", "failed"}:
         raise ValueError("当前方案状态不允许创建任务。")
     return await dao.create_work_task(
         db, session=session, session_repo_id=keys[0], plan_id=plan_id, title=f"方案 #{plan_id}",
@@ -102,7 +102,7 @@ async def open_task(manager, database, session, target, scope):
     key, number = target.get("session_repo_id"), target.get("pr_number")
     document = target.get("document")
     if scope.failure and scope.task_id and task_id != scope.task_id:
-        raise BindingError("TARGET_MISMATCH", "请先核对原任务编号。")
+        raise BindingError("TARGET_MISMATCH", "本轮已指定其他任务编号。")
     if scope.task_id and (document or task_id and task_id != scope.task_id):
         raise BindingError("TARGET_MISMATCH", "本轮不能切换到其他任务。")
     if not scope.task_id:

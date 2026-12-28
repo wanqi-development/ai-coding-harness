@@ -4,16 +4,13 @@ import json
 import logging
 import re
 from collections.abc import Mapping
-from datetime import UTC, datetime
 from typing import Any
 
 from sqlalchemy import select
 from sqlalchemy.dialects.postgresql import insert
 
-from ai_coding_harness.agent.target_scope import BindingError
 from ai_coding_harness.db import Database, dao
-from ai_coding_harness.db.dao import structured_plans as structured
-from ai_coding_harness.db.models import Plan, SessionRecord, SessionRecordDetail
+from ai_coding_harness.db.models import SessionRecord, SessionRecordDetail
 from ai_coding_harness.safety.redact import (
     redact,
 )
@@ -294,85 +291,3 @@ class TurnRecords:
         except Exception:
             logger.exception("读方案失败（不影响主流程）")
             return None
-
-    async def confirm_plan_target(
-        self,
-        session: Session,
-        requested: int | None,
-        *,
-        resume: bool = False,
-    ) -> int | None:
-        """Validate a structured selection against this session and its plan state."""
-        async with self._db.session() as db:
-            if requested is None:
-                candidates = (
-                    await db.scalars(
-                        select(Plan)
-                        .where(
-                            Plan.session_id == session.db_id,
-                            Plan.status.in_(
-                                ("pending", "executing", "failed", structured.AWAITING_CONFIRMATION)
-                            ),
-                        )
-                        .order_by(Plan.id.desc())
-                        .limit(2)
-                    )
-                ).all()
-                if len(candidates) > 1:
-                    ids = "、".join(f"#{candidate.id}" for candidate in candidates)
-                    raise ValueError(
-                        f"本会话有多个未结束的方案（例如 {ids}），请核对目标后显式提供 plan_id。"
-                    )
-                plan = candidates[0] if candidates else None
-            else:
-                plan = await dao.get_plan(db, session_id=session.db_id, plan_id=requested)
-            if plan is None:
-                if requested is not None:
-                    raise ValueError(f"没有找到本会话的方案 #{requested}。")
-                return None
-            # This is a new user turn admitted by the session run lock. Approval resumes
-            # use a separate entry point. Keep running steps so the coder can verify and
-            # finish the existing attempt without discarding its work or evidence.
-            if plan.status == "done":
-                raise BindingError("PLAN_DONE", f"方案 #{plan.id} 已完成，不能重新实施。修复已完成审查用 repair，验收或交付用 verify 或 deliver。")
-            if plan.status == "executing":
-                return plan.id
-            if resume and plan.status == structured.AWAITING_CONFIRMATION:
-                raise ValueError(
-                    f"方案 #{plan.id} 正在等待确认，核对用户实施授权后用 startTaskWork 启动该方案。"
-                )
-            if getattr(plan, "format_version", 1) != structured.STRUCTURED_FORMAT:
-                if requested is None:
-                    return None
-                if plan.status == "pending":
-                    return plan.id
-                raise ValueError(f"方案 #{plan.id} 当前不可实施，状态为 {plan.status}。")
-            if plan.status == "failed":
-                if resume:
-                    raise ValueError(
-                        f"方案 #{plan.id} 已失败，resume 不会重置失败步骤。"
-                        "若用户已授权按原方案重试，打开原任务后调用 startTaskWork。"
-                        "若需修改方案，请先用 create_plan 修正。未获重试授权时先向用户确认。"
-                    )
-                if not await structured.lock_structured_plan(
-                    db,
-                    session_id=session.db_id,
-                    plan_id=plan.id,
-                    statuses=("failed",),
-                ):
-                    raise ValueError(f"方案 #{plan.id} 状态已变化，请重新核对。")
-                now = datetime.now(UTC).isoformat()
-                failed_steps = await structured.list_plan_steps(db, plan.id)
-                if any(step.status == "failed" and (step.evidence or {}).get("requires_replan") for step in failed_steps):
-                    raise ValueError("步骤要求重新规划，请先修正方案再实施。")
-                for step in failed_steps:
-                    if step.status == "failed":
-                        structured.reset_failed_step(step, reset_at=now)
-                plan.status = "pending"
-                plan.started_at = plan.finished_at = plan.parallel_validation = None
-                return plan.id
-            if plan.status == "pending":
-                return plan.id
-            if await structured.confirm_plan(db, session_id=session.db_id, plan_id=plan.id):
-                return plan.id
-            raise ValueError(f"方案 #{plan.id} 当前不可确认或续跑，状态为 {plan.status}。")

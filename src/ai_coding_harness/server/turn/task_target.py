@@ -41,7 +41,7 @@ async def bind_work_target(manager, database, records, session, runtime, target:
             key = rows[0].session_repo_id
         row = next((item for item in rows if item.session_repo_id == key), None)
         if row is None or row.task.status not in dao.ACTIVE_TASK_STATUSES:
-            raise ValueError("请指定属于当前任务的唯一 session_repo_id。")
+            raise ValueError("当前任务缺少唯一匹配的 session_repo_id。")
         plan_id = row.task.plan_id
         if target.operation == "deliver" and not row.prepared:
             raise ValueError("Git 操作只能复用已准备的任务工作区。")
@@ -67,10 +67,9 @@ async def bind_work_target(manager, database, records, session, runtime, target:
                                        target.model_copy(update={"session_repo_id": key}), saved)
     execute = target.operation in {"execute", "resume"}
     if plan_id and execute:
-        if not saved:
-            await manager.workspaces._plan_checkout(session, plan_id, expected_binding=key,
-                                                    delivery_only=False, resume_approval=False)
-            await records.confirm_plan_target(session, plan_id, resume=target.operation == "resume")
+        async with database.session() as db:
+            if await dao.plan_status(db, session_id=session.db_id, plan_id=plan_id) != "executing":
+                raise ValueError("方案未处于执行状态，无法准备实施工作区。")
         scoped, workspace = await manager.workspaces.prepare_plan(
             session, runtime, plan_id, expected_binding=key, resume_approval=bool(saved),
         )
@@ -102,14 +101,8 @@ async def bind_work_target(manager, database, records, session, runtime, target:
         payload = dao.task_repository_payload(current, await dao.submissions_for(db, current.task_id, key))
         if plan_id and execute:
             plan = await dao.get_plan(db, session_id=session.db_id, plan_id=plan_id, for_update=True)
-            if plan is None or plan.status not in {"pending", "executing"}:
+            if plan is None or plan.status != "executing":
                 raise ValueError("方案状态已变化。")
-            if saved and plan.status != "executing":
-                raise ValueError("审批对应的方案已不在执行状态。")
-            if plan.status == "pending" and not saved and not await dao.set_plan_status(
-                db, plan_id, "executing", session_id=session.db_id,
-            ):
-                raise ValueError("方案未能开始执行。")
             payload["plan_status"] = "executing"
     bound = replace(prepared, task_id=row.task_id, plan_id=plan_id, operation=target.operation,
                     pr_number=number, pull_request_id=row.pull_request_id)

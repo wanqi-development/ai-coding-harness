@@ -144,7 +144,7 @@ class TurnContext:
     def restore_qa_view(self) -> None:
         """Discard the inner agent's workspace permissions after a QA handoff."""
         self.session, self.runtime = self.base_workspace
-        self.plan = PlanState()
+        self.plan = PlanState(turn_started_at=self.plan.turn_started_at, published=self.plan.published)
         self.pr = PrState()
         self.target_scope = TargetScope()
         self.binding_failed = False

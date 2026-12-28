@@ -151,12 +151,6 @@ def build_plan_tools(
             reference = await dao.get_plan_reference(
                 db, session_id=session.db_id, plan_id=plan_id,
             )
-        state = current_plan()
-        if (
-            state is not None and reference
-            and reference["status"] == structured.AWAITING_CONFIRMATION
-        ):
-            state.awaiting_confirmation_id = int(reference["plan_id"])
         return json.dumps(reference, ensure_ascii=False)
 
     @tool(args_schema=DeletePlanArgs)

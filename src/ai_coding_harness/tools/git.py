@@ -341,13 +341,6 @@ def build_pr_tools(
                     task_id=work_task_id,
                     pull_request_id=pull_id,
                 )
-                plan_id = active_task.plan_id
-                if plan_id is not None and session_id is not None:
-                    stages = await list_repository_stages(db, session_id=session_id, plan_id=plan_id)
-                    if len(stages) > 1 and all(stage.delivered for stage in stages):
-                        plan = await dao.get_plan(db, session_id=session_id, plan_id=plan_id, for_update=True)
-                        if plan is not None and plan.status == "executing":
-                            await dao.set_plan_status(db, plan_id, "done", session_id=session_id)
             if linked is not None and context and context.workspace:
                 workspace = context.workspace
                 if workspace.task.task_id == work_task_id:

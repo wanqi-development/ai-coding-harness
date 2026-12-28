@@ -31,20 +31,20 @@ class CoderTarget:
             if (row is None or row.task.status not in dao.ACTIVE_TASK_STATUSES or row.task.user_id != self.user_id
                     or (row.task.plan_id, row.pull_request_id) != (task.plan_id, task.pull_request_id)
                     or (row.branch or None, row.base_ref or None) != (task.branch, task.base_ref)):
-                raise ValueError("任务、关联 PR 或分支已变化，请重新核对工作区。")
+                raise ValueError("任务、关联 PR 或分支已变化。")
             if row.pull_request_id is not None and (not row.pull or row.pull.state != "open"):
-                raise ValueError("关联 PR 已结束或无法核验，请重新核对工作区。")
+                raise ValueError("关联 PR 已结束或无法核验。")
             if task.plan_id is None or task.plan_read_only:
                 return
             plan = await dao.get_plan(db, session_id=task.session_id, plan_id=task.plan_id)
             if plan is None or plan.format_version not in (1, STRUCTURED_FORMAT):
                 raise ValueError("方案不存在或版本不受支持。")
-            if plan.status != "executing" and not (plan.format_version == 1 and plan.status == "pending"):
-                raise ValueError("方案不在可实施状态，请重新确认原目标。")
+            if plan.status != "executing":
+                raise ValueError("方案不在可实施状态。")
             stages = await list_repository_stages(db, session_id=task.session_id, plan_id=task.plan_id)
             stage = next_repository_stage(stages)
             if stages and (stage is None or stage.binding.id != task.session_repo_id):
-                raise ValueError("方案仓库阶段已变化，请重新核对交付进度。")
+                raise ValueError("方案仓库阶段已变化。")
 
     @classmethod
     def capture(cls, turn: TurnContext) -> CoderTarget:
@@ -60,7 +60,7 @@ class CoderTarget:
             or getattr(sandbox, "generation", None) is None or getattr(runtime, "credential_version", None) is None
             or turn.binding_failed or turn.target_scope.failure
         ):
-            raise ValueError("会话、仓库或沙箱与当前任务不一致，请重新核对工作区。")
+            raise ValueError("会话、仓库或沙箱与当前任务不一致。")
         scope = turn.target_scope
         if any(getattr(scope, key) not in (None, getattr(task, key)) for key in (
             "task_id", "session_repo_id", "plan_id", "pr_number", "review_id", "operation",
@@ -70,7 +70,7 @@ class CoderTarget:
         authority = None if task.plan_read_only else task.plan_id
         if (plan.awaiting_confirmation_id is not None or plan.confirmed_plan_id != authority
                 or (task.plan_id is not None and plan.plan_id != task.plan_id)):
-            raise ValueError("方案或实施权限已变化，请核对原任务。")
+            raise ValueError("方案或实施权限已变化。")
         if task.operation == "repair":
             if not (task.review_id and task.submission_id and task.reviewed_sha):
                 raise ValueError("缺少原任务的审查或提交快照。")
