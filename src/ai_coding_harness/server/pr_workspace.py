@@ -38,22 +38,29 @@ def pull_refs(pull: dict[str, Any]) -> dict[str, str] | None:
 
 def sync_command(
     *, repo_url: str, repo_dir: str, head_ref: str, head_sha: str, verify_origin: bool = False,
+    require_existing: bool = True,
 ) -> str:
     """快进落后分支，保留已包含 PR head 的本地提交。"""
     origin_check = '[ "$(git remote get-url origin)" = "$repo_url" ] || exit 41' if verify_origin else ""
+    missing = 'echo "__HARNESS_WORKSPACE_MISSING__"; exit 46' if require_existing else (
+        'mkdir -p "$(dirname "$repo_dir")"\n  git clone --branch "$head_ref" -- "$repo_url" "$repo_dir"'
+    )
     dirty_branch_check = '&& [ "$(git symbolic-ref --quiet --short HEAD)" = "$head_ref" ]'
     return f"""set -eu
 repo_url={shlex.quote(repo_url)}
 repo_dir={shlex.quote(repo_dir)}
 head_ref={shlex.quote(head_ref)}
 head_sha={shlex.quote(head_sha)}
-if [ ! -d "$repo_dir/.git" ]; then
-  if [ -e "$repo_dir" ]; then
-    echo "__HARNESS_REPO_NOT_GIT__"
-    exit 41
-  fi
-  mkdir -p "$(dirname "$repo_dir")"
-  git clone "$repo_url" "$repo_dir"
+[ ! -L "$repo_dir" ] || exit 41
+[ ! -L "$(dirname "$repo_dir")" ] || exit 41
+[ ! -L "$(dirname "$(dirname "$repo_dir")")" ] || exit 41
+if [ ! -e "$repo_dir" ]; then
+  {missing}
+elif [ ! -d "$repo_dir/.git" ] || [ -L "$repo_dir/.git" ]; then
+  echo "__HARNESS_REPO_NOT_GIT__"
+  exit 41
+else
+  [ "$(git -C "$repo_dir" symbolic-ref --quiet HEAD)" = "refs/heads/$head_ref" ] || exit 41
 fi
 cd "$repo_dir"
 {origin_check}
@@ -101,6 +108,8 @@ echo "__HARNESS_SYNCED__ $current_sha"
 
 
 def _failure_message(output: str, number: int) -> str:
+    if "__HARNESS_WORKSPACE_MISSING__" in output:
+        return f"PR #{number} 已准备的任务工作区不存在，禁止自动重建。"
     if "__HARNESS_REPO_NOT_GIT__" in output:
         reason = "项目目录存在但不是 git 仓库"
     elif "__HARNESS_WORKTREE_DIRTY__" in output:
@@ -126,6 +135,7 @@ async def sync_pull_workspace(
     repo_dir: str,
     pull: dict[str, Any],
     verify_origin: bool = False,
+    require_existing: bool = True,
 ) -> PullSyncResult:
     number = int(str(pull.get("number") or 0))
     head_ref, head_sha = pull_head(pull)
@@ -140,7 +150,7 @@ async def sync_pull_workspace(
         repo_dir=repo_dir,
         head_ref=head_ref,
         head_sha=head_sha,
-        verify_origin=verify_origin,
+        verify_origin=verify_origin, require_existing=require_existing,
     )
     try:
         result = await runtime.sandbox.run(

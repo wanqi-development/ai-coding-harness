@@ -248,6 +248,7 @@ class WorkspaceManager:
 
     async def prepare_pull(
         self, session: Session, runtime: SandboxRuntime, *, number: int, binding_id: int | None, task_id: int,
+        require_existing: bool, expected_branch: str,
     ) -> tuple[Session, Workspace]:
         from ai_coding_harness.server.pr_workspace import pull_head, pull_refs, sync_pull_workspace
         from ai_coding_harness.tools.pr_client import PrLookupError
@@ -268,9 +269,12 @@ class WorkspaceManager:
             raise ValueError(f"PR #{number} 来自其他仓库，不能用当前仓库凭据直接续接。")
         if pull.state != "open" or not refs or refs["base"] == refs["head"] or not pull_head(raw)[1]:
             raise ValueError(f"PR #{number} 不可续接，或缺少可信的分支和提交信息。")
+        if refs["head"] != expected_branch:
+            raise ValueError("PR 来源分支与登记的任务分支不一致，已保留原工作区。")
         directory = (self._root / "tasks" / str(task_id) / str(binding.repository_id)).as_posix()
         sync = await sync_pull_workspace(
             runtime, repo_url=repo.web_url, repo_dir=directory, pull=raw, verify_origin=True,
+            require_existing=require_existing,
         )
         if not sync.ok:
             raise ValueError(sync.message)

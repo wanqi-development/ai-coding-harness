@@ -75,6 +75,7 @@ async def bind_work_target(manager, database, records, session, runtime, target:
     elif number:
         scoped, workspace = await manager.workspaces.prepare_pull(
             session, runtime, number=number, binding_id=key, task_id=row.task_id,
+            expected_branch=row.branch, require_existing=row.prepared or bool(saved) or target.operation == "deliver",
         )
     else:
         scoped, workspace = await manager.workspaces.prepare_checkout(

@@ -316,6 +316,9 @@ async def test_pr_review_without_plan_or_submission_reuses_pr_task_checkout(tmp_
         assert bound.task.pr_number == 7 and bound.task.repo_dir == "/pulls/pr-7"
         assert bound.task.reviewed_sha == "b" * 40 and bound.task.progress_sha == "c" * 40
         prepare.assert_awaited_once()
+        assert not prepare.await_args.kwargs["require_existing"]
+        await bind_work_target(manager, db, None, db.owner, object(), target)
+        assert prepare.await_args.kwargs["require_existing"]
 
 
 async def test_alternative_identifiers_must_resolve_the_same_persisted_task(tmp_path):
