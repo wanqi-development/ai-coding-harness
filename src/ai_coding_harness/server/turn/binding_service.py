@@ -4,7 +4,9 @@ import asyncio
 import hashlib
 import json
 import logging
+import shlex
 from collections.abc import Awaitable, Callable
+from datetime import timedelta
 from typing import Any
 
 from ai_coding_harness.agent.turn_context import TurnContext
@@ -164,6 +166,16 @@ class WorkspaceBindingService:
                     and task.plan_id == snapshot["plan_id"] and cached[0].target_binding == binding
                     and task.pull_request_id == row["pull_request_id"] and row["pr_state"] not in {"closed", "merged"}
                 ):
+                    if task_id:
+                        directory = shlex.quote(task.repo_dir)
+                        result = await runtime.sandbox.run(
+                            f'set -eu\n[ ! -L {directory} ]\ncd {directory}\n[ ! -L .git ]\n[ -e .git ]\n'
+                            'git rev-parse --verify HEAD >/dev/null',
+                            timeout=timedelta(seconds=10),
+                        )
+                        if result.exit_code != 0:
+                            del turn.resources[resource]
+                            raise BindingError("WORKSPACE_UNAVAILABLE", "原任务工作区缺失或异常，禁止自动重建。")
                     return resource
             scoped, workspace = await self._bind_fn(
                 self._manager, self._database, self._records, session, runtime,

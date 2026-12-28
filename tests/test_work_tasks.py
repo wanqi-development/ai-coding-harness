@@ -204,7 +204,14 @@ async def test_multi_document_prepares_only_requested_repository_and_restores(tm
             assert sum(row["prepared"] for row in rows[0]["repositories"]) == n + 1
         before = sandbox.run.await_count
         assert await turn.binding_service.prepare(turn, keys[-1], existing=True) == (task_id, keys[-1])
-        assert sandbox.run.await_count == before
+        assert sandbox.run.await_count == before + 1
+        assert "git clone" not in sandbox.run.await_args.args[0]
+        sandbox.run.return_value.exit_code = 1
+        with pytest.raises(BindingError, match="工作区"):
+            await turn.binding_service.prepare(turn, keys[-1])
+        assert (task_id, keys[-1]) not in turn.resources
+        sandbox.run.return_value.exit_code = 0
+        await turn.binding_service.prepare(turn, keys[-1])
         turn.approval_task = turn.resources[(task_id, keys[-1])][1].task
         collector = SimpleNamespace(
             snapshot=lambda: SimpleNamespace(text="", parts=[], run_events=[]),
@@ -364,6 +371,7 @@ async def test_parallel_access_is_scoped_and_failure_is_local(tmp_path):
                                operation=target.operation, branch="test", base_ref="main")
             return session.for_repository(key), Workspace(runtime.sandbox, pair, task)
 
+        turn.runtime.sandbox = SimpleNamespace(run=AsyncMock(return_value=SimpleNamespace(exit_code=0)))
         turn.binding_service._bind_fn = prepare
 
         async def access(key):
