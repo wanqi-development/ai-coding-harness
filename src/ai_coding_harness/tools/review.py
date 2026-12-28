@@ -63,6 +63,7 @@ class ReviewContext:
     dynamic: bool = False
     settings: Settings | None = None
     user_id: int | None = None
+    coding: bool = False
 
 
 @dataclass(frozen=True)
@@ -511,6 +512,19 @@ def build_review_tools(ctx: ReviewContext) -> list[BaseTool]:
             payload = None
         if not payload:
             return tool_error("REVIEW_NOT_FOUND", "指定范围内没有可读取的审查报告。")
+        if ctx.coding and payload.get("task_id") and payload.get("session_repo_id"):
+            key = payload["task_id"], payload["session_repo_id"]
+            # A lookup never touches Git. The next task access must not trust a
+            # cached checkout from before the repair request.
+            turn.review_checks[key] = payload["review_id"], payload["head_sha"]
+            cached = turn.resources.get(key)
+            source = cached[1].source if cached else None
+            payload = {**payload, "repair_basis": {
+                "reviewed_sha": payload["head_sha"],
+                "last_checked_pr_head": source.remote if source else None,
+                "last_checked_local_head": source.local if source else None,
+                "instruction": "原报告仅对应 reviewed_sha。修复前按本次核验的代码逐项确认，不沿用旧结论。",
+            }}
         return json.dumps(payload, ensure_ascii=False)
 
     tools = [save_review, getReview]

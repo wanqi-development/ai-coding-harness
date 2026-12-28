@@ -237,10 +237,20 @@ class BoundaryMiddleware(AgentMiddleware, MiddlewareProvider):
                                 return self._tool_error(request, tool_error(
                                     "WORKSPACE_UNAVAILABLE", "读取期间无法核验基础工作区版本，已丢弃本次结果。",
                                 ))
-                        if (workspace and workspace.source and isinstance(result, ToolMessage)
-                                and result.status != "error" and isinstance(result.content, str)
-                                and workspace.source.relation in {"advanced", "dirty", "diverged", "behind"}):
-                            return result.model_copy(update={"content": workspace.source.message + "\n" + result.text})
+                        if (workspace and workspace.source and name in {"execute", "ls", "glob", "grep", "read_file"}
+                                and isinstance(result, ToolMessage) and result.status != "error"
+                                and isinstance(result.content, str) and turn.workspace is workspace):
+                            details = workspace.details or {}
+                            reviewed = details.get("repair_review_sha") or workspace.task.reviewed_sha
+                            if reviewed:
+                                prefix = f"原审查提交 {reviewed}，按当前代码逐项核实。"
+                                if workspace.source.blocked:
+                                    prefix += "当前同步受阻，不能确认新版修复结果。"
+                                return result.model_copy(update={
+                                    "content": prefix + workspace.source.message + "\n" + result.text,
+                                })
+                            if workspace.source.blocked or workspace.source.relation == "advanced":
+                                return result.model_copy(update={"content": workspace.source.message + "\n" + result.text})
                         return result
                     except GraphInterrupt:
                         turn.approval_task = turn.task

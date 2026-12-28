@@ -332,6 +332,10 @@ class TestIntentDirectives:
         assert "由系统根据 task_id 复用任务已有工作区" in MAIN_AGENT_PROMPT
         assert "PR 关联不改变任务的工作区归属" in MAIN_AGENT_PROMPT
         assert "真实 PR 继续按 PR 编号绑定" not in MAIN_AGENT_PROMPT
+        for prompt in (MAIN_AGENT_PROMPT, CODER_PROMPT):
+            assert "仍存在、已解决、实现变化、不适用、无法确认" in prompt
+            assert "不强制完整重审" in prompt
+            assert "新版全量审查" in prompt
 
     def test_memory_rules_are_split_between_stable_rules_and_turn_payload(self) -> None:
         assert "save_repo_memory" not in CODING_PROMPT

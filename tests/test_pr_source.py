@@ -1,13 +1,16 @@
 """Real source refs, with independent clones and linked task checkouts."""
 
 import asyncio
+import json
 import shutil
 import subprocess
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import AsyncMock, patch
 
 import pytest
 
+from ai_coding_harness.db import dao
 from ai_coding_harness.server.pr_workspace import check_source
 from ai_coding_harness.server.task_git import TaskGit
 from tests.git_repo import GIT, git, requires_git
@@ -95,10 +98,7 @@ async def test_source_relations_and_races(source):
 
 @requires_git
 async def test_binding_preserves_watermark_across_poll_and_resume(source, tmp_path):
-    from unittest.mock import AsyncMock
-
     from ai_coding_harness.config import Settings
-    from ai_coding_harness.db import dao
     from ai_coding_harness.server.pull_tracking import PullTracker
     from ai_coding_harness.server.turn.task_target import WorkTarget, bind_work_target
     from ai_coding_harness.session.workspace import WorkspaceManager
@@ -177,8 +177,6 @@ async def test_binding_preserves_watermark_across_poll_and_resume(source, tmp_pa
 
 
 async def test_write_gate_and_push_recheck(monkeypatch):
-    from unittest.mock import AsyncMock
-
     from langchain.agents.middleware import ToolCallRequest
     from langchain_core.messages import ToolMessage
 
@@ -222,3 +220,35 @@ async def test_write_gate_and_push_recheck(monkeypatch):
     assert result.status == "error" and "分叉" in result.text
     assert service.check_remote.await_args.kwargs == {"observe": True}
     handler.assert_awaited_once()
+
+
+async def test_coding_rechecks_old_review_without_replacing_it(tmp_path):
+    from ai_coding_harness.server.pr_workspace import SourceState
+    from ai_coding_harness.tools.review import ReviewContext, build_review_tools
+    from tests.test_work_tasks import _context, _database
+    from tests.turn_context import tool_config
+
+    async with _database(tmp_path) as (db, _):
+        session, key = db.owner, db.binding_id
+        turn = _context(db)
+        turn.task_id = 10
+        original = {
+            "review_id": 8, "task_id": 10, "session_repo_id": key, "pull_request_id": 9,
+            "head_sha": "c" * 40, "report_markdown": "C only",
+            "findings": [{"finding_id": 1, "title": "fixed in D"}, {"finding_id": 2, "title": "still open"}],
+        }
+        source = SourceState("equal", "d" * 40, "d" * 40)
+        turn.resources[10, key] = session, SimpleNamespace(source=source, task=SimpleNamespace(pull_request_id=9))
+        with patch.object(dao, "read_session_review", AsyncMock(return_value=original)):
+            for coding in (False, True):
+                ctx = ReviewContext(db, session.db_id, "", "", "", "", None, coding=coding)
+                get = next(t for t in build_review_tools(ctx) if t.name == "getReview")
+                report = json.loads(await get.ainvoke({"review_id": 8}, config=tool_config(turn)))
+                if not coding:
+                    assert report == original and not turn.review_checks
+                    continue
+                assert report["head_sha"] == "c" * 40 and report["report_markdown"] == "C only"
+                assert report["findings"] == original["findings"] and "repair_basis" not in original
+                assert report["repair_basis"]["last_checked_pr_head"] == "d" * 40
+                assert report["repair_basis"]["reviewed_sha"] == "c" * 40
+                assert turn.review_checks[10, key] == (8, "c" * 40)

@@ -195,7 +195,8 @@ class WorkspaceBindingService:
                         and version and version.configured == configured):
                     await workspace.check_base(scoped.repo.web_url)
                     return resource
-            if cached and task_id:
+            review = turn.review_checks.get(resource)
+            if cached and task_id and not (review and pull_id):
                 task = cached[1].task
                 if (
                     row["prepared"] and task.operation == operation and task.branch == row["branch"]
@@ -231,6 +232,12 @@ class WorkspaceBindingService:
                 message = f"任务 {task_id} · {binding.full_name} {workspace.source.message}"
                 if turn.events.workspace_notice:
                     await turn.events.workspace_notice(message)
+            if review and workspace.source:
+                if turn.review_checks.get(resource) == review:
+                    del turn.review_checks[resource]
+                workspace = replace(workspace, details={
+                    **(workspace.details or {}), "repair_review_id": review[0], "repair_review_sha": review[1],
+                })
             turn.resources[resource] = scoped, workspace
             return resource
 

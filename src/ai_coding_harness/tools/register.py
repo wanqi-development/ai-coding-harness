@@ -162,6 +162,7 @@ def build_main_tools(
         settings=settings,
         dynamic=True,
         user_id=user_id,
+        coding=form == ORCHESTRATE_FORM,
     )
     work_task_ctx = WorkTaskContext(
         database,
