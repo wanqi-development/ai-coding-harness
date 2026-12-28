@@ -139,7 +139,8 @@ class TurnContext:
         self.memory_attempted: set[int] = set()
         self.memory_warnings: set[int] = set()
         self.pull_sync: dict[int, dict] = {}
-        self.pull_locks: dict[int, asyncio.Lock] = {}
+        # Registered pull IDs for refreshes, (repository_id, number) for unregistered platform calls.
+        self.pull_locks: dict[int | tuple[int, int], asyncio.Lock] = {}
         self.binding_receipts: dict[str, tuple[str, str]] = {}
         self.base_workspace = (session, runtime)
         self.request = request

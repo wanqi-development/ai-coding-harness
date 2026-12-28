@@ -18,9 +18,10 @@ from ai_coding_harness.config import Settings
 from ai_coding_harness.core.tool_errors import BindingError
 from ai_coding_harness.db import dao
 from ai_coding_harness.db.dao.session_repositories import add_binding, list_bindings
-from ai_coding_harness.db.models import WorkTask
+from ai_coding_harness.db.models import User, WorkTask
 from ai_coding_harness.safety.policy import policy_for
 from ai_coding_harness.server.pull_tracking import resolve_pull_repository
+from ai_coding_harness.tools.git import build_pr_tools
 from ai_coding_harness.tools.register import build_main_tools
 from tests.test_reviews import _store
 from tests.test_work_tasks import _context, _database
@@ -148,3 +149,46 @@ async def test_platform_calls_through_middleware_never_prepare_code(tmp_path, mo
         with pytest.raises(AssertionError, match="physical checkout"):
             await call("prepare_pr_review", number=7, session_repo_id=b)
         assert "TASK_REQUIRED" in await call("create_pr", title="t", body="b", session_repo_id=b)
+
+
+async def test_concurrent_close_lost_response_and_revoked_access(tmp_path, monkeypatch):
+    async with _database(tmp_path) as (db, uid):
+        turn = _context(db)
+        state = "open"
+
+        async def read(**kwargs):
+            return {"number": 7, "state": state, "updated_at": (
+                "2026-12-10T00:00:00Z" if state == "open" else "2026-12-11T00:00:00Z"
+            )}
+
+        async def close(**kwargs):
+            nonlocal state
+            await asyncio.sleep(0)
+            state = "closed"
+            raise httpx.ReadTimeout("lost response")
+
+        client = SimpleNamespace(get_pull=AsyncMock(side_effect=read), close_pull=AsyncMock(side_effect=close),
+                                 comment_pr=AsyncMock(return_value={}))
+        factory = Mock(return_value=client)
+        monkeypatch.setattr("ai_coding_harness.tools.git.build_git_client", factory)
+        tools = {t.name: t for t in build_pr_tools(
+            Settings(_env_file=None), db.owner.repo, database=db, session_id=db.owner.db_id, user_id=uid,
+        )}
+        factory.assert_not_called()
+        args = {"number": 7, "comment": "confirmed"}
+        results = await asyncio.gather(*(tools["close_pr"].ainvoke(args, config=tool_config(turn)) for _ in range(2)))
+        assert sum("已关闭" in result for result in results) == 1
+        assert sum("未重复关闭" in result for result in results) == 1
+        client.close_pull.assert_awaited_once()
+        client.comment_pr.assert_awaited_once()
+        assert client.get_pull.await_count == 3
+        factory.reset_mock()
+        async with db.session() as sql:
+            user = await sql.get(User, uid)
+            user.is_active = False
+        for name, values in [
+            ("get_pr_info", {"source": "owner/repo"}), ("list_pr_comments", {"number": 7}),
+            ("comment_pr", {"number": 7, "body": "no"}), ("close_pr", args),
+        ]:
+            assert "REPOSITORY_MISMATCH" in await tools[name].ainvoke(values, config=tool_config(turn))
+        factory.assert_not_called()
