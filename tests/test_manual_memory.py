@@ -98,7 +98,7 @@ async def test_multiple_repositories_requires_binding_and_preserves_active_task(
     env.model.ainvoke.assert_not_awaited()
     assert (await refresh(env, turn))["updated"]
     assert turn.session is session and turn.runtime is runtime and turn.task == task
-    assert set(turn.memory_status) == {env.rid}
+    assert turn.memory_attempted == {env.rid}
     assert env.service.workspaces.resolve_repository_base.await_args.args[0].target_binding.id == env.db.binding_id
 
 

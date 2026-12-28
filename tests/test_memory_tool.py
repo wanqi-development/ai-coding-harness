@@ -103,7 +103,6 @@ def _context(backend: _FakeBackend) -> TurnContext:
     assert binding is not None
     task = TaskContext(session.db_id, binding.id, "/project")
     turn = TurnContext(session, Workspace(None, backend, task), TurnRequest())
-    turn.memory_status[binding.repository_id] = "ready"
     return turn
 
 
@@ -251,14 +250,15 @@ async def test_read_tool_loads_one_document_from_the_index():
         domain="payment",
     )
 
-    text = await _invoke(_tool(backend, "read_repo_memory"), backend, {"path": "features/payment-refund.md"})
-    missing = await _invoke(_tool(backend, "read_repo_memory"), backend, {"path": "features/not-found.md"})
+    reader, _ = memory_mod.build_memory_tools(memory_mod.MemoryContext("gitee", "acme", "demo", backend))
+    text = await _invoke(reader, backend, {"path": "features/payment-refund.md"})
+    missing = await _invoke(reader, backend, {"path": "features/not-found.md"})
 
     assert "sequenceDiagram" in text
     assert "文档不存在" in missing
 
 
-async def test_dynamic_memory_tool_uses_the_current_repository_and_fails_without_context():
+async def test_dynamic_memory_tool_never_falls_back_to_raw_backend_without_service():
     first = _FakeBackend()
     second = _FakeBackend()
     first.files[INDEX] = "first repository memory"
@@ -269,11 +269,10 @@ async def test_dynamic_memory_tool_uses_the_current_repository_and_fails_without
     task = TaskContext(session.db_id, 1, "/project/second")
     turn = TurnContext(session, Workspace(None, second, task), TurnRequest())
 
-    turn.memory_status[session.target_binding.repository_id] = "ready"
     output = await tool.ainvoke({"path": "index"}, config=tool_config(turn))
     no_context = await tool.ainvoke({"path": "index"})
 
-    assert output.startswith("second repository memory")
+    assert output.startswith("仓库记忆不可用")
     assert no_context.startswith("仓库记忆不可用")
 
 
@@ -281,7 +280,8 @@ async def test_staging_creates_gaps_and_risks_skeletons(clock):
     backend = _FakeBackend()
     await _save(backend, kind="profile", content="- **技术栈**：Python")
 
-    index = await _invoke(_tool(backend, "read_repo_memory"), backend, {"path": "index"})
+    reader, _ = memory_mod.build_memory_tools(memory_mod.MemoryContext("gitee", "acme", "demo", backend))
+    index = await _invoke(reader, backend, {"path": "index"})
 
     assert "`working/gaps.md`" in index
     assert "`working/risks.md`" in index
@@ -362,7 +362,7 @@ async def test_planning_read_does_not_migrate_or_expose_a_writer(clock, role):
     tools = _planning_tools(backend, role)
     text = await _invoke(tools["read_repo_memory"], backend, {"path": "index"})
 
-    assert "## 二、目录与模块" in text
+    assert "仓库记忆不可用" in text
     assert backend.files[INDEX] == legacy
     assert backend.writes == []
     assert backend.edits == []

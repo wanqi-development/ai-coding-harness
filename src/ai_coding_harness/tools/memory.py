@@ -157,40 +157,41 @@ def build_refresh_memory_tool(session, service, *, role: str) -> BaseTool:
         rid = scoped.target_binding.repository_id
         async with turn.memory_lock:
             result = await service.refresh_manual(scoped, turn.base_workspace[1], role=role)
+            turn.memory_attempted.add(rid)
             if result["status"] == "ready":
-                turn.memory_status[rid] = "ready"
                 turn.memory_warnings.discard(rid)
             else:
                 turn.memory_warnings.add(rid)
-                turn.memory_status[rid] = await service.published_status(scoped, turn.base_workspace[1])
         return json.dumps({"session_repo_id": session_repo_id, **result}, ensure_ascii=False)
 
     return refresh
 
 
-def build_memory_tools(ctx: MemoryContext, *, service=None) -> list[BaseTool]:
+def build_memory_tools(ctx: MemoryContext, *, service=None, model_role="orchestrate") -> list[BaseTool]:
     """对话只读已发布文档，内部暂存区使用同一套模板渲染写入。"""
     allowed = SAVE_KINDS if ctx.allowed_kinds is None else ctx.allowed_kinds
 
-    def active_context() -> MemoryContext | None:
+    async def read_published(raw, key):
         turn = current_turn()
-        if ctx.dynamic:
-            if turn is None:
-                return None
-            if not isinstance(turn, TurnContext) or turn.workspace is None or turn.session.repo is None:
-                return None
-            if (turn.memory_status.get(turn.session.target_binding.repository_id) not in {"ready", "stale"}):
-                return None
-            if (ctx.session_id is not None and turn.session.db_id != ctx.session_id
-                    or ctx.user_id is not None and turn.session.user_id != ctx.user_id):
-                return None
-            repo = turn.session.repo
-            return MemoryContext(
-                platform=repo.platform.value, owner=repo.owner, repo=repo.repo,
-                backend=turn.runtime.backend, prefix=ctx.prefix,
-                allowed_kinds=ctx.allowed_kinds, persist_migration=False,
-            )
-        return ctx
+        if not isinstance(turn, TurnContext) or service is None:
+            return "仓库记忆不可用，请直接核验代码。"
+        session = turn.base_workspace[0]
+        if (session.db_id, session.user_id) != (ctx.session_id, ctx.user_id):
+            return "仓库记忆不可用，当前会话或用户不匹配。"
+        if key is None:
+            if len(session.repositories) != 1:
+                return "无法唯一确定目标仓库，请指定 session_repo_id。"
+            key = next(iter(session.repositories))
+        if key not in session.repositories:
+            return "目标仓库未绑定到本会话。"
+        binding = session.get_repository(key)
+        repo = session.for_repository(key).repo
+        logical = memory_path(repo.platform.value, repo.owner, repo.repo, ctx.prefix)
+        if raw in {"index", "index.md", logical}:
+            result = await service.conversation_index(turn, key, model_role)
+        else:
+            result = await service.read_document(session, key, raw)
+        return result.model_text(warning=binding.repository_id in turn.memory_warnings)
 
     def paths(active: MemoryContext) -> tuple[str, str]:
         return (
@@ -246,28 +247,14 @@ def build_memory_tools(ctx: MemoryContext, *, service=None) -> list[BaseTool]:
         `architecture/overview.md`。本工具一次只读一份，不做搜索。
         """
         raw = str(path or "").strip()
-        turn = current_turn()
-        if (ctx.dynamic and service is not None and isinstance(turn, TurnContext)
-                and turn.workspace and turn.session.target_binding
-                and turn.session.db_id == ctx.session_id
-                and turn.session.user_id == ctx.user_id):
-            rid = turn.session.target_binding.repository_id
-            if rid not in turn.memory_status:
-                turn.memory_status[rid] = await service.published_status(turn.session, turn.runtime)
-        active = active_context()
-        if active is None:
-            return "仓库记忆不可用：请核对仓库绑定和已发布版本，必要时直接核验代码。"
-        index_path, root_path = paths(active)
         if not raw:
             return "path 不能为空。"
+        if ctx.dynamic:
+            return await read_published(raw, session_repo_id)
+        active = ctx
+        index_path, root_path = paths(active)
         try:
             if raw in {"index", "index.md"} or raw == index_path:
-                if ctx.dynamic:
-                    text, _ = await ensure_memory_pack(
-                        active.backend, index_path=index_path, owner=active.owner,
-                        repo=active.repo, now=now_stamp(), persist=False,
-                    )
-                    return text or "仓库记忆暂不可用，请直接核验代码。"
                 text, _ = await ensure_index(active, index_path, root_path, persist=active.persist_migration)
                 return text
             target = document_path_for_access(root_path, raw)
@@ -310,9 +297,7 @@ def build_memory_tools(ctx: MemoryContext, *, service=None) -> list[BaseTool]:
         gaps / risks 至少提供一项证据：`source_paths` 写仓库相对的代码依据，
         `verified_commit` 写真实提交 SHA。
         """
-        active = active_context()
-        if active is None:
-            return "仓库记忆不可写：当前轮次没有已绑定的目标仓库。"
+        active = ctx
         index_path, root_path = paths(active)
         if kind not in allowed:
             return f"当前角色不能写 kind={kind}。允许的类型：" + " / ".join(sorted(allowed))

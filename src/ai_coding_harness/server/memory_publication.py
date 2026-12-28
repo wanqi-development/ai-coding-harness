@@ -46,6 +46,19 @@ async def read_publication(store, index, rid):
     return result
 
 
+async def published_text(store, publication, key):
+    """Verify owned content. The two independent sidecars are authorized by the catalog."""
+    item = await store.aget(MEMORIES_NAMESPACE, key)
+    if item is None:
+        return None
+    text = item.value["content"]
+    if not isinstance(text, str):
+        raise TypeError("记忆文档格式无效。")
+    if not key.endswith(_INDEPENDENT) and _digest(item.value) != publication.digests.get(key):
+        raise ValueError("记忆文档与发布记录不一致。")
+    return text
+
+
 async def intact(store, publication):
     files = await store.abatch([GetOp(MEMORIES_NAMESPACE, key) for key in publication.digests])
     return all(item and _digest(item.value) == digest

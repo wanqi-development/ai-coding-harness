@@ -100,8 +100,8 @@ class TurnContext:
         "expired_credential_names",
         "guard",
         "handoff",
+        "memory_attempted",
         "memory_lock",
-        "memory_status",
         "memory_warnings",
         "opened_task",
         "plan",
@@ -130,7 +130,7 @@ class TurnContext:
         self.binding_version = 2
         self.binding_lock = asyncio.Lock()
         self.memory_lock = asyncio.Lock()
-        self.memory_status: dict[int, str] = {}
+        self.memory_attempted: set[int] = set()
         self.memory_warnings: set[int] = set()
         self.pull_sync: dict[int, dict] = {}
         self.pull_locks: dict[int, asyncio.Lock] = {}

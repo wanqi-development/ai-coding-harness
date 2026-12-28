@@ -205,9 +205,9 @@ def build_main_tools(
             dynamic=True,
             session_id=session.db_id,
             user_id=user_id,
-        )
+        ), service=repository_memory, model_role=form,
     )
-    pool.update({tool.name: tool for tool in _require(memory_tools, backend is not None, "工作区后端尚未就绪。")})
+    pool.update({tool.name: tool for tool in memory_tools})
     if form in (ORCHESTRATE_FORM, PLAN_FORM):
         reader = "planner" if form == PLAN_FORM else "coding"
         pool.update({t.name: t for t in build_plan_tools(database, session, settings, reader=reader)})
@@ -317,10 +317,9 @@ def build_subagent_tools(
                 dynamic=True,
                 session_id=session.db_id,
                 user_id=session.user_id,
-            ), service=repository_memory,
+            ), service=repository_memory, model_role=role,
         )
     )
-    memory_tools = _require(memory_tools, backend is not None, "工作区后端尚未就绪。")
     memory_reads = _by_name(memory_tools, "read_repo_memory")
     environment_tools = (
         build_environment_tools(

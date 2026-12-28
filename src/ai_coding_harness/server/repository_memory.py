@@ -5,14 +5,14 @@ from __future__ import annotations
 import asyncio
 import contextvars
 import logging
+from collections import OrderedDict
 from contextlib import nullcontext
 from dataclasses import dataclass, field
-from datetime import UTC, datetime, timedelta
 from pathlib import PurePosixPath
 from time import perf_counter
 
 from ai_coding_harness.agent.profiles import ORCHESTRATE_FORM
-from ai_coding_harness.backends.composite import MEMORIES_NAMESPACE, memory_store_key
+from ai_coding_harness.backends.composite import memory_store_key
 from ai_coding_harness.db import dao
 from ai_coding_harness.db.dao.session_repositories import has_repository_access
 from ai_coding_harness.safety.credential_pii import credential_terms
@@ -26,6 +26,7 @@ from .memory_publication import (
     publish_documents,
     read_publication,
 )
+from .memory_read import MemoryRead, claim_expired, read_latest
 from .memory_snapshot import _SHA, read_snapshot
 
 logger = logging.getLogger(__name__)
@@ -93,6 +94,7 @@ class RepositoryMemoryService:
         self.workspaces = workspaces
         self.model_for = model_for
         self.settings_for = settings_for
+        self._defaults = OrderedDict()
 
     async def ensure_initialized(self, session, runtime, role: str) -> str:
         """Run outside the parent LangGraph callback, conversation and tool contexts."""
@@ -101,35 +103,48 @@ class RepositoryMemoryService:
         except Exception:  # noqa: BLE001 - optional enrichment must not abort the turn
             return "unavailable"
 
-    async def published_status(self, session, runtime):
-        """Read-only fallback for a failed refresh or a reviewer without automatic injection."""
-        try:
-            binding = session.target_binding
-            settings = self.settings_for(session)
-            if (not binding or not session.user_id or not session.repo
-                    or session.runtime_settings and session.runtime_settings.user_id != session.user_id):
-                return "unavailable"
-            async with self.database.session() as db:
-                if not await has_repository_access(db, session, binding):
-                    return "unavailable"
-                state = await dao.get_memory_state(db, repository_id=binding.repository_id)
-            if not state or not state.commit_sha:
-                return "unavailable"
-            repo = session.repo
-            base = settings.default_branch_for(repo.platform).strip()
-            if not base:
-                async with asyncio.timeout(settings.model_primary_timeout_seconds):
-                    base, _ = await remote_target(_platform_client(settings, repo), repo, base)
-            if state.base_ref != base:
-                return "conflict"
-            index = memory_store_key(repo.platform.value, repo.owner, repo.repo)
-            item = await self.store.aget(MEMORIES_NAMESPACE, index)
-            if not item or not item.value.get("content"):
-                return "unavailable"
-            return "ready" if state.status == "ready" else "stale"
-        except Exception as exc:  # noqa: BLE001 - never inject an unverified version
-            logger.warning("memory_read unavailable: %s", type(exc).__name__)
-            return "unavailable"
+    def _remember_default(self, session, branch):
+        key = (session.user_id, session.target_binding.repository_id)
+        self._defaults[key] = (perf_counter(), branch)
+        self._defaults.move_to_end(key)
+        if len(self._defaults) > 256:
+            self._defaults.popitem(last=False)
+
+    async def read_base(self, scoped):
+        """Reuse the verified default briefly. New turns still request a fresh remote tip."""
+        settings = self.settings_for(scoped)
+        repo = scoped.repo
+        configured = settings.default_branch_for(repo.platform).strip()
+        if configured:
+            return configured
+        key = (scoped.user_id, scoped.target_binding.repository_id)
+        cached = self._defaults.get(key)
+        if cached and perf_counter() - cached[0] < 60:
+            return cached[1]
+        async with asyncio.timeout(settings.model_primary_timeout_seconds):
+            base, _ = await remote_target(_platform_client(settings, repo), repo, "")
+        self._remember_default(scoped, base)
+        return base
+
+    async def read_index(self, session, session_repo_id: int) -> MemoryRead:
+        return await read_latest(self, session, session_repo_id)
+
+    async def read_document(self, session, session_repo_id: int, path: str) -> MemoryRead:
+        return await read_latest(self, session, session_repo_id, path or "")
+
+    async def conversation_index(self, turn, session_repo_id, role):
+        """Only the first actual conversational use may start generation."""
+        session, runtime = turn.base_workspace
+        result = await self.read_index(session, session_repo_id)
+        if result.can_initialize:
+            scoped = session.for_repository(session_repo_id)
+            rid = scoped.target_binding.repository_id
+            async with turn.memory_lock:
+                if rid not in turn.memory_attempted:
+                    turn.memory_attempted.add(rid)
+                    await self.ensure_initialized(scoped, runtime, role)
+            result = await self.read_index(session, session_repo_id)
+        return result
 
     async def refresh_manual(self, session, runtime, *, role):
         """A Coding request always verifies a fresh target snapshot, even without a PR."""
@@ -221,13 +236,17 @@ class RepositoryMemoryService:
         commit = None
         if incremental:
             client = _platform_client(settings, repo)
+            if not base:
+                self._defaults.pop((session.user_id, rid), None)
             base, commit = await remote_target(client, repo, base)
+            if not settings.default_branch_for(repo.platform).strip():
+                self._remember_default(session, base)
             if state.base_ref == base and state.commit_sha == commit and state.status == "ready":
                 trace.mode = "cached"
                 trace.target = commit
                 return "idle"
         elif not base and manual is None and state and state.commit_sha:
-            base, _ = await remote_target(_platform_client(settings, repo), repo, base)
+            base = await self.read_base(session)
         elif not base:
             base, commit = await self.workspaces.resolve_repository_base(session, runtime)
             if manual is not None:
@@ -236,10 +255,9 @@ class RepositoryMemoryService:
             return "conflict"
         if manual is None and not incremental and state and state.base_ref == base and state.commit_sha:
             trace.stage = "read_index"
-            item = await self.store.aget(MEMORIES_NAMESPACE, index)
-            if item and item.value.get("content"):
-                trace.mode = "cached"
-                return "stale" if state.status in {"failed", "refreshing"} else "ready"
+            result = await self.read_index(session, binding.id)
+            trace.mode = "cached"
+            return result.status
         trace.stage = "resolve_base"
         if not incremental and commit is None:
             base, commit = await self.workspaces.resolve_repository_base(session, runtime)
@@ -249,6 +267,8 @@ class RepositoryMemoryService:
             raise ValueError("未核验目标分支。")
         if manual is not None:
             manual.update(base_ref=base, commit_sha=commit, reason="无法领取发布权限，请检查仓库绑定或稍后重试。")
+        if not configured:
+            self._remember_default(session, base)
         trace.target = commit
         trace.stage = "claim"
         timeout = settings.model_primary_timeout_seconds
@@ -261,7 +281,7 @@ class RepositoryMemoryService:
             if incremental and (not row or row.base_ref != base or row.version != state.version or row.commit_sha != state.commit_sha):
                 return "busy"
             if row and row.status in ("initializing", "refreshing"):
-                if row.updated_at > datetime.now(UTC) - timedelta(seconds=timeout + 60):
+                if not claim_expired(row, timeout):
                     return "busy"
                 await dao.finish_memory_update(db, repository_id=rid, version=row.version)
             if not incremental:

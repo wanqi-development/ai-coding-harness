@@ -10,17 +10,13 @@
 
 from __future__ import annotations
 
-import logging
 from collections.abc import Awaitable, Callable
-from typing import Any
 
 from deepagents.backends.protocol import BackendProtocol
 from langchain.agents.middleware import AgentMiddleware, ModelRequest, ModelResponse
 from langchain_core.messages import SystemMessage
 
-from ai_coding_harness.agent.middleware.context_inject import now_stamp
 from ai_coding_harness.agent.middleware.memory_sections import DIGEST_KEYS, digest
-from ai_coding_harness.agent.middleware.repo_memory_pack import ensure_memory_pack
 from ai_coding_harness.agent.profiles import (
     QA_FORM,
 )
@@ -29,8 +25,6 @@ from ai_coding_harness.backends.composite import memory_path
 from ai_coding_harness.config import Settings
 from ai_coding_harness.core.codeplatform import platform_label
 from ai_coding_harness.tools.git import RepoSpec
-
-logger = logging.getLogger(__name__)
 
 #: 注入块的标题。模型靠它认出「记忆已经在上下文里了，别再读一遍」，``prompts.py``
 #: 里那几处措辞认的也是「仓库记忆」这四个字。
@@ -98,12 +92,6 @@ class MemoryMiddleware(AgentMiddleware):
         self._dynamic = dynamic
         self._prefix = prefix
         self._settings = settings
-        #: 本轮要注入的记忆块；``abefore_agent`` 每轮覆盖一次，``None`` ＝ 没得注入。
-        self._memory: str | None = None
-
-    async def abefore_agent(self, state: Any, runtime: Any) -> dict[str, Any] | None:
-        """读一次盘上的记忆，留给 ``awrap_model_call`` 注入。"""
-        return None
 
     def _block(self, text: str | None, *, path: str | None = None) -> str | None:
         """按 ``sections`` 决定注入全文、节选，还是不注入。"""
@@ -114,41 +102,17 @@ class MemoryMiddleware(AgentMiddleware):
         part = digest(text, self._sections)
         return None if not part else _digest_block(path or self._path, part)
 
-    async def _bound_memory(self, turn: TurnContext) -> str | None:
-        repo = turn.session.repo
-        binding = turn.session.target_binding
-        if not repo or not binding:
+    async def _bound_memory(self, turn: TurnContext, key: int) -> str | None:
+        if not self._service:
             return None
-        rid = binding.repository_id
-        stale = False
-        if self._service is not None:
-            async with turn.memory_lock:
-                if rid not in turn.memory_status:
-                    turn.memory_status[rid] = await self._service.ensure_initialized(
-                        turn.session, turn.runtime, self._model_role,
-                    )
-            status = turn.memory_status[rid]
-            if status == "conflict":
-                return "目标分支与共享仓库记忆基准不一致，请统一配置。本轮请直接核验代码。"
-            if status not in {"ready", "stale"}:
-                return "仓库记忆暂不可用。请直接核验代码，不要自行初始化或覆盖记忆。"
-            stale = status == "stale" or rid in turn.memory_warnings
-        path = memory_path(repo.platform.value, repo.owner, repo.repo, self._prefix)
-        try:
-            text, _changed = await ensure_memory_pack(
-                turn.runtime.backend, index_path=path, owner=repo.owner, repo=repo.repo,
-                now=now_stamp(), persist=self._persist_migration,
-            )
-        except Exception as exc:  # noqa: BLE001 - a store outage must not interrupt the main model
-            logger.warning("memory_read repository=%s error=%s", rid, type(exc).__name__)
-            turn.memory_status[rid] = "unavailable"
-            return "仓库记忆读取失败，本轮请直接核验代码。"
-        block = self._block(text, path=path)
+        result = await self._service.conversation_index(turn, key, self._model_role)
+        if result.content is None:
+            return result.model_text()
+        block = self._block(result.content, path=result.path)
         if not block:
             return "没有可用的仓库记忆，请直接核验代码。"
-        if stale:
-            return "仓库记忆刷新尚未成功，以下为同一目标分支的旧版，可能未覆盖最新合并。请直接核验相关代码。\n" + block
-        return block
+        rid = turn.base_workspace[0].get_repository(key).repository_id
+        return result.model_text(warning=rid in turn.memory_warnings, block=block)
 
     async def awrap_model_call(
         self,
@@ -156,23 +120,20 @@ class MemoryMiddleware(AgentMiddleware):
         handler: Callable[[ModelRequest], Awaitable[ModelResponse]],
     ) -> ModelResponse:
         """把记忆块追加到本次模型调用的系统消息，不写进对话历史或 checkpoint。"""
-        memory = self._memory
+        memory = None
         if self._dynamic:
             turn = getattr(request.runtime, "context", None)
             if not isinstance(turn, TurnContext):
                 turn = current_turn()
-            memory = None
             if isinstance(turn, TurnContext) and self._sections != ():
-                if turn.workspace is not None and turn.session.repo is not None:
-                    memory = await self._bound_memory(turn)
+                if turn.workspace is not None and turn.session.target_binding is not None:
+                    memory = await self._bound_memory(turn, turn.session.target_binding.id)
                 elif turn.resources:
-                    # A base clone and a task worktree share the repository memory.
+                    # A base clone and a task worktree share the same session binding.
                     sections = []
-                    by_repository = {key[1]: key for key in turn.resources}
-                    for key in by_repository.values():
-                        with turn.use_resource(key):
-                            if block := await self._bound_memory(turn):
-                                sections.append(f"## {turn.session.target_binding.full_name}\n{block}")
+                    for key in dict.fromkeys(key for _, key in turn.resources):
+                        if block := await self._bound_memory(turn, key):
+                            sections.append(f"## 仓库 {key}\n{block}")
                     memory = "\n\n".join(sections) or None
         if memory is None:
             return await handler(request)
