@@ -27,7 +27,7 @@ _ROLES: dict[str, dict[str, str]] = {
         "prompt": CODER_PROMPT,
     },
     "reviewer": {
-        "description": "对本地 diff / PR diff 做只读审查，用 save_review 持久化版本化结论；PR 阶段再评论到 PR。",
+        "description": "对本地 diff / PR diff 做只读审查，用 save_review 持久化版本化结论，由主控按用户授权回评。",
         "prompt": REVIEWER_PROMPT,
     },
 }

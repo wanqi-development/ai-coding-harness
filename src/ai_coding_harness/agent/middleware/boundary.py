@@ -36,7 +36,10 @@ from langgraph.types import Command, interrupt
 
 from ai_coding_harness.agent.coder_target import coder_target_changed
 from ai_coding_harness.agent.middleware.base import MiddlewareContext, MiddlewareProvider
-from ai_coding_harness.agent.middleware.repository_access import resolve_resource
+from ai_coding_harness.agent.middleware.repository_access import (
+    resolve_resource,
+    snapshot_directory,
+)
 from ai_coding_harness.agent.turn_context import TurnContext, current_turn
 from ai_coding_harness.constants.paths import draft_root, import_root
 from ai_coding_harness.core.tool_errors import BindingError, is_tool_error, tool_error
@@ -238,13 +241,17 @@ class BoundaryMiddleware(AgentMiddleware, MiddlewareProvider):
                 if self._safety is not None:
                     reason = self._safety.check(command)
                 if reason is None:
+                    root = approval.repo_dir if approval is not None else policy.project_root
+                    if policy.name == "reviewer" and isinstance(turn, TurnContext) and turn.resource_key:
+                        # Only the routed, pinned snapshot may serve as a read-only Git root.
+                        directory = snapshot_directory(command)
+                        if directory and any(t.snapshot_dir == directory for t in turn.pr.review_targets.values()):
+                            root = directory
                     git = evaluate_git_command(
                         command,
-                        repo_root=(
-                            approval.repo_dir if approval is not None else policy.project_root
-                        ),
+                        repo_root=root,
                         protected_branches=configured_protected_branches(),
-                        workspace_inspection=policy.name in {"qa", "orchestrate"},
+                        workspace_inspection=policy.name in {"qa", "orchestrate", "reviewer"},
                     )
                     if git.level == "deny":
                         reason = git.reason

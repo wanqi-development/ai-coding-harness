@@ -147,7 +147,7 @@ def build_main_tools(
     backend = runtime.backend
     repo_dir = workspace_directory(settings, session, runtime)
     wanted = _PLAN_MAIN_TOOLS if form == PLAN_FORM else _FORM_TOOLS[form]
-    wanted = tuple(dict.fromkeys((*wanted, "listPlanRepositories", "latestReview", "getWorkTask")))
+    wanted = tuple(dict.fromkeys((*wanted, "listPlanRepositories", "getReview", "getWorkTask")))
     review_ctx = ReviewContext(
         database=database,
         session_id=session.db_id,

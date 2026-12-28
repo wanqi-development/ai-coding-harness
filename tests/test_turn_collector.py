@@ -165,7 +165,7 @@ def test_approval_snapshot_round_trip_restores_usage_and_replay_state():
     assert guard.note_call("execute", {}, "coder", call_id="resume-call") == 1
     assert guard.should_notify("coder", 1)
     pr.review_snapshot_dirs.add("snapshot")
-    pr.review_targets[2] = PrReviewTarget(2, "main", "base", "feature/test", "head", "snapshot")
+    pr.review_targets[11, 2] = PrReviewTarget(2, "main", "base", "feature/test", "head", "snapshot")
     plan = PlanState(plan_id=7, confirmed_plan_id=6, awaiting_confirmation_id=8)
     plan.record_attempt(6, "S1", 2)
     context.guard, context.plan, context.pr = guard, plan, pr

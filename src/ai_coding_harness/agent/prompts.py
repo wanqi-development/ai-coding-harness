@@ -610,7 +610,7 @@ _REVIEW_WORKDIR = f"""## 工作目录
   角色只能按需读取，系统按目标分支更新
 """
 
-# reviewer 子智能体与 review 形态的主控共用；差别只在结论交给谁（见两个角色段）
+# reviewer 负责只读取证和保存，Coding 主控负责按授权回评。
 _REVIEW_METHOD = f"""## 工作流程
 委派提供固定的候选提交与基准 SHA 时，用两个 SHA 读取 diff，用 `git show <SHA>:<路径>` 读取对应源码。
 提供 `review_dir` 时，用 `git -C <review_dir>` 读取候选 Git 快照。
@@ -625,7 +625,7 @@ _REVIEW_METHOD = f"""## 工作流程
    `{paths.SANDBOX_REVIEW_DIR}/` 的报告，再开下一个模块；不要把几十个文件的内容都攒在一条上下文里。
 5. **先持久化 Review**：调用 `save_review`，传入完整报告、结构化 findings、base_ref、
    stage。本地工作区用 `stage="local"`。
-   PR 最终 diff 用 `stage="pr"`，优先传 pull_request_number。
+   PR 最终 diff 用 `stage="pr"`，传入对应的 session_repo_id 和 pull_request_number。
    每条 finding 用 P0/P1/P2/P3，带文件、行号、说明与状态。工具返回 review_id 与更新后的
    代码版本。
 6. 本地候选审查到此结束，不评论 PR。发现交给主控，由主控结合用户授权与交付状态判断是否继续修复或创建 PR。
@@ -738,6 +738,12 @@ MAIN_AGENT_PROMPT = f"""{BASE_PROMPT}
   仅在用户明确要求关闭时使用 closeWorkTask。系统自动登记 Git 提交及推送，回执待补记时先核验，禁止为补记重复提交或推送。
   收尾核对 Coder 的最终 git status，说明本次未提交文件和原因，保留用户原有改动。
 - **协调审查与 PR**：根据对话安排审查与交付。主控可查询 PR 评论，并按用户授权发评论或关闭 PR。
+
+## 派发与授权
+- 通过 `task(subagent_type="coder", description="…")` 说明用户授权、目标仓库、执行范围和验收要求。
+  仅要求提交时只处理已有改动。明确要求实施并推送时在同一次派发中说明两项授权。普通 Git 操作不重置方案步骤。
+- 用 `getReview(review_id=...)` 读取指定报告，省略编号读取最近一份。核对报告的仓库、任务、提交和当前差异，
+  自行判断哪些问题仍适用，在 description 中说明报告编号、修复范围和版本依据。派发本身不会改变方案状态。
 
 ## 候选版本与代码审查
 - 由 coder 完成已授权的仓库改动和测试，回报提交 SHA、变更范围和测试结果。主控通过 getWorkTask 核对系统登记的候选提交。
@@ -858,21 +864,21 @@ QA_AGENT_PROMPT = f"""{READONLY_BASE_PROMPT}
 
 REVIEWING_PROMPT = """
 ## 用户要求代码审查时
-- 确定用户要求的目标。明确指定 PR 时，把本仓库的 PR 编号交给 reviewer；其他仓库的 PR 请用户切到对应会话。
+- 确定用户要求的目标。明确指定 PR 时，把会话仓库编号和该仓库的 PR 编号一起交给 reviewer。
   明确要求审查当前改动时，
   把本地 diff 和用户指定的基准交给 reviewer。目标不清楚时先确认，当前代码任务的 PR 不自动替代用户指定的目标。
 - 通过 `write_todos` 记录任务，再用 `task` 委派 reviewer。reviewer 负责取证和保存审查报告，
   主控向用户回报 review_id、主要发现、未覆盖范围和检视的版本。
 - 仅要求审查时保持只读。明确授权修复后，由 Coding 的实施流程处理。
-- 用户明确要求把本轮审查结论发布到 PR 时，主控核对目标 PR 和已保存的结论后调用 `comment_pr`。
+- 用户明确要求把本轮审查结论发布到 PR 时，主控调用 `comment_pr` 时传入同一 session_repo_id、PR 编号和 review_id。
 """
 
 REVIEW_TARGET_PROMPT = """## 本轮的审查目标与版本
 - 审查当前改动时，在任务仓库读取本地 diff，结合暂存、未暂存和相关未跟踪文件核对范围。
-- 审查指定 PR 时，先调 `prepare_pr_review(number=...)`。使用返回的 Git 快照目录和固定 SHA
+- 审查指定 PR 时，先调 `prepare_pr_review(session_repo_id=..., number=...)`。使用返回的 Git 快照目录和固定 SHA
   读取文件清单、diff 和上下文，以 `git show <SHA>:<路径>` 查对应版本的代码。
   读取不到快照就报告阻塞，禁止用任务工作区或其他 PR 的内容代替。PR 链接须属于当前会话仓库。
-- 调 `save_review` 保存实际审查范围。PR 审查使用 `stage="pr"` 和准备快照时的同一编号。
+- 调 `save_review` 保存实际审查范围。PR 审查使用 `stage="pr"`、同一 session_repo_id 及 pull_request_number。
   审查成功后把 review_id、版本、主要发现和检查范围交给主控。"""
 
 # 形态 → 主智能体提示词。形态名由 ``agent/profiles.py`` 定义，同时是缓存键与主工具子集

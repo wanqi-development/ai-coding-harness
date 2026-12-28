@@ -169,6 +169,8 @@ async def test_repair_preserves_uncommitted_and_new_commit_progress(tmp_path, mo
         target = WorkTarget(task_id=task_id, review_id=11, operation="repair")
         _, bound = await bind_work_target(manager, db, None, db.owner, object(), target)
         checkpoint = bound.task.checkpoint()
+        async with db.session() as sql:
+            (await sql.get(Review, 11)).status = "stale"
         probe.return_value = replace(version, dirty=True, code_revision="f" * 64)
         await capture_repair_progress(SimpleNamespace(task=bound.task, runtime=bound), checkpoint)
         _, restored = await bind_work_target(manager, db, None, db.owner, object(), target, saved=checkpoint)
@@ -236,6 +238,21 @@ async def test_new_clean_reviews_keep_their_submission_link(tmp_path, monkeypatc
             await save.ainvoke({"report_markdown": "review", "findings": []}, config=tool_config(context))
             async with db.session() as sql:
                 assert (await sql.get(Review, context.pr.review_id)).submission_id == submission_id
+        get = next(t for t in build_review_tools(ReviewContext(
+            db, db.owner.db_id, "gitee", "owner", "repo", "/verified", None, dynamic=True,
+        )) if t.name == "getReview")
+        original_id = context.pr.review_id
+        monkeypatch.setattr("ai_coding_harness.tools.review.current_code_version", AsyncMock(
+            return_value=replace(version, dirty=True, code_revision="d" * 64),
+        ))
+        await save.ainvoke({"report_markdown": "dirty", "findings": []}, config=tool_config(context))
+        unbound = turn_context(session=db.owner)
+        older = json.loads(await get.ainvoke({"review_id": original_id}, config=tool_config(unbound)))
+        latest = json.loads(await get.ainvoke({}, config=tool_config(unbound)))
+        assert older["task_id"] == latest["task_id"] == task_id
+        assert older["status"] == "stale" and older["submission_id"] == submission_id
+        assert latest["submission_id"] is None and latest["report_markdown"] == "dirty"
+        assert unbound.task_id is None and not unbound.resources
 
 
 async def test_repair_accepts_executing_plan_and_local_progress_without_push(tmp_path, monkeypatch):

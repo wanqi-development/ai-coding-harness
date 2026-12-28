@@ -68,7 +68,11 @@ class _DisconnectedModel(_FakeModel):
 @pytest.mark.parametrize("paused", [False, True])
 async def test_closing_executor_preserves_snapshots_only_after_approval(monkeypatch, paused):
     context = turn_context(session=SimpleNamespace(public_id="thread-1"))
+    from ai_coding_harness.agent.pr_state import PrState
+
     context.pr.review_snapshot_dirs.add("/review/snapshot")
+    for key in (1, 2):
+        context.repository_pr[key] = PrState(review_snapshot_dirs={f"/review/{key}-a", f"/review/{key}-b"})
     executor = TurnExecutor(
         settings=Settings(_env_file=None), manager=Mock(), approvals=Mock(), changes=Mock(),
         clarifications=Mock(), records=Mock(), usage=Mock(),
@@ -97,7 +101,7 @@ async def test_closing_executor_preserves_snapshots_only_after_approval(monkeypa
     finally:
         current_execution_outcome.reset(token)
 
-    assert calls == (["close"] if paused else ["close", "cleanup"])
+    assert calls == (["close"] if paused else ["close", "cleanup", "cleanup", "cleanup"])
     assert outcome.status == ExecutionStatus.CANCELLED
     assert context.execution_audit is None
 

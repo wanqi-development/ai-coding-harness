@@ -8,11 +8,18 @@ from ai_coding_harness.safety.git_policy import git_actions
 
 FILES = {"ls", "read_file", "glob", "grep", "edit_file", "write_file"}
 BASE = {"sync_repo_code", "get_pr_info", "list_pr_comments", "comment_pr", "close_pr",
-        "prepare_pr_review", "read_repo_memory", "latestReview"}
+        "prepare_pr_review", "read_repo_memory"}
 STEPS = {"recordPlanStep", "update_step_definition"}
 ROUTED = FILES | BASE | STEPS | {
     "execute", "getExecutionEnvironment", "create_pr", "save_review", "invalidateTaskEnv",
 }
+
+
+def snapshot_directory(command: str) -> str | None:
+    paths = set(re.findall(r"/tmp/aih-pr-review-[0-9a-f]{32}", command))
+    if len(paths) > 1:
+        raise BindingError("REPOSITORY_MISMATCH", "一次调用只能读取一个审查快照。")
+    return next(iter(paths), None)
 
 
 async def resolve_resource(turn, settings, role, name, args):
@@ -47,7 +54,17 @@ async def resolve_resource(turn, settings, role, name, args):
         if path.startswith(("repos/", "tasks/")):
             raise BindingError("INVALID_PATH", "仓库目录需要使用完整的绝对路径。")
         paths.append(path)
+    directory = snapshot_directory(command)
     if command:
+        if directory:
+            matches = [
+                binding_id for binding_id, state in turn.repository_pr.items()
+                for (rid, _), target in state.review_targets.items()
+                if target.snapshot_dir == directory and session.get_repository(binding_id).repository_id == rid
+            ]
+            if len(matches) != 1 or key not in (None, matches[0]):
+                raise BindingError("REPOSITORY_MISMATCH", "审查快照与仓库不一致。")
+            key, base = matches[0], True
         paths.extend(re.findall(re.escape(str(root)) + r"""[^\s'";&|()]*""", command))
         if re.search(r"(?:^|[\s/])\.\.(?:/|\s|$)", command):
             raise BindingError("INVALID_PATH", "命令不能跨越仓库根目录。")
@@ -66,6 +83,8 @@ async def resolve_resource(turn, settings, role, name, args):
     if selected:
         if len(selected) != 1:
             raise BindingError("REPOSITORY_MISMATCH", "一次调用涉及多个仓库目录。")
+        if directory:
+            raise BindingError("REPOSITORY_MISMATCH", "审查快照与工作区不能混用。")
         base, located = selected.pop()
         if (key is not None and key != located) or (role == "qa" and not base):
             raise BindingError("REPOSITORY_MISMATCH", "仓库编号、角色或路径不一致。")

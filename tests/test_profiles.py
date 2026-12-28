@@ -381,7 +381,7 @@ class TestMainTools:
             "web_search_tool", "fetch_url_tool", "get_pr_info", "list_pr_comments",
             "getPlanReference", "read_repo_memory",
             "getWorkTask", "create_plan", "get_plan",
-            "handoffTask", "latestReview", "deletePlan", "updatePlanStatus", "getExecutionEnvironment", "listPlanRepositories",
+            "handoffTask", "getReview", "deletePlan", "updatePlanStatus", "getExecutionEnvironment", "listPlanRepositories",
         }
 
     def test_orchestrate_has_the_full_crew_tools(self) -> None:
@@ -402,7 +402,7 @@ class TestMainTools:
             assert name in names
 
     def test_coding_includes_review_tools(self) -> None:
-        assert {"latestReview", "comment_pr"} <= set(_main_tools(ORCHESTRATE_FORM))
+        assert {"getReview", "comment_pr"} <= set(_main_tools(ORCHESTRATE_FORM))
 
     @pytest.mark.parametrize("form", [QA_FORM, ORCHESTRATE_FORM])
     def test_every_form_can_hand_off(self, form: str) -> None:

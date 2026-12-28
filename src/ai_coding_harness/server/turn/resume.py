@@ -129,6 +129,7 @@ class ResumeTurn:
         continuation = TurnContinuation.from_details(turn)
         try:
             execution = continuation.workspace_checkpoint()
+            continuation.repository_states(session)
             opened_id = continuation.state.get("opened_task_id")
             opened = None
             if opened_id is not None:
@@ -190,7 +191,6 @@ class ResumeTurn:
         if execution and (opened or "repository_id" in execution):
             key = execution["task_id"], execution["session_repo_id"]
             context.resources[key] = restored
-            context.repository_pr.setdefault(key[1], context.pr)
         context.request.dialogue = [
             {**item, "content": redact_credentials(item["content"], detector)}
             for item in context.request.dialogue

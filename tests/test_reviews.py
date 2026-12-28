@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import uuid
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -319,7 +320,7 @@ async def test_review_intent_saves_pinned_pr_without_using_workspace_head(
                 "report_markdown": "# Review", "findings": [],
                 "stage": "pr", "pull_request_number": 42,
             }
-            assert "先为同一个 PR" in await review_tools["save_review"].ainvoke(report)
+            assert "REVIEW_TARGET_REQUIRED" in await review_tools["save_review"].ainvoke(report)
             assert "未发布" in await comment.ainvoke({"number": 42, "body": "review"})
             assert not client.comment_pr.called
 
@@ -346,7 +347,7 @@ async def test_review_intent_saves_pinned_pr_without_using_workspace_head(
                 assert latest is not None
                 reviewed, _ = latest
                 assert (reviewed.base_sha, reviewed.head_sha) == (base_sha, head_sha)
-                assert reviewed.pull_request_id == context.pr.review_targets[42].pull_request_id
+                assert reviewed.pull_request_id == context.pr.review_targets[db.owner.target_binding.repository_id, 42].pull_request_id
                 local = await dao.latest_review(session, session_id=session_id, stage="local")
                 assert local is not None and local[0].id == previous.id
                 assert local[0].status == "completed"
@@ -355,7 +356,7 @@ async def test_review_intent_saves_pinned_pr_without_using_workspace_head(
             assert "已发布" in await comment.ainvoke({"number": 42, "body": "review"})
             client.comment_pr.assert_awaited_once_with(number=42, body="review")
             await cleanup_pr_review_snapshots(backend, context.pr)
-            assert execute.call_args.args[0] == f"rm -rf -- {context.pr.review_targets[42].snapshot_dir}"
+            assert execute.call_args.args[0] == f"rm -rf -- {context.pr.review_targets[db.owner.target_binding.repository_id, 42].snapshot_dir}"
     finally:
         var_child_runnable_config.reset(state_token)
 
@@ -592,3 +593,123 @@ async def test_create_pr_rejects_identical_head_and_base_locally(
 
     assert "head 与 base 不能相同" in message
     assert calls == []
+
+
+async def test_multi_repo_review_isolation_lookup_comment_and_resume(tmp_path, monkeypatch):
+    from ai_coding_harness.server.turn.continuation import TurnContinuation
+    from ai_coding_harness.session.workspace import Workspace
+
+    async def get_pull(**kwargs):
+        return {
+            "number": kwargs["number"], "state": "open",
+            "base": {"ref": "main", "sha": "1" * 40},
+            "head": {"ref": "feature/a", "sha": "2" * 40},
+        }
+
+    client = SimpleNamespace(get_pull=get_pull, comment_pr=AsyncMock(return_value={"html_url": "ok"}))
+    monkeypatch.setattr(git_mod, "build_git_client", lambda *_: client)
+    backend = SimpleNamespace(aexecute=AsyncMock(return_value=SimpleNamespace(exit_code=0, output="")))
+    settings = Settings(_env_file=None)
+    async with _database(tmp_path) as (db, session_id):
+        async with db.session() as sql:
+            await add_binding(sql, session_id=session_id, platform="gitee", owner="owner",
+                              name="other", url="https://gitee.com/owner/other")
+            db.owner.set_repositories(await list_bindings(sql, session_id))
+        a, b = db.owner.repositories
+        turn = turn_context(session=db.owner)
+        tools = {t.name: t for t in build_review_tools(ReviewContext(
+            db, session_id, "", "", "", "", backend, settings=settings, dynamic=True, user_id=1,
+        ))}
+        comment = next(t for t in build_pr_tools(
+            settings, None, database=db, session_id=session_id, dynamic=True, user_id=1,
+        ) if t.name == "comment_pr")
+        for k in (a, b):
+            turn.resources[None, k] = (
+                db.owner.for_repository(k), Workspace(None, backend, TaskContext(session_id, k, f"/repo/{k}")),
+            )
+        token = var_child_runnable_config.set(tool_config(turn))
+        try:
+            async def save(k, n):
+                with turn.use_resource((None, k)):
+                    assert "已固定" in await tools["prepare_pr_review"].ainvoke({"number": n, "session_repo_id": k})
+                    text = await tools["save_review"].ainvoke({
+                        "stage": "pr", "session_repo_id": k, "pull_request_number": n,
+                        "report_markdown": f"report-{k}-{n}", "findings": [],
+                    })
+                    assert "review_id=" in text, text
+                    return turn.pr.reports[db.owner.get_repository(k).repository_id, n]
+
+            one, two = await asyncio.gather(save(a, 42), save(b, 42))
+            three = await save(a, 43)
+            assert len({one, two, three}) == 3
+            from langchain_core.messages import ToolMessage
+            from langgraph.prebuilt.tool_node import ToolCallRequest
+
+            from ai_coding_harness.agent.middleware.boundary import BoundaryMiddleware
+            from ai_coding_harness.safety.policy import policy_for
+
+            middleware = BoundaryMiddleware(policy_for("reviewer"), settings=settings, policy_role="reviewer")
+            prepare = AsyncMock(return_value=(None, a))
+            turn.binding_service = SimpleNamespace(prepare=prepare)
+            snapshot = turn.repository_pr[a].review_targets[db.owner.get_repository(a).repository_id, 42]
+            command = f"git -C {snapshot.snapshot_dir} diff --stat {snapshot.base_sha}...{snapshot.head_sha}"
+
+            async def inspect(cmd, k):
+                request = ToolCallRequest(
+                    tool_call={"name": "execute", "id": "c", "args": {"command": cmd, "session_repo_id": k}},
+                    tool=None, runtime=SimpleNamespace(context=turn), state={},
+                )
+                handler = AsyncMock(return_value=ToolMessage(content="ok", tool_call_id="c"))
+                result = await middleware.awrap_tool_call(request, handler)
+                return result.status
+
+            assert await inspect(command, a) == "success"
+            assert await inspect(command, b) == "error"
+            assert await inspect(f"git -C {snapshot.snapshot_dir} commit -m no", a) == "error"
+            assert await inspect(f"git -C {snapshot.snapshot_dir} push", a) == "error"
+            assert await inspect("git -C /tmp/other diff", a) == "error"
+            assert len(set.union(*(s.review_snapshot_dirs for s in turn.repository_pr.values()))) == 3
+            get = tools["getReview"]
+            result = json.loads(await get.ainvoke({"review_id": one}))
+            assert result["report_markdown"] == f"report-{a}-42"
+            assert result["head_sha"] == "2" * 40 and result["repository_id"] == db.owner.get_repository(a).repository_id
+            assert result["pr_number"] == 42 and result["task_id"] is None
+            assert json.loads(await get.ainvoke({}))["review_id"] == three
+            assert json.loads(await get.ainvoke({"session_repo_id": b}))["review_id"] == two
+            assert json.loads(await get.ainvoke({"session_repo_id": b, "review_id": one}))["code"] == "REVIEW_NOT_FOUND"
+            async with db.session() as sql:
+                other_session = AgentSession(public_id=uuid.uuid4(), user_id=1)
+                sql.add(other_session)
+                await sql.flush()
+                other_id = other_session.id
+            foreign, _ = await _store(db, other_id)
+            assert json.loads(await get.ainvoke({"review_id": foreign.id}))["code"] == "REVIEW_NOT_FOUND"
+            collector = SimpleNamespace(
+                snapshot=lambda: SimpleNamespace(text="", parts=[], run_events=[]),
+                run_log=SimpleNamespace(usage_snapshot=dict),
+            )
+            saved = TurnContinuation.capture(turn, collector, ())
+            resumed = TurnContinuation.from_details(json.loads(json.dumps(saved.to_details()))).restore_context(
+                db.owner, turn.runtime, message="继续",
+            )
+            assert resumed.repository_pr == turn.repository_pr
+            corrupted = json.loads(json.dumps(saved.to_details()))
+            corrupted["state"]["repository_pr"][str(a)]["reports"][0][0] = db.owner.get_repository(b).repository_id
+            with pytest.raises(ValueError, match="仓库已变化"):
+                TurnContinuation.from_details(corrupted).repository_states(db.owner)
+            resumed.resources.update(turn.resources)
+        finally:
+            var_child_runnable_config.reset(token)
+        token = var_child_runnable_config.set(tool_config(resumed))
+        try:
+            args = {"number": 42, "body": "review", "review_id": one}
+            with resumed.use_resource((None, b)):
+                assert "未发布" in await comment.ainvoke(args)
+            with resumed.use_resource((None, a)):
+                assert "未发布" in await comment.ainvoke({**args, "number": 43})
+                assert "未发布" in await comment.ainvoke({**args, "review_id": None})
+                client.comment_pr.assert_not_called()
+                assert "已发布" in await comment.ainvoke(args)
+            client.comment_pr.assert_awaited_once_with(number=42, body="review")
+        finally:
+            var_child_runnable_config.reset(token)

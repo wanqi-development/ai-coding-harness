@@ -148,6 +148,21 @@ class TurnContinuation:
             return dict(checkpoint)
         return {}
 
+    def repository_states(self, session: Session) -> dict[int, PrState]:
+        states = {
+            int(key): PrState.restore(value, value.get("refs"))
+            for key, value in self.state.get("repository_pr", {}).items()
+        }
+        for key, state in states.items():
+            repository_id = session.get_repository(key).repository_id
+            if any(rid != repository_id for rid, _ in (
+                state.review_targets.keys() | state.reports.keys() | state.deliveries.keys()
+            )):
+                raise ValueError("审查或交付仓库已变化。")
+            if state.reports.keys() - state.review_targets.keys():
+                raise ValueError("缺少对应审查快照。")
+        return states
+
     def restore_context(
         self, session: Session, runtime: SandboxRuntime | Workspace, *, message: str,
     ) -> TurnContext:
@@ -182,10 +197,7 @@ class TurnContinuation:
         context.handoff = HandoffState.restore(saved)
         context.plan = PlanState.restore(saved)
         context.pr = PrState.restore(saved, self.pr_refs)
-        context.repository_pr = {
-            int(key): PrState.restore(value, value.get("refs"))
-            for key, value in saved.get("repository_pr", {}).items()
-        }
+        context.repository_pr = self.repository_states(session)
         context.skills = SkillSnapshot.restore(runtime_state.get("skill_snapshot"))
         context.preferences.restore(runtime_state.get("preference_reads"))
         context.todo_bindings = TodoBindings.restore(runtime_state.get("todo_bindings"))

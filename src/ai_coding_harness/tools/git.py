@@ -26,6 +26,7 @@ from ai_coding_harness.core.codeplatform import (
     parse_pr_url,
     parse_repo_url,
 )
+from ai_coding_harness.core.tool_errors import tool_error
 from ai_coding_harness.db import Database, dao
 from ai_coding_harness.server.git_receipts import reconcile_git
 from ai_coding_harness.server.plan_delivery import list_repository_stages
@@ -109,6 +110,7 @@ class PullRequestNumberArgs(RepositoryArgs):
 
 
 class CommentPullRequestArgs(PullRequestNumberArgs):
+    review_id: int | None = Field(None, gt=0, strict=True, description="已保存的审查报告编号。本轮涉及多个 PR 时必填。")
     body: str = Field(description="评论内容（审查结论与关键问题）。")
 
 
@@ -146,10 +148,10 @@ def build_pr_tools(
             )
             for name, description, schema in (
                 ("create_pr", "创建或复用 PR，先用 openWorkTask 绑定目标任务及工作区。", CreatePullRequestArgs),
-                ("comment_pr", "发布 PR 评论，先用 openWorkTask 绑定目标工作区。", CommentPullRequestArgs),
-                ("list_pr_comments", "读取 PR 评论，先用 openWorkTask 绑定目标工作区。", PullRequestNumberArgs),
-                ("get_pr_info", "查询 PR，先用 openWorkTask 绑定目标工作区。", GetPullRequestArgs),
-                ("close_pr", "按用户授权关闭 PR，先用 openWorkTask 绑定目标工作区。", ClosePullRequestArgs),
+                ("comment_pr", "发布本轮已保存的目标 PR 审查结论。", CommentPullRequestArgs),
+                ("list_pr_comments", "读取指定仓库的 PR 评论。", PullRequestNumberArgs),
+                ("get_pr_info", "查询指定仓库的 PR。", GetPullRequestArgs),
+                ("close_pr", "按用户授权关闭指定仓库的 PR。", ClosePullRequestArgs),
             )
         ]
     client = build_git_client(settings, repo) if repo is not None else None
@@ -327,10 +329,16 @@ def build_pr_tools(
         if "error" in data:
             return f"创建 PR 失败：{data['error']}"
         number = int(data.get("number") or 0)
-        if number > 0 and state is not None:
-            state.number = number
-            state.refs = {"head": head, "base": base}
         warning, pull_id = await register_pull(data, mark_synced=True)
+        if number > 0 and state is not None:
+            refs = {"head": head, "base": base}
+            binding = getattr(context.session, "target_binding", None)
+            if binding and context.resource_key:
+                state.deliveries[binding.repository_id, number] = {
+                    "refs": refs, "pull_request_id": pull_id, "task_id": work_task_id,
+                }
+            else:
+                state.number, state.refs = number, refs
         if work_task_ctx is not None and work_task_id is not None and pull_id is not None:
             async with work_task_ctx.database.session() as db:
                 active_task = context.task
@@ -362,7 +370,9 @@ def build_pr_tools(
         )
 
     @tool(args_schema=CommentPullRequestArgs)
-    async def comment_pr(number: int, body: str, session_repo_id: int | None = None) -> str:
+    async def comment_pr(
+        number: int, body: str, session_repo_id: int | None = None, review_id: int | None = None,
+    ) -> str:
         """在指定 PR 上发布评论（用于代码审查结论）。
 
         Args:
@@ -375,10 +385,28 @@ def build_pr_tools(
         state = current_pr()
         if state is None:
             return "评论未发布：本轮没有已保存的 PR 审查。"
-        target = state.review_targets.get(number)
-        review = state.review_payload or {}
-        if target is None or review.get("pull_request_id") != target.pull_request_id:
-            return "评论未发布：请先保存当前目标 PR 的审查结论。"
+        turn = current_turn()
+        binding = turn.session.target_binding
+        if not binding or session_repo_id not in (None, binding.id):
+            return tool_error("REPOSITORY_MISMATCH", "评论未发布，目标仓库不一致。")
+        key = binding.repository_id, number
+        target = state.review_targets.get(key)
+        saved_id = state.reports.get(key)
+        if review_id is None:
+            reports = {r for item in (state, *turn.repository_pr.values()) for r in item.reports.values()}
+            if len(reports) == 1:
+                review_id = saved_id
+        if not target or not saved_id or review_id != saved_id:
+            return tool_error("REVIEW_MISMATCH", "评论未发布，审查报告与目标 PR 不匹配。")
+        if database is not None:
+            async with database.session() as db:
+                pull = await dao.get_pull_request(
+                    db, platform=binding.platform, owner=binding.owner, repo=binding.name, number=number,
+                )
+                result = await dao.get_review(db, session_id=session_id, review_id=review_id)
+                if (not pull or pull.id != target.pull_request_id or not result
+                        or result[0].stage != "pr" or result[0].pull_request_id != pull.id):
+                    return tool_error("REVIEW_MISMATCH", "评论未发布，审查记录与仓库或 PR 不一致。")
         try:
             data = await active_client.comment_pr(number=number, body=body)
         except httpx.HTTPStatusError as exc:

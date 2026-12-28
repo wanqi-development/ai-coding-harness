@@ -136,7 +136,7 @@ def test_main_can_read_and_post_pr_comments():
         "refreshRepositoryMemory",
         "read_repo_memory",
         "openWorkTask", "updateWorkTask",
-        "closeWorkTask", "listPlanRepositories", "latestReview", "getWorkTask",
+        "closeWorkTask", "listPlanRepositories", "getReview", "getWorkTask",
     ]
 
 
@@ -169,12 +169,12 @@ def test_reviewer_can_read_pr_comments_and_returns_review_to_main():
         "list_pr_comments",
         "get_pr_info",
         "save_review",
-        "latestReview",
+        "getReview",
         "prepare_pr_review",
         "read_repo_memory",
     ]
     assert _subagent("reviewer") == [
-        "list_pr_comments", "get_pr_info", "save_review", "latestReview", "prepare_pr_review",
+        "list_pr_comments", "get_pr_info", "save_review", "getReview", "prepare_pr_review",
         "read_repo_memory",
     ]
 

@@ -52,6 +52,15 @@ async def _load_summary_inputs(
             "source": "Runtime Target Reference",
             "value": {"task_id": turn.task_id, "plan_id": plan_id},
         })
+        for state in getattr(turn, "repository_pr", {}).values():
+            for (repo_id, number), report_id in state.reports.items():
+                target = state.review_targets.get((repo_id, number))
+                if target:
+                    records.append({
+                        "source": "Runtime PR Review Reference",
+                        "value": {"repository_id": repo_id, "pr_number": number, "review_id": report_id,
+                                  "pull_request_id": target.pull_request_id, "head_sha": target.head_sha},
+                    })
     if database is None or session is None:
         records.append({"source": "Persistence Snapshot", "availability": "unavailable"})
     else:

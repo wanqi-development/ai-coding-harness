@@ -96,6 +96,7 @@ from .reviews import (
     latest_review,
     list_reviews,
     mark_code_revision_stale,
+    read_session_review,
     review_payload,
     store_review,
 )
@@ -202,6 +203,7 @@ __all__ = [
     "plan_status",
     "pull_row_payload",
     "pulls_for_plan",
+    "read_session_review",
     "recent_assistant_intents",
     "recent_dialogue",
     "recent_user_summaries",

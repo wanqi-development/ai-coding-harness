@@ -9,10 +9,13 @@ from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ai_coding_harness.db.models import (
+    AgentSession,
+    PullRequest,
     Review,
     ReviewFinding,
     SessionRecord,
     SessionRecordDetail,
+    TaskSubmission,
 )
 
 SEVERITIES = frozenset({"P0", "P1", "P2", "P3"})
@@ -60,6 +63,7 @@ def review_payload(review: Review, findings: Sequence[ReviewFinding]) -> dict[st
         "review_id": review.id,
         "session_id": review.session_id,
         "plan_id": review.plan_id,
+        "submission_id": review.submission_id,
         "pull_request_id": review.pull_request_id,
         "stage": review.stage,
         "status": review.status,
@@ -125,7 +129,7 @@ async def latest_review(
     query = select(Review).where(Review.session_id == session_id)
     if stage:
         query = query.where(Review.stage == stage)
-    review = await db.scalar(query.order_by(Review.id.desc()).limit(1))
+    review = await db.scalar(query.order_by(Review.created_at.desc(), Review.id.desc()).limit(1))
     if review is None:
         return None
     return review, await findings_for(db, review.id)
@@ -145,6 +149,62 @@ async def list_reviews(
     return [(review, await findings_for(db, review.id)) for review in rows]
 
 
+def _record_targets(session_id: int):
+    return select(SessionRecord.ref_id, SessionRecordDetail.extra["review"].label("target")).join(
+        SessionRecordDetail, SessionRecordDetail.record_id == SessionRecord.id,
+    ).where(SessionRecord.session_id == session_id, SessionRecord.type == "review").subquery()
+
+
+async def read_session_review(db: AsyncSession, *, session, review_id: int | None, binding=None):
+    """Load the requested report without opening a workspace or changing review state."""
+    from ai_coding_harness.db.dao.session_repositories import has_repository_access
+    from ai_coding_harness.db.dao.work_tasks import get_task_by_pr
+
+    records = _record_targets(session.db_id)
+    query = select(Review, records.c.target, PullRequest, TaskSubmission).outerjoin(
+        records, records.c.ref_id == Review.id,
+    ).outerjoin(PullRequest, PullRequest.id == Review.pull_request_id).outerjoin(
+        TaskSubmission, TaskSubmission.id == Review.submission_id,
+    ).join(AgentSession, AgentSession.id == Review.session_id).where(
+        Review.session_id == session.db_id, AgentSession.user_id == session.user_id, AgentSession.status == "active",
+    )
+    if review_id is not None:
+        query = query.where(Review.id == review_id)
+    if binding:
+        query = query.where(
+            (records.c.target["repository_id"].as_integer() == binding.repository_id)
+            | (TaskSubmission.session_repo_id == binding.id)
+            | ((PullRequest.platform == binding.platform) & (PullRequest.repo_owner == binding.owner)
+               & (PullRequest.repo_name == binding.name))
+        )
+    row = (await db.execute(query.order_by(Review.created_at.desc(), Review.id.desc()).limit(1))).first()
+    if row is None:
+        return None
+    review, saved, pull, submission = row
+    saved = saved or {}
+    task_id = saved.get("task_id")
+    key = saved.get("session_repo_id")
+    if submission:
+        key, task_id = submission.session_repo_id, submission.task_id
+    if pull:
+        key = next((b.id for b in session.repositories.values() if (b.platform, b.owner, b.name)
+                    == (pull.platform, pull.repo_owner.lower(), pull.repo_name.lower())), None)
+    if key is None and (pull or saved.get("repository_id") or binding):
+        return None
+    repo = session.get_repository(key) if key is not None else None
+    if repo:
+        if (binding and binding.id != key or saved.get("repository_id") not in (None, repo.repository_id)
+                or not await has_repository_access(db, session, repo)):
+            return None
+        if pull:
+            task = await get_task_by_pr(db, session=session, session_repo_id=key, pull_request_id=pull.id)
+            task_id = task.id if task else task_id
+    payload = review_payload(review, await findings_for(db, review.id))
+    payload.update(task_id=task_id, session_repo_id=key, repository_id=repo.repository_id if repo else None,
+                   repository=repo.full_name if repo else None, pr_number=pull.number if pull else None)
+    return payload
+
+
 async def mark_code_revision_stale(
     db: AsyncSession,
     *,
@@ -152,6 +212,7 @@ async def mark_code_revision_stale(
     current_revision: str,
     stage: str | None = None,
     pull_request_id: int | None = None,
+    target: dict | None = None,
 ) -> int:
     """Invalidate completed reviews for the same session at another revision."""
     stmt = (
@@ -167,6 +228,13 @@ async def mark_code_revision_stale(
         stmt = stmt.where(Review.stage == stage)
     if pull_request_id is not None:
         stmt = stmt.where(Review.pull_request_id == pull_request_id)
+    if stage == "local" and target:
+        records = _record_targets(session_id)
+        ids = select(records.c.ref_id).where(
+            records.c.target["repository_id"].as_integer() == target["repository_id"],
+            records.c.target["task_id"].as_integer() == target["task_id"],
+        )
+        stmt = stmt.where(Review.id.in_(ids))
     result = await db.execute(stmt)
     stale_ids = select(Review.id).where(
         Review.session_id == session_id,
@@ -203,6 +271,8 @@ async def store_review(
     model_name: str = "",
     rules_version: str = "v1",
     scope_to_target: bool = False,
+    target: dict | None = None,
+    submission_id: int | None = None,
     next_action: str | None = None,
 ) -> tuple[Review, list[ReviewFinding]]:
     normalized = normalize_findings(findings)
@@ -211,9 +281,11 @@ async def store_review(
         session_id=session_id,
         current_revision=code_revision,
         stage=stage if scope_to_target else None,
+        target=target,
         pull_request_id=pull_request_id if scope_to_target and stage == "pr" else None,
     )
     review = Review(
+        submission_id=submission_id,
         session_id=session_id,
         plan_id=plan_id,
         pull_request_id=pull_request_id,
@@ -240,7 +312,7 @@ async def store_review(
     counts = {level: 0 for level in ("P0", "P1", "P2", "P3")}
     for finding in normalized:
         counts[finding["severity"]] += 1
-    payload = review_payload(review, items)
+    payload = {**review_payload(review, items), **(target or {})}
     record = SessionRecord(
         session_id=session_id,
         type="review",

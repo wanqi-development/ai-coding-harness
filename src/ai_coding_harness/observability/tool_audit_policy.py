@@ -155,6 +155,21 @@ class WorkTaskAuditPolicy(DefaultAuditPolicy):
         return "success" if metadata.get("task_id") or metadata.get("worktree") else "rejected"
 
 
+class ReviewLookupAuditPolicy(DefaultAuditPolicy):
+    input_keys = ("review_id", "session_repo_id")
+
+    def capture_metadata(self, output: Any) -> dict[str, Any]:
+        try:
+            payload = json.loads(output) if isinstance(output, str) else output
+        except ValueError:
+            return {}
+        return _fields(payload, "ok", "code", "review_id", "repository_id", "session_repo_id",
+                       "pr_number", "pull_request_id", "task_id", "head_sha", "status")
+
+    def classify(self, output: Any, metadata: dict[str, Any]) -> str:
+        return "success" if metadata.get("review_id") else "rejected"
+
+
 class PlanStepAuditPolicy(DefaultAuditPolicy):
     keep_full = True
     input_keys = ("plan_id", "step_id")
@@ -232,6 +247,7 @@ _POLICIES: dict[str, ToolAuditPolicy] = {
     "execute": ExecuteAuditPolicy(),
     "write_file": _WRITE,
     "edit_file": _WRITE,
+    "getReview": ReviewLookupAuditPolicy(),
     "openWorkTask": _WORK_TASK,
     "closeWorkTask": _WORK_TASK,
     "updateWorkTask": _WORK_TASK,
