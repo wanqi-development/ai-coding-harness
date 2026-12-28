@@ -155,7 +155,7 @@ class PromptContextMiddleware(AgentMiddleware, MiddlewareProvider):
             if confirmed_plan_id is not None:
                 blocks.append(
                     f"## 本轮已确认实施方案\n本轮已获授权实施 plan_id={confirmed_plan_id}。"
-                    "派发实施时传这个编号。提交、推送和 PR 按用户另行授权处理。"
+                    "在派发描述中说明方案编号。提交、推送和 PR 按用户另行授权处理。"
                 )
         if self._is_main:
             # 澄清指令放在最后，优先于常规问答指令。

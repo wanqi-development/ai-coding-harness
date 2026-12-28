@@ -231,9 +231,6 @@ class BoundaryMiddleware(AgentMiddleware, MiddlewareProvider):
             isinstance(turn, TurnContext) and not (turn.task and turn.task.task_id)
         ):
             return self._tool_error(request, tool_error("TASK_REQUIRED", "仓库修改需要已打开的任务。"))
-        if (policy.name == "coder" and turn and turn.task and turn.task.operation == "deliver"
-                and name in {"write_file", "edit_file"}):
-            return self._tool_error(request, "本次仅授权 Git 操作，不能修改仓库文件。")
         reason = policy.check_tool(name, args)
         if reason is None:
             command = args.get("command") if name == "execute" else None

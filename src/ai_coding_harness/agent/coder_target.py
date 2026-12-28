@@ -66,13 +66,8 @@ class CoderTarget:
         if (plan.awaiting_confirmation_id is not None or plan.confirmed_plan_id != authority
                 or (task.plan_id is not None and plan.plan_id != task.plan_id)):
             raise ValueError("方案或实施权限已变化。")
-        if task.operation == "repair":
-            if not (task.review_id and task.submission_id and task.reviewed_sha):
-                raise ValueError("缺少原任务的审查或提交快照。")
-            # A successful submission may advance local progress, never the reviewed candidate.
-            task = replace(task, progress_sha=None)
-        elif task.operation not in {"execute", "resume", "deliver"}:
-            raise ValueError("当前操作未授权委派实施。")
+        # Report metadata describes evidence, not the identity of a delegation.
+        task = replace(task, review_id=None, submission_id=None, reviewed_sha=None, progress_sha=None)
         return cls(session.user_id, task, sandbox.id, sandbox.generation, runtime.credential_version)
 
 

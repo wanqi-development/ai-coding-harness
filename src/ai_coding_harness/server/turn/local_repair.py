@@ -65,17 +65,19 @@ async def _resolve(db, session, target, review_id, saved):
                              or (target.session_repo_id is None and len(parent.repositories) == 1)), None)
         if selected is None:
             raise BindingError("TARGET_MISMATCH", "未找到本会话指定的任务。")
-    query = select(Review).where(Review.session_id == session.db_id, Review.status == "completed")
+    query = select(Review).where(Review.session_id == session.db_id, Review.status.in_(("completed", "stale")))
     if review_id is not None:
         query = query.where(Review.id == review_id)
-    elif selected is not None:
+    else:
+        query = query.where(Review.status == "completed")
+    if review_id is None and selected is not None:
         submissions = select(TaskSubmission.id).where(TaskSubmission.task_id == selected.task_id, TaskSubmission.session_repo_id == selected.session_repo_id)
         commits = select(TaskSubmission.commit_sha).where(TaskSubmission.task_id == selected.task_id, TaskSubmission.session_repo_id == selected.session_repo_id)
         sources = [Review.submission_id.in_(submissions), Review.head_sha.in_(commits)]
         if selected.pull_request_id is not None:
             sources.append(Review.pull_request_id == selected.pull_request_id)
         query = query.where(or_(*sources))
-    elif target.plan_id is not None:
+    elif review_id is None and target.plan_id is not None:
         query = query.where(Review.plan_id == target.plan_id)
     reviews = list(await db.scalars(query.order_by(Review.id.desc()).limit(2)))
     if len(reviews) != 1:

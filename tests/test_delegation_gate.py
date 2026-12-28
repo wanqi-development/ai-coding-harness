@@ -127,8 +127,6 @@ async def test_coder_delegation_uses_verified_turn_binding(use_state, messages_a
         1, 1, "/repo", task_id=16,
         operation=condition if condition in {"verify", "repair", "deliver"} else "execute",
     )
-    if condition == "repair":
-        task = replace(task, review_id=7, submission_id=8, reviewed_sha="a" * 40)
     context = bound_context(task)
     context.task_closed = condition == "closed"
     if condition == "unconfirmed":
@@ -185,7 +183,7 @@ async def test_coder_tools_stay_on_delegated_target(use_state, change):
         return await BoundaryMiddleware(policy_for("coder")).awrap_tool_call(_request("read_file", None), tool)
 
     result = await DelegationGateMiddleware().awrap_tool_call(request, delegate)
-    allowed = change in {"backend", "progress"}
+    allowed = change in {"backend", "progress", "review"}
     assert tool.calls == int(allowed)
     assert (result.status != "error") == allowed
     assert active_coder_target.get() is None
@@ -339,3 +337,25 @@ class TestOrdering:
         messages.insert(1, _todo())
         out = await gate.awrap_tool_call(_request("task", messages), pass_through)
         assert isinstance(out, ToolMessage) and out.status != "error"
+
+
+@pytest.mark.parametrize("description", ["仅提交已有改动", "实施方案并提交推送", "按报告 #8 修复现有版本"])
+async def test_coder_dispatch_uses_description_and_does_not_mutate_plan(use_state, description):
+    task = TaskContext(1, 1, "/repo", task_id=16, plan_id=4, operation="deliver")
+    turn = bound_context(task)
+    turn.plan.bind(4, delivery_only=True)
+    var_child_runnable_config.set(tool_config(turn))
+    request = _request("task", None)
+    request.tool_call["args"] = {"subagent_type": "coder", "description": description}
+    before = turn.plan.checkpoint()
+    handler = _Handler()
+
+    async def delegate(call):
+        assert call.tool_call["args"] == {"subagent_type": "coder", "description": description}
+        write = _request("edit_file", None)
+        write.tool_call["args"] = {"file_path": "/repo/README.md"}
+        return await BoundaryMiddleware(policy_for("coder", project_root_override="/repo")).awrap_tool_call(write, handler)
+
+    result = await DelegationGateMiddleware().awrap_tool_call(request, delegate)
+    assert result.status != "error" and handler.calls == 1
+    assert turn.plan.checkpoint() == before
