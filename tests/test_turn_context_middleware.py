@@ -166,38 +166,30 @@ class TestPromptContextMiddleware:
         assert "用户长期偏好" not in _first_system_text(await _run())
 
     async def test_active_work_task_facts_are_injected(self) -> None:
-        from ai_coding_harness.session.task_context import TaskContext
         from tests.turn_context import turn_context
 
-        context = turn_context(
-            session=SimpleNamespace(repo=None),
-            task=TaskContext(1, 1, "/repo", task_id=7, branch="feat/model-adapter", base_ref="main"),
-            details={
-                "task_id": 7,
-                "status": "active",
-                "current_summary": "实现模型协议适配",
-                "requirement_summary": "接入新模型",
-                "branch": "feat/model-adapter",
-                "base_ref": "main",
-                "latest_commit_sha": "a" * 40,
-                "latest_head_sha": "a" * 40,
-                "pull_request_id": None,
-                "submissions": [],
-            }
-        )
-
+        context = turn_context(session=SimpleNamespace(repo=None))
+        context.task_id = 7
+        context.opened_task = {
+            "task_id": 7, "status": "active",
+            "repositories": [
+                {"session_repo_id": 1, "worktree": "/tasks/7/11", "branch": "feat/model-adapter"},
+                {"session_repo_id": 2, "worktree": "/tasks/7/12", "prepared": False},
+            ],
+        }
         text = _first_system_text(await _run(context=context))
 
-        assert "## 当前工作区" in text
+        assert "## 本轮任务仓库" in text and "## 当前工作区" not in text
         assert '"task_id": 7' in text
         assert "feat/model-adapter" in text
-        assert "实现模型协议适配" in text
+        assert "/tasks/7/11" in text and "/tasks/7/12" in text
 
     async def test_qa_handoff_omits_coding_task_but_keeps_clarification(self) -> None:
         from ai_coding_harness.session.task_context import TaskContext
         from tests.turn_context import turn_context
 
         context = turn_context(session=SimpleNamespace(repo=None), task=TaskContext(1, 1, "/repo", task_id=7, branch="feat/model-adapter"))
+        context.opened_task = {"task_id": 7, "repositories": [{"branch": "feat/model-adapter"}]}
         context.plan.confirmed_plan_id = 84
         text = _first_system_text(await _run(intent="qa", context=context, clarification={"reason": "核对"}))
         assert "feat/model-adapter" not in text

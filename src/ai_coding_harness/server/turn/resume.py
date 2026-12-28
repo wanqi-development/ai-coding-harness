@@ -129,7 +129,18 @@ class ResumeTurn:
         continuation = TurnContinuation.from_details(turn)
         try:
             execution = continuation.workspace_checkpoint()
-            session, runtime = await self._restore_workspace(session, runtime, execution)
+            opened_id = continuation.state.get("opened_task_id")
+            opened = None
+            if opened_id is not None:
+                if (type(opened_id) is not int or opened_id <= 0
+                        or execution.get("task_id") not in (None, opened_id)):
+                    raise ValueError("审批对应任务编号不一致。")
+                opened = await WorkspaceBindingService(
+                    manager=self._manager, database=self._db, records=self._records,
+                ).snapshot(session, opened_id)
+            restored = await self._restore_workspace(session, runtime, execution)
+            if not opened and execution and "repository_id" not in execution:
+                session, runtime = restored
         except ValueError as exc:
             logger.warning("workspace_restore_failed session_id=%s", session.db_id)
             yield {"type": "error", "error": str(exc)}
@@ -174,6 +185,12 @@ class ResumeTurn:
         message = redact_credentials(message, detector)
         context = continuation.restore_context(session, runtime, message=message)
         context.base_workspace = base_workspace
+        if opened:
+            context.opened_task = opened
+        if execution and (opened or "repository_id" in execution):
+            key = execution["task_id"], execution["session_repo_id"]
+            context.resources[key] = restored
+            context.repository_pr.setdefault(key[1], context.pr)
         context.request.dialogue = [
             {**item, "content": redact_credentials(item["content"], detector)}
             for item in context.request.dialogue

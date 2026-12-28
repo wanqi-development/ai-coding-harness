@@ -9,7 +9,6 @@ import pytest
 
 from ai_coding_harness.db import dao
 from ai_coding_harness.db.models import Plan, PlanCheckout, PlanRepository, Review
-from ai_coding_harness.server.turn.continuation import TurnContinuation
 from ai_coding_harness.server.turn.graph_runner import TurnGraphRunner
 from ai_coding_harness.server.turn.task_target import WorkTarget, bind_work_target
 from ai_coding_harness.session.task_context import TaskContext
@@ -19,19 +18,15 @@ from tests.test_work_tasks import _database
 from tests.turn_context import tool_config, turn_context
 
 
-async def test_failed_lookup_pins_task_across_restore_and_new_round(tmp_path):
+async def test_failed_lookup_leaves_turn_free_to_correct_target(tmp_path):
     async with _database(tmp_path) as (db, _):
         context = turn_context(session=db.owner)
         service = TurnGraphRunner(manager=None, approvals=None, records=None, usage=None, database=db)._binding
         failure = await service.bind_tool(context, {"target": {"task_id": 999}}, call_id="a", terms=())
-        assert "BINDING_FAILED" in failure
-        saved = {"runtime_state": {"work_target_binding_failed": True, "target_scope": context.target_scope.model_dump()}}
-        restored = TurnContinuation(saved, None, {}).restore_context(db.owner, context.runtime, message="继续")
+        assert "TASK_NOT_FOUND" in failure and context.task_id is None
         args = {"target": {"document": {"session_repo_ids": [db.binding_id], "requirement": "README"}}}
-        assert "TARGET_MISMATCH" in await service.bind_tool(restored, args, call_id="b", terms=())
-        fresh = turn_context(session=db.owner)
-        created = json.loads(await service.bind_tool(fresh, args, call_id="c", terms=()))
-        assert created["task_id"] and fresh.task is None
+        created = json.loads(await service.bind_tool(context, args, call_id="a", terms=()))
+        assert created["task_id"] == context.task_id and context.task is None
 
 
 async def _candidate(db):
@@ -307,28 +302,18 @@ async def test_pr_review_without_plan_or_submission_reuses_pr_task_checkout(tmp_
 
 
 async def test_alternative_identifiers_must_resolve_the_same_persisted_task(tmp_path):
-    from ai_coding_harness.agent.target_scope import BindingError, TargetScope, select_target
-
     async with _database(tmp_path) as (db, _):
         task_id, _ = await _candidate(db)
-        scope = TargetScope(task_id=task_id, session_repo_id=db.binding_id)
-        await select_target(db, db.owner, scope, plan_id=84, operation="verify")
-        assert scope.task_id == task_id and scope.plan_id is None
-        async with db.session() as sql:
-            pull = await dao.upsert_pull_request(
-                sql, platform="gitee", owner="owner", repo="repo", number=7,
-                state="open", source=dao.PR_SOURCE_AGENT, head_ref="plan",
-            )
-            (await dao.get_task_by_id(sql, session=db.owner, task_id=task_id)).repositories[0].pull_request_id = pull.id
-        await select_target(db, db.owner, scope, pr_number=7, operation="deliver")
-        assert scope.task_id == task_id
-        with pytest.raises(BindingError):
-            await select_target(db, db.owner, scope, plan_id=85)
-        assert scope.task_id == task_id
+        context = turn_context(session=db.owner)
+        service = TurnGraphRunner(manager=None, approvals=None, records=None, usage=None, database=db)._binding
+        for target in ({"task_id": task_id}, {"plan_id": 84}):
+            receipt = await service.bind_tool(context, {"target": target}, call_id=None, terms=())
+            assert json.loads(receipt)["task_id"] == task_id
+        result = await service.bind_tool(context, {"target": {"task_id": 999}}, call_id=None, terms=())
+        assert "TARGET_MISMATCH" in result and context.task_id == task_id
 
 
 async def test_resolved_pr_alias_keeps_the_plan_tasks_original_workspace(tmp_path, monkeypatch):
-    from ai_coding_harness.agent.target_scope import TargetScope
 
     async with _database(tmp_path) as (db, _):
         task_id, _ = await _candidate(db)
@@ -339,11 +324,11 @@ async def test_resolved_pr_alias_keeps_the_plan_tasks_original_workspace(tmp_pat
             )
             (await dao.get_task_by_id(sql, session=db.owner, task_id=task_id)).repositories[0].pull_request_id = pull.id
         context = turn_context(session=db.owner)
-        context.target_scope = TargetScope(task_id=task_id, session_repo_id=db.binding_id)
+        context.task_id = task_id
         tracker = SimpleNamespace(lookup=AsyncMock(return_value=({}, pull)))
         manager = SimpleNamespace(workspaces=SimpleNamespace(pull_tracker=lambda session: tracker))
         service = TurnGraphRunner(manager=manager, approvals=None, records=None, usage=None, database=db)._binding
         result = await service.bind_tool(context, {"target": {"session_repo_id": db.binding_id, "pr_number": 7}},
                                          call_id="alias", terms=())
         assert json.loads(result)["task_id"] == task_id
-        assert context.target_scope.task_id == task_id and context.target_scope.pr_number is None
+        assert context.task_id == task_id and context.opened_task["plan_id"] == 84

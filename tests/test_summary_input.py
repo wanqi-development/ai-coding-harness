@@ -240,7 +240,7 @@ def _turn(task=None):
         session=SimpleNamespace(db_id=1), task=task,
         request=SimpleNamespace(message="CURRENT_REQUEST"),
         plan=SimpleNamespace(plan_id=None),
-        target_scope=SimpleNamespace(plan_id=None, review_id=None, model_dump=lambda **_: {}),
+        opened_task={}, task_id=None,
     )
 
 

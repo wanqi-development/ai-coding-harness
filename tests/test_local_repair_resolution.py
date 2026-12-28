@@ -5,7 +5,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 
-from ai_coding_harness.agent.target_scope import BindingError
+from ai_coding_harness.core.tool_errors import BindingError
 from ai_coding_harness.db import dao
 from ai_coding_harness.server.turn.local_repair import _resolve
 from ai_coding_harness.server.turn.task_target import WorkTarget

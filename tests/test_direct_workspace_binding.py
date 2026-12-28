@@ -15,28 +15,29 @@ from ai_coding_harness.agent.graph import build_agent
 from ai_coding_harness.agent.middleware.boundary import BoundaryMiddleware
 from ai_coding_harness.safety.policy import policy_for
 from ai_coding_harness.server.turn.binding_service import WorkspaceBindingService
-from ai_coding_harness.session.task_context import TaskContext
-from ai_coding_harness.session.workspace import Workspace
-from ai_coding_harness.tools.context import get_configurable
 from ai_coding_harness.tools.work_task import WorkTaskContext, build_work_task_tools
 from tests.test_turn_context_middleware import _Recorder
 from tests.turn_context import turn_context
 
 
-def _setup():
+def _setup(monkeypatch):
     session = SimpleNamespace(db_id=1, user_id=2, target_binding=None, repo=None)
-    scoped = SimpleNamespace(db_id=1, user_id=2, repo=SimpleNamespace(full_name="test/repo"))
-    task = TaskContext(1, 3, "/project/repo", task_id=5, plan_id=7, operation="verify")
-    bind = AsyncMock(return_value=(scoped, Workspace(None, None, task)))
     context = turn_context(session=session)
-    context.binding_service = WorkspaceBindingService(manager=None, database=None, records=None, bind_fn=bind)
-    context.target_scope.task_id = 5
+
+    async def opened(manager, database, session, target, turn):
+        turn.task_id = target["task_id"]
+        turn.opened_task = {"task_id": turn.task_id, "plan_id": 7, "repositories": []}
+        return turn.opened_task
+
+    bind = AsyncMock(side_effect=opened)
+    monkeypatch.setattr("ai_coding_harness.server.turn.binding_service.open_task", bind)
+    context.binding_service = WorkspaceBindingService(manager=None, database=None, records=None)
     return context, bind
 
 
 @pytest.mark.parametrize("mixed", [True, False])
-async def test_compiled_agent_dispatch(mixed):
-    context, bind = _setup()
+async def test_compiled_agent_dispatch(mixed, monkeypatch):
+    context, bind = _setup(monkeypatch)
     dispatched = []
 
     class Probe(AgentMiddleware):
@@ -47,13 +48,13 @@ async def test_compiled_agent_dispatch(mixed):
     @tool
     def probe() -> str:
         """Probe project identity."""
-        return get_configurable("project_id")
+        return str(context.task_id)
 
     class Script(_Recorder):
         def _generate(self, messages, stop=None, run_manager=None, **kwargs):
             if messages[-1].type == "human":
-                calls = [{"name": "prepareTaskRepository", "id": "bind", "args": {
-                    "task_id": 5,
+                calls = [{"name": "openWorkTask", "id": "bind", "args": {
+                    "target": {"task_id": 5},
                 }}]
                 if mixed:
                     calls.append({"name": "probe", "args": {}, "id": "other"})
@@ -75,10 +76,10 @@ async def test_compiled_agent_dispatch(mixed):
         assert not dispatched and all(m.status == "error" for m in outputs)
         bind.assert_not_awaited()
     else:
-        assert dispatched == ["prepareTaskRepository", "probe"]
-        assert outputs[-1].content == "test/repo"
+        assert dispatched == ["openWorkTask", "probe"]
+        assert outputs[-1].content == "5" and context.workspace is None
         assert "bind" in context.binding_receipts
-        assert context.plan.plan_id == 7 and context.plan.confirmed_plan_id is None
+        assert context.opened_task["plan_id"] == 7 and context.plan.confirmed_plan_id is None
         bind.assert_awaited_once()
 
 
@@ -92,31 +93,26 @@ def test_structured_call_rejects_legacy_override():
             OpenWorkTaskArgs.model_validate({"target": {"task_id": 5}, name: "execute"})
 
 
-async def test_duplicate_call_and_conflicts():
-    context, bind = _setup()
+async def test_duplicate_call_and_conflicts(monkeypatch):
+    context, bind = _setup(monkeypatch)
     run = context.binding_service.bind_tool
-    args = {"task_id": 5, "operation": "verify"}
+    args = {"target": {"task_id": 5}}
     first, second = await asyncio.gather(*(run(context, args, call_id="a", terms=()) for _ in range(2)))
     assert first == second and json.loads(first)["task_id"] == 5
-    before = context.target_scope.session_repo_id
-    fallback = await run(context, {**args, "task_id": None, "session_repo_id": 3}, call_id="c", terms=())
-    assert json.loads(fallback)["code"] == "TARGET_MISMATCH"
-    assert context.target_scope.session_repo_id == before
-    for call_id in ("a", "b"):
-        result = await run(context, dict(args, task_id=6), call_id=call_id, terms=())
-        assert json.loads(result)["code"] == "TARGET_MISMATCH"
-        assert context.binding_failed and context.task.task_id == 5
+    result = await run(context, {"target": {"task_id": 6}}, call_id="a", terms=())
+    assert json.loads(result)["code"] == "TARGET_MISMATCH"
+    assert context.task_id == 5
     bind.assert_awaited_once()
 
 
 @pytest.mark.parametrize("choice", ["allow", "deny"])
-async def test_direct_binding_then_real_interrupt_rebuild(choice):
+async def test_direct_binding_then_real_interrupt_rebuild(choice, monkeypatch):
     from langgraph.checkpoint.memory import InMemorySaver
     from langgraph.types import Command, interrupt
 
     from ai_coding_harness.server.turn.continuation import TurnContinuation
 
-    context, bind = _setup()
+    context, bind = _setup(monkeypatch)
     base_session, base_runtime = context.base_workspace
     saved = InMemorySaver()
     executed = []
@@ -132,8 +128,8 @@ async def test_direct_binding_then_real_interrupt_rebuild(choice):
     class Script(_Recorder):
         def _generate(self, messages, stop=None, run_manager=None, **kwargs):
             if messages[-1].type == "human":
-                call = {"name": "prepareTaskRepository", "id": "bind", "args": {
-                    "task_id": 5,
+                call = {"name": "openWorkTask", "id": "bind", "args": {
+                    "target": {"task_id": 5},
                 }}
             elif messages[-1].type == "tool" and messages[-1].tool_call_id == "bind":
                 call = {"name": "approve", "id": "approval-call", "args": {}}
@@ -167,8 +163,9 @@ async def test_direct_binding_then_real_interrupt_rebuild(choice):
     rebuilt = graph()
     result = await rebuilt.ainvoke(Command(resume={pending.id: choice}), config, context=resumed)
     assert executed == (["executed"] if choice == "allow" else [])
-    assert bind.await_count == 2
-    assert "saved" in bind.await_args.kwargs
+    bind.assert_awaited_once()
+    assert resumed.task_id == 5 and resumed.workspace is None
+    assert "bind" in resumed.binding_receipts
     assert len([m for m in result["messages"] if getattr(m, "tool_call_id", None) == "bind"]) == 1
     assert not (await rebuilt.aget_state(config)).interrupts
 
@@ -187,3 +184,69 @@ def test_unknown_or_incomplete_checkpoint_is_rejected(state):
 
     with pytest.raises(ValueError):
         TurnContinuation(state, None, {}).workspace_checkpoint()
+
+
+async def test_real_graph_routes_parallel_commands_and_restores_base(tmp_path):
+    from langgraph.store.memory import InMemoryStore
+
+    from ai_coding_harness.backends.composite import build_composite_backend
+    from ai_coding_harness.backends.opensandbox_backend import OpenSandboxBackend
+    from ai_coding_harness.config import Settings
+    from ai_coding_harness.db.dao.session_repositories import add_binding, list_bindings
+    from ai_coding_harness.session.sandbox_runtime import SandboxRuntime
+    from ai_coding_harness.session.workspace import WorkspaceManager
+    from ai_coding_harness.tools.command_execute import build_execute_tool
+    from tests.test_work_tasks import _context, _database, _invoke
+
+    async with _database(tmp_path) as (db, uid):
+        async with db.session() as sql:
+            await add_binding(sql, session_id=db.owner.db_id, platform="gitee", owner="owner",
+                              name="api", url="https://gitee.com/owner/api")
+            db.owner.set_repositories(await list_bindings(sql, db.owner.db_id))
+        settings = Settings(_env_file=None)
+        store = InMemoryStore()
+        executed = []
+
+        async def run(command, **kwargs):
+            if command == "pwd":
+                await asyncio.sleep(0)
+                executed.append(kwargs.get("cwd"))
+                output = kwargs.get("cwd", "")
+            else:
+                output = "main\n" + "a" * 40
+            return SimpleNamespace(exit_code=0, stdout=output, stderr="")
+
+        sandbox = SimpleNamespace(id="s", generation=0, run=run)
+        backend = OpenSandboxBackend(sandbox, cwd=settings.sandbox_project_dir)
+        runtime = SandboxRuntime(sandbox, build_composite_backend(backend, store, settings.memories_prefix))
+        manager = SimpleNamespace(workspaces=WorkspaceManager(settings=settings, database=db, store=store, safety=None))
+        turn = _context(db, manager)
+        turn.runtime = runtime
+        turn.base_workspace = db.owner, runtime
+        keys = list(db.owner.repositories)
+        opened = await _invoke(db, turn, "openWorkTask", target={
+            "document": {"session_repo_ids": keys, "requirement": "update both docs"},
+        })
+
+        class Script(_Recorder):
+            def _generate(self, messages, stop=None, run_manager=None, **kwargs):
+                if messages[-1].type != "human":
+                    return super()._generate(messages)
+                calls = [{"id": str(k), "name": "execute", "args": {"command": "pwd", "session_repo_id": k}}
+                         for k in keys]
+                return ChatResult(generations=[ChatGeneration(message=AIMessage(content="", tool_calls=calls))])
+
+        execute = build_execute_tool(
+            database=db, backend=runtime.backend, sandbox_backend=backend, settings=settings,
+            session_id=db.owner.db_id, user_id=uid, session_repo_id=None, cwd=settings.sandbox_project_dir,
+        )
+        graph = build_agent(
+            model=Script(), backend=runtime.backend, tools=[execute], store=store, checkpointer=None,
+            system_prompt="test", middleware=[BoundaryMiddleware(policy_for("coder", settings), settings=settings)],
+        )
+        result = await graph.ainvoke({"messages": [("user", "parallel")]}, context=turn)
+        replies = {m.tool_call_id: m.content for m in result["messages"] if isinstance(m, ToolMessage)}
+        assert set(executed) == {r["worktree"] for r in opened["repositories"]}, replies
+        for row in opened["repositories"]:
+            assert row["worktree"] in replies[str(row["session_repo_id"])]
+        assert turn.session is db.owner and turn.runtime is runtime and turn.task is None

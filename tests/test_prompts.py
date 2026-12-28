@@ -195,7 +195,7 @@ class TestCoding:
         implementation = duties.split("- **处理实施阻塞**", 1)[0]
         assert "`openWorkTask`" in implementation
         assert all(f'action="{action}"' in implementation for action in ("confirm", "start", "retry"))
-        assert "startTaskWork" in implementation and "保留已完成步骤" in implementation
+        assert "startTaskWork" not in implementation and "保留已完成步骤" in implementation
         from ai_coding_harness.tools.work_task import OpenWorkTaskArgs
 
         assert set(OpenWorkTaskArgs.model_json_schema()["properties"]) == {"target"}
@@ -213,7 +213,7 @@ class TestCoding:
         assert "修正后仍为 executing" in blockers
         assert "等用户确认新版本" in blockers
         assert "等用户授权重试" in blockers
-        assert "startTaskWork" in blockers
+        assert "startTaskWork" not in blockers
         assert "resetPlanStatus" not in blockers
         assert "**环境前置条件缺失**" in blockers and "等用户选择" in blockers
 
@@ -312,8 +312,8 @@ class TestIntentDirectives:
         diagnosis = duties.split("- **确认实施条件**", 1)[0]
         assert "单次诊断无需新建代码任务" in diagnosis
         assert "诊断后报告，不派 Coder 修改" in diagnosis
-        assert 'prepareTaskRepository' in diagnosis
-        assert "不把验证绑定当作实施授权" in diagnosis
+        assert 'prepareTaskRepository' not in diagnosis
+        assert "验证不代表已授权实施" in diagnosis
         assert "独立新 Bug" in diagnosis and "交给 Plan 制定修复方案" in diagnosis
         assert "原任务目标及验收范围内的回归缺陷" in diagnosis
 
@@ -326,7 +326,7 @@ class TestIntentDirectives:
         assert "不设置诊断模式、执行模式或模式切换状态" in MAIN_AGENT_PROMPT
 
     def test_review_repair_reuses_the_task_workspace_even_after_pr_creation(self) -> None:
-        assert '修复审查问题时另传 review_id' in MAIN_AGENT_PROMPT
+        assert '修复审查问题时另传 review_id' not in MAIN_AGENT_PROMPT
         assert "由系统根据 task_id 复用任务已有工作区" in MAIN_AGENT_PROMPT
         assert "PR 关联不改变任务的工作区归属" in MAIN_AGENT_PROMPT
         assert "真实 PR 继续按 PR 编号绑定" not in MAIN_AGENT_PROMPT

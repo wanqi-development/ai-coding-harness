@@ -51,32 +51,13 @@ class WorkTaskBindingMiddleware(AgentMiddleware, MiddlewareProvider):
         turn = getattr(request.runtime, "context", None)
         if not isinstance(turn, TurnContext):
             return await handler(request)
-        task = turn.task
-        bound = task is not None and task.session_repo_id is not None and not turn.binding_failed
-        lines = ["## 当前工作区绑定状态"]
-        if bound:
-            workspace = turn.workspace
-            lines.append(json.dumps({
-                **task.checkpoint(),
-                "worktree": task.repo_dir,
-                "repository": (getattr(turn.session, "repo", None).full_name
-                               if getattr(turn.session, "repo", None) else None),
-                "workspace_details": workspace.details if workspace else None,
-                "pr_state": turn.pr.checkpoint(),
-            }, ensure_ascii=False))
-            if task.task_id is None:
-                lines.append("当前仅绑定仓库，创建 PR、登记提交和更新任务前仍须用 openWorkTask 绑定代码任务。")
-        else:
-            lines.append("本轮尚未成功绑定目标工作区。PR 与任务业务工具已展示，调用前须先单独调用 openWorkTask。"
-                         "仓库文件和命令需要先准备对应目录。禁止在尝试绑定前认定平台缺少这些能力。"
-                         "纯问答、诊断结果解释可直接回答。")
-        lines.append("用户明确要求刷新仓库记忆时，直接按会话仓库编号调用 refreshRepositoryMemory。"
-                     "此操作无需绑定任务或工作区，目标不明确时先询问用户。")
-        if turn.binding_failed:
-            lines.append("上次绑定失败，必须核对原目标后重试，禁止切换目标或降级新建普通任务。")
-        if turn.target_scope.model_dump(exclude_none=True):
-            lines.append("本轮目标约束 " + turn.target_scope.model_dump_json(exclude_none=True))
-        if not bound and self._database is not None and turn.session.user_id is not None:
+        lines = ["## 本轮任务与仓库"]
+        # PromptContextMiddleware supplies the repository list for all coding roles.
+        if not turn.opened_task:
+            lines.append("本轮未打开任务。基础副本允许只读分析，修改代码需打开工作任务。")
+        lines.append("按路径或 session_repo_id 定位仓库，系统按需准备目录。同一任务的仓库可并行访问。"
+                     "refreshRepositoryMemory 无需任务。")
+        if not turn.task_id and self._database is not None and turn.session.user_id is not None:
             async with self._database.session() as db:
                 candidates = await list_session_task_candidates(db, session=turn.session)
             lines.append("本会话可核对的活跃任务（最多 10 条，候选不代表已绑定或已授权） "
@@ -96,15 +77,9 @@ class WorkTaskBindingMiddleware(AgentMiddleware, MiddlewareProvider):
         if turn is None:
             turn = getattr(request.runtime, "context", None)
         turn = turn if isinstance(turn, TurnContext) else None
-        if (name == "updateWorkTask" and turn and not turn.binding_failed
-                and turn.target_scope.task_id and not turn.target_scope.failure):
+        if turn and turn.task_id and not turn.task_closed:
             return await handler(request)
-        task = turn.task if turn else None
-        if (task is None or task.session_repo_id is None
-                or (turn is not None and turn.binding_failed)
-                or (name in TASK_BUSINESS_TOOLS and task.task_id is None)):
-            return ToolMessage(
-                content=binding_required(),
-                name=name, tool_call_id=request.tool_call.get("id") or "", status="error",
-            )
-        return await handler(request)
+        if name not in TASK_BUSINESS_TOOLS and turn and (turn.task or turn.binding_service):
+            return await handler(request)
+        return ToolMessage(content=binding_required(), name=name,
+                           tool_call_id=request.tool_call.get("id") or "", status="error")

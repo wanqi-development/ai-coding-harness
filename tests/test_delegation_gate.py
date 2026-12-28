@@ -121,7 +121,7 @@ async def test_coder_waits_for_planning_and_confirmation(use_state, waiting):
 
 
 @pytest.mark.parametrize("messages_available", [True, False])
-@pytest.mark.parametrize("condition", ["unbound", "verify", "failed", "scope-failed", "unconfirmed", "execute", "repair", "deliver"])
+@pytest.mark.parametrize("condition", ["unbound", "verify", "closed", "unconfirmed", "execute", "repair", "deliver"])
 async def test_coder_delegation_uses_verified_turn_binding(use_state, messages_available, condition):
     task = None if condition == "unbound" else TaskContext(
         1, 1, "/repo", task_id=16,
@@ -130,9 +130,7 @@ async def test_coder_delegation_uses_verified_turn_binding(use_state, messages_a
     if condition == "repair":
         task = replace(task, review_id=7, submission_id=8, reviewed_sha="a" * 40)
     context = bound_context(task)
-    context.binding_failed = condition == "failed"
-    if condition == "scope-failed":
-        context.target_scope.failure = "TARGET_MISMATCH"
+    context.task_closed = condition == "closed"
     if condition == "unconfirmed":
         context.plan.awaiting_confirmation_id = 42
     var_child_runnable_config.set(tool_config(context))

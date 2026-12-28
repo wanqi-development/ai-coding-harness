@@ -161,11 +161,19 @@ class MemoryMiddleware(AgentMiddleware):
             turn = getattr(request.runtime, "context", None)
             if not isinstance(turn, TurnContext):
                 turn = current_turn()
-            if (not isinstance(turn, TurnContext) or turn.workspace is None or turn.session.repo is None
-                    or self._sections == () or turn.binding_failed or turn.target_scope.failure):
-                memory = None
-            else:
-                memory = await self._bound_memory(turn)
+            memory = None
+            if isinstance(turn, TurnContext) and self._sections != ():
+                if turn.workspace is not None and turn.session.repo is not None:
+                    memory = await self._bound_memory(turn)
+                elif turn.resources:
+                    # A base clone and a task worktree share the repository memory.
+                    sections = []
+                    by_repository = {key[1]: key for key in turn.resources}
+                    for key in by_repository.values():
+                        with turn.use_resource(key):
+                            if block := await self._bound_memory(turn):
+                                sections.append(f"## {turn.session.target_binding.full_name}\n{block}")
+                    memory = "\n\n".join(sections) or None
         if memory is None:
             return await handler(request)
         base = request.system_message

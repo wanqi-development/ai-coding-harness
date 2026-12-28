@@ -15,6 +15,7 @@ from uuid import uuid4
 import httpx
 from deepagents.backends.protocol import BackendProtocol
 from langchain_core.tools import BaseTool, tool
+from pydantic import Field
 from sqlalchemy import select
 
 from ai_coding_harness.agent.pr_state import PrReviewTarget, PrState
@@ -31,6 +32,7 @@ from ai_coding_harness.db import Database, dao
 from ai_coding_harness.db.models import TaskSubmission, WorkTask, WorkTaskRepository
 from ai_coding_harness.server.pull_tracking import PullTracker
 from ai_coding_harness.tools.pr_client import PrClient, PrLookupError
+from ai_coding_harness.tools.repository_args import RepositoryArgs
 
 SAVE_REVIEW_TOOL = "save_review"
 _COMMIT_SHA = re.compile(r"[0-9a-f]{40}")
@@ -268,6 +270,23 @@ def _review_summary(
     return summary, counts, reminder
 
 
+class PrepareReviewArgs(RepositoryArgs):
+    number: int = Field(gt=0, description="目标仓库的 PR 编号。")
+
+
+class SaveReviewArgs(RepositoryArgs):
+    report_markdown: str = Field(description="完整审查报告。")
+    findings: list[dict] = Field(description="结构化审查发现。")
+    base_ref: str = Field("", description="审查基准分支。")
+    summary: str = Field("", description="审查摘要。")
+    stage: str = Field("local", description="审查类型 local 或 pr。")
+    pull_request_id: int | None = Field(None, description="平台登记的 PR 记录 ID。")
+    pull_request_number: int | None = Field(None, description="仓库内 PR 编号。")
+    head_ref: str = Field("", description="审查源分支。")
+    provider: str = Field("", description="模型提供方。")
+    model_name: str = Field("", description="审查模型名称。")
+
+
 def build_review_tools(ctx: ReviewContext) -> list[BaseTool]:
     def active_context() -> ReviewContext | None:
         turn = current_turn()
@@ -297,8 +316,8 @@ def build_review_tools(ctx: ReviewContext) -> list[BaseTool]:
             return None
         return ctx
 
-    @tool
-    async def prepare_pr_review(number: int) -> str:
+    @tool(args_schema=PrepareReviewArgs)
+    async def prepare_pr_review(number: int, session_repo_id: int | None = None) -> str:
         """固定本会话仓库中指定 PR 的 base/head SHA，并准备只读 Git 对象快照。
 
         PR 审查开始时调用。用返回的 git -C 路径读取指定提交，审查后以同一 PR 编号保存。
@@ -324,7 +343,7 @@ def build_review_tools(ctx: ReviewContext) -> list[BaseTool]:
             f"保存时传 stage=pr、pull_request_number={number}。"
         )
 
-    @tool
+    @tool(args_schema=SaveReviewArgs)
     async def save_review(
         report_markdown: str,
         findings: list[dict],
@@ -336,6 +355,7 @@ def build_review_tools(ctx: ReviewContext) -> list[BaseTool]:
         head_ref: str = "",
         provider: str = "",
         model_name: str = "",
+        session_repo_id: int | None = None,
     ) -> str:
         """Persist a code review bound to the exact current code revision.
 
@@ -445,6 +465,9 @@ def build_review_tools(ctx: ReviewContext) -> list[BaseTool]:
         if state is not None:
             state.review_id = review.id
             state.review_payload = payload
+            turn = current_turn()
+            if turn and turn.resource_key:
+                turn.events.review_saved(payload)
         text, _, reminder = _review_summary(
             [
                 {"severity": item.severity, "status": item.status}
@@ -459,8 +482,8 @@ def build_review_tools(ctx: ReviewContext) -> list[BaseTool]:
             f"代码版本 {version.code_revision[:12]}。{reminder}"
         )
 
-    @tool
-    async def latestReview() -> str:
+    @tool(args_schema=RepositoryArgs)
+    async def latestReview(session_repo_id: int | None = None) -> str:
         """Read the latest persisted review summary for this session."""
         active = active_context()
         if active is None:

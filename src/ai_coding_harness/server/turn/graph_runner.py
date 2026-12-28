@@ -113,10 +113,8 @@ class TurnGraphRunner:
                         yield {"type": "review", "review": context.pr.review_payload}
                     # A resumed plan may predate another visible plan in the same session.
                     task = context.task
-                    bound_id = task.plan_id if task else None
-                    plan_bound = task is not None and bound_id is not None and (
-                        item.name == "create_pr" or (item.name == "openWorkTask" and not context.binding_failed)
-                    )
+                    bound_id = task.plan_id if task else context.opened_task.get("plan_id")
+                    plan_bound = bound_id is not None and item.name in {"openWorkTask", "create_pr"}
                     if item.name in _PLAN_TOOLS or plan_bound:
                         if item.name == "deletePlan":
                             plan_id = None

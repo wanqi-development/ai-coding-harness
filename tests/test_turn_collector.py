@@ -50,14 +50,14 @@ def test_checkpoint_keeps_only_binding_identity_and_does_not_grant_execution():
     )
     context = turn_context(task=task)
     context.plan = plan
-    context.binding_failed = True
+    context.task_id = task.task_id
     snapshot = TurnContinuation.capture(context, collector, ()).to_details()
     encoded = json.dumps(snapshot)
     assert "/old/checkout" not in encoded and "old summary" not in encoded
     assert "work_task_id" not in encoded and "execution_plan_id" not in encoded
     saved = TurnContinuation.from_details(json.loads(encoded))
     assert saved.workspace_checkpoint() == task.checkpoint()
-    assert saved.binding_failed
+    assert "work_target_binding_failed" not in saved.state["runtime_state"]
     resumed = saved.restore_context(context.session, context.runtime, message="continue")
     assert resumed.binding_version == 2
     assert saved.state.pop("graph_version") == 2

@@ -135,8 +135,8 @@ def test_main_can_read_and_post_pr_comments():
         "updatePlanStatus",
         "refreshRepositoryMemory",
         "read_repo_memory",
-        "prepareTaskRepository", "startTaskGit", "startTaskWork", "openWorkTask", "updateWorkTask",
-        "closeWorkTask", "listPlanRepositories", "latestReview", "getWorkTask", "inspectRepository",
+        "openWorkTask", "updateWorkTask",
+        "closeWorkTask", "listPlanRepositories", "latestReview", "getWorkTask",
     ]
 
 
@@ -183,7 +183,7 @@ def test_main_owns_pr_creation_and_task_lifecycle():
     names = set(_main())
 
     assert "create_pr" in names
-    assert {"getWorkTask", "openWorkTask", "startTaskWork"} <= names
+    assert {"getWorkTask", "openWorkTask"} <= names
 
 
 def test_planner_gets_no_pr_tools():

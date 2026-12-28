@@ -31,13 +31,15 @@ from langchain.agents.middleware import (
     ToolCallRequest,
 )
 from langchain_core.messages import AIMessage, ToolMessage
+from langgraph.errors import GraphInterrupt
 from langgraph.types import Command, interrupt
 
 from ai_coding_harness.agent.coder_target import coder_target_changed
 from ai_coding_harness.agent.middleware.base import MiddlewareContext, MiddlewareProvider
+from ai_coding_harness.agent.middleware.repository_access import resolve_resource
 from ai_coding_harness.agent.turn_context import TurnContext, current_turn
 from ai_coding_harness.constants.paths import draft_root, import_root
-from ai_coding_harness.core.tool_errors import is_tool_error, tool_error
+from ai_coding_harness.core.tool_errors import BindingError, is_tool_error, tool_error
 from ai_coding_harness.safety.git_approval import (
     GitApprovalContext,
     create_git_approval,
@@ -85,17 +87,8 @@ class BoundaryMiddleware(AgentMiddleware, MiddlewareProvider):
         )
         if context.is_skill_creator:
             return cls(policy)
-        if context.needs_repository:
-            business_tools = {
-                "updateWorkTask",
-                "get_pr_info", "list_pr_comments", "create_pr", "comment_pr", "close_pr",
-            } if context.is_main and context.profile.can_deliver else set()
-            policy = replace(policy, writes_project=False, write_roots=(), hidden_tools=policy.hidden_tools | {
-                "execute", "ls", "read_file", "glob", "grep", "edit_file", "write_file",
-                "sync_repo_code", "getExecutionEnvironment", "read_repo_memory",
-                "updateWorkTask",
-                "get_pr_info", "list_pr_comments", "create_pr", "comment_pr", "close_pr",
-            } - business_tools)
+        if not (context.is_main and context.profile.can_deliver):
+            policy = replace(policy, hidden_tools=policy.hidden_tools | {"create_pr", "updateWorkTask", "closeWorkTask"})
         approval = GitApprovalContext(
             database=context.services.database,
             session_id=session.db_id,
@@ -146,23 +139,10 @@ class BoundaryMiddleware(AgentMiddleware, MiddlewareProvider):
             self._settings,
             project_root_override=task.repo_dir if task else None,
         )
-        if self._policy_role == "coder" and (not task or not task.task_id or task.operation == "verify"):
-            policy = replace(policy, writes_project=False, write_roots=(),
-                             hidden_tools=policy.hidden_tools | {"execute", "write_file", "edit_file"})
-        needs_repository = self._policy_role != "qa" and (
-            task is None or task.session_repo_id is None or turn.binding_failed
-        )
-        if needs_repository:
-            business_tools = {
-                "updateWorkTask",
-                "get_pr_info", "list_pr_comments", "create_pr", "comment_pr", "close_pr",
-            } if self._is_main and self._can_deliver else set()
-            policy = replace(policy, writes_project=False, write_roots=(), hidden_tools=policy.hidden_tools | {
-                "execute", "ls", "read_file", "glob", "grep", "edit_file", "write_file",
-                "sync_repo_code", "getExecutionEnvironment", "read_repo_memory",
-                "updateWorkTask",
-                "get_pr_info", "list_pr_comments", "create_pr", "comment_pr", "close_pr",
-            } - business_tools)
+        if not (self._is_main and self._can_deliver):
+            policy = replace(policy, hidden_tools=policy.hidden_tools | {"create_pr", "updateWorkTask", "closeWorkTask"})
+        if task and task.task_id is None:
+            policy = replace(policy, writes_project=False, write_roots=())
         approval = None
         if self._database is not None and runtime.backend is not None:
             approval = GitApprovalContext(
@@ -189,7 +169,7 @@ class BoundaryMiddleware(AgentMiddleware, MiddlewareProvider):
         model = response.model_response if isinstance(response, ExtendedModelResponse) else response
         if isinstance(model, ModelResponse) and model.result and isinstance(model.result[-1], AIMessage):
             calls = model.result[-1].tool_calls
-            if len(calls) > 1 and any(call["name"] in {"openWorkTask", "startTaskGit", "startTaskWork", "prepareTaskRepository", "inspectRepository"} for call in calls):
+            if len(calls) > 1 and any(call["name"] == "openWorkTask" for call in calls):
                 # Resolve every call before LangChain creates parallel ToolNode sends.
                 model.result.extend(
                     ToolMessage(
@@ -212,7 +192,7 @@ class BoundaryMiddleware(AgentMiddleware, MiddlewareProvider):
         batch = next((message.tool_calls for message in reversed(messages)
                       if isinstance(message, AIMessage)
                       and any(item.get("id") == call.get("id") for item in message.tool_calls)), ())
-        bindings = [item for item in batch if item["name"] in {"openWorkTask", "startTaskGit", "startTaskWork", "prepareTaskRepository", "inspectRepository"}]
+        bindings = [item for item in batch if item["name"] == "openWorkTask"]
         if any(item["name"] == "closeWorkTask" for item in batch) and len(batch) != 1:
             return self._tool_error(request, tool_error("INVALID_TOOL_BATCH", "关闭任务不能与其他工具并行。"))
         turn = getattr(request.runtime, "context", None)
@@ -220,14 +200,37 @@ class BoundaryMiddleware(AgentMiddleware, MiddlewareProvider):
             turn = current_turn()
         if coder_target_changed(turn):
             return self._tool_error(request, tool_error("TARGET_MISMATCH", "Coder 委派目标或沙箱版本已变化。"))
-        policy, approval = self._resolve_turn(turn)
         if bindings and len(batch) != 1:
-            return self._tool_error(request, tool_error("INVALID_TOOL_BATCH", "绑定操作不能与其他工具并行。"))
-        if turn and turn.binding_failed and policy.name != "qa" and name in {
-            "task", "execute", "write_file", "edit_file", "create_pr", "comment_pr",
-            "close_pr", "updateWorkTask", "invalidateTaskEnv",
-        }:
-            return self._tool_error(request, tool_error("BINDING_FAILED", "目标工作区绑定失败。"))
+            return self._tool_error(request, tool_error("INVALID_TOOL_BATCH", "打开任务不能与其他工具并行。"))
+        if isinstance(turn, TurnContext) and self._settings and not self._is_skill_creator:
+            try:
+                key = await resolve_resource(turn, self._settings, self._policy_role, name, args)
+            except BindingError as exc:
+                return self._tool_error(request, tool_error(exc.code, str(exc), **exc.details))
+            except ValueError as exc:
+                from ai_coding_harness.safety.redact import redact
+
+                return self._tool_error(request, tool_error("WORKSPACE_UNAVAILABLE", redact(str(exc), turn.redact_terms(self._settings))))
+            except (OSError, TimeoutError, RuntimeError):
+                return self._tool_error(request, tool_error("WORKSPACE_UNAVAILABLE", "目标仓库暂时不可用。"))
+            if key:
+                with turn.use_resource(key):
+                    try:
+                        return await self._checked(request, handler, turn, name, args)
+                    except GraphInterrupt:
+                        turn.approval_task = turn.task
+                        raise
+        return await self._checked(request, handler, turn, name, args)
+
+    async def _checked(self, request, handler, turn, name, args):
+        call = request.tool_call
+        policy, approval = self._resolve_turn(turn)
+        if isinstance(turn, TurnContext) and turn.task_closed and name in {"execute", "write_file", "edit_file", "create_pr", "task"}:
+            return self._tool_error(request, tool_error("TASK_CLOSED", "本轮任务已关闭。"))
+        if policy.name == "coder" and name in {"write_file", "edit_file", "execute"} and (
+            isinstance(turn, TurnContext) and not (turn.task and turn.task.task_id)
+        ):
+            return self._tool_error(request, tool_error("TASK_REQUIRED", "仓库修改需要已打开的任务。"))
         if (policy.name == "coder" and turn and turn.task and turn.task.operation == "deliver"
                 and name in {"write_file", "edit_file"}):
             return self._tool_error(request, "本次仅授权 Git 操作，不能修改仓库文件。")

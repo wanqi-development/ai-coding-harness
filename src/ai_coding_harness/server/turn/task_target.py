@@ -27,7 +27,7 @@ async def repositories(db, session, task_id):
     return task.repositories if task else []
 
 
-async def bind_work_target(manager, database, records, session, runtime, target: WorkTarget, *, saved=None, scope=None):
+async def bind_work_target(manager, database, records, session, runtime, target: WorkTarget, *, saved=None):
     key = target.session_repo_id
     if not target.task_id:
         if target.operation != "verify" or not key or target.plan_id or target.pr_number:

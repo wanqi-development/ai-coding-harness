@@ -11,7 +11,6 @@ from ai_coding_harness.agent.handoff_state import HandoffState
 from ai_coding_harness.agent.plan_state import PlanState
 from ai_coding_harness.agent.pr_state import PrState
 from ai_coding_harness.agent.skill_snapshot import SkillSnapshot
-from ai_coding_harness.agent.target_scope import TargetScope
 from ai_coding_harness.agent.todo_state import TodoBindings
 from ai_coding_harness.agent.turn_context import (
     TurnAccounting,
@@ -55,7 +54,11 @@ class TurnContinuation:
         collector: TurnStreamCollector,
         terms: tuple[str, ...],
     ) -> TurnContinuation:
-        task = context.task
+        task = context.approval_task or context.task
+        checkpoint = task.checkpoint() if task else None
+        if context.approval_task is not None:
+            binding = context.base_workspace[0].get_repository(task.session_repo_id)
+            checkpoint["repository_id"] = binding.repository_id
         plan, pr = context.plan, context.pr
         result = collector.snapshot()
         guard_fields = context.guard.checkpoint()
@@ -72,7 +75,15 @@ class TurnContinuation:
                 },
                 **plan.checkpoint(),
                 **pr.checkpoint(),
-                "task_context": task.checkpoint() if task else None,
+                "task_context": checkpoint,
+                "opened_task_id": context.task_id,
+                "open_receipts": context.binding_receipts,
+                "repository_pr": {
+                    str(key): {**state.checkpoint(), "refs": state.refs, "runtime_state": {
+                        "review_id": state.review_id, "review_payload": state.review_payload,
+                    }}
+                    for key, state in context.repository_pr.items()
+                },
                 "intent_usage": dict(context.accounting.intent_usage),
                 "calls_by_role": dict(context.accounting.calls_by_role),
                 "counted_tool_calls": sorted(context.accounting.counted_tool_calls),
@@ -83,8 +94,6 @@ class TurnContinuation:
                     "review_payload": pr.review_payload,
                     "expired_credential_names": context.expired_credential_names,
                     "awaiting_plan_confirmation_id": plan.awaiting_confirmation_id,
-                    "work_target_binding_failed": context.binding_failed,
-                    "target_scope": context.target_scope.model_dump(exclude_none=True),
                     "validation_version": validation_version,
                     "skill_snapshot": context.skills.checkpoint(),
                     "preference_reads": context.preferences.checkpoint(),
@@ -107,10 +116,6 @@ class TurnContinuation:
             "pr_refs": self.pr_refs,
             **self.stream,
         }
-
-    @property
-    def binding_failed(self) -> bool:
-        return bool((self.state.get("runtime_state") or {}).get("work_target_binding_failed"))
 
     def _binding_version(self) -> int:
         version = self.state.get("binding_version", 2)
@@ -165,17 +170,22 @@ class TurnContinuation:
         context.expired_credential_names = {
             key: list(names) for key, names in runtime_state.get("expired_credential_names", {}).items()
         }
-        context.binding_failed = self.binding_failed
-        if "target_scope" in runtime_state:
-            context.target_scope = TargetScope.model_validate(runtime_state["target_scope"])
-        elif self.binding_failed:
-            context.target_scope = TargetScope(failure="UNKNOWN_TARGET")
+        opened_id = saved.get("opened_task_id")
+        if opened_id is not None:
+            if type(opened_id) is not int or opened_id <= 0 or context.task_id not in (None, opened_id):
+                raise ValueError("审批对应任务编号不一致。")
+            context.task_id = opened_id
+        context.binding_receipts = dict(saved.get("open_receipts", {}))
         context.guard = GuardState.restore({
             **saved, "validation_version": runtime_state.get("validation_version", ""),
         })
         context.handoff = HandoffState.restore(saved)
         context.plan = PlanState.restore(saved)
         context.pr = PrState.restore(saved, self.pr_refs)
+        context.repository_pr = {
+            int(key): PrState.restore(value, value.get("refs"))
+            for key, value in saved.get("repository_pr", {}).items()
+        }
         context.skills = SkillSnapshot.restore(runtime_state.get("skill_snapshot"))
         context.preferences.restore(runtime_state.get("preference_reads"))
         context.todo_bindings = TodoBindings.restore(runtime_state.get("todo_bindings"))

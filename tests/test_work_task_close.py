@@ -180,7 +180,7 @@ async def test_current_execution_is_allowed_and_bound_write_access_is_revoked(tm
             ))
         finally:
             current_execution_id.reset(token)
-        assert result["ok"] and context.binding_failed
+        assert result["ok"] and context.task_closed
         assert context.workspace.task_payload()["status"] == "closed"
 
 

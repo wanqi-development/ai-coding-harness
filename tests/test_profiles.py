@@ -180,17 +180,17 @@ class TestMiddlewareAssembly:
         with pytest.raises(ValueError, match="coder"):
             get_middleware(middleware_context("coder", SimpleNamespace(), intent="plan"))
 
-    def test_unbound_session_keeps_repository_tools_hidden(self):
+    def test_unbound_session_exposes_repository_tools_for_lazy_access(self):
         context = middleware_context(
             "main", SimpleNamespace(), settings=Settings(_env_file=None, context_summary_enabled=False),
         )
         context = replace(context, runtime=SandboxRuntime(None, SimpleNamespace()))
         stack = get_middleware(context)
         assert context.needs_repository
-        assert {"execute", "read_file"} <= stack[3]._policy.hidden_tools
+        assert not {"execute", "read_file"} & stack[3]._policy.hidden_tools
         assert "create_pr" not in stack[3]._policy.hidden_tools
         assert any(type(item).__name__ == "WorkTaskBindingMiddleware" for item in stack)
-        assert stack[3]._policy.write_roots == ()
+        assert not stack[3]._policy.writes_project
         memory = next(item for item in stack if type(item).__name__ == "MemoryMiddleware")
         assert memory._dynamic is True
 
@@ -380,7 +380,7 @@ class TestMainTools:
         assert set(_main_tools(PLAN_FORM)) == {
             "web_search_tool", "fetch_url_tool", "get_pr_info", "list_pr_comments",
             "getPlanReference", "read_repo_memory",
-            "inspectRepository", "getWorkTask", "create_plan", "get_plan",
+            "getWorkTask", "create_plan", "get_plan",
             "handoffTask", "latestReview", "deletePlan", "updatePlanStatus", "getExecutionEnvironment", "listPlanRepositories",
         }
 
@@ -395,7 +395,7 @@ class TestMainTools:
         assert "getPlanReference" in names
         assert "planExists" not in names
         for name in (
-            "getWorkTask", "prepareTaskRepository", "startTaskWork",
+            "getWorkTask",
             "openWorkTask",
             "updateWorkTask",
         ):

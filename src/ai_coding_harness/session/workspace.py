@@ -116,10 +116,8 @@ class WorkspaceManager:
                     raise ValueError("无法确定要交付的方案仓库，请明确指定仓库。")
                 expected_binding = candidates[0].id
             if expected_binding is not None:
-                if stages and not (delivery_only or resume_approval):
-                    stage = next_repository_stage(stages)
-                    if stage is None or stage.binding.id != expected_binding:
-                        raise ValueError("指定仓库不在本方案当前可执行的阶段。")
+                # Explicit task repositories may be prepared concurrently. The step
+                # scheduler checks dependencies independently of physical checkout.
                 binding = next((stage.binding for stage in stages if stage.binding.id == expected_binding), None)
             elif stages:
                 stage = next_repository_stage(stages)

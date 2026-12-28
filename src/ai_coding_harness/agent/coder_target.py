@@ -58,14 +58,9 @@ class CoderTarget:
             or task.session_id != session.db_id or binding.id != task.session_repo_id
             or not sandbox or sandbox is not runtime.sandbox or not getattr(sandbox, "id", None)
             or getattr(sandbox, "generation", None) is None or getattr(runtime, "credential_version", None) is None
-            or turn.binding_failed or turn.target_scope.failure
+            or turn.task_closed or turn.task_id != task.task_id
         ):
             raise ValueError("会话、仓库或沙箱与当前任务不一致。")
-        scope = turn.target_scope
-        if any(getattr(scope, key) not in (None, getattr(task, key)) for key in (
-            "task_id", "session_repo_id", "plan_id", "pr_number", "review_id", "operation",
-        )):
-            raise ValueError("本轮选择与已绑定任务不一致。")
         plan = turn.plan
         authority = None if task.plan_read_only else task.plan_id
         if (plan.awaiting_confirmation_id is not None or plan.confirmed_plan_id != authority
@@ -81,7 +76,47 @@ class CoderTarget:
         return cls(session.user_id, task, sandbox.id, sandbox.generation, runtime.credential_version)
 
 
-active_coder_target: ContextVar[CoderTarget | None] = ContextVar("active_coder_target", default=None)
+@dataclass(frozen=True, slots=True)
+class TaskGrant:
+    """Pin identity, sandbox and the authorized repository set, never a selected checkout."""
+
+    session_id: int
+    user_id: int
+    task_id: int
+    repositories: frozenset[tuple[int, int]]
+    sandbox_id: str
+    generation: int
+    credential_version: int
+
+    @classmethod
+    def capture(cls, turn: TurnContext) -> TaskGrant:
+        session, runtime = turn.base_workspace
+        sandbox = runtime.sandbox
+        if (not session.user_id or not turn.task_id or turn.task_closed
+                or turn.opened_task.get("task_id") != turn.task_id or not sandbox
+                or not getattr(sandbox, "id", None) or getattr(sandbox, "generation", None) is None):
+            raise ValueError("任务或沙箱身份不可用。")
+        rows = turn.opened_task["repositories"]
+        keys = frozenset((row["session_repo_id"], row["repository_id"]) for row in rows)
+        if not keys or any(session.get_repository(k).repository_id != rid for k, rid in keys):
+            raise ValueError("任务仓库绑定已变化。")
+        return cls(session.db_id, session.user_id, turn.task_id, keys, sandbox.id,
+                   sandbox.generation, runtime.credential_version)
+
+    async def verify(self, database, session):
+        async with database.session() as db:
+            task = await dao.get_task_by_id(db, session=session, task_id=self.task_id)
+            if (not task or task.status not in dao.ACTIVE_TASK_STATUSES or task.user_id != self.user_id
+                    or self.repositories != {(r.session_repo_id, r.identity.id) for r in task.repositories}):
+                raise ValueError("任务或仓库范围已变化。")
+            if task.plan_id:
+                status = await dao.plan_status(db, session_id=self.session_id, plan_id=task.plan_id)
+                if status != "executing" and (status not in {"pending", "done", "failed"}
+                                              or not any(row.prepared for row in task.repositories)):
+                    raise ValueError("方案不在可实施状态，且没有可交付的工作区。")
+
+
+active_coder_target: ContextVar[CoderTarget | TaskGrant | None] = ContextVar("active_coder_target", default=None)
 
 
 def coder_target_changed(turn: TurnContext | None) -> bool:
@@ -89,6 +124,6 @@ def coder_target_changed(turn: TurnContext | None) -> bool:
     if target is None:
         return False
     try:
-        return turn is None or target != CoderTarget.capture(turn)
+        return turn is None or target != type(target).capture(turn)
     except ValueError:
         return True

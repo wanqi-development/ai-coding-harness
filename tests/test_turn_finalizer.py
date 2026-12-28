@@ -59,14 +59,13 @@ async def test_whitespace_reply_reports_bound_plan_result_to_stream_and_history(
     assert frames[-1] == {"type": "usage", "usage": {}, "record_id": 42}
 
 
-@pytest.mark.parametrize(("output", "binding_failed", "expected"), [
+@pytest.mark.parametrize(("output", "empty", "expected"), [
     ("", False, "未取得可确认的执行结论"),
-    ("　\n", True, "未能绑定任务工作区"),
+    ("　\n", True, "未取得可确认的执行结论"),
     ("验收说明\n", True, "验收说明\n"),
 ])
-async def test_finalizer_keeps_visible_body_and_explains_empty_results(output, binding_failed, expected):
+async def test_finalizer_keeps_visible_body_and_explains_empty_results(output, empty, expected):
     execution, graph, records, finalizer = _setup()
-    execution.context.binding_failed = binding_failed
     frames = await _finish(finalizer, execution, graph, output)
     visible = frames[0]["content"]
 
@@ -85,3 +84,21 @@ async def test_whitespace_reply_uses_redacted_progress_when_no_result_was_record
 
     assert "验证正在运行 [已脱敏]" in frames[0]["content"]
     assert credential not in str(records.record.await_args)
+
+
+async def test_delivery_diff_uses_its_own_repository_after_tool_returns():
+    from ai_coding_harness.agent.pr_state import PrState
+
+    execution, graph, records, finalizer = _setup()
+    context = execution.context
+    scoped = SimpleNamespace(public_id="test-turn", repository_id=21)
+    context.session.for_repository = Mock(return_value=scoped)
+    refs = {"head": "feature", "base": "main"}
+    context.repository_pr[12] = PrState(number=8, refs=refs)
+    finalizer._changes = SimpleNamespace(for_round=AsyncMock(return_value={"files": []}))
+    await _finish(finalizer, execution, graph, " ")
+    finalizer._changes.for_round.assert_awaited_once_with(scoped, refs)
+    context.session.for_repository.assert_called_with(12)
+    saved = records.record.await_args.kwargs
+    assert "PR #8" in saved["content"]
+    assert saved["extra"]["changes"] == {"files": []}

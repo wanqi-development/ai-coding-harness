@@ -643,7 +643,8 @@ async def test_revision_resumes_same_plan_through_main_planner_and_coder(plans, 
 
     context = bound_context(TaskContext(session_id, binding.id, "/repo", task_id=task.id, plan_id=1, operation="resume"))
     context.session = session
-    await open_task(None, database, session, {"plan_id": 1}, context.target_scope)
+    context.base_workspace = session, context.base_workspace[1]
+    await open_task(None, database, session, {"plan_id": 1}, context)
     context.plan.bind(1)
     resumed = await graph.ainvoke({"messages": [HumanMessage("授权重试修订后的方案 #1")]}, config={
         "configurable": {"thread_id": "resume-original"},

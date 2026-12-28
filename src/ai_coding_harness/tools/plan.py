@@ -75,7 +75,8 @@ def build_plan_tools(
 
         state = current_plan()
         bound = current_task()
-        execution_plan_id = bound.plan_id if bound else None
+        turn = current_turn()
+        execution_plan_id = bound.plan_id if bound else (turn.opened_task.get("plan_id") if turn else None)
         if reader == "coder" and state and state.confirmed_plan_id is not None:
             if execution_plan_id not in (None, state.confirmed_plan_id):
                 return "工作区与本轮确认的方案不一致。"

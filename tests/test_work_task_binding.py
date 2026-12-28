@@ -56,7 +56,7 @@ async def test_unbound_pr_tools_have_matching_schema_and_only_return_facts(name,
 ])
 async def test_business_gate_checks_actual_task_before_handler(task, failed, allowed):
     turn = context(task)
-    turn.binding_failed = failed
+    turn.task_closed = failed
     call = {"name": "create_pr", "args": {"title": "t", "body": "b", "task_id": 16}, "id": "c", "type": "tool_call"}
     request = ToolCallRequest(tool_call=call, tool=None, state={}, runtime=SimpleNamespace(context=turn))
     handler = AsyncMock(return_value="executed")
@@ -70,7 +70,6 @@ async def test_business_gate_checks_actual_task_before_handler(task, failed, all
 @pytest.mark.asyncio
 async def test_state_is_rebuilt_each_model_call_and_scope_is_preserved():
     turn = context()
-    turn.target_scope.task_id = 16
     middleware = WorkTaskBindingMiddleware()
     request = ModelRequest(model=SimpleNamespace(), tools=[], messages=[],
                            system_message=SystemMessage(content="base"),
@@ -82,16 +81,13 @@ async def test_state_is_rebuilt_each_model_call_and_scope_is_preserved():
         return AIMessage(content="ok")
 
     await middleware.awrap_model_call(request, handler)
-    assert "尚未成功绑定" in seen[-1]
-    task = TaskContext(1, 8, "/repo", task_id=16, branch="task-16", operation="deliver")
-    turn.bind_workspace(turn.session, Workspace(None, None, task))
+    assert "未打开任务" in seen[-1]
+    turn.task_id = 16
+    turn.opened_task = {"task_id": 16, "repositories": [{"session_repo_id": 8}]}
     await middleware.awrap_model_call(request, handler)
-    assert '"operation": "deliver"' in seen[-1]
-    assert "尚未成功绑定" not in seen[-1]
-    turn.binding_failed = True
-    await middleware.awrap_model_call(request, handler)
-    assert "禁止切换目标" in seen[-1]
-    assert turn.target_scope.task_id == 16
+    assert "按路径或 session_repo_id" in seen[-1]
+    assert '"session_repo_id": 8' not in seen[-1]
+    assert "未打开任务" not in seen[-1]
 
 
 def test_unbound_coding_registry_keeps_business_tools():
@@ -155,7 +151,7 @@ def test_boundary_exposes_business_tools_only_to_coding_main():
                       profile=profile_for(intent), role=role)
         policy = BoundaryMiddleware.build(ctx)._policy
         assert ("create_pr" not in policy.hidden_tools) == visible
-        assert "execute" in policy.hidden_tools
+        assert ("execute" in policy.hidden_tools) == (intent == "plan")
         assert WorkTaskBindingMiddleware.should_load(ctx) == visible
 
 

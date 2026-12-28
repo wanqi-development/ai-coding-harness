@@ -45,6 +45,7 @@ from ai_coding_harness.backends.composite import (
     memory_path,
     memory_root,
 )
+from ai_coding_harness.tools.repository_args import RepositoryArgs
 
 MAX_INDEX = 6_000
 MAX_BASIC = 1_500
@@ -128,7 +129,7 @@ class RefreshRepositoryMemoryArgs(BaseModel):
     )
 
 
-class ReadRepositoryMemoryArgs(BaseModel):
+class ReadRepositoryMemoryArgs(RepositoryArgs):
     model_config = ConfigDict(extra="forbid")
     path: str = Field(description="主索引中的单份记忆文档路径，或 index.md。")
 
@@ -178,8 +179,7 @@ def build_memory_tools(ctx: MemoryContext, *, service=None) -> list[BaseTool]:
                 return None
             if not isinstance(turn, TurnContext) or turn.workspace is None or turn.session.repo is None:
                 return None
-            if (turn.binding_failed or turn.target_scope.failure
-                    or turn.memory_status.get(turn.session.target_binding.repository_id) not in {"ready", "stale"}):
+            if (turn.memory_status.get(turn.session.target_binding.repository_id) not in {"ready", "stale"}):
                 return None
             if (ctx.session_id is not None and turn.session.db_id != ctx.session_id
                     or ctx.user_id is not None and turn.session.user_id != ctx.user_id):
@@ -238,7 +238,7 @@ def build_memory_tools(ctx: MemoryContext, *, service=None) -> list[BaseTool]:
         return problems
 
     @tool(args_schema=ReadRepositoryMemoryArgs)
-    async def read_repo_memory(path: str) -> str:
+    async def read_repo_memory(path: str, session_repo_id: int | None = None) -> str:
         """按主索引“记忆目录”中的路径读取一份完整记忆文档。
 
         主索引已经常驻上下文，模型应直接选择相关路径，例如
@@ -248,8 +248,8 @@ def build_memory_tools(ctx: MemoryContext, *, service=None) -> list[BaseTool]:
         raw = str(path or "").strip()
         turn = current_turn()
         if (ctx.dynamic and service is not None and isinstance(turn, TurnContext)
-                and turn.workspace and turn.session.target_binding and not turn.binding_failed
-                and not turn.target_scope.failure and turn.session.db_id == ctx.session_id
+                and turn.workspace and turn.session.target_binding
+                and turn.session.db_id == ctx.session_id
                 and turn.session.user_id == ctx.user_id):
             rid = turn.session.target_binding.repository_id
             if rid not in turn.memory_status:

@@ -30,3 +30,9 @@ def is_tool_error(content: object) -> bool:
     except ValueError:
         return False
     return value.get("ok") is False and "code" in value and "message" in value
+
+
+class BindingError(ValueError):
+    def __init__(self, code: str, message: str, **details):
+        super().__init__(message)
+        self.code, self.details = code, details

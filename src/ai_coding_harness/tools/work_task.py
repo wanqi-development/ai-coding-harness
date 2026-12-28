@@ -182,21 +182,6 @@ class GetWorkTaskArgs(BaseModel):
     pr_number: PositiveInt | None = Field(None, description="该仓库下的 PR 编号")
 
 
-class RepositoryArgs(DispatchArgs):
-    model_config = ConfigDict(extra="forbid")
-    session_repo_id: PositiveInt = Field(description="要只读分析或同步的会话仓库编号")
-
-
-class TaskRepositoryArgs(DispatchArgs):
-    model_config = ConfigDict(extra="forbid")
-    task_id: PositiveInt = Field(description="本轮已打开的任务编号")
-    session_repo_id: PositiveInt | None = Field(None, description="多仓任务必须指定目标会话仓库，单仓可省略")
-
-
-class StartWorkArgs(TaskRepositoryArgs):
-    review_id: PositiveInt | None = Field(None, description="仅修复已有审查时指定对应审查编号")
-
-
 class UpdateWorkTaskArgs(BaseModel):
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
 
@@ -219,11 +204,14 @@ class CloseWorkTaskArgs(BaseModel):
 async def _settle_closed_task(ctx: WorkTaskContext, task: WorkTask, payload: dict) -> bool:
     """Revoke this turn's bound task and retry only that task's credential cleanup."""
     turn = current_turn()
-    if turn and turn.task and turn.task.task_id == task.id:
+    if turn and turn.task_id == task.id:
         _set_task(ctx, payload)
-        turn.binding_failed = True
+        turn.task_closed = True
+        turn.opened_task["status"] = task.status
         turn.plan.confirmed_plan_id = None
         turn.pr.refs = None
+        for state in turn.repository_pr.values():
+            state.refs = None
     if ctx.temporary_credentials is None:
         return True
     try:
@@ -273,28 +261,6 @@ def build_work_task_tools(ctx: WorkTaskContext) -> list[BaseTool]:
         """唯一创建或复用并绑定任务的入口。目标明确时直接打开，目标不明确先用 getWorkTask 查询。不启动方案，不授予写权限。"""
         return await dispatch(runtime, target=target.model_dump())
 
-    @tool(args_schema=RepositoryArgs)
-    async def inspectRepository(session_repo_id: int, runtime: ToolRuntime = None) -> str:
-        """准备基础仓库用于只读分析、PR 查询或审查；不创建工作任务。"""
-        return await dispatch(runtime, session_repo_id=session_repo_id, operation="verify")
-
-    @tool(args_schema=TaskRepositoryArgs)
-    async def prepareTaskRepository(task_id: int, session_repo_id: int | None = None, runtime: ToolRuntime = None) -> str:
-        """按需准备任务仓库用于只读核验、审查或已有提交的 PR 交付，不启动方案。"""
-        return await dispatch(runtime, task_id=task_id, session_repo_id=session_repo_id, operation="verify")
-
-    @tool(args_schema=TaskRepositoryArgs)
-    async def startTaskGit(task_id: int, session_repo_id: int | None = None, runtime: ToolRuntime = None) -> str:
-        """仅在授权 Git 操作时复用已准备的工作区，不创建任务、不启动或重试方案。"""
-        return await dispatch(runtime, task_id=task_id, session_repo_id=session_repo_id, operation="deliver")
-
-    @tool(args_schema=StartWorkArgs)
-    async def startTaskWork(task_id: int, session_repo_id: int | None = None,
-                            review_id: int | None = None, runtime: ToolRuntime = None) -> str:
-        """为执行中的方案、PR 或文档任务准备工作区，不改变方案状态。审查修复传 review_id。"""
-        return await dispatch(runtime, task_id=task_id, session_repo_id=session_repo_id, review_id=review_id,
-                              operation="repair" if review_id else "execute")
-
     @tool(args_schema=UpdateWorkTaskArgs)
     async def updateWorkTask(
         task_id: int,
@@ -307,8 +273,7 @@ def build_work_task_tools(ctx: WorkTaskContext) -> list[BaseTool]:
             return tool_error("WORKSPACE_REQUIRED", "任务未更新：当前轮次未绑定目标仓库。")
         ctx = active
         turn = current_turn()
-        opened = (turn and not turn.binding_failed and not turn.target_scope.failure
-                  and turn.target_scope.task_id == task_id and not ctx.repository_only)
+        opened = turn and not turn.task_closed and turn.task_id == task_id and not ctx.repository_only
         if not ctx.matches(task_id) and not opened:
             return tool_error("TASK_MISMATCH", "任务未更新：任务与本轮绑定不一致。")
         try:
@@ -367,10 +332,7 @@ def build_work_task_tools(ctx: WorkTaskContext) -> list[BaseTool]:
             "credentials_cleanup_requested": cleanup,
         })
 
-    tools = [
-        getWorkTask, openWorkTask, inspectRepository, prepareTaskRepository,
-        startTaskGit, startTaskWork, updateWorkTask, closeWorkTask,
-    ]
+    tools = [getWorkTask, openWorkTask, updateWorkTask, closeWorkTask]
     for item in tools:
         item.handle_validation_error = invalid_arguments
     return tools

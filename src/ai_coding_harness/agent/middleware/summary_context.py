@@ -47,11 +47,10 @@ async def _load_summary_inputs(
     plan_id = task.plan_id if task else None
     review_id = task.review_id if task else None
     if turn:
-        plan_id = plan_id or turn.plan.plan_id or turn.target_scope.plan_id
-        review_id = review_id or turn.target_scope.review_id
+        plan_id = plan_id or turn.plan.plan_id or turn.opened_task.get("plan_id")
         records.append({
             "source": "Runtime Target Reference",
-            "value": turn.target_scope.model_dump(exclude_none=True),
+            "value": {"task_id": turn.task_id, "plan_id": plan_id},
         })
     if database is None or session is None:
         records.append({"source": "Persistence Snapshot", "availability": "unavailable"})

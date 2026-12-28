@@ -7,8 +7,8 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 from pydantic import ValidationError
 
-from ai_coding_harness.agent.target_scope import BindingError
 from ai_coding_harness.agent.turn_context import TurnRequest
+from ai_coding_harness.core.tool_errors import BindingError
 from ai_coding_harness.db import dao
 from ai_coding_harness.server.turn.graph_runner import TurnGraphRunner
 from ai_coding_harness.tools.work_task import WorkTaskContext, build_work_task_tools
@@ -25,17 +25,14 @@ async def test_binding_forwards_structured_target_without_parsing_prose(monkeypa
     session = SimpleNamespace(db_id=48, user_id=7)
     context = turn_context(TurnRequest(message=message), session=session)
     bind = AsyncMock(side_effect=BindingError("CHECKOUT_MISSING", "missing checkout"))
-    monkeypatch.setattr("ai_coding_harness.server.turn.graph_runner.bind_work_target", bind)
+    monkeypatch.setattr("ai_coding_harness.server.turn.binding_service.open_task", bind)
     runner = TurnGraphRunner(manager=None, approvals=None, records=None, usage=None, database=None)
-    context.target_scope.task_id = 21
-    result = await runner._binding.bind_tool(context, {
-        "task_id": 21, "review_id": 19, "session_repo_id": 20, "operation": "repair",
-    }, call_id="bind", terms=())
+    context.task_id = 21
+    result = await runner._binding.bind_tool(context, {"target": {"task_id": 21}}, call_id="bind", terms=())
     bind.assert_awaited_once()
-    assert bind.await_args.args[5].task_id == 21
-    assert bind.await_args.args[5].review_id == 19
+    assert bind.await_args.args[3] == {"task_id": 21}
     assert "user_message" not in bind.await_args.kwargs
-    assert context.target_scope.task_id == 21
+    assert context.task_id == 21
     assert json.loads(result)["code"] == "CHECKOUT_MISSING"
 
 
@@ -93,5 +90,7 @@ async def test_closure_preserves_persisted_lifecycle_and_ownership_rejection(mon
 async def test_closure_schema_retains_positive_task_id_validation(monkeypatch, task_id):
     tool, session, close, _ = _close_tool(monkeypatch)
     with pytest.raises(ValidationError):
-        await tool.ainvoke({"task_id": task_id, "reason": "confirmed"}, config=tool_config(turn_context(session=session)))
+        tool.args_schema.model_validate({"task_id": task_id, "reason": "confirmed"})
+    result = await tool.ainvoke({"task_id": task_id, "reason": "confirmed"}, config=tool_config(turn_context(session=session)))
+    assert json.loads(result)["code"] == "INVALID_ARGUMENTS"
     close.assert_not_awaited()

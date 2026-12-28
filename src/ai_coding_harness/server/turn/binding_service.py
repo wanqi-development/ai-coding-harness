@@ -1,15 +1,16 @@
 """Application service for resolving and binding a model-selected work target."""
 
+import asyncio
+import hashlib
 import json
 import logging
-import time
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass
 from typing import Any
 
-from ai_coding_harness.agent.target_scope import BindingError
 from ai_coding_harness.agent.turn_context import TurnContext
-from ai_coding_harness.db import Database
+from ai_coding_harness.core.tool_errors import BindingError, tool_error
+from ai_coding_harness.db import Database, dao
+from ai_coding_harness.db.dao.session_repositories import has_repository_access
 from ai_coding_harness.safety.redact import redact
 from ai_coding_harness.session.context import Session
 from ai_coding_harness.session.manager import SessionManager
@@ -18,16 +19,9 @@ from ai_coding_harness.session.workspace import Workspace
 
 from .records import TurnRecords
 from .task_target import WorkTarget, bind_work_target
-from .work_task_service import open_task
+from .work_task_service import describe_task, open_task
 
 logger = logging.getLogger(__name__)
-
-
-@dataclass(frozen=True, slots=True)
-class WorkspaceBindingResult:
-    session: Any
-    runtime: Any
-    payload: dict[str, Any]
 
 
 class WorkspaceBindingService:
@@ -69,6 +63,10 @@ class WorkspaceBindingService:
                 raise ValueError("invalid approval target")
             if (plan_id is not None or pr_number is not None) and (binding_id is None or task_id is None):
                 raise ValueError("incomplete approval target")
+            if "repository_id" in execution:
+                entity = execution["repository_id"]
+                if type(entity) is not int or session.get_repository(binding_id).repository_id != entity:
+                    raise ValueError("approval repository changed")
             target = WorkTarget(
                 task_id=task_id, session_repo_id=binding_id,
                 operation=execution.get("operation") or "resume",
@@ -88,102 +86,95 @@ class WorkspaceBindingService:
     async def bind_tool(
         self, context: TurnContext, values: dict[str, Any], *, call_id: str | None, terms: tuple[str, ...],
     ) -> str:
-        """Serialize calls per turn and never repeat a completed tool call."""
         async with context.binding_lock:
-            signature = json.dumps(values, sort_keys=True, ensure_ascii=False)
+            signature = hashlib.sha256(json.dumps(values, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
+            if context.task_closed:
+                return tool_error("TASK_CLOSED", "本轮任务已结束。")
             if call_id and call_id in context.binding_receipts:
                 original, result = context.binding_receipts[call_id]
-                logger.info("workspace_binding_replay version=%s matched=%s", context.binding_version, original == signature)
                 if original == signature:
                     return result
-                context.binding_failed = True
-                return context.target_scope.error("TARGET_MISMATCH", "同一调用编号不能更改工作目标或参数。")
+                return tool_error("TARGET_MISMATCH", "同一调用编号不能更改工作目标或参数。")
             try:
-                if "target" in values:
-                    payload = await open_task(self._manager, self._database, context.session,
-                                              values["target"], context.target_scope)
-                    if hasattr(getattr(self._manager, "workspaces", None), "task_root"):
-                        payload["task_root"] = self._manager.workspaces.task_root(payload["task_id"])
-                    if context.task is not None and context.task.task_id is None:
-                        context.session, context.runtime = context.base_workspace
-                    context.binding_failed = False
-                    result = json.dumps(payload, ensure_ascii=False)
-                    if call_id:
-                        context.binding_receipts[call_id] = signature, result
-                    return result
-                target = WorkTarget.model_validate(values)
-                bound = await self.bind(context, target, terms=terms)
-                result = json.dumps(bound.payload, ensure_ascii=False, default=str)
+                payload = await open_task(self._manager, self._database, context.session, values["target"], context)
+            except BindingError as exc:
+                return tool_error(exc.code, redact(str(exc), terms), **exc.details)
             except ValueError as exc:
-                context.binding_failed = True
-                result = context.target_scope.error(
-                    exc.code if isinstance(exc, BindingError) else "BINDING_FAILED",
-                    "绑定工作区失败：" + redact(str(exc), terms),
-                )
+                return tool_error("BINDING_FAILED", redact(str(exc), terms))
             except Exception:
-                logger.exception("绑定任务工作区失败")
-                context.binding_failed = True
-                result = context.target_scope.error("BINDING_FAILED", "无法安全准备目标工作区。")
+                logger.exception("打开工作任务失败")
+                return tool_error("BINDING_FAILED", "无法确认任务打开结果。")
+            result = json.dumps(payload, ensure_ascii=False)
             if call_id:
                 context.binding_receipts[call_id] = signature, result
             return result
 
-    async def bind(self, context: TurnContext, target: WorkTarget, *, terms: tuple[str, ...] = ()) -> WorkspaceBindingResult:
-        started = time.monotonic()
-        outcome = "failed"
-        try:
-            result = await self._bind(context, target, terms=terms)
-            outcome = "bound"
-            return result
-        except BindingError as exc:
-            outcome = exc.code
-            raise
-        finally:
-            logger.info(
-                "workspace_binding version=%s outcome=%s duration_ms=%.1f",
-                context.binding_version, outcome, (time.monotonic() - started) * 1000,
-            )
+    async def snapshot(self, session, task_id):
+        async with self._database.session() as db:
+            task = await dao.get_task_by_id(db, session=session, task_id=task_id)
+            return await describe_task(self._manager, db, session, task)
 
-    async def _bind(
-        self, context: TurnContext, target: WorkTarget, *, terms: tuple[str, ...],
-    ) -> WorkspaceBindingResult:
-        if context.plan.awaiting_confirmation_id is not None and target.operation in {"execute", "resume"}:
-            raise BindingError(
-                "PLAN_AWAITING_CONFIRMATION",
-                f"方案 #{context.plan.awaiting_confirmation_id} 等待用户确认，本轮不能开始实施。",
+    async def prepare(self, turn: TurnContext, key: int, *, base=False, existing=False):
+        """Resolve one physical resource. A failed preparation never enters the cache."""
+        session, runtime = turn.base_workspace
+        task_id = None if base else turn.task_id
+        if not base and (not task_id or turn.task_closed):
+            raise BindingError("TASK_REQUIRED", "当前操作需要已打开的活跃任务。")
+        binding = session.get_repository(key)
+        resource = (task_id, key)
+        async with turn.resource_locks.setdefault(resource, asyncio.Lock()):
+            async with self._database.session() as db:
+                if not await has_repository_access(db, session, binding):
+                    raise BindingError("REPOSITORY_MISMATCH", "会话仓库身份或权限已变化。")
+            operation = "verify"
+            if task_id:
+                snapshot = await self.snapshot(session, task_id)
+                row = next((r for r in snapshot["repositories"] if r["session_repo_id"] == key), None)
+                if not row or row["repository_id"] != binding.repository_id:
+                    raise BindingError("REPOSITORY_MISMATCH", "目标仓库不属于本轮任务。")
+                if existing and not row["prepared"]:
+                    raise BindingError("WORKSPACE_REQUIRED", "此操作需要已有的任务工作区。")
+                if snapshot["plan_id"] and snapshot["plan_status"] != "executing":
+                    if not row["prepared"] or snapshot["plan_status"] not in {"failed", "pending", "done"}:
+                        raise BindingError("PLAN_NOT_EXECUTING", "方案未执行，无法准备实施工作区。")
+                    operation = "deliver"
+                else:
+                    operation = "execute"
+            cached = turn.resources.get(resource)
+            if cached:
+                task = cached[1].task
+                if not task_id or (
+                    row["prepared"] and task.operation == operation and task.branch == row["branch"]
+                    and task.base_ref == row["base_ref"] and task.repo_dir == row["worktree"]
+                    and task.plan_id == snapshot["plan_id"] and cached[0].target_binding == binding
+                    and task.pull_request_id == row["pull_request_id"] and row["pr_state"] not in {"closed", "merged"}
+                ):
+                    return resource
+            scoped, workspace = await self._bind_fn(
+                self._manager, self._database, self._records, session, runtime,
+                WorkTarget(task_id=task_id, session_repo_id=key, operation=operation),
             )
-        scope = context.target_scope
-        if target.task_id is None:
-            scope.check_repository_fallback()
-        elif target.task_id != scope.task_id:
-            raise BindingError("TARGET_MISMATCH", "本轮未打开该任务。")
-        if scope.review_id and target.review_id != scope.review_id:
-            raise BindingError("TARGET_MISMATCH", "本轮不能切换审查修复目标。")
-        if target.operation == "repair" and not target.review_id:
-            raise ValueError("修复审查问题需要指定 review_id。")
-        session, runtime = await self._bind_fn(
-            self._manager, self._database, self._records, *context.base_workspace, target, scope=scope,
-        )
-        if target.task_id and (runtime.task.task_id != target.task_id
-                               or target.session_repo_id not in (None, runtime.task.session_repo_id)):
-            raise ValueError("工作区与请求的任务或仓库不匹配。")
-        scope.failure = None
-        scope.review_id = target.review_id
-        scope.operation = target.operation
-        if context.task and context.task.session_repo_id != runtime.task.session_repo_id:
-            from ai_coding_harness.agent.pr_state import PrState
+            task = workspace.task
+            if ((task.task_id, task.session_repo_id) != resource or task.session_id != session.db_id
+                    or scoped.user_id != session.user_id or scoped.db_id != session.db_id
+                    or scoped.target_binding != binding or workspace.sandbox is not runtime.sandbox):
+                raise BindingError("REPOSITORY_MISMATCH", "工作区身份与请求不匹配。")
+            if task_id:
+                if task.repo_dir != row["worktree"] or task.plan_id != snapshot["plan_id"]:
+                    raise BindingError("REPOSITORY_MISMATCH", "工作区路径或方案与任务不匹配。")
+                for item in turn.opened_task["repositories"]:
+                    if item["session_repo_id"] == key:
+                        item.update(prepared=True, branch=task.branch, base_ref=task.base_ref)
+            turn.resources[resource] = scoped, workspace
+            return resource
 
-            context.pr = PrState()
-        context.bind_workspace(session, runtime)
-        if runtime.task.pull_request_id is not None:
-            context.pr.refs = {"head": runtime.task.branch, "base": runtime.task.base_ref}
-        if runtime.task.plan_id is not None:
-            context.plan.bind(runtime.task.plan_id, delivery_only=runtime.task.plan_read_only)
-        payload = {
-            **runtime.task.checkpoint(),
-            **(runtime.task_payload() or {}),
-            "repository": getattr(getattr(session, "repo", None), "full_name", None),
-            "worktree": runtime.task.repo_dir,
-            "session_repo_id": runtime.task.session_repo_id,
-        }
-        return WorkspaceBindingResult(session=session, runtime=runtime, payload=payload)
+    async def step_repository(self, turn, plan_id, step_id):
+        from ai_coding_harness.db.models import PlanStep
+
+        if not plan_id or plan_id != turn.opened_task.get("plan_id"):
+            raise BindingError("PLAN_MISMATCH", "步骤与本轮任务的方案不一致。")
+        async with self._database.session() as db:
+            step = await db.get(PlanStep, (plan_id, step_id))
+            if step is None:
+                raise BindingError("STEP_NOT_FOUND", "指定步骤不存在。")
+            return step.session_repo_id

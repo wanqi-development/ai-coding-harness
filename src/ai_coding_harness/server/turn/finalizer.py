@@ -27,6 +27,15 @@ def _elapsed_ms(started_at: float) -> int:
     return max(0, round((time.perf_counter() - started_at) * 1000))
 
 
+def _round_delivery(context):
+    """The existing changes card can represent just one repository."""
+    deliveries = [(key, pr) for key, pr in context.repository_pr.items() if pr.refs]
+    if len(deliveries) == 1:
+        key, pr = deliveries[0]
+        return context.session.for_repository(key), pr
+    return context.session, context.pr if not deliveries else None
+
+
 class TurnFinalizer:
     def __init__(
         self,
@@ -63,8 +72,10 @@ class TurnFinalizer:
             session, intent, graph.collector.run_log, accounting=context.accounting,
             interrupted=True, model_role=graph.profile.form,
         )
-        refs = context.pr.refs
-        changes = await self._changes.for_round(session, refs) if refs and (exc is not None or stop is not None) else None
+        target, pr = _round_delivery(context)
+        changes = None
+        if pr and pr.refs and (exc is not None or stop is not None):
+            changes = await self._changes.for_round(target, pr.refs)
         self._usage.log_cost(session, intent, usage, chars=len(result.text))
         await self._records.record_interrupted(
             session,
@@ -123,8 +134,8 @@ class TurnFinalizer:
             extra["parts"] = parts
         # 「这一轮改了什么」：只有本轮**建过 PR** 才算数（用户口径：这就是「写完 + 提了 PR」的场景）。
         # 算不出来（本地没缓存过这个仓库 / 缺分支）就整块不出现 —— 宁可不显示，也不显示半份。
-        refs = context.pr.refs
-        changes = await self._changes.for_round(session, refs) if refs else None
+        target, pr = _round_delivery(context)
+        changes = await self._changes.for_round(target, pr.refs) if pr and pr.refs else None
         if changes is not None:
             extra["changes"] = changes
         if (checkpoint_id := await self._completed_checkpoint_id(graph)) is not None:
@@ -151,10 +162,8 @@ class TurnFinalizer:
         """Use this turn's known state when the main agent emits no visible summary."""
         context = execution.context
         logger.warning("主控未输出可见正文，按本轮状态生成回执", extra={"agent": MAIN_AGENT})
-        if context.binding_failed:
-            return "本轮未能绑定任务工作区，执行已停下。请核对工作区状态后再继续。"
         plan_id = (
-            (context.task.plan_id if context.task else None)
+            (context.task.plan_id if context.task else context.opened_task.get("plan_id"))
             or context.plan.confirmed_plan_id
             or context.plan.plan_id
         )
@@ -183,8 +192,9 @@ class TurnFinalizer:
             if running := sum(step.get("status") == "running" for step in steps):
                 result += f" 仍有 {running} 个步骤处于执行中。"
             return result
-        if context.pr.refs and context.pr.number is not None:
-            return f"本轮关联 PR #{context.pr.number}，可查看交付记录。"
+        _, pr = _round_delivery(context)
+        if pr and pr.refs and pr.number is not None:
+            return f"本轮关联 PR #{pr.number}，可查看交付记录。"
         if latest := next((part.strip() for part in reversed(progress) if part.strip()), ""):
             return "本轮已结束，最后一条可见进展如下。\n\n" + redact(latest, execution.terms)[:800]
         return "本轮已结束，未取得可确认的执行结论。请查看本轮执行记录。"

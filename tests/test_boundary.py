@@ -762,9 +762,9 @@ async def test_binding_failure_does_not_disable_qa_inspection(monkeypatch):
 
     from ai_coding_harness.agent.middleware import boundary
 
-    monkeypatch.setattr(boundary, "current_turn", lambda: SimpleNamespace(binding_failed=True))
+    monkeypatch.setattr(boundary, "current_turn", lambda: SimpleNamespace(task_closed=False))
     args = {"command": "git -C repos/repo-2 status"}
-    for role, blocked in ((QA_FORM, False), (ORCHESTRATE_FORM, True)):
+    for role, blocked in ((QA_FORM, False), (ORCHESTRATE_FORM, False)):
         result = await _through_tool_boundary(BoundaryMiddleware(policy_for(role)), "execute", args)
         assert (result.status == "error") is blocked
 

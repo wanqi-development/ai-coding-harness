@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
@@ -13,7 +15,6 @@ from ai_coding_harness.agent.handoff_state import HandoffState
 from ai_coding_harness.agent.plan_state import PlanState
 from ai_coding_harness.agent.pr_state import PrState
 from ai_coding_harness.agent.skill_snapshot import SkillSnapshot
-from ai_coding_harness.agent.target_scope import TargetScope
 from ai_coding_harness.agent.todo_state import TodoBindings
 from ai_coding_harness.backends.user_preferences import TurnPreferences
 
@@ -64,6 +65,9 @@ class TurnEvents:
     def __init__(self) -> None:
         self._pending: list[dict[str, object]] = []
 
+    def review_saved(self, payload: dict) -> None:
+        self._pending.append({"type": "review", "review": payload})
+
     def plan_closed(self, plan_id: int) -> None:
         self._pending.append({"type": "plan_closed", "plan_id": plan_id})
 
@@ -72,13 +76,21 @@ class TurnEvents:
         return pending
 
 
+# ToolNode runs sibling calls concurrently. Only the current call sees its resource.
+ResourceKey = tuple[int | None, int]
+_call_resource: ContextVar[tuple[TurnContext, ResourceKey] | None] = ContextVar("call_resource", default=None)
+
+
 class TurnContext:
     """Opaque runtime resources, never recursively validated as tool arguments."""
 
     __slots__ = (
+        "_pr",
+        "_runtime",
+        "_session",
         "accounting",
+        "approval_task",
         "base_workspace",
-        "binding_failed",
         "binding_lock",
         "binding_receipts",
         "binding_service",
@@ -91,15 +103,17 @@ class TurnContext:
         "memory_lock",
         "memory_status",
         "memory_warnings",
+        "opened_task",
         "plan",
-        "pr",
         "preferences",
+        "repository_pr",
         "request",
+        "resource_locks",
+        "resources",
         "retry_scope",
-        "runtime",
-        "session",
         "skills",
-        "target_scope",
+        "task_closed",
+        "task_id",
         "todo_bindings",
     )
 
@@ -122,33 +136,88 @@ class TurnContext:
         self.accounting = accounting if accounting is not None else TurnAccounting()
         self.execution_audit: ExecutionRecorder | None = None
         self.expired_credential_names: dict[str, list[str]] = {}
-        self.target_scope = TargetScope()
+        self.resources: dict[ResourceKey, tuple[Session, Workspace]] = {}
+        self.resource_locks: dict[ResourceKey, asyncio.Lock] = {}
+        self.repository_pr: dict[int, PrState] = {}
+        self.approval_task: TaskContext | None = None
+        self.opened_task: dict = {}
+        self.task_closed = False
+        self.task_id = getattr(getattr(runtime, "task", None), "task_id", None)
         self.todo_bindings = TodoBindings()
         self.guard = GuardState()
         self.handoff = HandoffState()
         self.events = TurnEvents()
         self.plan = PlanState()
-        self.pr = PrState()
+        self._pr = PrState()
         self.preferences = TurnPreferences()
         self.skills = SkillSnapshot()
-        self.binding_failed = False
-        self.session = session
-        self.runtime = runtime
+        self._session = session
+        self._runtime = runtime
+
+    @property
+    def resource_key(self) -> ResourceKey | None:
+        call = _call_resource.get()
+        return call[1] if call and call[0] is self else None
+
+    @contextmanager
+    def use_resource(self, key: ResourceKey):
+        if key not in self.resources:
+            raise ValueError("仓库资源不可用。")
+        token = _call_resource.set((self, key))
+        try:
+            yield
+        finally:
+            _call_resource.reset(token)
+
+    @property
+    def session(self) -> Session:
+        key = self.resource_key
+        return self.resources[key][0] if key else self._session
+
+    @session.setter
+    def session(self, session: Session) -> None:
+        self._session = session
+
+    @property
+    def runtime(self) -> SandboxRuntime | Workspace:
+        key = self.resource_key
+        return self.resources[key][1] if key else self._runtime
+
+    @runtime.setter
+    def runtime(self, runtime: SandboxRuntime | Workspace) -> None:
+        self._runtime = runtime
+
+    @property
+    def pr(self) -> PrState:
+        key = self.resource_key
+        return self.repository_pr.setdefault(key[1], PrState()) if key else self._pr
+
+    @pr.setter
+    def pr(self, state: PrState) -> None:
+        key = self.resource_key
+        if key:
+            self.repository_pr[key[1]] = state
+        else:
+            self._pr = state
 
     def bind_workspace(self, session: Session, workspace: Workspace) -> None:
-        """Update both scoped references atomically after a successful bind."""
-        self.session = session
-        self.runtime = workspace
-        self.binding_failed = False
+        """Refresh the receipt of this call without changing any other call's resources."""
+        task = workspace.task
+        key = self.resource_key
+        if key:
+            if key != (task.task_id, task.session_repo_id):
+                raise ValueError("回执仓库与调用目标不匹配。")
+            self.resources[key] = session, workspace
+        else:
+            self._session, self._runtime = session, workspace
+            self.task_id = task.task_id
 
     def restore_qa_view(self) -> None:
-        """Discard the inner agent's workspace permissions after a QA handoff."""
-        self.session, self.runtime = self.base_workspace
-        self.plan = PlanState(turn_started_at=self.plan.turn_started_at, published=self.plan.published)
-        self.pr = PrState()
-        self.target_scope = TargetScope()
-        self.binding_failed = False
-        self.binding_receipts.clear()
+        """A handoff cannot change the logical turn's task identity."""
+        self._session, self._runtime = self.base_workspace
+        self.plan = PlanState(turn_started_at=self.plan.turn_started_at, published=self.plan.published,
+                              pending_versions=self.plan.pending_versions)
+        self._pr = PrState()
 
     def redact_terms(self, settings: object) -> tuple[str, ...]:
         """Resolve secrets from the current workspace snapshot without retaining them."""
@@ -166,6 +235,17 @@ class TurnContext:
     def task(self) -> TaskContext | None:
         workspace = self.workspace
         return workspace.task if workspace else None
+
+
+def directory_for_sandbox(sandbox: object) -> str | None:
+    """The graph's shared backend may execute only in this call's resolved checkout."""
+    call = _call_resource.get()
+    if call is not None:
+        turn, key = call
+        _, workspace = turn.resources[key]
+        if workspace.sandbox is sandbox:
+            return workspace.task.repo_dir
+    return None
 
 
 def current_turn() -> TurnContext | None:

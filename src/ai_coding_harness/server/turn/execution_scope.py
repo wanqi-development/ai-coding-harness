@@ -46,11 +46,14 @@ class TurnExecutionScope:
             }
             raise
         finally:
-            if not execution.paused and context.pr.review_snapshot_dirs:
-                try:
-                    await cleanup_pr_review_snapshots(context.runtime.backend, context.pr)
-                except Exception:
-                    logger.exception("回收 PR 审查快照失败")
+            if not execution.paused:
+                for state in (context.pr, *context.repository_pr.values()):
+                    if not state.review_snapshot_dirs:
+                        continue
+                    try:
+                        await cleanup_pr_review_snapshots(context.runtime.backend, state)
+                    except Exception:
+                        logger.exception("回收 PR 审查快照失败")
             context.execution_audit = None
             if (stop := context.guard.aborted) is not None:
                 execution.status = ExecutionStatus.INTERRUPTED

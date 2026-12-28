@@ -105,7 +105,7 @@ async def test_confirmation_checks_session_and_start_checks_opened_task(tmp_path
         assert json.loads(await _status(tools, turn, pid, "start"))["code"] == "TASK_MISMATCH"
         turn = _context(db)
         await _invoke(db, turn, "openWorkTask", target={"plan_id": pid})
-        turn.binding_failed = True
+        turn.task_closed = True
         assert json.loads(await _status(tools, turn, pid, "start"))["code"] == "TASK_REQUIRED"
         async with db.session() as sql:
             assert (await sql.get(Plan, pid)).status == "pending"

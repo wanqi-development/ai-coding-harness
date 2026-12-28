@@ -233,10 +233,6 @@ _POLICIES: dict[str, ToolAuditPolicy] = {
     "write_file": _WRITE,
     "edit_file": _WRITE,
     "openWorkTask": _WORK_TASK,
-    "prepareTaskRepository": _WORK_TASK,
-    "startTaskGit": _WORK_TASK,
-    "startTaskWork": _WORK_TASK,
-    "inspectRepository": _WORK_TASK,
     "closeWorkTask": _WORK_TASK,
     "updateWorkTask": _WORK_TASK,
 }

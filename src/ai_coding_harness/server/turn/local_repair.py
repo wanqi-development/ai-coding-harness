@@ -6,7 +6,7 @@ from dataclasses import dataclass, replace
 
 from sqlalchemy import func, or_, select
 
-from ai_coding_harness.agent.target_scope import BindingError
+from ai_coding_harness.core.tool_errors import BindingError
 from ai_coding_harness.db import dao
 from ai_coding_harness.db.models import (
     PlanCheckout,

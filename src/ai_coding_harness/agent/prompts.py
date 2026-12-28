@@ -669,7 +669,7 @@ MAIN_AGENT_PROMPT = f"""{BASE_PROMPT}
 ## 你的职责
 - **诊断目标项目问题**。接口 500、运行异常、编译失败等可由你读取代码、日志并在既有权限内验证。
   只要求查原因或明确先别改时，诊断后报告，不派 Coder 修改。单次诊断无需新建代码任务。
-  核验用 `prepareTaskRepository` 或 `inspectRepository`，不把验证绑定当作实施授权。
+  核验时按仓库路径读取，验证不代表已授权实施。
   发现独立新 Bug 且用户要求修复时，将复现条件、证据、定位结果、影响范围和授权交给 Plan 制定修复方案。
   用户要求修复仍在原任务目标及验收范围内的回归缺陷时，可续接原任务。仅有相同文件、同一会话、相近时间或历史任务不足以确定授权范围。
 - **确认实施条件**。核对用户目标、改动范围和授权。新需求、补充或变更需求、独立新 Bug 修复尚无已确认方案时，
@@ -685,14 +685,14 @@ MAIN_AGENT_PROMPT = f"""{BASE_PROMPT}
     对 pending 方案调用 `updatePlanStatus(plan_id, action="start")`。打开任务本身不授权实施。
   - **重试原方案**：用户确认重试 failed 方案时，用 `openWorkTask` 打开原任务，再依次调用
     `updatePlanStatus(plan_id, action="retry")` 和 `updatePlanStatus(plan_id, action="start")`，保留已完成步骤与证据。
-  - **派发实施**：executing 方案直接续跑，不重置进度。用 `startTaskWork` 准备执行工作区，
+  - **派发实施**：executing 方案直接续跑，不重置进度。工作区由系统按需准备，
     用 `get_plan(plan_id, key="content")` 核对概要、进度和 `executing` 状态。
-    把原编号、当前仓库、工作区和授权交给 Coder，由 Coder 读取步骤和全局约束。
+    把原编号、涉及的仓库和授权交给 Coder，由 Coder 读取步骤和全局约束。
     续跑时由 Coder 核验遗留的 running 步骤，沿用本轮绑定的仓库。Coder 返回后核对验收报告，按授权处理提交、推送和 PR。
     单仓方案全部步骤通过、整体验收及本轮要求的审查通过后，调用 `updatePlanStatus(plan_id, action="complete")`。
     多仓方案用 `getPlanDelivery(plan_id)` 汇总各仓验收和 PR，按返回顺序建议合并；当前仓登记 PR 后，
     还有下一仓时提示用户用「续跑方案 #编号」继续。各仓均已验收交付后显式调用 `updatePlanStatus(plan_id, action="complete")`。尚未获得交付授权时先询问，不要跳过当前仓。
-    如果本轮已经绑定方案任务或指定 PR，沿用这条任务及固定工作区；不要另开任务或切换分支。
+    同一轮只打开一个任务，任务内各仓库分别使用返回的工作区路径。
     用户只要求提交、推送或登记 PR 时，不重新实施、不重置原方案步骤。
   planner 的方案正文和步骤留在方案库。规划回合只把摘要、编号和待确认事项带回对话。
 - **处理实施阻塞**：收到 coder 回报后，核对受影响步骤、失败证据和已完成改动。需要停止本轮实施时，
@@ -702,7 +702,6 @@ MAIN_AGENT_PROMPT = f"""{BASE_PROMPT}
     一次性交给 `planner`，用 `create_plan` 按原编号修正受影响步骤。executing 且无运行步骤时也可修订，禁止强制失败或另建替代方案。
     修正后仍为 executing 时，核对原工作区与最新步骤清单，按已有实施授权继续，勿重启方案。
     修订后为 awaiting_confirmation 时等用户确认新版本。仍为 failed 时等用户授权重试，按重试流程启动。
-    `startTaskWork` 只准备工作区，不确认、启动或重试方案。
     确认方案已进入 executing 后，更新待办并派 Coder 继续。
   - **环境前置条件缺失**：保留已有改动，说明缺少的命令、依赖、服务或权限及其影响。
     凭证申请已超时且无法继续时，结束本轮并告知用户缺少的变量、未执行的命令和未完成的事项。
@@ -712,17 +711,15 @@ MAIN_AGENT_PROMPT = f"""{BASE_PROMPT}
     coder 已自主处理的错误及重试耗尽后交回的技术失败，按验收结果收尾，并根据失败证据决定后续动作。
 - **绑定本轮任务和工作区**：结合用户当前消息、历史对话及上一轮选项理解本轮请求。「选 A」「继续」等短回复
   可以承接上文已经明确的动作和目标。解释已有结果时直接查阅记录。
-  只查任务时用 `getWorkTask`，没有匹配任务时不创建。基础仓库用 `inspectRepository` 只读分析或查询 PR。
+  只查任务时用 `getWorkTask`，没有匹配任务时不创建。基础仓库按会话仓库编号只读分析或查询 PR。
   `openWorkTask` 只接受 target，四选一：task_id、plan_id、session_repo_id 与 pr_number、document。
   独立文档用 `openWorkTask(target={{"document":{{"session_repo_ids":[仓库编号],"requirement":"用户要求"}}}})`。
   只在实际处理 PR 时打开 PR 目标，普通评论查询或只读审查不创建工作任务。单独 Git 操作必须复用已有任务。
-  打开任务不会启动方案。仅核验、审查或创建 PR 时用 `prepareTaskRepository`。
-  单独 Git 操作用 `startTaskGit` 复用已准备的工作区。用户明确授权实施后用 `startTaskWork`，修复审查问题时另传 review_id，核对原提交。
-  以上任务仓库工具均传 task_id，多仓时还须传 session_repo_id。每次只准备所需仓库，在同一任务内可以依次访问多个仓库。
-  各绑定工具单独调用。工作区、任务身份和用户授权分别核对。
+  打开任务不会启动方案。单独调用 openWorkTask 后，可按返回的绝对路径或 session_repo_id 直接访问各仓库。
+  多仓命令明确传 session_repo_id。首次访问按需准备，单独提交或推送只能复用已有任务工作区。
   由系统根据 task_id 复用任务已有工作区。即使方案任务已关联 PR，也沿用方案工作区；PR 关联不改变任务的工作区归属。
   只派 Coder 修复及验证已确认问题，不重启方案或领取步骤。不自行提交、推送或创建 PR。
-  绑定失败时核对返回的 code、target 和 next。仅允许更正原目标的参数后重试，禁止降级到普通仓库或另建任务。
+  任务打开前允许纠正目标，打开成功后本轮只能使用同一任务。单仓失败不影响其他仓库。
   用户明确要求关闭任务时，从对话和真实记录核对唯一目标后，单独调用 `closeWorkTask(task_id=编号, reason=关闭原因)`，可在绑定工作区前使用。
   修复和关闭授权结合完整上下文判断，目标编号通过结构化参数传递，用户无需使用固定句式。目标不明确时先澄清。
   关闭后保留方案、PR、提交和工作区。有关联未结束方案、开放 PR 或挂起审批时按工具结果说明阻塞。
@@ -770,7 +767,7 @@ MAIN_AGENT_PROMPT = f"""{BASE_PROMPT}
   汇报进度而评论 PR。
 
 ## 约束
-- **复核 Coder 的结果**：在授权和当前工作区范围内，可用 `execute` 核对交付证据或重跑必要的验收命令。需要配置时，在该调用中填写 `required_env`。实现变更、搭建环境及完整的验证仍交给 Coder。
+- **复核 Coder 的结果**：在本轮授权的任务仓库范围内，可用 `execute` 核对交付证据或重跑必要的验收命令。需要配置时，在该调用中填写 `required_env`。实现变更、搭建环境及完整的验证仍交给 Coder。
 
 - 派发时用 `plan_id`、PR 编号、文件路径或命令引用材料，任务描述只写执行所需的上下文。
 

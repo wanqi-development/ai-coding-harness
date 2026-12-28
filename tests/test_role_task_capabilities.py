@@ -1,20 +1,17 @@
 """Structural planning and binding rules leave document and Git entry points usable."""
 
-from unittest.mock import AsyncMock
 
 import pytest
 
 from ai_coding_harness.agent.chat_model import ReasoningContentChatOpenAI
 from ai_coding_harness.agent.tokens.model_observation import ObservedChatAnthropic
 from ai_coding_harness.core.codeplatform import RepoSpec
-from ai_coding_harness.server.turn.binding_service import WorkspaceBindingService
 from ai_coding_harness.tools.work_task import (
     OpenWorkTaskArgs,
     WorkTaskContext,
     build_work_task_tools,
 )
 from tests.session_factory import single_repo_session
-from tests.turn_context import tool_config, turn_context
 
 
 @pytest.fixture
@@ -68,11 +65,6 @@ def test_open_exposes_disjoint_target_objects_to_both_model_adapters(session):
         assert set(document["required"]) == {"session_repo_ids", "requirement"}
 
 
-async def test_open_cannot_start_a_plan_published_in_this_turn(session):
-    context = turn_context(session=session)
-    context.plan.awaiting_confirmation_id = 84
-    context.target_scope.task_id = 2
-    context.binding_service = WorkspaceBindingService(manager=None, database=None, records=None, bind_fn=AsyncMock())
-    start = next(t for t in build_work_task_tools(WorkTaskContext(None, session)) if t.name == "startTaskWork")
-    result = await start.ainvoke({"task_id": 2}, config=tool_config(context))
-    assert "PLAN_AWAITING_CONFIRMATION" in result
+def test_removed_workspace_tools_are_not_registered(session):
+    names = {t.name for t in build_work_task_tools(WorkTaskContext(None, session))}
+    assert names == {"getWorkTask", "openWorkTask", "updateWorkTask", "closeWorkTask"}

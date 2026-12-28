@@ -64,7 +64,10 @@ class OpenSandboxBackend(BaseSandbox):
             reason = self._safety.check(command)
             if reason is not None:
                 return ExecuteResponse(output=reason, exit_code=1)
-        cwd = self._cwd if cwd is None else cwd
+        if cwd is None:
+            from ai_coding_harness.agent.turn_context import directory_for_sandbox
+
+            cwd = directory_for_sandbox(self._sandbox) or self._cwd
         options: dict[str, Any] = {"timeout": timedelta(seconds=timeout) if timeout is not None else None}
         if cwd is not None:
             options["cwd"] = cwd

@@ -147,15 +147,10 @@ class PromptContextMiddleware(AgentMiddleware, MiddlewareProvider):
         blocks = []
         if preferences is not None:
             blocks.extend((_USER_PREFERENCE_RULES, preferences))
+        if isinstance(context, TurnContext) and context.opened_task and self._include_task:
+            blocks.append("## 本轮任务仓库（按路径或 session_repo_id 定位）\n"
+                          + json.dumps(context.opened_task, ensure_ascii=False))
         if self._is_main and self._include_task and isinstance(context, TurnContext):
-            workspace = context.workspace
-            if workspace:
-                payload = {
-                    **workspace.task.checkpoint(), **(workspace.task_payload() or {}),
-                    "worktree": workspace.task.repo_dir,
-                    "repository": getattr(getattr(context.session, "repo", None), "full_name", None),
-                }
-                blocks.append("## 当前工作区\n" + json.dumps(payload, ensure_ascii=False))
             confirmed_plan_id = context.plan.confirmed_plan_id
             if confirmed_plan_id is not None:
                 blocks.append(

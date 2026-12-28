@@ -300,7 +300,7 @@ async def format_manifest(db, plan: Plan, *, settings: Settings) -> str:
         "status": plan.status, "title": plan.title, "summary": plan.summary or plan.title,
         "parallel_execution": plan.parallel_execution, "max_parallelism": decision.limit,
         "max_step_retries": (settings.plan_step_max_failures - 1),
-        "steps": index, "active_session_repo_id": binding,
+        "steps": index,
         "missing": await structured.missing_step_details(db, plan.id),
         "ready": decision.ready, "retryable": decision.retryable,
     })
@@ -685,10 +685,8 @@ def build_structured_plan_tools(
             ))
             # Lock in the same order as close_work_task so close and start cannot deadlock.
             task = None
-            if turn and advancing:
-                scope = turn.target_scope
-                if scope.task_id and not (scope.failure or turn.binding_failed or turn.binding_lock.locked()):
-                    task = await dao.get_task_by_id(db, session=session, task_id=scope.task_id, lock=True)
+            if turn and advancing and turn.task_id and not turn.task_closed:
+                task = await dao.get_task_by_id(db, session=session, task_id=turn.task_id, lock=True)
             plan = await dao.get_plan(db, session_id=session.db_id, plan_id=plan_id, for_update=True)
             if owner is None or plan is None:
                 return tool_error("PLAN_NOT_FOUND", "未找到本会话的方案。")
@@ -738,6 +736,8 @@ def build_structured_plan_tools(
             if status == "pending":
                 await db.refresh(plan, ["updated_at"])
                 version = _version(plan)
+        if turn and turn.opened_task.get("plan_id") == plan_id:
+            turn.opened_task["plan_status"] = status
         if state is not None:
             state.plan_id = plan_id
             if version is not None:

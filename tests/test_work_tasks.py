@@ -116,7 +116,7 @@ async def test_query_does_not_create_and_document_is_independent(tmp_path):
     async with _database(tmp_path) as (db, _):
         first = _context(db)
         assert await _invoke(db, first, "getWorkTask", task_id=999) == []
-        assert first.target_scope.task_id is None
+        assert first.task_id is None
         doc = {"document": {"session_repo_ids": [db.binding_id], "requirement": "更新 README"}}
         one = await _invoke(db, first, "openWorkTask", target=doc)
         assert "source" not in one and one["plan_id"] is None and not one["repositories"][0]["prepared"]
@@ -128,7 +128,7 @@ async def test_query_does_not_create_and_document_is_independent(tmp_path):
         read = _context(db)
         rows = await _invoke(db, read, "getWorkTask")
         assert {row["task_id"] for row in rows} == {one["task_id"], two["task_id"]}
-        assert read.target_scope.task_id is None
+        assert read.task_id is None
         resumed = await _invoke(db, read, "openWorkTask", target={"task_id": one["task_id"]})
         assert resumed == one
         assert (await _invoke(db, read, "openWorkTask", target={"task_id": two["task_id"]}))["code"] == "TARGET_MISMATCH"
@@ -165,6 +165,7 @@ async def test_pr_ownership_and_reuse(tmp_path, source):
 
 
 async def test_multi_document_prepares_only_requested_repository_and_restores(tmp_path):
+    from ai_coding_harness.server.turn.continuation import TurnContinuation
     from ai_coding_harness.session.workspace import WorkspaceManager
 
     async with _database(tmp_path) as (db, _):
@@ -184,20 +185,42 @@ async def test_multi_document_prepares_only_requested_repository_and_restores(tm
         updated = await _invoke(db, turn, "updateWorkTask", task_id=task_id, title="API 文档")
         assert updated["title"] == "API 文档" and len(updated["repositories"]) == 2
         assert turn.task is None
-        missing = await _invoke(db, turn, "startTaskWork", task_id=task_id)
-        assert "session_repo_id" in missing["message"]
+        from ai_coding_harness.agent.middleware.repository_access import resolve_resource
+        from ai_coding_harness.core.tool_errors import BindingError
+
+        with pytest.raises(BindingError) as ambiguous:
+            await resolve_resource(turn, settings, "coder", "execute", {"command": "pwd"})
+        assert ambiguous.value.details["session_repo_ids"] == sorted(keys)
         sandbox.run.assert_not_called()
         for n, key in enumerate(keys):
-            payload = await _invoke(db, turn, "startTaskWork", task_id=task_id, session_repo_id=key)
-            assert payload["worktree"].endswith(f"/tasks/{task_id}/{db.owner.repositories[key].repository_id}")
-            assert turn.task.session_repo_id == key
+            path = next(r["worktree"] for r in turn.opened_task["repositories"] if r["session_repo_id"] == key)
+            assert path.endswith(f"/tasks/{task_id}/{db.owner.repositories[key].repository_id}")
+            resource = await resolve_resource(turn, settings, "coder", "read_file", {"file_path": path + "/README"})
+            with turn.use_resource(resource):
+                assert turn.task.session_repo_id == key
+                snapshot = turn.task.checkpoint()
+            assert turn.task is None
             rows = await _invoke(db, turn, "getWorkTask", task_id=task_id)
             assert sum(row["prepared"] for row in rows[0]["repositories"]) == n + 1
-        git = await _invoke(db, turn, "startTaskGit", task_id=task_id, session_repo_id=keys[-1])
-        assert git["task_id"] == turn.task.task_id and turn.task.operation == "deliver"
-        snapshot = turn.task.checkpoint()
-        _, restored = await turn.binding_service.restore(*turn.base_workspace, snapshot)
+        before = sandbox.run.await_count
+        assert await turn.binding_service.prepare(turn, keys[-1], existing=True) == (task_id, keys[-1])
+        assert sandbox.run.await_count == before
+        turn.approval_task = turn.resources[(task_id, keys[-1])][1].task
+        collector = SimpleNamespace(
+            snapshot=lambda: SimpleNamespace(text="", parts=[], run_events=[]),
+            run_log=SimpleNamespace(usage_snapshot=dict),
+        )
+        saved = TurnContinuation.capture(turn, collector, ())
+        checkpoint = json.loads(json.dumps(saved.workspace_checkpoint()))
+        assert checkpoint["repository_id"] == db.owner.get_repository(keys[-1]).repository_id
+        _, restored = await turn.binding_service.restore(*turn.base_workspace, checkpoint)
         assert restored.task.checkpoint() == snapshot
+        before = sandbox.run.await_count
+        with pytest.raises(ValueError):
+            await turn.binding_service.restore(
+                *turn.base_workspace, {**checkpoint, "repository_id": db.owner.get_repository(keys[0]).repository_id},
+            )
+        assert sandbox.run.await_count == before
         with pytest.raises(ValueError):
             await turn.binding_service.restore(*turn.base_workspace, {**snapshot, "session_repo_id": keys[0]})
 
@@ -223,9 +246,10 @@ async def test_invalid_repository_and_unprepared_git_do_not_grant_access(tmp_pat
         turn = _context(db)
         doc = {"document": {"session_repo_ids": [db.binding_id], "requirement": "更新文档"}}
         task_id = (await _invoke(db, turn, "openWorkTask", target=doc))["task_id"]
-        for args in ({"session_repo_id": db.binding_id + 99}, {}):
-            rejected = await _invoke(db, turn, "startTaskGit", task_id=task_id, **args)
-            assert not rejected["ok"] and turn.task is None
+        for key in (db.binding_id + 99, db.binding_id):
+            with pytest.raises(ValueError):
+                await turn.binding_service.prepare(turn, key, existing=True)
+            assert turn.task is None and turn.task_id == task_id
         with pytest.raises(ValueError):
             async with db.session() as sql:
                 await dao.create_work_task(
@@ -298,3 +322,75 @@ async def test_concurrent_open_and_worker_replay(tmp_path, kind):
                 assert await sql.scalar(select(func.count()).select_from(WorkTask)) == 1
         finally:
             current_execution_id.reset(token)
+
+
+async def test_parallel_access_is_scoped_and_failure_is_local(tmp_path):
+    from ai_coding_harness.agent.middleware.repository_access import resolve_resource
+    from ai_coding_harness.core.tool_errors import BindingError
+    from ai_coding_harness.session.task_context import TaskContext
+    from ai_coding_harness.session.workspace import Workspace
+
+    async with _database(tmp_path) as (db, _):
+        async with db.session() as sql:
+            await add_binding(sql, session_id=db.owner.db_id, platform="gitee", owner="owner",
+                              name="frontend", url="https://gitee.com/owner/frontend")
+            db.owner.set_repositories(await list_bindings(sql, db.owner.db_id))
+        settings = Settings(_env_file=None)
+        turn = _context(db)
+        a, b = db.owner.repositories
+        result = await _invoke(db, turn, "openWorkTask", target={
+            "document": {"session_repo_ids": [a, b], "requirement": "接口和页面"},
+        })
+        task_id = result["task_id"]
+        counts = {}
+        barrier = asyncio.Event()
+
+        async def prepare(manager, database, records, session, runtime, target):
+            key = target.session_repo_id
+            binding = session.get_repository(key)
+            pair = target.task_id, key
+            counts[pair] = counts.get(pair, 0) + 1
+            if key == b and counts[pair] == 1:
+                raise ValueError("offline")
+            if target.task_id:
+                path = f"{result['task_root']}/{binding.repository_id}"
+                async with db.session() as sql:
+                    row = await dao.get_task_repository(sql, session=session, task_id=task_id,
+                                                        session_repo_id=key, lock=True)
+                    row.prepared, row.branch, row.base_ref, row.base_commit = True, "test", "main", "a" * 40
+            else:
+                path = f"{settings.sandbox_project_dir}/{binding.checkout_subdir}"
+            task = TaskContext(session.db_id, key, path, task_id=target.task_id,
+                               operation=target.operation, branch="test", base_ref="main")
+            return session.for_repository(key), Workspace(runtime.sandbox, pair, task)
+
+        turn.binding_service._bind_fn = prepare
+
+        async def access(key):
+            pair = await resolve_resource(turn, settings, "coder", "execute", {"command": "pwd", "session_repo_id": key})
+            with turn.use_resource(pair):
+                if key == a:
+                    await asyncio.wait_for(barrier.wait(), timeout=5)
+                else:
+                    barrier.set()
+                    await asyncio.sleep(0)
+                assert turn.runtime.backend == (task_id, key)
+                assert turn.task.session_repo_id == turn.session.target_binding.id == key
+
+        with pytest.raises(ValueError, match="offline"):
+            await access(b)
+        await asyncio.gather(access(a), access(b), access(a))
+        assert counts == {(task_id, a): 1, (task_id, b): 2}
+        assert turn.task is None and turn.session is db.owner
+        path = f"{settings.sandbox_project_dir}/{db.owner.repositories[a].checkout_subdir}/README"
+        base = await resolve_resource(turn, settings, "orchestrate", "read_file", {"file_path": path})
+        assert base == (None, a) and (task_id, a) in turn.resources
+        with pytest.raises(BindingError):
+            await resolve_resource(turn, settings, "coder", "write_file", {"file_path": path})
+        with pytest.raises(BindingError):
+            await resolve_resource(turn, settings, "coder", "execute",
+                                   {"session_repo_id": b, "command": f"git -C {path} push"})
+        other = await _invoke(db, turn, "openWorkTask", target={"task_id": task_id + 1})
+        assert other["code"] == "TARGET_MISMATCH"
+        await access(a)
+        assert counts[(task_id, a)] == 1

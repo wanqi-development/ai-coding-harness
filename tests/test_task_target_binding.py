@@ -106,7 +106,7 @@ async def test_only_explicit_start_allows_plan_checkout_and_step_claims(initial_
         from ai_coding_harness.server.turn.work_task_service import open_task
 
         turn = turn_context(session=session)
-        await open_task(manager, database, session, {"plan_id": 84}, turn.target_scope)
+        await open_task(manager, database, session, {"plan_id": 84}, turn)
         status = next(t for t in build_plan_tools(database, session, settings) if t.name == "updatePlanStatus")
         if initial_status == "failed":
             assert "已更新为 pending" in await status.ainvoke(

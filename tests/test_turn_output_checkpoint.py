@@ -46,7 +46,7 @@ async def test_checkpoint_retries_unsaved_draft_and_forces_pause_after_deduplica
         for _ in range(3):
             await asyncio.wait_for(ticks.get(), timeout=2)
         assert save.await_args_list == [call(original_session, "run-1", "draft", extra, status="partial")] * 2
-        context.bind_workspace(rebound_session, context.runtime)
+        context.session = rebound_session
         await checkpoint.save_paused()
     finally:
         await checkpoint.stop()
