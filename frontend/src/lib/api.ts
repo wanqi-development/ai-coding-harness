@@ -384,12 +384,7 @@ export interface PlanInfo {
   title: string | null
   status: string
   steps: PlanStep[]
-  /**
-   * 方案全文（Markdown）：聊天里那条「方案」链接点开就地展开的就是它。
-   *
-   * 后端把它同时放进 SSE 的 `plan` 帧与 `type='plan'` 的记录里，所以实时与刷新后
-   * 拿到的是同一份数据，前端不必再补一次请求。
-   */
+  /** 最新方案接口返回的 Markdown 正文。 */
   content?: string | null
   updated_at: string
 }
@@ -428,15 +423,8 @@ export interface ReviewInfo {
   findings: ReviewFinding[]
 }
 
-/**
- * 仓库记忆（StoreBackend 上那份 Markdown）。
- *
- * `content` 为 null ＝ 这个仓库**还没写过**记忆 —— 与「写过一个空文件」是两件事，
- * 面板据此显示空态而不是一片空白。
- */
-export interface MemorySnapshot {
-  path: string
-  content: string | null
+/** 只读发布快照。无正文时结合 status 和 notice 区分空态、冲突和暂不可用。 */
+export interface MemorySnapshot extends MemoryDocumentSnapshot {
   documents: MemoryDocumentRef[]
 }
 
@@ -448,7 +436,12 @@ export interface MemoryDocumentRef {
 
 export interface MemoryDocumentSnapshot {
   path: string
-  content: string
+  status: 'empty' | 'initializing' | 'ready' | 'refreshing' | 'stale' | 'conflict' | 'unavailable'
+  notice: string
+  base_ref: string | null
+  commit_sha: string | null
+  refreshed_at: string | null
+  content: string | null
 }
 
 /** 一条 PR（平台差异后端已归一）。`state` 是状态码，中文标签由前端映射。 */
@@ -578,8 +571,8 @@ export interface ChatEvent {
     | 'progress_text'
     | 'tool'
     | 'todos'
-    | 'plan'
-    | 'plan_closed'
+    | 'plan_changed'
+    | 'memory_changed'
     | 'review'
     | 'usage'
     | 'changes'
@@ -601,7 +594,8 @@ export interface ChatEvent {
   /** `todos` 帧：**整棵**待办树的全量内容（每次都是整体替换，不是增量） */
   items?: TodoItem[]
   error?: string
-  plan?: PlanInfo
+  change_id?: string
+  repository_id?: number
   plan_id?: number
   review?: ReviewInfo
   clarification?: ClarificationInfo
@@ -816,10 +810,11 @@ export async function getMemoryDocument(
   id: string,
   path: string,
   repositoryId?: number,
-): Promise<MemoryDocumentSnapshot> {
+): Promise<MemoryDocumentSnapshot | null> {
   const query = new URLSearchParams({ path })
   if (repositoryId !== undefined) query.set('session_repo_id', String(repositoryId))
   const r = await fetch(`/sessions/${id}/memory/document?${query}`)
+  if (r.status === 404) return null
   if (!r.ok) throw new Error(await errorDetail(r, `记忆文档加载失败：${r.status}`))
   return r.json()
 }

@@ -50,6 +50,7 @@ import {
 import { chatRecords, getChatPage, getChatSnapshot, type ChatRecord } from './lib/chatHistory'
 import { renderMarkdown } from './lib/markdown'
 import MarkdownContent from './components/MarkdownContent.vue'
+import { markChange, planLink, resourceChangeKey } from './lib/panelChanges'
 import MemoryPanel from './components/panels/MemoryPanel.vue'
 import PrPanel from './components/panels/PrPanel.vue'
 import SessionEnvironmentPanel from './components/SessionEnvironmentPanel.vue'
@@ -168,6 +169,11 @@ function toggleUsage(index: number) {
 const changesPage = ref<ChangesInfo | null>(null)
 const resourceTabs = ref<{ key: string; link: ResourceLink; title: string }[]>([])
 const activeResource = ref<string | null>(null)
+const panelVersions = ref(new Map<string, number>())
+const seenChanges = new Set<string>()
+const openedMemories = ref(new Set<number>())
+const pageVisible = ref(!document.hidden)
+function updateVisibility() { pageVisible.value = !document.hidden }
 
 function selectResource(key: string) {
   activeResource.value = key
@@ -1512,6 +1518,18 @@ const SUBAGENT_ACTIVITY: Record<string, string> = {
 const activeTab = computed<PanelTab>(
   () => rightTab.value,
 )
+const panelsVisible = computed(() => !panelCollapsed.value && !changesPage.value &&
+  view.value === 'chat' && pageVisible.value)
+const memoryVisible = computed(() => panelsVisible.value && !activeResource.value &&
+  activeTab.value === 'memory' && !repositoryListError.value)
+watch([memoryVisible, selectedRepoId], ([visible, id]) => {
+  if (visible && id) openedMemories.value.add(id)
+}, { immediate: true })
+const memoryPages = computed(() => sessionRepositories.value.filter(row => openedMemories.value.has(row.id)))
+function resourceVersion(link: ResourceLink) {
+  const key = resourceChangeKey(link, sessionRepositories.value)
+  return key ? panelVersions.value.get(key) ?? 0 : 0
+}
 
 /**
  * 右侧标签（竖着排）。
@@ -1588,6 +1606,9 @@ watch(panelFullscreen, (on) => {
 
 /** 切会话时把面板与各种「展开态」复位：跳转目标、待办折叠。 */
 function resetPanels() {
+  panelVersions.value.clear()
+  seenChanges.clear()
+  openedMemories.value.clear()
   resourceTabs.value = []
   activeResource.value = null
   changesPage.value = null
@@ -1731,6 +1752,18 @@ function attachStream(msg: Message, isCurrent: () => boolean) {
     flush()
   }
   const onEvent = (ev: ChatEvent) => {
+    if (ev.type === 'plan_changed' || ev.type === 'memory_changed') {
+      markChange(panelVersions.value, seenChanges, ev)
+      if (ev.type === 'plan_changed' && ev.plan_id && ev.record_id &&
+          !messages.value.some(item => item.recordId === ev.record_id)) {
+        const pos = messages.value.indexOf(msg)
+        messages.value.splice(pos < 0 ? messages.value.length : pos, 0, {
+          role: 'assistant', recordId: ev.record_id, at: new Date().toISOString(),
+          parts: [{ kind: 'text', content: planLink(ev.plan_id) }],
+        })
+      }
+      return
+    }
     if (ev.type === 'progress_text' && ev.content) {
       activity.value = '正在处理'
       queue({ kind: 'progress_text', source: `main:${ev.run_id ?? ''}`, content: ev.content })
@@ -1847,7 +1880,7 @@ async function runStream(
       resp,
       (ev) => {
         if (!isCurrent()) return
-        if (ev.type === 'plan' || ev.type === 'review') receivedCard = true
+        if ((ev.type === 'plan_changed' && ev.record_id) || ev.type === 'review') receivedCard = true
         if (ev.type === 'interrupt' && ev.interrupt) paused = true
         if (ev.type === 'error') failed = true
         if (ev.type === 'done') cancelled = ev.cancelled === true
@@ -1858,7 +1891,8 @@ async function runStream(
       {
         onSnapshot: async (snapshot) => {
           if (!isCurrent()) return
-          receivedCard = false
+          receivedCard = snapshot.events.some(ev =>
+            ev.type === 'review' || (ev.type === 'plan_changed' && !!ev.record_id))
           paused = snapshot.status === 'paused' || snapshot.events.some((ev) => ev.type === 'interrupt')
           failed = snapshot.events.some((ev) => ev.type === 'error')
           cancelled = snapshot.status === 'cancelled'
@@ -2184,6 +2218,7 @@ setUnauthorizedHandler(() => {
 })
 
 onMounted(() => {
+  document.addEventListener('visibilitychange', updateVisibility)
   void bootstrapAuth()
   window.addEventListener('click', closeAccountMenu)
   window.addEventListener('keydown', onAccountMenuKeydown)
@@ -2209,6 +2244,7 @@ watch(loading, (on) => {
 })
 
 onUnmounted(() => {
+  document.removeEventListener('visibilitychange', updateVisibility)
   // 卸载时停掉轮询：定时器持有组件闭包，不停会在切页后继续打接口
   abortCurrentStream()
   stopWorkspacePoll()
@@ -2895,7 +2931,7 @@ onUnmounted(() => {
         </button>
       </nav>
 
-      <div v-if="!panelCollapsed" class="panel-body" @click="onResourceLink">
+      <div v-show="!panelCollapsed" class="panel-body" @click="onResourceLink">
         <nav v-if="resourceTabs.length" class="resource-tabs" aria-label="打开的资源">
           <button v-if="!readOnlyChat" type="button" class="resource-tab"
             :class="{ active: !activeResource && activeTab === 'code' }"
@@ -2910,17 +2946,17 @@ onUnmounted(() => {
         </nav>
         <ResourcePanel v-for="tab in resourceTabs" v-show="!changesPage && activeResource === tab.key"
           :key="tab.key" :session-id="currentId" :link="tab.link"
-          :active="!changesPage && activeResource === tab.key"
+          :active="panelsVisible && activeResource === tab.key" :revision="resourceVersion(tab.link)"
           @title="tab.title = $event" @changes="openChanges" />
 
         <!-- 本轮改动：从聊天流的角标点进来的内嵌页（盖在当前标签上，不占竖标签） -->
         <ChangesPanel
-          v-if="changesPage"
+          v-if="changesPage && !panelCollapsed"
           :session-id="currentId"
           :changes="changesPage"
           @close="changesPage = null"
         />
-        <template v-else-if="!activeResource && ['code', 'memory', 'pulls'].includes(activeTab)">
+        <template v-else-if="!panelCollapsed && !activeResource && ['code', 'memory', 'pulls'].includes(activeTab)">
           <div v-if="sessionRepositories.length > 0" class="repo-bar">
             <select class="repo-branch" aria-label="仓库" :value="selectedRepoId ?? ''"
               @change="selectBrowseRepository(Number(($event.target as HTMLSelectElement).value))">
@@ -2932,19 +2968,24 @@ onUnmounted(() => {
           </div>
           <p v-if="repositoryListError" class="repo-error">{{ repositoryListError }}</p>
           <template v-else-if="selectedRepoId || sessionRepositories.length === 0 && repositoriesLoaded">
-            <component :is="activeTab === 'code' ? RepoPanel : activeTab === 'memory' ? MemoryPanel : PrPanel"
+            <component v-if="activeTab !== 'memory'" :is="activeTab === 'code' ? RepoPanel : PrPanel"
               :key="currentId + ':' + selectedRepoId" :session-id="currentId" :repository-id="selectedRepoId" />
           </template>
         </template>
         <!-- Token：本会话消耗（只读聚合；缺数据的轮次会如实说出来，不显示成 0） -->
-        <SessionEnvironmentPanel v-else-if="!activeResource && activeTab === 'environment'"
+        <SessionEnvironmentPanel v-else-if="!panelCollapsed && !activeResource && activeTab === 'environment'"
           :key="currentId" :session-id="currentId" :repositories="sessionRepositories"
           :repository-error="repositoryListError" />
         <UsagePanel
-          v-else-if="!activeResource && activeTab === 'usage'"
+          v-else-if="!panelCollapsed && !activeResource && activeTab === 'usage'"
           v-model:show-usage="showUsage"
           :session-id="currentId"
         />
+        <MemoryPanel v-for="repo in memoryPages" :key="currentId + ':memory:' + repo.id"
+          v-show="memoryVisible && selectedRepoId === repo.id"
+          :active="memoryVisible && selectedRepoId === repo.id"
+          :revision="panelVersions.get('memory/' + repo.repository_id) ?? 0"
+          :session-id="currentId" :repository-id="repo.id" />
       </div>
     </aside>
 

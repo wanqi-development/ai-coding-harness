@@ -1,17 +1,5 @@
 <script setup lang="ts">
-/**
- * 右侧栏「记忆」标签：把仓库记忆显示出来。
- *
- * 记忆原先只活在系统提示词里 —— 模型看得到、用户看不到（想知道里面写了什么，只能去翻
- * store）。这一版把它摆到界面上，内容与中间件读的**是同一份**（StoreBackend 上那把 key）。
- *
- * 三条口径：
- * - **只读**：系统按 PR 目标分支生成和刷新记忆，
- *   面板只提供查看，不提供编辑；
- * - 「重新读取」按钮只是重新拉一次接口（记忆可能刚被别的轮次改过），不会去动记忆本身；
- * - 没写过记忆的仓库是**空态**（`content === null`），不是错误。
- */
-import { computed, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
 import {
   getMemory,
   getMemoryDocument,
@@ -25,7 +13,7 @@ import {
 } from '../../lib/memoryTree'
 import MarkdownContent from '../MarkdownContent.vue'
 
-const props = defineProps<{ sessionId: string; repositoryId: number }>()
+const props = defineProps<{ sessionId: string; repositoryId: number; active: boolean; revision: number }>()
 
 const snapshot = ref<MemorySnapshot | null>(null)
 const selectedPath = ref('')
@@ -37,57 +25,86 @@ const visibleRows = computed(() => flattenMemoryTree(memoryTree.value, expandedF
 const error = ref('')
 const loading = ref(false)
 
+const content = ref<HTMLElement | null>(null)
+const labels = {
+  empty: '未初始化', initializing: '初始化中', ready: '已发布', refreshing: '刷新中',
+  stale: '上次刷新失败', conflict: '基准冲突', unavailable: '暂不可用',
+}
+const timestamp = computed(() => snapshot.value?.refreshed_at
+  ? new Date(snapshot.value.refreshed_at).toLocaleString('zh-CN', { hour12: false }) : '')
+let generation = 0
+
+function openIndex() {
+  generation++
+  documentLoading.value = false
+  selectedPath.value = ''
+  selectedContent.value = ''
+  error.value = ''
+  if (content.value) content.value.scrollTop = 0
+}
+
 async function load() {
-  const id = props.sessionId
-  if (!id || loading.value) return
+  if (!props.active || !props.sessionId) return
+  const ticket = ++generation
+  const { sessionId, repositoryId } = props
+  const path = selectedPath.value
+  const position = content.value?.scrollTop ?? 0
   loading.value = true
+  documentLoading.value = false
   error.value = ''
   try {
-    const result = await getMemory(id, props.repositoryId)
-    // 用户可能已经切走：旧会话的记忆不许盖到新会话上
-    if (props.sessionId === id) {
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const result = await getMemory(sessionId, repositoryId)
+      if (ticket !== generation) return
+      const retain = result.content !== null && path && result.documents.some(item => item.path === path)
+      const detail = retain ? await getMemoryDocument(sessionId, path, repositoryId) : null
+      if (ticket !== generation) return
+      if (retain && (!detail || detail.refreshed_at !== result.refreshed_at || detail.content === null)) {
+        if (!attempt) continue
+        if (detail) throw new Error('目录或文档已发生变化，请重新读取。')
+      }
+      const oldFolders = new Set(memoryFolderKeys(memoryTree.value))
+      const folders = memoryFolderKeys(buildMemoryTree(result.documents))
+      expandedFolders.value = new Set(folders.filter(key => !oldFolders.has(key) || expandedFolders.value.has(key)))
       snapshot.value = result
-      selectedPath.value = ''
-      selectedContent.value = ''
-      expandedFolders.value = new Set(
-        memoryFolderKeys(buildMemoryTree(result.documents)),
-      )
+      selectedPath.value = detail ? path : ''
+      selectedContent.value = detail?.content ?? ''
+      await nextTick()
+      if (ticket === generation && content.value) content.value.scrollTop = path && !detail ? 0 : position
+      return
     }
-  } catch (e: any) {
-    if (props.sessionId === id) {
+  } catch (failure) {
+    if (ticket === generation) {
       snapshot.value = null
-      error.value = e?.message ?? '记忆加载失败'
+      error.value = (failure as Error).message || '记忆加载失败'
     }
   } finally {
-    loading.value = false
+    if (ticket === generation) loading.value = false
   }
 }
 
 async function openDocument(path: string) {
-  const id = props.sessionId
-  if (!id || documentLoading.value) return
-  if (selectedPath.value === path) {
-    return
-  }
+  if (!props.active || !path || (path === selectedPath.value && !error.value && !documentLoading.value)) return
+  const ticket = ++generation
   documentLoading.value = true
   error.value = ''
   try {
-    const result = await getMemoryDocument(id, path, props.repositoryId)
-    if (props.sessionId === id) {
-      selectedPath.value = path
-      selectedContent.value = result.content
+    const result = await getMemoryDocument(props.sessionId, path, props.repositoryId)
+    if (ticket !== generation) return
+    if (!result || result.content === null || result.refreshed_at !== snapshot.value?.refreshed_at) {
+      selectedPath.value = result?.content != null ? path : ''
+      selectedContent.value = ''
+      await load()
+      return
     }
-  } catch (e: any) {
-    if (props.sessionId === id) error.value = e?.message ?? '记忆文档加载失败'
+    selectedPath.value = path
+    selectedContent.value = result.content
+    if (content.value) content.value.scrollTop = 0
+  } catch (failure) {
+    if (ticket === generation) error.value = (failure as Error).message || '记忆文档加载失败'
   } finally {
-    documentLoading.value = false
+    if (ticket === generation) documentLoading.value = false
   }
-}
-
-function openIndex() {
-  selectedPath.value = ''
-  selectedContent.value = ''
-  error.value = ''
 }
 
 function toggleFolder(row: MemoryTreeRow<{ path: string }>) {
@@ -101,35 +118,40 @@ function rowPadding(row: MemoryTreeRow<{ path: string }>): string {
   return `${8 + row.depth * 15}px`
 }
 
-// 立刻加载；换会话时重新拉（同一份数据不同仓库）
-watch(() => props.sessionId, load, { immediate: true })
+watch(() => [props.sessionId, props.repositoryId, props.active, props.revision] as const, (now, old) => {
+  generation++
+  loading.value = documentLoading.value = false
+  if (old && (old[0] !== now[0] || old[1] !== now[1])) {
+    snapshot.value = null
+    openIndex()
+    expandedFolders.value.clear()
+  }
+  if (props.active) void load()
+}, { immediate: true })
+onBeforeUnmount(() => { generation++ })
 </script>
 
 <template>
-  <div class="memory-panel">
-    <p v-if="!snapshot && !error" class="repo-hint">
-      <span class="thinking-dots"><i></i><i></i><i></i></span>
-      正在读取仓库记忆…
+  <div class="memory-panel" :aria-busy="loading || documentLoading">
+    <div class="memory-bar">
+      <span v-if="snapshot?.base_ref" class="memory-path" :title="snapshot.base_ref">{{ snapshot.base_ref }}</span>
+      <code v-if="snapshot?.commit_sha" :title="snapshot.commit_sha">{{ snapshot.commit_sha.slice(0, 8) }}</code>
+      <span class="memory-status" :data-state="snapshot?.status" role="status">
+        {{ loading ? '读取中…' : error ? '读取失败' : snapshot ? labels[snapshot.status] : '' }}
+      </span>
+      <button type="button" class="memory-reload" :disabled="loading" @click="load">重新读取</button>
+    </div>
+    <p v-if="timestamp" class="memory-time">最近发布于 {{ timestamp }}</p>
+    <p v-if="error" class="repo-error" role="alert">{{ error }}</p>
+    <p v-if="snapshot?.status === 'empty'" class="repo-hint">
+      仓库记忆尚未初始化。对话首次使用时会自动生成，也可以在对话中要求刷新仓库记忆。
     </p>
-
-    <p v-else-if="error" class="repo-error">{{ error }}</p>
-
-    <template v-else-if="snapshot">
-      <div class="memory-bar">
-        <span class="memory-path" :title="snapshot.path">{{ snapshot.path }}</span>
-        <button class="memory-reload" :disabled="loading" @click="load">
-          {{ loading ? '读取中…' : '重新读取' }}
-        </button>
-      </div>
-
-      <!-- 空态：这个仓库还没写过记忆（不是「写了个空文件」，也不是错误） -->
-      <p v-if="snapshot.content === null" class="repo-hint">
-        首次使用时，系统会根据 PR 目标分支生成仓库记忆。也可以在对话中要求「刷新仓库记忆」。
-      </p>
-      <div v-else class="memory-layout">
+    <p v-else-if="snapshot?.notice" class="repo-hint">{{ snapshot.notice }}</p>
+    <template v-if="snapshot && snapshot.content !== null">
+      <div class="memory-layout">
         <aside class="memory-tree" role="tree" aria-label="仓库记忆目录">
           <button
-            class="memory-node memory-index"
+            class="memory-node memory-index" :disabled="loading"
             :class="{ active: !selectedPath }"
             type="button"
             role="treeitem"
@@ -150,7 +172,7 @@ watch(() => props.sessionId, load, { immediate: true })
             }"
             :style="{ paddingLeft: rowPadding(row) }"
             :title="row.document?.summary || row.label"
-            :disabled="row.kind === 'file' && documentLoading"
+            :disabled="row.kind === 'file' && loading"
             type="button"
             role="treeitem"
             :aria-level="row.depth + 1"
@@ -170,7 +192,7 @@ watch(() => props.sessionId, load, { immediate: true })
             <span class="memory-node-label">{{ row.label }}</span>
           </button>
         </aside>
-        <section class="memory-content">
+        <section ref="content" class="memory-content">
           <MarkdownContent
             class="memory-body"
             :source="selectedPath ? selectedContent : snapshot.content"
@@ -182,11 +204,20 @@ watch(() => props.sessionId, load, { immediate: true })
 </template>
 
 <style scoped>
+.memory-bar { flex-wrap: wrap; font-size: 12px; }
+.memory-bar code, .memory-time { color: var(--text-muted); font-size: 11px; }
+.memory-time { margin: 0; }
+.memory-status { color: var(--text-muted); margin-left: auto; }
+.memory-status[data-state="ready"] { color: var(--accent); }
+.memory-status:is([data-state="stale"], [data-state="conflict"], [data-state="unavailable"]) {
+  color: var(--danger, #b45309);
+}
+
 .memory-layout {
   display: grid;
   grid-template-columns: minmax(145px, 0.8fr) minmax(0, 2.2fr);
   min-height: 0;
-  height: calc(100% - 42px);
+  flex: 1;
 }
 
 .memory-tree {
