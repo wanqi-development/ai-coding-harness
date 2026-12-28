@@ -189,15 +189,16 @@ class SessionManager:
         from ai_coding_harness.server.repository_memory import RepositoryMemoryService
 
         self.workspaces = WorkspaceManager(settings=settings, database=database, store=store, safety=self._safety)
+        self.repository_memory = RepositoryMemoryService(
+            database=database, store=store, workspaces=self.workspaces,
+            model_for=self._model_for, settings_for=self.settings_for,
+        )
         self._middleware_services = MiddlewareServices(
             database=database,
             safety=self._safety,
             circuit_store=circuit_store,
             fallback_model_for=_model_factory(fallback_for),
-            repository_memory=RepositoryMemoryService(
-                database=database, store=store, workspaces=self.workspaces,
-                model_for=self._model_for, settings_for=self.settings_for,
-            ),
+            repository_memory=self.repository_memory,
         )
         self._runtimes: dict[str, SandboxRuntime] = {}
         self._pending: dict[str, _Pending] = {}

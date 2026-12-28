@@ -211,12 +211,17 @@ async def test_before_main_agent_only_for_new_conversation_turns(tmp_path, monke
 
         async def sync(_session):
             events.append("sync")
+            return True
+
+        async def refresh(_session, _runtime, role):
+            events.append(("refresh", role))
 
         async def execute(*args, **kwargs):
             events.append("execute")
             yield {"type": "ai"}
 
         manager = SimpleNamespace(
+            repository_memory=SimpleNamespace(refresh_pending=refresh),
             settings_for=lambda _: settings, ensure_runtime=AsyncMock(), get_agent=lambda *a: object(),
         )
         harness = HarnessService(settings=settings, manager=manager, database=db)
@@ -228,7 +233,8 @@ async def test_before_main_agent_only_for_new_conversation_turns(tmp_path, monke
         monkeypatch.setattr(harness._executor, "execute", execute)
         monkeypatch.setattr(chat, "inherited_checkpoint_messages", AsyncMock(return_value=[]))
         assert [frame async for frame in harness.chat(session, "hello")] == [{"type": "ai"}, {"type": "done"}]
-        assert events == (["execute"] if intent == "skill-manager" else ["sync", "execute"])
+        role = "orchestrate" if intent == "coding" else intent
+        assert events == (["execute"] if intent == "skill-manager" else ["sync", ("refresh", role), "execute"])
         events.clear()
         row = SimpleNamespace(run_id="original", resume_execution_id="resume")
         monkeypatch.setattr(resume.interrupts, "get_request", AsyncMock(return_value=row))

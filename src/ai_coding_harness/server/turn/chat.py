@@ -155,8 +155,8 @@ class ChatTurn:
             yield {"type": "error", "error": WORKSPACE_ERROR_MESSAGE}
             yield {"type": "done"}
             return
-        if intent in {"coding", "plan", "qa"}:
-            await self._pull_sync.run(session)
+        if intent in {"coding", "plan", "qa"} and await self._pull_sync.run(session):
+            await self._manager.repository_memory.refresh_pending(session, runtime, profile_for(intent).form)
         context = TurnContext(session, runtime, request, accounting)
         paused = False
         try:

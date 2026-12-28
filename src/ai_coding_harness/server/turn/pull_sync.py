@@ -128,16 +128,16 @@ class TurnPullSync:
         self._runs = OrderedDict()
         self._slots = asyncio.Semaphore(3)
 
-    async def run(self, session):
+    async def run(self, session) -> bool:
         if not getattr(session, "user_id", None) or not getattr(session, "repositories", None):
-            return
+            return False
         if getattr(session, "runtime_settings", None) and session.runtime_settings.user_id != session.user_id:
-            return
+            return False
         logical_id = current_logical_run.get()
         if logical_id:
             key = (session.db_id, logical_id)
             if key in self._runs:
-                return
+                return False
             self._runs[key] = None
             if len(self._runs) > 1024:
                 self._runs.popitem(last=False)
@@ -147,6 +147,7 @@ class TurnPullSync:
                 await asyncio.gather(*(self._guarded(session, binding) for binding in unique.values()))
         except TimeoutError:
             logger.warning("本轮仓库 PR 检查超时，未完成的仓库下轮重试")
+        return True
 
     async def _guarded(self, session, binding):
         try:
