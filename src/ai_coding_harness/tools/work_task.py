@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import logging
 from dataclasses import dataclass, replace
+from pathlib import PurePosixPath
 from typing import TYPE_CHECKING, Any
 
 from langchain_core.tools import BaseTool, tool
@@ -14,9 +15,11 @@ from pydantic import BaseModel, ConfigDict, Field, PositiveInt, model_validator
 from ai_coding_harness.agent.turn_context import TurnContext, current_task, current_turn
 from ai_coding_harness.core.tool_errors import invalid_arguments, tool_error
 from ai_coding_harness.db import Database, dao
+from ai_coding_harness.db.dao.session_repositories import has_repository_access
 from ai_coding_harness.db.models import WorkTask
 from ai_coding_harness.infra.temporary_credentials import TemporaryCredentials
 from ai_coding_harness.server.output_run_context import current_execution_id
+from ai_coding_harness.server.plan_worktree import PlanWorktree
 from ai_coding_harness.server.pull_tracking import refresh_task_pulls
 from ai_coding_harness.session.context import Session
 from ai_coding_harness.session.task_context import TaskContext
@@ -37,6 +40,7 @@ class WorkTaskContext:
     repository_only: bool = False
     workspace: Workspace | None = None
     settings: Any = None
+    qa_read_only: bool = False
 
     def active(self) -> WorkTaskContext | None:
         turn = current_turn()
@@ -247,10 +251,14 @@ def build_work_task_tools(ctx: WorkTaskContext) -> list[BaseTool]:
             turn, values, call_id=getattr(runtime, "tool_call_id", None), terms=get_redact_terms(),
         )
 
-    @tool(args_schema=GetWorkTaskArgs)
+    description = (
+        "只读查询当前会话有权限的任务，包括 active、merged、closed。worktree 为已准备的候选目录，实际状态需读取核验。"
+        if ctx.qa_read_only else "只读查询本会话任务和仓库明细。无条件列出活跃任务，找不到返回空列表。"
+    )
+
+    @tool(args_schema=GetWorkTaskArgs, description=description)
     async def getWorkTask(task_id: int | None = None, plan_id: int | None = None,
                           session_repo_id: int | None = None, pr_number: int | None = None) -> str:
-        """只读查询本会话任务和仓库明细。无条件列出活跃任务，找不到返回空列表。"""
         turn = current_turn()
         if ctx.database is None or not ctx.session.user_id or (turn and (
                 turn.session.db_id != ctx.session.db_id or turn.session.user_id != ctx.session.user_id)):
@@ -260,9 +268,27 @@ def build_work_task_tools(ctx: WorkTaskContext) -> list[BaseTool]:
         async with ctx.database.session() as db:
             tasks = await dao.list_work_tasks(
                 db, session=ctx.session, task_id=task_id, plan_id=plan_id,
-                session_repo_id=session_repo_id, pr_number=pr_number,
+                session_repo_id=session_repo_id, pr_number=pr_number, include_finished=ctx.qa_read_only,
             )
-            return _json([dao.work_task_payload(task, await dao.submissions_for(db, task.id)) for task in tasks])
+            if not ctx.qa_read_only:
+                return _json([dao.work_task_payload(task, await dao.submissions_for(db, task.id)) for task in tasks])
+
+            root = PurePosixPath(ctx.settings.sandbox_project_dir)
+            allowed = {key: binding.repository_id for key, binding in ctx.session.repositories.items()
+                       if await has_repository_access(db, ctx.session, binding)}
+            candidates = []
+            for task in tasks:
+                payload = dao.work_task_payload(task, await dao.submissions_for(db, task.id))
+                rows = []
+                for row in payload["repositories"]:
+                    if allowed.get(row["session_repo_id"]) != row["repository_id"]:
+                        continue
+                    tree = PlanWorktree(root, task.id, row["repository_id"])
+                    row["worktree"] = str(tree.checkout) if row["prepared"] else None
+                    rows.append(row)
+                if rows and (session_repo_id is None or session_repo_id in {r["session_repo_id"] for r in rows}):
+                    candidates.append({**payload, "repositories": rows})
+            return _json(candidates)
 
     @tool(args_schema=OpenWorkTaskArgs)
     async def openWorkTask(target: WorkTaskTarget, runtime: ToolRuntime = None) -> str:

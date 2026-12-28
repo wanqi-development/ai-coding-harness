@@ -169,6 +169,7 @@ def build_main_tools(
         workspace=runtime if isinstance(runtime, Workspace) else None,
         temporary_credentials=temporary_credentials,
         repository_only=form != ORCHESTRATE_FORM,
+        qa_read_only=form == QA_FORM,
         settings=settings,
     )
 

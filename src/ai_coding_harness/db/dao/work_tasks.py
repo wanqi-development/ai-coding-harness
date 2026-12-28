@@ -128,7 +128,8 @@ def session_tasks(*, session_id: int, user_id: int | None):
 
 async def list_work_tasks(db: AsyncSession, *, session: Session, task_id: int | None = None,
                           plan_id: int | None = None, session_repo_id: int | None = None,
-                          pr_number: int | None = None, limit: int | None = None) -> list[WorkTask]:
+                          pr_number: int | None = None, limit: int | None = None,
+                          include_finished: bool = False) -> list[WorkTask]:
     query = session_tasks(session_id=session.db_id, user_id=session.user_id)
     if task_id is not None:
         query = query.where(WorkTask.id == task_id)
@@ -141,7 +142,7 @@ async def list_work_tasks(db: AsyncSession, *, session: Session, task_id: int | 
         query = query.where(WorkTask.repositories.any(match))
     elif pr_number is not None:
         raise ValueError("查询 PR 必须指定会话仓库。")
-    if not (task_id or plan_id or pr_number):
+    if not (include_finished or task_id or plan_id or pr_number):
         query = query.where(WorkTask.status.in_(ACTIVE_TASK_STATUSES))
     return list(await db.scalars(query.order_by(WorkTask.id.desc()).limit(limit)))
 
