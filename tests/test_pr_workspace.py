@@ -56,7 +56,7 @@ def test_pull_refs_prefers_branches_and_falls_back_to_shas() -> None:
 async def test_sync_reports_dirty_worktree_without_binding_task() -> None:
     class _Sandbox:
         async def run(self, command, *, timeout):
-            assert "git checkout -B" in command
+            assert "git merge --ff-only" in command and "git checkout -B" not in command
             return SimpleNamespace(
                 exit_code=42,
                 stdout="__HARNESS_WORKTREE_DIRTY__\n",

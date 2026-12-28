@@ -94,9 +94,7 @@ if git show-ref --verify --quiet "$local_ref"; then
   fi
 fi
 if [ "$target_sha" = "$head_sha" ]; then
-  git checkout -B "$head_ref" "$head_sha"
-else
-  git checkout "$head_ref" --
+  git merge --ff-only --no-edit "$head_sha"
 fi
 current_sha=$(git rev-parse HEAD)
 if [ "$current_sha" != "$target_sha" ]; then
