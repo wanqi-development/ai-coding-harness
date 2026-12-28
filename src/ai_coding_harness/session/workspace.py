@@ -27,10 +27,11 @@ from ai_coding_harness.server.plan_worktree import (
     repository_checkout_command,
 )
 from ai_coding_harness.server.task_git import TaskGit
-from ai_coding_harness.session.context import Session
+from ai_coding_harness.session.context import Session, require_repository_access
 from ai_coding_harness.session.sandbox_runtime import SandboxRuntime
 from ai_coding_harness.session.task_context import TaskContext
 from ai_coding_harness.session.user_runtime import settings_for_user
+from ai_coding_harness.tools.repo_sync import BaseVersion, Notice, sync_base
 
 
 def check_workspace_version(row, repository_id: int | None = None) -> None:
@@ -56,6 +57,12 @@ class Workspace:
     backend: BackendProtocol
     task: TaskContext
     details: dict[str, Any] | None = field(default=None, compare=False, repr=False)
+    base_version: BaseVersion | None = None
+
+    async def check_base(self, url: str) -> None:
+        if self.base_version is None:
+            raise ValueError("缺少基础工作区版本。")
+        await self.base_version.check(self.sandbox, self.task.repo_dir, url)
 
     def task_payload(self) -> dict[str, Any] | None:
         """Merge presentation facts with the authoritative task identity."""
@@ -169,6 +176,14 @@ class WorkspaceManager:
         async with self._db.session() as reader:
             return await reader.scalar(query) is not None
 
+    def configured_branch(self, scoped: Session) -> str:
+        settings = self._settings
+        if scoped.runtime_settings is not None:
+            if scoped.runtime_settings.user_id != (scoped.user_id or 0):
+                raise ValueError("仓库基准配置与当前用户不一致。")
+            settings = settings_for_user(settings, scoped.runtime_settings)
+        return settings.default_branch_for(scoped.repo.platform).strip()
+
     async def resolve_repository_base(
         self, scoped: Session, runtime: SandboxRuntime, *,
         first_checkout: PlanWorktree | None = None, require_existing: bool | None = None,
@@ -177,12 +192,7 @@ class WorkspaceManager:
         binding, repo = scoped.target_binding, scoped.repo
         if binding is None or repo is None:
             raise ValueError("请先确定目标仓库。")
-        settings = self._settings
-        if scoped.runtime_settings is not None:
-            if scoped.runtime_settings.user_id != (scoped.user_id or 0):
-                raise ValueError("仓库基准配置与当前用户不一致。")
-            settings = settings_for_user(settings, scoped.runtime_settings)
-        configured = settings.default_branch_for(repo.platform).strip()
+        configured = self.configured_branch(scoped)
         if require_existing is None:
             require_existing = await self._requires_original_repository(binding.id)
         preflight = first_checkout.unclaimed_command() if first_checkout else ""
@@ -293,21 +303,27 @@ class WorkspaceManager:
         return scoped, self._workspace(runtime, task)
 
     async def prepare_repository(
-        self, session: Session, runtime: SandboxRuntime, *, binding_id: int,
+        self, session: Session, runtime: SandboxRuntime, *, binding_id: int, notify: Notice | None = None,
     ) -> tuple[Session, Workspace]:
         binding = session.get_repository(binding_id)
         scoped = session.for_repository(binding.id)
         directory = self._root / binding.checkout_subdir
-        result = await runtime.sandbox.run(
-            repository_checkout_command(
-                directory, scoped.repo.web_url, require_existing=await self._requires_original_repository(binding.id),
-            ),
-            timeout=timedelta(seconds=180),
+        configured = self.configured_branch(scoped)
+
+        async def send_notice(message: str) -> bool:
+            if not notify or not await notify(message):
+                return False
+            await require_repository_access(self._db, session, binding)
+            if session.get_repository(binding.id) != binding or self.configured_branch(session.for_repository(binding.id)) != configured:
+                raise ValueError("告知期间仓库或目标分支配置已变化，已停止准备基础工作区。")
+            return True
+
+        version = await sync_base(
+            runtime.sandbox, directory, scoped.repo.web_url, configured,
+            require_existing=await self._requires_original_repository(binding.id), notify=send_notice,
         )
-        if result.exit_code != 0:
-            raise ValueError("无法准备目标仓库，请检查仓库权限及工作区。")
         task = TaskContext(session.db_id, binding.id, directory.as_posix(), operation="verify")
-        return scoped, self._workspace(runtime, task)
+        return scoped, replace(self._workspace(runtime, task), base_version=version)
 
     def pull_tracker(self, session: Session):
         from ai_coding_harness.server.pull_tracking import PullTracker

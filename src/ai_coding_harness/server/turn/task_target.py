@@ -27,12 +27,12 @@ async def repositories(db, session, task_id):
     return task.repositories if task else []
 
 
-async def bind_work_target(manager, database, records, session, runtime, target: WorkTarget, *, saved=None):
+async def bind_work_target(manager, database, records, session, runtime, target: WorkTarget, *, saved=None, notify=None):
     key = target.session_repo_id
     if not target.task_id:
         if target.operation != "verify" or not key or target.plan_id or target.pr_number:
             raise ValueError("仅允许只读访问基础仓库。")
-        return await manager.workspaces.prepare_repository(session, runtime, binding_id=key)
+        return await manager.workspaces.prepare_repository(session, runtime, binding_id=key, notify=notify)
     async with database.session() as db:
         rows = await repositories(db, session, target.task_id)
         if key is None and len(rows) == 1:

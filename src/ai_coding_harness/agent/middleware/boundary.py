@@ -221,7 +221,16 @@ class BoundaryMiddleware(AgentMiddleware, MiddlewareProvider):
             if key:
                 with turn.use_resource(key):
                     try:
-                        return await self._checked(request, handler, turn, name, args)
+                        workspace = turn.workspace
+                        result = await self._checked(request, handler, turn, name, args)
+                        if workspace and workspace.base_version and name in {"ls", "read_file", "glob", "grep", "execute"}:
+                            try:
+                                await workspace.check_base(turn.session.repo.web_url)
+                            except (ValueError, OSError, TimeoutError, RuntimeError):
+                                return self._tool_error(request, tool_error(
+                                    "WORKSPACE_UNAVAILABLE", "读取期间无法核验基础工作区版本，已丢弃本次结果。",
+                                ))
+                        return result
                     except GraphInterrupt:
                         turn.approval_task = turn.task
                         raise

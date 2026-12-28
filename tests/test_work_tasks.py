@@ -96,6 +96,68 @@ async def _invoke(db, turn, name, **kwargs):
     return json.loads(await _tool(db, db.owner.user_id, name).ainvoke(kwargs, config=tool_config(turn)))
 
 
+async def test_base_reads_reuse_one_turn_and_discard_concurrent_change(tmp_path):
+    from langchain_core.messages import ToolMessage
+    from langgraph.prebuilt.tool_node import ToolCallRequest
+
+    from ai_coding_harness.agent.middleware import BoundaryMiddleware
+    from ai_coding_harness.safety.policy import policy_for
+    from ai_coding_harness.session.workspace import WorkspaceManager
+
+    async with _database(tmp_path) as (db, _):
+        settings = Settings(_env_file=None, gitee_base_branch="develop")
+        manager = SimpleNamespace(workspaces=WorkspaceManager(settings=settings, database=db, store=None, safety=None))
+        service = BoundaryMiddleware(policy_for("qa"), settings=settings)
+        calls = []
+        changed = False
+
+        async def run(command, **kwargs):
+            prepare = "set -eu" in command
+            calls.append("prepare" if prepare else "verify")
+            data = {"branch": settings.gitee_base_branch, "sha": "a" * 40, "revision": "b" * 32}
+            return SimpleNamespace(exit_code=int(changed), stdout=json.dumps(data if prepare else {}))
+
+        async def read(turn, *, race=False):
+            if turn.runtime.sandbox is None:
+                turn.runtime.sandbox = SimpleNamespace(run=run)
+            request = ToolCallRequest(
+                tool_call={"name": "read_file", "args": {"file_path": "README.md"}, "id": "read"},
+                tool=None, state=None, runtime=SimpleNamespace(context=turn),
+            )
+
+            async def handler(request):
+                nonlocal changed
+                assert turn.workspace.base_version.branch == settings.gitee_base_branch
+                changed = race
+                return ToolMessage(content="file-content", tool_call_id="read")
+
+            return await service.awrap_tool_call(request, handler)
+
+        turn = _context(db, manager)
+        for _ in range(2):
+            assert (await read(turn)).content == "file-content"
+        assert calls == ["prepare", "verify", "verify", "verify"]
+        settings.gitee_base_branch = "main"
+        await read(turn)
+        assert calls[-2:] == ["prepare", "verify"]
+        result = await read(_context(db, manager), race=True)
+        assert calls[-2:] == ["prepare", "verify"]
+        assert "WORKSPACE_UNAVAILABLE" in result.content and "file-content" not in result.content
+
+        turn = _context(db, manager)
+        dirty = json.dumps({"branch": "main", "sha": "a" * 40, "changes": {"new": "??"}, "fingerprint": "f"})
+        turn.runtime.sandbox = SimpleNamespace(run=AsyncMock(return_value=SimpleNamespace(exit_code=0, stdout=dirty)))
+
+        async def notify(message):
+            settings.gitee_base_branch = "other"
+            return True
+
+        turn.events.workspace_notice = notify
+        with pytest.raises(ValueError, match="配置已变化"):
+            await turn.binding_service.prepare(turn, db.binding_id, base=True)
+        turn.runtime.sandbox.run.assert_awaited_once()
+
+
 async def test_query_does_not_create_and_document_is_independent(tmp_path):
     async with _database(tmp_path) as (db, _):
         first = _context(db)
@@ -338,7 +400,7 @@ async def test_parallel_access_is_scoped_and_failure_is_local(tmp_path):
         counts = {}
         barrier = asyncio.Event()
 
-        async def prepare(manager, database, records, session, runtime, target):
+        async def prepare(manager, database, records, session, runtime, target, *, notify=None):
             key = target.session_repo_id
             binding = session.get_repository(key)
             pair = target.task_id, key

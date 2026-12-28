@@ -182,7 +182,8 @@ async def test_direct_repository_target_scopes_runtime_without_mutating_session(
             public_id=str(row.public_id), db_id=row.id, user_id=row.user_id,
             repositories={backend.id: backend, frontend.id: frontend},
         )
-        sandbox = SimpleNamespace(run=AsyncMock(return_value=SimpleNamespace(exit_code=0)))
+        response = json.dumps({"branch": "main", "sha": "a" * 40, "revision": "b" * 32})
+        sandbox = SimpleNamespace(run=AsyncMock(return_value=SimpleNamespace(exit_code=0, stdout=response)))
         runtime = SandboxRuntime(sandbox=sandbox, backend=object())
         manager = object.__new__(SessionManager)
         manager._db = database

@@ -162,24 +162,33 @@ class WorkspaceBindingService:
                 else:
                     operation = "execute"
             cached = turn.resources.get(resource)
-            if cached:
+            if cached and base:
+                scoped, workspace = cached
+                version = workspace.base_version
+                configured = self._manager.workspaces.configured_branch(session.for_repository(key))
+                if (scoped.target_binding == binding and workspace.sandbox is runtime.sandbox
+                        and version and version.configured == configured):
+                    await workspace.check_base(scoped.repo.web_url)
+                    return resource
+            if cached and task_id:
                 task = cached[1].task
-                if not task_id or (
+                if (
                     row["prepared"] and task.operation == operation and task.branch == row["branch"]
                     and task.base_ref == row["base_ref"] and task.repo_dir == row["worktree"]
                     and task.plan_id == snapshot["plan_id"] and cached[0].target_binding == binding
                     and task.pull_request_id == row["pull_request_id"] and row["pr_state"] not in {"closed", "merged"}
                 ):
-                    if task_id:
-                        try:
-                            await TaskGit.bound(*cached).check(runtime.sandbox)
-                        except WorkspaceMismatch as exc:
-                            del turn.resources[resource]
-                            raise BindingError("WORKSPACE_UNAVAILABLE", str(exc)) from exc
+                    try:
+                        await TaskGit.bound(*cached).check(runtime.sandbox)
+                    except WorkspaceMismatch as exc:
+                        del turn.resources[resource]
+                        raise BindingError("WORKSPACE_UNAVAILABLE", str(exc)) from exc
                     return resource
+
             scoped, workspace = await self._bind_fn(
                 self._manager, self._database, self._records, session, runtime,
                 WorkTarget(task_id=task_id, session_repo_id=key, operation=operation),
+                **({"notify": turn.events.workspace_notice} if base else {}),
             )
             task = workspace.task
             if ((task.task_id, task.session_repo_id) != resource or task.session_id != session.db_id
