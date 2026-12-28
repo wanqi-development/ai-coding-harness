@@ -1,10 +1,16 @@
 """Resolve a repository for one tool call, without switching shared turn state."""
 
 import re
+import shlex
+from dataclasses import dataclass
 from pathlib import PurePosixPath
+
+from deepagents.middleware.filesystem import GlobSchema, GrepSchema, LsSchema, ReadFileSchema
+from pydantic import ValidationError
 
 from ai_coding_harness.core.tool_errors import BindingError
 from ai_coding_harness.safety.git_policy import git_actions
+from ai_coding_harness.safety.policy import qa_task_command
 
 FILES = {"ls", "read_file", "glob", "grep", "edit_file", "write_file"}
 PLATFORM_PR_TOOLS = frozenset({"get_pr_info", "list_pr_comments", "comment_pr", "close_pr"})
@@ -13,6 +19,77 @@ STEPS = {"recordPlanStep", "update_step_definition"}
 ROUTED = FILES | BASE | STEPS | {
     "execute", "getExecutionEnvironment", "create_pr", "save_review", "invalidateTaskEnv",
 }
+
+
+@dataclass(frozen=True)
+class TaskRead:
+    directory: PurePosixPath
+    task_id: int
+    binding_id: int
+    operation: str
+    relative: str
+    options: dict
+    git: list[str]
+
+
+def qa_task_read(session, root, name, args):
+    """Resolve a single canonical task path without using or publishing execution state."""
+    prefix = root / "tasks"
+    operation, git = name, []
+    path = args.get("file_path" if name in {"read_file", "edit_file", "write_file"} else "path") or ""
+    if name == "execute":
+        command = args.get("command", "")
+        if not isinstance(command, str):
+            raise ValueError("命令格式不正确。")
+        try:
+            tokens = shlex.split(command)
+        except ValueError:
+            tokens = [command]
+        if not any(str(prefix) in token or re.search(r"(?:^|\.\./|\$\w+/|\}/)tasks(?:/|$)", token)
+                   for token in tokens):
+            return None
+        if args.get("required_env") or args.get("env_hints"):
+            raise ValueError("任务只读查询不能注入环境变量。")
+        path, operation, git = qa_task_command(command)
+    elif name not in FILES:
+        return None
+    elif not isinstance(path, str):
+        raise ValueError("文件路径格式不正确。")
+    elif not PurePosixPath(path).is_relative_to(prefix):
+        if path.startswith("//"):
+            raise ValueError("请使用规范绝对路径。")
+        if name in {"glob", "grep"}:
+            pattern = str(args.get("pattern" if name == "glob" else "glob") or "")
+            if str(prefix) in pattern or ".." in PurePosixPath(pattern).parts:
+                raise ValueError("请在 path 中指定任务目录，匹配模式不能跨目录。")
+        return None
+    target = PurePosixPath(path)
+    if (not target.is_relative_to(prefix) or str(target) != path.rstrip("/") or ".." in target.parts
+            or any(p in {".git", ".secrets", ".git-credentials"} for p in target.parts)):
+        raise ValueError("请使用完整的任务绝对路径，不允许访问 Git 元数据或跨目录。")
+    parts = target.relative_to(prefix).parts
+    if len(parts) < 2 or not all(re.fullmatch(r"[1-9][0-9]{0,17}", p) for p in parts[:2]):
+        raise ValueError("请从 getWorkTask 确认任务和仓库目录。")
+    task_id, repository_id = map(int, parts[:2])
+    keys = [key for key, b in session.repositories.items() if b.repository_id == repository_id]
+    key = args.get("session_repo_id")
+    if len(keys) != 1 or (key is not None and (type(key) is not int or key != keys[0])) or "task_id" in args:
+        raise BindingError("REPOSITORY_MISMATCH", "任务路径和本会话仓库不一致。")
+    if operation not in {"ls", "read_file", "glob", "grep", "git"}:
+        raise BindingError("READ_ONLY", "QA 任务工作区只读，修改请交给 Coding。")
+    if git and len(parts) != 2:
+        raise ValueError("Git 查询必须使用任务仓库根目录。")
+    options = {}
+    if name != "execute":
+        schemas = {"read_file": ReadFileSchema, "ls": LsSchema, "grep": GrepSchema, "glob": GlobSchema}
+        try:
+            options = schemas[name].model_validate(args, strict=True).model_dump(exclude={"path", "file_path"})
+        except ValidationError as exc:
+            raise BindingError("INVALID_ARGUMENTS", "任务文件查询参数不正确。") from exc
+        if options.get("offset", 0) < 0 or not 1 <= options.get("limit", 100) <= 200:
+            raise ValueError("读取起点不能为负，每次读取 1 到 200 行。")
+    return TaskRead(prefix.joinpath(*parts[:2]), task_id, keys[0], operation,
+                    str(PurePosixPath(*parts[2:])), options, git)
 
 
 def snapshot_directory(command: str) -> str | None:
@@ -25,6 +102,12 @@ def snapshot_directory(command: str) -> str | None:
 async def resolve_resource(turn, settings, role, name, args):
     session, _ = turn.base_workspace
     service = turn.binding_service
+    if role == "qa" and name in FILES | {"execute"}:
+        query = qa_task_read(session, PurePosixPath(settings.sandbox_project_dir), name, args)
+        if query:
+            if not service:
+                raise BindingError("WORKSPACE_UNAVAILABLE", "无法核验任务访问权限。")
+            return query
     if not service or name not in ROUTED or not getattr(session, "repositories", None):
         return None
     root = PurePosixPath(settings.sandbox_project_dir)

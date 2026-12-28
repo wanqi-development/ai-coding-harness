@@ -672,3 +672,28 @@ def write_targets(tool_name: str, args: Mapping[str, Any]) -> list[str] | None:
         command = args.get("command")
         return command_write_targets(command) if isinstance(command, str) else []
     return None
+
+
+def qa_task_command(command: str) -> tuple[str, str, list[str]]:
+    """Parse one read. Never pass the supplied command to a shell."""
+    denied = "任务工作区只允许单次读取文件或查询 Git 状态、差异和历史。修改请交给 Coding。"
+    if re.search(r"[\x00-\x1f;&|<>$()\\\x60]", command):
+        raise ValueError(denied)
+    words = shlex.split(command)
+    if len(words) == 2 and words[0] in {"ls", "cat"}:
+        return words[1], "ls" if words[0] == "ls" else "read_file", []
+    if len(words) < 4 or words[:2] != ["git", "-C"]:
+        raise ValueError(denied)
+    directory, verb, *args = words[2:]
+    options = {
+        "status": {"--short", "-s", "--branch", "-b", "-sb", "--porcelain", "--untracked-files=all"},
+        "diff": {"--stat", "--name-only", "--name-status", "--cached", "--staged", "HEAD"},
+        "log": {"--oneline", "--stat", "--name-only", "--no-merges"},
+    }
+    if verb not in options or len(args) > 12:
+        raise ValueError(denied)
+    for arg in args:
+        if arg in options[verb] or (verb == "log" and re.fullmatch(r"-(?:n)?[1-9]\d?", arg)):
+            continue
+        raise ValueError(denied)
+    return directory, "git", [verb, *args]

@@ -1,8 +1,10 @@
 """A cached binding must not authorize work in a switched checkout."""
 
 import asyncio
+import shlex
 import shutil
 import subprocess
+import sys
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -43,6 +45,7 @@ async def linked(tmp_path):
         async def run(command, **kwargs):
             script = command.replace(database.owner.repo.web_url, origin.as_uri())
             script = script.replace(str(settings.sandbox_project_dir), root)
+            script = script.replace("python3 -I", shlex.quote(Path(sys.executable).as_posix()) + " -I")
             assert "https://" not in script
             proc = await asyncio.to_thread(
                 subprocess.run, [shell, "-s"], input=script, cwd=tmp_path, check=False,
@@ -153,3 +156,108 @@ async def test_lease_does_not_authorize_overwriting_advanced_remote(linked):
     git(checkout, "fetch", "origin")
     with pytest.raises(WorkspaceMismatch, match="禁止覆盖"):
         await guard.check(runtime.sandbox, {"push"}, lease=True)
+
+
+@requires_git
+async def test_qa_reads_task_without_execution_or_sync(linked):
+    turn, guard, checkout, runtime, _ = linked
+    settings = Settings(_env_file=None)
+    middleware = BoundaryMiddleware(policy_for("qa", settings), settings=settings)
+    handler = AsyncMock()
+    original = runtime.sandbox.run
+    runtime.sandbox.run = AsyncMock(wraps=original)
+    session = turn.base_workspace[0]
+    qa = _context(turn.binding_service._database)
+    qa.base_workspace = session, runtime
+    qa.runtime = runtime
+    draft = checkout / "draft.py"
+    draft.write_text("only-in-task")
+    head = git(checkout, "rev-parse", "HEAD").strip()
+
+    async def call(name, **args):
+        request = ToolCallRequest(
+            tool_call={"id": "read", "name": name, "args": args}, tool=None, state=None,
+            runtime=SimpleNamespace(context=qa),
+        )
+        return await middleware.awrap_tool_call(request, handler)
+
+    path = guard.directory
+    for name, args, detail in [
+        ("read_file", {"file_path": path + "/draft.py", "limit": 10}, "only-in-task"),
+        ("ls", {"path": path}, "draft.py"),
+        ("glob", {"path": path, "pattern": "**/*.py"}, "draft.py"),
+        ("grep", {"path": path, "pattern": "only-in-task"}, "draft.py"),
+        ("execute", {"command": f"git -C {path} diff --stat"}, "未提交修改"),
+        ("execute", {"command": f"git -C {path} status --short"}, "?? draft.py"),
+        ("execute", {"command": f"git -C {path} log --oneline -1"}, "base"),
+        ("execute", {"command": f"cat {path}/draft.py"}, "only-in-task"),
+    ]:
+        result = await call(name, **args)
+        assert result.status == "success" and detail in result.text, result.text
+        assert head in result.text and "未跟踪" in result.text
+    for name, args in [
+        ("execute", {"command": f"git -C {path} fetch"}),
+        ("execute", {"command": f"git -C {path} diff --output=bad"}),
+        ("execute", {"command": f"cat {path}/draft.py > {path}/bad"}),
+        ("execute", {"command": f"cat {path}/draft.py; touch bad"}),
+        ("execute", {"command": f"cd {path} && python run.py"}),
+        ("read_file", {"file_path": path + "/.git"}),
+        ("read_file", {"file_path": path + "/../secret"}),
+        ("read_file", {"file_path": path + "0/draft.py"}),
+        ("write_file", {"file_path": path + "/bad", "content": "x"}),
+    ]:
+        assert (await call(name, **args)).status == "error"
+    git(checkout, "switch", "-c", "unexpected")
+    result = await call("read_file", file_path=path + "/draft.py")
+    assert result.status == "error" and "unexpected" in result.text
+    assert git(checkout, "branch", "--show-current").strip() == "unexpected"
+    assert not qa.resources and not qa.opened_task and qa.task_id is None
+    assert not (checkout / "bad").exists() and draft.read_text() == "only-in-task"
+    handler.assert_not_called()
+    for c in runtime.sandbox.run.await_args_list:
+        assert "git fetch" not in c.args[0] and "git checkout" not in c.args[0]
+
+
+@requires_git
+async def test_compare_finished_checkouts_does_not_rebind_or_recreate(linked):
+    from ai_coding_harness.db import dao
+    from tests.test_qa_task_reads import create_task
+
+    turn, guard, checkout, _, _ = linked
+    db = turn.binding_service._database
+    settings = Settings(_env_file=None)
+    middleware = BoundaryMiddleware(policy_for("qa", settings), settings=settings)
+    original = dict(turn.resources)
+    handler = AsyncMock()
+    repo = checkout.parents[2] / "repos" / f"repo-{guard.repository_id}"
+    paths = {}
+    for status in ("merged", "closed"):
+        task_id = await create_task(db, status, base=guard.base)
+        target = checkout.parents[1] / str(task_id) / str(guard.repository_id)
+        branch = f"harness/task-{task_id}-repo-{guard.repository_id}"
+        git(repo, "worktree", "add", "-qb", branch, target.as_posix(), guard.base)
+        (target / "note").write_text(status)
+        paths[task_id] = status
+
+    async def inspect(task_id):
+        path = f"/ai_coding/project/tasks/{task_id}/{guard.repository_id}/note"
+        return await middleware.awrap_tool_call(ToolCallRequest(
+            tool_call={"id": str(task_id), "name": "read_file", "args": {"file_path": path, "limit": 10}},
+            tool=None, state=None, runtime=SimpleNamespace(context=turn),
+        ), handler)
+
+    for task_id, status in paths.items():
+        result = await inspect(task_id)
+        assert result.status == "success" and status in result.text, result.text
+        async with db.session() as sql:
+            task = await dao.get_task_by_id(sql, session=db.owner, task_id=task_id)
+            assert task.status == status and task.repositories[0].prepared
+
+    missing = await create_task(db, "closed", base=guard.base)
+    assert "目录缺失" in (await inspect(missing)).text
+    assert not (checkout.parents[1] / str(missing)).exists()
+    pending = await create_task(db, "active", prepared=False)
+    assert "尚未准备" in (await inspect(pending)).text
+    assert (await inspect(missing + 999)).status == "error"
+    assert turn.task_id == guard.task_id and turn.resources == original
+    handler.assert_not_called()

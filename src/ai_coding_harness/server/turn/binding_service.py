@@ -123,6 +123,11 @@ class WorkspaceBindingService:
             task = await dao.get_task_by_id(db, session=session, task_id=task_id)
             return await describe_task(self._manager, db, session, task)
 
+    async def inspect_task(self, turn, query):
+        from .qa_read import inspect_task
+
+        return await inspect_task(self._database, turn, query)
+
     async def prepare(self, turn: TurnContext, key: int, *, base=False, existing=False):
         """Resolve one physical resource. A failed preparation never enters the cache."""
         session, runtime = turn.base_workspace

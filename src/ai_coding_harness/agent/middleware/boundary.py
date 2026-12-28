@@ -38,6 +38,7 @@ from ai_coding_harness.agent.coder_target import coder_target_changed
 from ai_coding_harness.agent.middleware.base import MiddlewareContext, MiddlewareProvider
 from ai_coding_harness.agent.middleware.repository_access import (
     PLATFORM_PR_TOOLS,
+    TaskRead,
     resolve_resource,
     snapshot_directory,
 )
@@ -56,6 +57,7 @@ from ai_coding_harness.safety.git_policy import (
 )
 from ai_coding_harness.safety.permissions import CommandSafety
 from ai_coding_harness.safety.policy import AgentPolicy, policy_for
+from ai_coding_harness.safety.redact import redact
 from ai_coding_harness.server.git_receipts import reconcile_git
 from ai_coding_harness.server.interrupts import service as interrupts
 from ai_coding_harness.server.task_git import TaskGit, WorkspaceMismatch
@@ -210,11 +212,15 @@ class BoundaryMiddleware(AgentMiddleware, MiddlewareProvider):
         if isinstance(turn, TurnContext) and self._settings and not self._is_skill_creator:
             try:
                 key = await resolve_resource(turn, self._settings, self._policy_role, name, args)
+                if isinstance(key, TaskRead):
+                    if self._safety and name == "execute" and self._safety.check(args["command"]):
+                        raise BindingError("POLICY_DENIED", "只读查询未通过命令安全检查。")
+                    content = await turn.binding_service.inspect_task(turn, key)
+                    return ToolMessage(content=redact(content, turn.redact_terms(self._settings)), name=name,
+                                       tool_call_id=call["id"])
             except BindingError as exc:
                 return self._tool_error(request, tool_error(exc.code, str(exc), **exc.details))
             except ValueError as exc:
-                from ai_coding_harness.safety.redact import redact
-
                 return self._tool_error(request, tool_error("WORKSPACE_UNAVAILABLE", redact(str(exc), turn.redact_terms(self._settings))))
             except (OSError, TimeoutError, RuntimeError):
                 return self._tool_error(request, tool_error("WORKSPACE_UNAVAILABLE", "目标仓库暂时不可用。"))
