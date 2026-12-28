@@ -118,7 +118,7 @@ GIT_PROMPT = f"""## git 的工作方式
 - **所有 git 操作都必须通过 `execute` 工具执行确定的命令**（执行环境为 OpenSandbox 沙箱），不要凭猜测。查看现状用只读命令：`git status`、`git diff`、`git diff --stat`、`git log`、`git show`。
 - 凭据（会话 git 令牌，Gitee / GitHub 之一）由平台注入沙箱；需要令牌的命令（push 及认证 clone/fetch）由 askpass 自动提供，令牌不出现在命令行/URL 中。
 - **严禁读取环境变量或 `{paths.SANDBOX_SECRETS_DIR}/` 目录，严禁在回复/日志/命令输出中打印任何令牌或密钥**。
-- 分支创建规则：特性（需求）用 `feature/xxx`，缺陷修复用 `fix/xxx`，纯文档改动用 `docs/xxx`。
+- 任务分支、工作树和远端由系统管理，不得自行创建、切换或修改，不执行 pull 或 rebase。
 - PR 的创建与评论用 `create_pr` / `comment_pr` 工具完成，不用 git 命令；**PR 的合并由人工在代码平台页面上处理，平台不提供合并工具**，也不要用 git 命令去合并。
 - 需要数据库、缓存或服务凭证时，先从项目配置或文档确认变量名。若本角色的 `execute` 支持 `required_env`，在每次实际使用这些变量的命令中逐项声明；此前的探测或诊断调用不会给后续构建、测试或验证命令注入变量。变量值只通过平台配置或凭证申请提供。Go / Node 的依赖源与缓存平台已配好。
 """
@@ -126,12 +126,9 @@ GIT_PROMPT = f"""## git 的工作方式
 # 改仓库的命令只给动手改代码的角色（coder）。挂在共用段里时，orchestrate / plan / review
 # 那几种形态会同时收到一份「怎么 commit、怎么 push」的说明书，与它们各自的「不亲自写代码 /
 # 出方案零动手 / 只读代码」正好相反（`scripts/check_prompts.py` 的 C4 扫的就是这条）。
-_GIT_WRITE_STEPS = f"""## 按任务授权选用 Git 命令
-- 克隆：`git clone <repo_url> {paths.SANDBOX_PROJECT_DIR}/<repo>`
-- 更新：`git pull` 或 `git fetch origin`
-- 建分支：`git checkout -b <branch>`
+_GIT_WRITE_STEPS = """## 按任务授权选用 Git 命令
 - 提交：`git add -- <本次改动的路径>`、`git commit -m "<提交信息>"`
-- 推送：`git push origin <branch>`
+- 推送：`git push origin HEAD:refs/heads/<登记的任务分支>`，不得改推其他分支或设置上游。
 """
 
 _BASE_TAIL = f"""## 联网搜索规则

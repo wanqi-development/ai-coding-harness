@@ -250,6 +250,7 @@ class BoundaryMiddleware(AgentMiddleware, MiddlewareProvider):
                     git = evaluate_git_command(
                         command,
                         repo_root=root,
+                        task_branch=turn.task.branch if isinstance(turn, TurnContext) and turn.task else None,
                         protected_branches=configured_protected_branches(),
                         workspace_inspection=policy.name in {"qa", "orchestrate", "reviewer"},
                     )
@@ -270,7 +271,7 @@ class BoundaryMiddleware(AgentMiddleware, MiddlewareProvider):
                             handler,
                             approval=approval,
                             command=command,
-                            reason=git.reason,
+                            decision=git,
                         )
             if reason is None:
                 result = await handler(request)
@@ -313,18 +314,13 @@ class BoundaryMiddleware(AgentMiddleware, MiddlewareProvider):
         *,
         approval: GitApprovalContext | None,
         command: str,
-        reason: str,
+        decision,
     ) -> ToolMessage | Command[Any]:
         if approval is None:
             return self._tool_error(
                 request,
                 "该命令需要人工审批，但当前运行没有审批上下文",
             )
-        decision = evaluate_git_command(
-            command,
-            repo_root=approval.repo_dir,
-            protected_branches=configured_protected_branches(),
-        )
         thread_id = str(get_configurable("thread_id") or "")
         call_id = str(request.tool_call.get("id") or "")
         try:
@@ -348,7 +344,7 @@ class BoundaryMiddleware(AgentMiddleware, MiddlewareProvider):
         if choice != "allow":
             return self._tool_error(
                 request,
-                f"{reason}。用户拒绝执行。",
+                f"{decision.reason}。用户拒绝执行。",
             )
         try:
             fingerprint = await workspace_fingerprint(approval, decision.risk)
