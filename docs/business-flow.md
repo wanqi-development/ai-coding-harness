@@ -115,13 +115,17 @@ Watchdog 负责续期。丢失执行租约时，Worker 中止正在执行的任�
 
 ### Git 中断审批
 
-模型的 `execute` 命令在 BoundaryMiddleware 中先经过 Git 规范化策略：
+系统独占任务分支、工作树、引用、上游和远端的管理权。`BoundaryMiddleware` 检查模型通过 `execute` 发出的 Git 命令。组合命令中的任一操作被禁止，整条命令都会被拒绝。
 
-- `allow`：状态、diff、add/commit、普通 push 等正常开发命令直接执行；
-- `approval`：reset/clean/restore、历史改写、force-with-lease、非保护分支远端删除等，
-  先保存 `.git/harness-recovery/` 快照，再通过 SSE `interrupt` 帧暂停当前逻辑轮次；
-- `deny`：filter-repo/filter-branch、reflog expire、gc --prune=now、mirror push、
-  受保护分支强推/删除等直接返回 ToolMessage，不进入审批。
+| 判定 | 典型操作 | 执行方式 |
+| --- | --- | --- |
+| 允许 | 只读查询、获授权的暂存和提交、合并、挑选或撤销提交、普通任务推送 | 仍受角色和任务授权限制。推送显式指定 `origin` 和唯一的登记分支，例如 `git push origin HEAD:refs/heads/<任务分支>` |
+| 需审批 | `reset --hard`、强制清理、`checkout -- <路径>`、`restore`、`commit --amend`、`push --force-with-lease` | 先保存 Git 审批快照，暂停后等待一次性决定。带租约推送必须单独执行，远端实际提交须与跟踪引用一致且包含在本地历史中 |
+| 禁止 | 分支增删、切换或改名，游离 HEAD，管理工作树，改写引用或配置，`pull`、`rebase`、裸强推、删除远端分支、批量或镜像推送 | 直接拒绝，用户审批无法豁免 |
+
+只允许从 `origin` 抓取，不接受指定本地写入目标的 refspec。系统检查绑定目录、仓库身份及远端配置，并拒绝可识别的 Git 环境覆盖、路径重定向及直接改写 Git 元数据的命令。命令解析不能证明任意脚本、构建工具或 Git 钩子的内部行为，也不能消除核验与执行间的外部并发修改。沙箱负责进程和文件系统隔离。执行后发现异常时保留现场，已发生的副作用不会自动撤销。
+
+分支漂移时只能申请[系统安全切回](workspace-directories.md#任务分支核验与切回)。恢复工具复用 Git 审批界面，用户确认仅授权这次切回，不授权重放原操作。
 
 Git 审批仅提供允许和拒绝，不提供关闭方案或终止本轮选项。关闭方案由 deletePlan 独立发起确认，使用普通中断恢复流程，不与 Git 审批联动。
 
