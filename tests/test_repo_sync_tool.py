@@ -1,67 +1,160 @@
-"""Controlled QA repository clone/update tool."""
+"""Exercise the actual sandbox program against local Git remotes and linked worktrees."""
 
-from __future__ import annotations
-
+import asyncio
+import shlex
+import shutil
+import subprocess
+import sys
+from pathlib import Path, PurePosixPath
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
-from ai_coding_harness.tools.repo_sync import RepoSyncContext, build_repo_sync_tools, sync_script
+import pytest
 
-
-class _Backend:
-    def __init__(self, output: str, exit_code: int = 0) -> None:
-        self.output = output
-        self.exit_code = exit_code
-        self.commands: list[str] = []
-
-    async def aexecute(self, command: str, *, timeout: int | None = None):
-        self.commands.append(command)
-        return SimpleNamespace(output=self.output, exit_code=self.exit_code)
+from ai_coding_harness.tools.repo_sync import sync_base
 
 
-def _tool(backend: _Backend):
-    return build_repo_sync_tools(
-        RepoSyncContext(
-            backend=backend,  # type: ignore[arg-type]
-            repo_url="https://gitee.com/acme/demo.git",
-            repo_dir="/ai_coding/project/demo",
+def git(directory, *args):
+    return subprocess.check_output([
+        "git", "-c", "user.name=Test", "-c", "user.email=test@example.org", "-c", "commit.gpgsign=false",
+        *args,
+    ], cwd=directory, text=True).strip()
+
+
+def commit(remote, content):
+    (remote / "README.md").write_text(content)
+    git(remote, "add", ".")
+    git(remote, "commit", "-qm", content)
+    return git(remote, "rev-parse", "HEAD")
+
+
+class Sandbox:
+    offline = False
+
+    async def run(self, command, *, timeout, allow_replay):
+        assert not allow_replay
+        shell = shutil.which("sh") or str(Path(shutil.which("git")).resolve().parents[1] / "bin/sh.exe")
+        command = command.replace("python3 -I", shlex.quote(Path(sys.executable).as_posix()) + " -I")
+        if self.offline:
+            command = command.replace("branch, sha = target(configured)", "raise ConnectionError")
+        proc = await asyncio.to_thread(
+            subprocess.run, [shell, "-s"], input=command, capture_output=True, text=True, timeout=30, check=False,
         )
-    )[0]
+        return SimpleNamespace(exit_code=proc.returncode, stdout=proc.stdout)
 
 
-def test_sync_script_clones_fetches_and_only_fast_forwards() -> None:
-    command = sync_script(
-        repo_url="https://gitee.com/acme/demo.git",
-        repo_dir="/ai_coding/project/demo",
-    )
+@pytest.fixture
+def repo(tmp_path):
+    remote = tmp_path / "remote"
+    remote.mkdir()
+    git(remote, "init", "-q", "-b", "main")
+    (remote / ".gitignore").write_text("*.cache\n")
+    commit(remote, "main")
+    git(remote, "checkout", "-qb", "develop")
+    commit(remote, "A")
+    git(remote, "checkout", "-q", "main")
+    root = tmp_path / "base"
+    sandbox = Sandbox()
 
-    assert 'git clone "$repo_url" "$repo_dir"' in command
-    assert "git fetch --prune origin" in command
-    assert 'git merge --ff-only "origin/$branch"' in command
-    assert "__HARNESS_WORKTREE_DIRTY__" in command
-    assert "__HARNESS_LOCAL_COMMITS__" in command
-    assert "git reset --hard" not in command
+    async def sync(branch="develop", notify=None):
+        return await sync_base(sandbox, PurePosixPath(root.as_posix()), remote.as_uri(), branch,
+                               require_existing=False, notify=notify)
 
-
-async def test_sync_tool_returns_commit_and_branch_status() -> None:
-    backend = _Backend("__HARNESS_SYNCED__\nabc1234\n## master...origin/master")
-
-    result = await _tool(backend).ainvoke({})
-
-    assert result.splitlines() == ["abc1234", "## master...origin/master"]
-    assert "HARNESS_WORKTREE_DIRTY" in backend.commands[0] or "git status" in backend.commands[0]
+    return root, remote, sandbox, sync
 
 
-async def test_sync_tool_refuses_dirty_or_diverged_worktree() -> None:
-    dirty = _Backend("__HARNESS_WORKTREE_DIRTY__", exit_code=42)
-    diverged = _Backend("__HARNESS_LOCAL_COMMITS__", exit_code=44)
+async def test_align_and_recheck(repo):
+    root, remote, sandbox, sync = repo
+    first = await sync()
+    assert (root / "README.md").read_text() == "A"
+    assert git(root, "branch", "--show-current") == ""
+    git(remote, "checkout", "-q", "develop")
+    sha = commit(remote, "C")
+    await first.check(sandbox, root.as_posix(), remote.as_uri())
+    assert (root / "README.md").read_text() == "A"
+    second = await sync()
+    assert second.sha == sha and (root / "README.md").read_text() == "C"
+    with pytest.raises(ValueError):
+        await first.check(sandbox, root.as_posix(), remote.as_uri())
+    git(remote, "checkout", "-q", "main")
+    assert (await sync("")).branch == "main"
+    assert (root / "README.md").read_text() == "main"
+    with pytest.raises(ValueError):
+        await sync("missing")
 
-    assert "未提交修改" in await _tool(dirty).ainvoke({})
-    assert "未推送提交" in await _tool(diverged).ainvoke({})
+
+async def test_notice_before_selective_rebuild(repo):
+    root, _, _, sync = repo
+    first = await sync()
+    tasks = []
+    for i in range(2):
+        task = root.parent / f"task{i}"
+        git(root, "worktree", "add", "-qb", f"task-{i}", task.as_posix())
+        sha = commit(task, f"task-{i}")
+        (task / "local").write_text("pending")
+        tasks.append((task, sha))
+    (root / "README.md").write_text("private")
+    (root / "test_x.py").write_text("private")
+    git(root, "add", ".")
+    (root / "new file").write_text("private")
+    (root / "keep.cache").write_text("ignored")
+
+    async def notify(message):
+        assert (root / "README.md").read_text() == "private"
+        assert all(item in message for item in (
+            "README.md", "测试", "已暂存", "未跟踪", "new file", "用途无法确定", "编码任务", "origin/develop", first.sha,
+        ))
+        assert "private" not in message
+        return True
+
+    current = await sync(notify=notify)
+    assert current.revision != first.revision
+    assert (root / "README.md").read_text() == "A"
+    assert not (root / "new file").exists() and not (root / "test_x.py").exists()
+    assert (root / "keep.cache").read_text() == "ignored"
+    for task, sha in tasks:
+        assert git(task, "rev-parse", "HEAD") == sha
+        assert (task / "local").read_text() == "pending"
 
 
-async def test_sync_tool_rejects_unsafe_ref_without_running_a_command() -> None:
-    backend = _Backend("")
-    result = await _tool(backend).ainvoke({"ref": "../main"})
+@pytest.mark.parametrize("cause", ["no_ack", "remote", "local", "nested", "commit", "bad_target"])
+async def test_refuse_unsafe_rebuild(repo, cause):
+    root, remote, _, sync = repo
+    await sync()
+    if cause == "nested":
+        git(root, "init", "-q", "nested")
+    if cause == "commit":
+        commit(root, "unique")
+    (root / "README.md").write_text("changed")
+    local = root / "local"
+    local.write_text("old")
 
-    assert "合法的分支名" in result
-    assert backend.commands == []
+    async def notify(message):
+        if cause == "local":
+            local.write_text("new")
+        if cause == "remote":
+            git(remote, "checkout", "-q", "develop")
+            commit(remote, "moved")
+        return cause != "no_ack"
+
+    with pytest.raises(ValueError):
+        await sync("missing" if cause == "bad_target" else "develop", notify)
+    assert (root / "README.md").read_text() == "changed"
+    assert local.read_text() == ("new" if cause == "local" else "old")
+
+
+async def test_offline_requires_trusted_clean_version_and_notice(repo):
+    root, _, sandbox, sync = repo
+    version = await sync()
+    sandbox.offline = True
+    notify = AsyncMock(return_value=True)
+    assert (await sync(notify=notify)).offline
+    assert version.sha in notify.await_args.args[0]
+    with pytest.raises(ValueError):
+        await sync()
+    with pytest.raises(ValueError):
+        await sync("main", notify)
+    (root / "dirty").write_text("keep")
+    with pytest.raises(ValueError):
+        await sync(notify=notify)
+    assert (root / "dirty").read_text() == "keep"

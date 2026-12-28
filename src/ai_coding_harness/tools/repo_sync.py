@@ -1,112 +1,101 @@
-"""Controlled repository clone/update for read-only QA turns."""
+"""System-owned synchronization of read-only base checkouts."""
 
 from __future__ import annotations
 
+import json
 import re
 import shlex
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
+from datetime import timedelta
+from pathlib import Path, PurePosixPath
 
-from deepagents.backends.protocol import BackendProtocol
-from langchain_core.tools import BaseTool, tool
+from ai_coding_harness.safety.redact import redact
+from ai_coding_harness.server.plan_worktree import repository_base, repository_clone_command
 
-_SAFE_REF = re.compile(r"^[A-Za-z0-9._/-]+$")
-
-
-@dataclass(frozen=True)
-class RepoSyncContext:
-    backend: BackendProtocol
-    repo_url: str
-    repo_dir: str
+_SCRIPT = Path(__file__).with_name("_base_checkout.py").read_text(encoding="utf-8")
+Notice = Callable[[str], Awaitable[bool]]
 
 
-def sync_script(*, repo_url: str, repo_dir: str, ref: str = "") -> str:
-    """Clone or fast-forward the checkout without discarding local work."""
-    return f"""set -eu
-repo_url={shlex.quote(repo_url)}
-repo_dir={shlex.quote(repo_dir)}
-requested_ref={shlex.quote(ref)}
-if [ ! -d "$repo_dir/.git" ]; then
-  if [ -e "$repo_dir" ] && [ -n "$(ls -A "$repo_dir" 2>/dev/null)" ]; then
-    echo "__HARNESS_REPO_NOT_GIT__"
-    exit 41
-  fi
-  mkdir -p "$(dirname "$repo_dir")"
-  git clone "$repo_url" "$repo_dir"
-fi
-cd "$repo_dir"
-git fetch --prune origin
-if [ -n "$(git status --porcelain)" ]; then
-  echo "__HARNESS_WORKTREE_DIRTY__"
-  exit 42
-fi
-if [ -n "$requested_ref" ]; then
-  git check-ref-format --branch "$requested_ref" >/dev/null
-  branch="$requested_ref"
-else
-  git remote set-head origin -a >/dev/null 2>&1 || true
-  remote_head="$(git symbolic-ref --quiet --short refs/remotes/origin/HEAD 2>/dev/null || true)"
-  if [ -z "$remote_head" ]; then
-    echo "__HARNESS_DEFAULT_BRANCH_UNKNOWN__"
-    exit 43
-  fi
-  branch="${{remote_head#origin/}}"
-fi
-git fetch origin "$branch"
-if git show-ref --verify --quiet "refs/heads/$branch"; then
-  if [ "$(git rev-list --count "origin/$branch..$branch")" -ne 0 ]; then
-    echo "__HARNESS_LOCAL_COMMITS__"
-    exit 44
-  fi
-  git switch "$branch" >/dev/null
-else
-  git switch --create "$branch" --track "origin/$branch" >/dev/null
-fi
-git merge --ff-only "origin/$branch" >/dev/null
-printf '__HARNESS_SYNCED__\\n'
-git rev-parse --short HEAD
-git status --short --branch
-"""
+def _purpose(name: str) -> str:
+    path = PurePosixPath(name)
+    if path.name.startswith(".env"):
+        return "环境配置，可能含敏感信息"
+    if path.name.lower().startswith("readme"):
+        return "仓库或目录说明"
+    if path.name in {"pyproject.toml", "package.json", "requirements.txt", "pom.xml", "go.mod"}:
+        return "项目或依赖配置"
+    if path.name == ".gitignore":
+        return "Git 忽略规则"
+    if "tests" in path.parts or path.name.startswith("test_"):
+        return "测试相关文件"
+    if path.suffix in {".py", ".ts", ".js", ".java", ".go", ".rs", ".cpp", ".vue"}:
+        return "程序源文件"
+    if path.suffix in {".md", ".rst"}:
+        return "文档"
+    return "具体用途无法确定"
 
 
-def build_repo_sync_tools(ctx: RepoSyncContext) -> list[BaseTool]:
-    @tool
-    async def sync_repo_code(ref: str = "") -> str:
-        """拉取或快进更新当前仓库代码，供 QA 分析和运行只读命令。
-
-        - 项目目录为空/不存在时自动 clone；
-        - 已有仓库时 fetch 并仅允许 fast-forward；
-        - 有本地未提交修改或本地领先提交时拒绝更新，不覆盖工作区；
-        - `ref` 留空使用远端默认分支，也可传明确分支名。
-        """
-        clean_ref = ref.strip()
-        if clean_ref and (
-            not _SAFE_REF.fullmatch(clean_ref)
-            or clean_ref.startswith("-")
-            or ".." in clean_ref
-        ):
-            return "ref 不是合法的分支名。"
-        response = await ctx.backend.aexecute(
-            sync_script(
-                repo_url=ctx.repo_url,
-                repo_dir=ctx.repo_dir,
-                ref=clean_ref,
-            ),
-            timeout=320,
+def _warning(directory, branch, sha, changes):
+    labels = {"M": "修改", "A": "新增", "D": "删除", "T": "类型变化"}
+    lines = []
+    for path, code in changes.items():
+        status = "未跟踪" if code == "??" else "、".join(
+            prefix + labels[ch] for prefix, ch in zip(("已暂存", "未暂存"), code, strict=True) if ch != " "
         )
-        output = str(getattr(response, "output", "") or "").strip()
-        if getattr(response, "exit_code", 1) == 0 and "__HARNESS_SYNCED__" in output:
-            return output.replace("__HARNESS_SYNCED__\n", "").strip()
-        if "__HARNESS_WORKTREE_DIRTY__" in output:
-            return "仓库有未提交修改，已拒绝更新，避免覆盖工作区。"
-        if "__HARNESS_LOCAL_COMMITS__" in output:
-            return "本地分支包含未推送提交，已拒绝强制更新。"
-        if "__HARNESS_REPO_NOT_GIT__" in output:
-            return f"目标目录不是 Git 仓库：{ctx.repo_dir}"
-        if "__HARNESS_DEFAULT_BRANCH_UNKNOWN__" in output:
-            return "无法识别远端默认分支；请传 ref。"
-        return f"仓库同步失败：{output or '未知错误'}"
-
-    return [sync_repo_code]
+        lines.append(f"- {json.dumps(path, ensure_ascii=False)}（{status}，{_purpose(path)}）")
+    return redact(
+        f"基础工作区 {directory} 仅用于只读分析。以下文件按路径判断用途，修改请发起编码任务。\n"
+        + "\n".join(lines)
+        + f"\n复核通过后系统将自动丢弃上述本地改动、删除列出的未跟踪文件，"
+        f"按远端 origin/{branch}（{sha}）重建基础工作区。任务工作区保持不变。\n",
+    )
 
 
-__all__ = ["RepoSyncContext", "build_repo_sync_tools", "sync_script"]
+async def _run(sandbox, directory, url, configured, action, expected="", prefix=""):
+    args = shlex.join([str(directory), url, configured, action, expected])
+    command = f"{prefix}python3 -I - {args} <<'HARNESS_BASE'\n{_SCRIPT}\nHARNESS_BASE\n"
+    result = await sandbox.run(command, timeout=timedelta(seconds=180), allow_replay=False)
+    if result.exit_code:
+        if action == "apply":
+            raise ValueError("基础工作区重建失败，目标或文件可能已变化，请重新检查。")
+        raise ValueError("无法核验基础工作区，请检查目标分支、权限、独有提交或异常文件。")
+    data = json.loads(result.stdout)
+    if not isinstance(data, dict) or (action != "verify" and not {"branch", "sha"} <= data.keys()):
+        raise ValueError("基础工作区核验结果不完整。")
+    return data
+
+
+@dataclass(frozen=True, slots=True)
+class BaseVersion:
+    configured: str
+    branch: str
+    sha: str
+    revision: str
+    offline: bool = False
+
+    async def check(self, sandbox, directory, url):
+        expected = json.dumps({"branch": self.branch, "sha": self.sha, "revision": self.revision})
+        await _run(sandbox, directory, url, self.configured, "verify", expected)
+
+
+async def sync_base(sandbox, directory, url, configured, *, require_existing, notify: Notice | None):
+    prefix = repository_clone_command(directory, url, require_existing=require_existing)
+    data = await _run(sandbox, directory, url, configured, "prepare", prefix=prefix)
+    branch, sha = repository_base(f"{data['branch']}\n{data['sha']}", configured)
+    if changes := data.get("changes"):
+        message = _warning(directory, branch, sha, changes)
+        if not notify or not await notify(message):
+            raise ValueError("基础工作区变更说明未送达，未执行清理。")
+        data = await _run(sandbox, directory, url, configured, "apply", data["fingerprint"])
+        if data["branch"] != branch or data["sha"] != sha:
+            raise ValueError("基础工作区重建后版本不符。")
+    if not re.fullmatch("[0-9a-f]{32}", data.get("revision", "")):
+        raise ValueError("基础工作区版本无效。")
+    version = BaseVersion(configured, branch, sha, data["revision"], data.get("offline", False))
+    if version.offline:
+        message = redact(f"远端暂不可用，{directory} 仅使用本地旧版 origin/{branch}（{sha}）只读分析。\n")
+        if not notify or not await notify(message):
+            raise ValueError("无法告知本地旧版信息，已停止分析。")
+        await version.check(sandbox, directory, url)
+    return version

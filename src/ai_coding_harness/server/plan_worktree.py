@@ -101,8 +101,8 @@ def repository_base(stdout: str, configured: str) -> tuple[str, str]:
     return lines[0], lines[1]
 
 
-def repository_checkout_command(
-    repository: PurePosixPath, url: str, *, primary_branch: str = "", require_existing: bool = False,
+def repository_clone_command(
+    repository: PurePosixPath, url: str, *, require_existing: bool = False,
 ) -> str:
     clone = "" if require_existing else """
 if [ ! -e "$repo" ]; then
@@ -112,13 +112,20 @@ fi"""
     return f"""set -eu
 repo={shlex.quote(repository.as_posix())}
 url={shlex.quote(url)}
-base={shlex.quote(primary_branch)}
 [ ! -L "$repo" ]
 [ ! -L "$(dirname "$repo")" ]
 {clone}
 [ ! -L "$repo/.git" ]
 [ -d "$repo/.git" ]
 [ "$(git -C "$repo" remote get-url origin)" = "$url" ]
+"""
+
+
+def repository_checkout_command(
+    repository: PurePosixPath, url: str, *, primary_branch: str = "", require_existing: bool = False,
+) -> str:
+    prefix = repository_clone_command(repository, url, require_existing=require_existing)
+    return prefix + f"""base={shlex.quote(primary_branch)}
 if [ -z "$base" ]; then
   remote=$(git -C "$repo" -c credential.helper= ls-remote --symref origin HEAD)
   base=$(printf '%s\\n' "$remote" | awk '$1 == "ref:" && $3 == "HEAD" && index($2, "refs/heads/") == 1 {{print substr($2, 12)}}')
