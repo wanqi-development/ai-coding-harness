@@ -61,7 +61,7 @@
 
 - 分类阶段始终看全部真实意图，不按 PR 状态收窄候选。`qa` 在任何 PR 状态下都能执行。
 - 目标明确时直接用 `openWorkTask(target=...)` 创建或复用任务。目标不明确时先用 `getWorkTask` 查询。单独提交或推送只能复用已有任务。
-- 一轮只能打开一个任务，同任务的多个仓库可以同时访问。基础副本仅同步和只读分析。业务工作区按需准备在 `tasks/{task_id}/{repository_id}`。详见[任务工作区方案](docs/task-workspace-design.md)。
+- 一轮只能打开一个任务，同任务的多个仓库可以同时访问。基础副本仅同步和只读分析。业务工作区按需准备在 `tasks/{task_id}/{repository_id}`。详见[任务工作区方案](docs/task-workspace-design.md)与[联合验收](docs/task-workspace-design.md#review-03-工作区联合验收)。
 - 方案发布后等待用户确认。后续轮次授权实施时依次确认方案、打开方案任务、启动方案、委派 Coder。`updatePlanStatus` 管理方案状态。失败保留任务和已完成步骤，新消息重新计算失败额度。
 - 首次发布保留一条方案链接。`plan_changed` 按方案编号通知，已打开的可见页面重新查询。替代或删除后原链接仍指向原方案。`write_todos` 独立维护本轮待办。
 - **本轮改动与耗时**：新交付按 `create_pr` 的 base/head、已有 PR 按目标 PR 的 base/head
@@ -369,8 +369,8 @@ Windows 的 `start.bat` 是启动监督器，而不是简单串联命令：
 - 任一进程提前退出会立即终止本次启动并返回失败，不再盲目等待健康探测超时；
 - Gateway、Worker 和前端均就绪后才打开浏览器；
 - 双击启动时窗口保留最终状态并等待按键；运行 `stop.bat` 可停止本次服务。
-- `stop.bat` 会先请求后端优雅退出，等待运行任务收尾并保存工作区 recovery 快照；超时后才
-  强制结束进程。coding 重启时若工作区仍在目标 PR head，会保留未提交改动并继续执行。
+- `stop.bat` 会先请求后端优雅退出，超时后才强制结束进程。退出时不保存工作区 Git 快照。
+  重启后复用原持久卷，重新核验任务目录、分支和基线。已准备的任务目录缺失时停止，不自动重建。
 - 每次启动生成独立的 `logs/services/shutdown-<id>.request` 路径，停止命令根据本次启动状态定位并清理请求文件。
 
 `.venv` 是生成目录，不提交到 Git。若在普通终端中 `--check-env` 报项目 Python 无法

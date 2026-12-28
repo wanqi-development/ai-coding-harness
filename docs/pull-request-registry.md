@@ -11,7 +11,7 @@ PR 创建者显示的是 token 所属账号；人工和 Agent 共用同一个 to
 - 状态、标题、链接、创建者；
 - `head_ref` / `base_ref`；
 - 远端最新 `head_sha`；
-- 最后一次安全同步进沙箱的 `synced_head_sha`；
+- 上次核验并已包含在本地历史中的来源提交 `synced_head_sha`；
 - `session_id` 与产出它的 `plan_id`；
 - `source`：`agent / legacy_agent / external / unknown`。
 
@@ -47,23 +47,28 @@ QA、Plan、Coding 每个新用户轮次按授权仓库核对数据库已登记�
 
 ## 4. 用户向 PR 追加提交
 
-只读查询不创建任务。实际处理 PR 时复用原任务或按外部 PR 创建新任务。首次访问对应工作区时执行安全同步。
+平台任务沿用关联工作树，外部 PR 首次准备使用独立克隆。两者都只跟进来源分支。目标分支单独前进不会触发合并，也不会改变任务的 `base_commit`。已准备的目录或任务分支缺失时停止，不自动重建。
 
-1. 检查工作区是否干净；
-2. `git fetch origin <head_ref>`；
-3. 校验 fetch 到的提交就是 PR 当前 `head_sha`；
-4. 本地分支不存在则创建；存在时只允许它是远端祖先；
-5. 切到 PR 的 `head_sha`；
-6. 成功后更新 `synced_head_sha`。
+每轮首次继续开发、开始修复、推送前和远端操作审批恢复时，先保留 `synced_head_sha`，再核对开放状态、仓库、来源与目标分支和平台 `head_sha`。系统把来源取到临时引用，检查实际提交、上次可信提交和初始基线之间的祖先关系，结束后删除临时引用。轮首轮询只刷新平台事实。已准备的 PR 缺少可信来源记录时停止，不用刚查到的 SHA 补填。
 
-工作区无法安全同步时，工具回报原因，本轮不会派发代码修改。当前分支已在目标 SHA 的
-未提交工作可以继续保留。
+| 本地与来源的关系 | 行为 |
+| --- | --- |
+| 相同或本地领先 | 保留本地提交、暂存、未暂存和未跟踪内容，不自动推送 |
+| 本地落后且干净 | 再查平台和远端，复核分支、HEAD 和现场，按已核验 SHA 快进并通知。外部新增提交不记为 Coding 成果 |
+| 本地落后且有改动 | 保留现场，只读比较双方差异，等待明确处置 |
+| 分叉 | 不自动合并。用户授权后由 Coding 通过审批合并指定来源 SHA。冲突期间系统可单独核验来源，模型可解决冲突，禁止抓取和推送 |
+| 来源回退、改写、删除、身份异常或无法核验 | 阻断自动同步与依赖核验的写操作，保留绑定，不补建分支 |
+
+核验中发生变化时重新判定。原审批对应的来源版本变化时停止。普通推送遭拒后重新核验，禁止自动改用强推。
+
+审查报告永久对应原 `review.head_sha`。例如审查 C 后来源推进到 D，Coding 核对最新可验证代码与本地进度，按原问题编号报告仍存在、已解决、实现变化、不适用或无法确认，并说明证据和处理结果。已解决的问题不重复修改。无需强制全面重审，原报告也不能当作对 D 的完整审查。
 
 ## 5. 相关代码
 
 - ORM：`src/ai_coding_harness/db/models.py`
 - DAO：`src/ai_coding_harness/db/dao/pull_requests.py`
 - 指定 PR 的查询、归属登记与状态同步：`src/ai_coding_harness/server/pull_tracking.py`
+- 来源与审批版本核验：`src/ai_coding_harness/server/pr_source.py`
 - 工作区同步：`src/ai_coding_harness/server/pr_workspace.py`
 - PR 创建登记：`src/ai_coding_harness/tools/git.py`
 - 新任务冲突与 PR 续接：`src/ai_coding_harness/tools/work_task.py`
