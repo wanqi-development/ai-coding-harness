@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 from typing import TYPE_CHECKING
+from urllib.parse import quote
 
 import httpx
 
@@ -132,6 +133,13 @@ class GiteeClient:
     async def get_repo(self, *, owner: str, repo: str) -> dict:
         """Check repository visibility/access using the caller's token when present."""
         url = f"{self._base_url}/repos/{owner}/{repo}"
+        async with self._client() as client:
+            resp = await client.get(url, headers=self._optional_auth_headers())
+        resp.raise_for_status()
+        return resp.json()
+
+    async def get_branch(self, *, owner: str, repo: str, branch: str) -> dict:
+        url = f"{self._base_url}/repos/{owner}/{repo}/branches/{quote(branch, safe='')}"
         async with self._client() as client:
             resp = await client.get(url, headers=self._optional_auth_headers())
         resp.raise_for_status()

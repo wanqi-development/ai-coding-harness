@@ -33,8 +33,8 @@ async def list_pull_requests(
 ) -> list[PullRequest]:
     query = select(PullRequest).where(
         PullRequest.platform == platform,
-        PullRequest.repo_owner == owner,
-        PullRequest.repo_name == repo,
+        func.lower(PullRequest.repo_owner) == owner.lower(),
+        func.lower(PullRequest.repo_name) == repo.lower(),
     )
     if numbers:
         query = query.where(PullRequest.number.in_(tuple(numbers)))
@@ -53,8 +53,8 @@ async def get_pull_request(
     return await db.scalar(
         select(PullRequest).where(
             PullRequest.platform == platform,
-            PullRequest.repo_owner == owner,
-            PullRequest.repo_name == repo,
+            func.lower(PullRequest.repo_owner) == owner.lower(),
+            func.lower(PullRequest.repo_name) == repo.lower(),
             PullRequest.number == number,
         )
     )
@@ -67,8 +67,8 @@ async def newest_pull_number(
     value = await db.scalar(
         select(func.max(PullRequest.number)).where(
             PullRequest.platform == platform,
-            PullRequest.repo_owner == owner,
-            PullRequest.repo_name == repo,
+            func.lower(PullRequest.repo_owner) == owner.lower(),
+            func.lower(PullRequest.repo_name) == repo.lower(),
         )
     )
     return int(value) if value is not None else None
@@ -115,8 +115,8 @@ async def upsert_pull_request(
     if row is None:
         row = PullRequest(
             platform=platform,
-            repo_owner=owner,
-            repo_name=repo,
+            repo_owner=owner.lower(),
+            repo_name=repo.lower(),
             number=number,
             title=title,
             state=state,

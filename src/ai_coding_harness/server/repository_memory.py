@@ -10,33 +10,16 @@ from datetime import UTC, datetime, timedelta
 from pathlib import PurePosixPath
 
 from langgraph.store.postgres.aio import AsyncPostgresStore
-from sqlalchemy import select
 
 from ai_coding_harness.backends.composite import MEMORIES_NAMESPACE, memory_store_key
 from ai_coding_harness.db import dao
-from ai_coding_harness.db.models import AgentSession, RepositoryIdentity, SessionRepository
+from ai_coding_harness.db.dao.session_repositories import has_repository_access
 from ai_coding_harness.safety.credential_pii import credential_terms
 
 from .memory_draft import generate_documents, publish_documents, render_documents
 from .memory_snapshot import _SHA, read_snapshot
 
 logger = logging.getLogger(__name__)
-
-
-async def _has_access(db, session, binding, *, lock=False):
-    query = (
-        select(SessionRepository.id)
-        .join(AgentSession, AgentSession.id == SessionRepository.session_id)
-        .join(RepositoryIdentity, RepositoryIdentity.id == SessionRepository.repository_id)
-        .where(
-            AgentSession.id == session.db_id, AgentSession.user_id == session.user_id,
-            AgentSession.status == "active", SessionRepository.id == binding.id,
-            SessionRepository.repository_id == binding.repository_id,
-            RepositoryIdentity.platform == binding.platform,
-            RepositoryIdentity.owner_key == binding.owner, RepositoryIdentity.name_key == binding.name,
-        )
-    )
-    return await db.scalar(query.with_for_update(read=True) if lock else query) is not None
 
 
 async def _covered_pulls(sandbox, directory, commit, pulls):
@@ -88,7 +71,7 @@ class RepositoryMemoryService:
         if session.runtime_settings and session.runtime_settings.user_id != session.user_id:
             return "unavailable"
         async with self.database.session() as db:
-            if not await _has_access(db, session, binding):
+            if not await has_repository_access(db, session, binding):
                 return "unavailable"
             state = await dao.get_memory_state(db, repository_id=rid)
         base, commit = configured, None
@@ -128,7 +111,7 @@ class RepositoryMemoryService:
                 files = await render_documents(repo, docs, commit)
                 covered = await _covered_pulls(runtime.sandbox, directory, commit, pending)
                 async with self.database.session() as db:
-                    if not await _has_access(db, session, binding, lock=True):
+                    if not await has_repository_access(db, session, binding, lock=True):
                         raise ValueError("仓库授权已变化。")
                     await dao.finish_memory_update(
                         db, repository_id=rid, version=version, commit_sha=commit, covered_pull_ids=covered,

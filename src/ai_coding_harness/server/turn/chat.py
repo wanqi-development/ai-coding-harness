@@ -33,6 +33,7 @@ from .common import (
     WORKSPACE_ERROR_MESSAGE,
 )
 from .intent import TurnIntent
+from .pull_sync import TurnPullSync
 from .records import TurnRecords
 from .runner import TurnExecutor
 
@@ -58,6 +59,7 @@ class ChatTurn:
         self._clarifications = clarifications
         self._records = records
         self._executor = executor
+        self._pull_sync = TurnPullSync(database, manager)
 
     async def chat(
             self,
@@ -153,6 +155,8 @@ class ChatTurn:
             yield {"type": "error", "error": WORKSPACE_ERROR_MESSAGE}
             yield {"type": "done"}
             return
+        if intent in {"coding", "plan", "qa"}:
+            await self._pull_sync.run(session)
         context = TurnContext(session, runtime, request, accounting)
         paused = False
         try:
