@@ -99,7 +99,7 @@ def _skip_prefix(tokens: tuple[str, ...]) -> tuple[str, ...]:
 def _nested_commands(segment: str) -> list[str]:
     tokens = _skip_prefix(_tokens(segment))
     if not tokens:
-        return []
+        return [segment]
     if posixpath.basename(tokens[0]) in {"sh", "bash", "zsh", "dash"} and "-c" in tokens[1:]:
         index = tokens.index("-c", 1)
         if index + 1 < len(tokens):
@@ -235,6 +235,9 @@ def _query(action: str, args: tuple[str, ...]) -> bool:
     if action == "worktree":
         return args[:1] == ("list",)
     if action == "branch":
+        if (len(args) == 2 and args[0] in {"--merged", "--no-merged", "--contains", "--no-contains"}
+                and not args[1].startswith("-")):
+            return True
         return all(arg in {"--show-current", "--list", "-l", "-a", "-r", "-v", "-vv", "--all", "--remotes",
                            "--merged", "--no-merged", "--contains", "--no-contains"}
                    or arg.startswith(("--format=", "--sort="))
@@ -279,7 +282,8 @@ def _evaluate_parsed(
             if opt == "-C" and next(options, "") in {".", repo_root}:
                 continue
             return _deny("禁止切换 Git 仓库或覆盖 Git 配置", action=action, risk="external_repository")
-    if any(a == "--no-verify" or (a == "-n" and action == "commit") for a in args):
+    if any((a.startswith("--no-v") and "--no-verify".startswith(a))
+           or (a == "-n" and action == "commit") for a in args):
         return _deny("不允许绕过仓库 hooks", action=action, risk="hook_bypass")
     paths = _path_operands(args)
     for path in paths:
@@ -305,7 +309,7 @@ def _evaluate_parsed(
         return _deny("禁止将补丁定向到其他目录", action=action)
 
     if action == "clean":
-        if _has_force_flag(args):
+        if _has_force_flag(args) or not any(a in {"--dry-run", "-n"} for a in args):
             preview = (f"git clean -ndx {_quote_paths(paths)}".strip(),)
             return _approval(
                 "将删除未跟踪文件"
@@ -319,7 +323,9 @@ def _evaluate_parsed(
 
     if action == "reset":
         destructive = any(
-            token in {"--hard", "--keep", "--merge"} for token in args
+            token.startswith("--") and len(token) > 2 and any(
+                flag.startswith(token) for flag in ("--hard", "--keep", "--merge")
+            ) for token in args
         )
         if destructive:
             return _approval(
@@ -406,6 +412,10 @@ def evaluate_git_command(
         return _deny("禁止直接操作 Git 元数据、环境覆盖或嵌入式 Git 命令", action="opaque_command")
     if "--force-with-lease" in command and (len(_segments(command)) != 1 or not _parse_git(command)):
         return _deny("带租约推送必须单独执行并重新核验远端", action="push")
+    if "git" in command and re.search(
+        r"(?:^|[\s;&|])(?:pushd|popd|env\s+(?:-C|--chdir)|(?:PATH|HOME|CDPATH|XDG_CONFIG_HOME)=)", command,
+    ):
+        return _deny("禁止临时切换 Git 执行路径或配置目录", action="opaque_cwd", risk="external_repository")
     current_root = root
     best = GitPolicyDecision("allow")
     seen_git = False
@@ -415,9 +425,12 @@ def evaluate_git_command(
         segment = pending.pop(0)
         for nested in _nested_commands(segment):
             if nested != segment:
-                pending.extend(_segments(nested))
+                pending[0:0] = _segments(nested)
                 continue
-            segment_tokens = _skip_prefix(_tokens(segment))
+            tokens = _tokens(segment)
+            if any({".git", ".gitconfig"} & set(token.split("/")) for token in tokens):
+                return _deny("禁止直接操作 Git 元数据", action="metadata")
+            segment_tokens = _skip_prefix(tokens)
             if segment_tokens and segment_tokens[0] == "cd":
                 target = next(
                     (
@@ -427,7 +440,7 @@ def evaluate_git_command(
                     ),
                     "",
                 )
-                if target and any(ch in target for ch in "$`") and "git" in command:
+                if "git" in command and (not target or any(ch in target for ch in "$`*?[]{}~")):
                     return _deny(
                         "无法可靠解析 cd 目标，不能在未知目录执行 Git",
                         action="opaque_cwd",

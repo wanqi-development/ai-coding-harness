@@ -34,6 +34,8 @@ def test_normal_development_commands_are_allowed(command: str) -> None:
     [
         "git reset --hard",
         "git reset --keep HEAD~1",
+        "git reset --ha HEAD",
+        "git clean --fo",
         "git clean -fd",
         "git clean -fdx",
         "git checkout -- src/app.py",
@@ -109,6 +111,9 @@ def test_cd_outside_repository_blocks_following_git_command() -> None:
 
 
 @pytest.mark.parametrize("command", [
+    "cd - && git add .", "cd && git add .", "pushd /tmp && git add .",
+    "env -C/tmp git commit -m test", "HOME=/tmp git push origin feature/x",
+    "git commit --no-ver -m msg", "git switch 'bad", "echo x > .g'it'/HEAD",
     "git branch x", "git branch -m other", "git branch -u origin/x", "git branch -c copy",
     "git switch --detach", "git checkout HEAD", "git checkout --orphan new", "git checkout x --",
     "git remote set-url origin other", "git remote add upstream url", "git config remote.origin.url x",
@@ -131,7 +136,7 @@ def test_system_owns_branches(command):
 
 
 @pytest.mark.parametrize("command", [
-    "git branch --list", "git branch --show-current", "git worktree list", "git remote -v",
+    "git branch --contains HEAD", "git branch --list", "git branch --show-current", "git worktree list", "git remote -v",
     "git config --get remote.origin.url", "git symbolic-ref HEAD", "git fetch origin main",
     "git merge topic", "git revert HEAD", "git cherry-pick --continue",
     "git push origin HEAD:refs/heads/feature/x", "git push origin HEAD:feature/x",
