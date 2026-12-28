@@ -67,6 +67,17 @@ echo END""")
             raise ValueError("提交历史不完整。")
         existing = await dao.submissions_for(db, task.task_id, task.session_repo_id)
         known = {item.commit_sha for item in existing}
+        # The mirror's head_sha can move on any platform poll. Only the verified
+        # source watermark may exclude incoming commits from Coding receipts.
+        if row.pull_request_id:
+            synced = _sha(row.pull.synced_head_sha or "")
+            local = await run(f"""git rev-list --reverse --first-parent {base}..{head} --not {synced}
+echo END""")
+            *lines, marker = local.splitlines()
+            if marker != "END":
+                raise ValueError("无法核验 PR 提交归属。")
+            candidates = known | {_sha(value) for value in lines}
+            commits = [sha for sha in commits if sha in candidates]
         for sha in commits:
             if sha in known:
                 continue
@@ -101,11 +112,11 @@ echo END""")
                     item.head_sha = tip
         if await run(check) != head or turn.workspace is not workspace:
             raise ValueError("核验时工作区已变化。")
-        row.latest_commit_sha = head if commits else ""
+        row.latest_commit_sha = commits[-1] if commits else ""
         await db.flush()
         payload = dao.task_repository_payload(row, submissions)
     if turn.workspace is workspace:
         if task.operation == "repair":
-            task = replace(task, progress_sha=payload["latest_commit_sha"] or task.progress_sha)
+            task = replace(task, progress_sha=head)
         turn.bind_workspace(session, workspace.with_task(task, payload))
     return payload

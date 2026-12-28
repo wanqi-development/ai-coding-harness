@@ -124,6 +124,23 @@ async def test_receipts_from_real_checkout(tmp_path, monkeypatch):
         assert third != second and third in result.text, result.text
         assert turn.workspace.details["latest_commit_sha"] == turn.workspace.details["latest_head_sha"] == third
         assert len(turn.workspace.details["submissions"]) == 3
+        # Simulate a verified fast-forward followed by a local Coding commit.
+        git(checkout, "commit", "--allow-empty", "-m", "upstream")
+        upstream = git(checkout, "rev-parse", "HEAD").strip()
+        async with database.session() as db:
+            pull = await dao.upsert_pull_request(
+                db, platform="gitee", owner="owner", repo="repo", number=1, state="open",
+                source="external", head_ref="topic", head_sha=upstream, synced_head_sha=upstream,
+            )
+            row = await dao.get_task_repository(db, session=session, task_id=task_id, session_repo_id=key)
+            row.pull_request_id = pull.id
+        payload = await reconcile_git(database, turn)
+        assert payload["base_commit"] == base and payload["latest_commit_sha"] == third
+        git(checkout, "commit", "--allow-empty", "-m", "local fix")
+        local = git(checkout, "rev-parse", "HEAD").strip()
+        payload = await reconcile_git(database, turn)
+        assert payload["latest_commit_sha"] == local
+        assert {s["commit_sha"] for s in payload["submissions"]} == {first, second, third, local}
         git(checkout, "switch", "-c", "other")
         with pytest.raises(ValueError):
             await reconcile_git(database, turn)
