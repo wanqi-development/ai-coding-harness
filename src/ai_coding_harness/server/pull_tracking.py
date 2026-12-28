@@ -98,6 +98,8 @@ class PullTracker:
             "source": source, "session_id": self.session_id, "plan_id": plan_id,
             "remote_created_at": _timestamp(raw.get("created_at")),
             "remote_updated_at": _timestamp(raw.get("updated_at")),
+            "merged_at": _timestamp(raw.get("merged_at")),
+            "merge_commit_sha": str(raw.get("merge_commit_sha") or "").strip() or None,
             "mark_synced": mark_synced and bool(head_sha),
         }
         for attempt in range(3):

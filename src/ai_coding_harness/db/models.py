@@ -510,6 +510,15 @@ class PullRequest(Base):
         Index("pull_requests_repo_state_idx", "platform", "repo_owner", "repo_name", "state"),
         Index("pull_requests_plan_idx", "plan_id"),
         Index("pull_requests_session_idx", "session_id"),
+        CheckConstraint(
+            "memory_status IS NULL OR (state = 'merged' AND memory_status IN "
+            "('pending','processing','completed','failed','skipped'))",
+            name="pull_requests_memory_status_ck",
+        ),
+        CheckConstraint(
+            "(memory_status IS NOT DISTINCT FROM 'completed') = (memory_synced_at IS NOT NULL)",
+            name="pull_requests_memory_synced_ck",
+        ),
         {"comment": "PR 镜像：归属、状态、方案关联与工作区同步水位"},
     )
 
@@ -570,6 +579,10 @@ class PullRequest(Base):
     remote_updated_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True), nullable=True, comment="平台记录更新时间"
     )
+    merged_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    merge_commit_sha: Mapped[str | None] = mapped_column(Text)
+    memory_status: Mapped[str | None] = mapped_column(Text)
+    memory_synced_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     last_synced_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),
         nullable=False,
@@ -1401,6 +1414,47 @@ class RepositoryIdentity(Base):
     platform: Mapped[str] = mapped_column(Text, nullable=False)
     owner_key: Mapped[str] = mapped_column(Text, nullable=False)
     name_key: Mapped[str] = mapped_column(Text, nullable=False)
+
+
+class RepositoryMemoryState(Base):
+    """One shared publication per repository, independent of sessions and WorkTasks."""
+
+    __tablename__ = "repository_memory_states"
+    __table_args__ = (
+        CheckConstraint("base_ref ~ '[^[:space:]]' AND version >= 0", name="repo_memory_base_ck"),
+        CheckConstraint(
+            "status IN ('pending','initializing','ready','refreshing','failed')",
+            name="repo_memory_status_ck",
+        ),
+        CheckConstraint(
+            "(commit_sha IS NULL AND initialized_at IS NULL AND refreshed_at IS NULL "
+            "AND status IN ('pending','initializing','failed')) OR "
+            "(commit_sha IS NOT NULL AND commit_sha ~ '^([0-9a-f]{40}|[0-9a-f]{64})$' "
+            "AND initialized_at IS NOT NULL AND refreshed_at IS NOT NULL "
+            "AND status IN ('ready','refreshing','failed'))",
+            name="repo_memory_publication_ck",
+        ),
+    )
+
+    repository_id: Mapped[int] = mapped_column(
+        BigInteger, ForeignKey("repository_identities.id", ondelete="CASCADE"),
+        primary_key=True, autoincrement=False,
+    )
+    config_user_id: Mapped[int | None] = mapped_column(
+        BigInteger, ForeignKey("users.id", ondelete="SET NULL"),
+    )
+    base_ref: Mapped[str] = mapped_column(Text)
+    commit_sha: Mapped[str | None] = mapped_column(Text)
+    status: Mapped[str] = mapped_column(Text, server_default="pending")
+    version: Mapped[int] = mapped_column(BigInteger, server_default="0")
+    initialized_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    refreshed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    pr_scanned_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    last_error: Mapped[str | None] = mapped_column(Text)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), onupdate=func.now(),
+    )
 
 
 class RegisteredRepository(Base):

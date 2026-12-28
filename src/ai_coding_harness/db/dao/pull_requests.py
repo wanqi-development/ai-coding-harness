@@ -102,6 +102,8 @@ async def upsert_pull_request(
     plan_id: int | None = None,
     remote_created_at: datetime | None = None,
     remote_updated_at: datetime | None = None,
+    merged_at: datetime | None = None,
+    merge_commit_sha: str | None = None,
     mark_synced: bool = False,
     confirmed_version: tuple | None = None,
 ) -> PullRequest:
@@ -131,6 +133,9 @@ async def upsert_pull_request(
             plan_id=plan_id,
             remote_created_at=remote_created_at,
             remote_updated_at=remote_updated_at,
+            merged_at=merged_at if state == "merged" else None,
+            merge_commit_sha=merge_commit_sha if state == "merged" else None,
+            memory_status="pending" if state == "merged" else None,
             last_synced_at=now,
         )
         db.add(row)
@@ -174,6 +179,12 @@ async def upsert_pull_request(
     row.author = author or row.author
     row.head_ref = head_ref or row.head_ref
     row.head_sha = head_sha or row.head_sha
+    if state == "merged":
+        # Ordinary reads of a merged PR must not requeue a published change.
+        row.merged_at = merged_at or row.merged_at
+        row.merge_commit_sha = merge_commit_sha or row.merge_commit_sha
+        if row.memory_status is None:
+            row.memory_status = "pending"
     row.base_ref = base_ref or row.base_ref
     row.remote_created_at = remote_created_at or row.remote_created_at
     row.remote_updated_at = remote_updated_at or row.remote_updated_at

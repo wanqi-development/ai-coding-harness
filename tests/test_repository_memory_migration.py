@@ -1,0 +1,68 @@
+"""Exercise both directions against the real schema and historical PR snapshots."""
+
+from pathlib import Path
+
+import pytest
+import sqlalchemy as sa
+from alembic.migration import MigrationContext
+from alembic.operations import Operations
+from alembic.script import ScriptDirectory
+
+from tests.postgres_database import postgres_url
+
+
+def test_upgrade_existing_pulls_and_rollback():
+    scripts = ScriptDirectory(str(Path(__file__).resolve().parents[1] / "alembic"))
+    revision = scripts.get_revision("da7b4e028c36")
+    engine = sa.create_engine(postgres_url())
+    try:
+        with engine.begin() as db, Operations.context(MigrationContext.configure(db)):
+            for step in reversed(list(scripts.walk_revisions(head=revision.down_revision))):
+                step.module.upgrade()
+            q = db.exec_driver_sql
+            q("""
+                INSERT INTO users(id, username) VALUES (1,'owner');
+                INSERT INTO sessions(id,user_id,public_id,workspace_id)
+                    VALUES (1,1,gen_random_uuid(),gen_random_uuid());
+                INSERT INTO repository_identities(id,platform,owner_key,name_key)
+                    VALUES (3,'github','team','demo');
+                INSERT INTO session_repositories(id,session_id,repository_id,url)
+                    VALUES (7,1,3,'https://github.com/team/demo');
+                INSERT INTO pull_requests(id,platform,repo_owner,repo_name,number,state,source,synced_head_sha)
+                    VALUES (11,'github','Team','Demo',1,'merged','agent','old'),
+                           (12,'github','Team','Demo',2,'open','unknown',NULL),
+                           (13,'github','Team','Demo',3,'closed','external',NULL),
+                           (14,'github','Team','Demo',4,'merged','external',NULL);
+                INSERT INTO work_tasks(id,user_id,session_id,status,finished_at,requirement_summary)
+                    VALUES(15,1,1,'merged',now(),'old task');
+                INSERT INTO work_task_repositories(task_id,session_repo_id,pull_request_id)
+                    VALUES(15,7,11);
+                INSERT INTO task_submissions(task_id,session_repo_id,commit_sha,head_sha,branch,summary)
+                    VALUES(15,7,'old','old','dev','history');
+            """)
+            tables = ("pull_requests", "work_tasks", "work_task_repositories", "task_submissions")
+
+            def snapshot():
+                return [q(f"SELECT * FROM {table} ORDER BY 1").all() for table in tables]
+
+            original = snapshot()
+            revision.module.upgrade()
+            assert q("SELECT count(*) FROM repository_memory_states").scalar_one() == 0
+            assert q("""SELECT memory_status, memory_synced_at, merged_at, merge_commit_sha
+                        FROM pull_requests ORDER BY id""").all() == [
+                (value, None, None, None) for value in ("pending", None, None, "pending")
+            ]
+            assert snapshot()[1:] == original[1:]
+            for statement in (
+                "UPDATE pull_requests SET memory_status='completed' WHERE id=11",
+                "UPDATE pull_requests SET memory_status='pending' WHERE id=12",
+                "INSERT INTO repository_memory_states(repository_id,base_ref,status) VALUES(3,'main','ready')",
+            ):
+                with pytest.raises(sa.exc.IntegrityError), db.begin_nested():
+                    q(statement)
+            revision.module.downgrade()
+            assert snapshot() == original
+            revision.module.upgrade()
+            assert q("SELECT synced_head_sha FROM pull_requests WHERE id=11").scalar_one() == "old"
+    finally:
+        engine.dispose()
