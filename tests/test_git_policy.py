@@ -122,6 +122,7 @@ def test_cd_outside_repository_blocks_following_git_command() -> None:
     "env GIT_DIR=/tmp git status", "export GIT_WORK_TREE=/tmp; git add .",
     "git -C ../other add .", "git -c alias.x=switch x y", "git -Csub commit",
     "git --config-env=remote.origin.url=URL push origin feature/x", "echo bad > .git/HEAD",
+    "git reset --hard && git push --force-with-lease origin feature/x",
     "git reset --hard && git switch x", "sh -c 'git log; git branch -D old'",
     "git status && bash -lc 'git checkout main'", "git add $(git switch x)",
 ])

@@ -8,6 +8,7 @@ from datetime import timedelta
 from pathlib import PurePosixPath
 
 from ai_coding_harness.db import dao
+from ai_coding_harness.server.task_git import TaskGit
 
 _SHA = re.compile(r"(?:[0-9a-f]{40}|[0-9a-f]{64})")
 
@@ -46,12 +47,9 @@ async def reconcile_git(database, turn, *, remote=False):
                 or (row.branch, row.base_ref) != (task.branch, task.base_ref)):
             raise ValueError("任务或仓库绑定已变化。")
         base = _sha(row.base_commit)
-        url = shlex.quote(session.for_repository(binding.id).repo.web_url)
-        check = f"""[ "$(git rev-parse --show-prefix)" = "" ]
-[ "$(git symbolic-ref --quiet HEAD)" = {shlex.quote("refs/heads/" + row.branch)} ]
-[ "$(git remote get-url origin)" = {url} ]
-[ "$(git remote get-url --push --all origin)" = {url} ]
-git rev-parse --verify HEAD"""
+        guard = TaskGit(task.repo_dir, task.task_id, binding.repository_id, row.branch,
+                        session.for_repository(binding.id).repo.web_url, base, task.pr_number is not None)
+        check = guard.command() + "git rev-parse --verify HEAD"
         head = _sha(await run(check))
         tracking_ref = shlex.quote("refs/remotes/origin/" + row.branch)
         history = await run(f"""git merge-base --is-ancestor {base} {head}

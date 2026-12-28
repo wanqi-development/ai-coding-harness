@@ -404,6 +404,8 @@ def evaluate_git_command(
             or re.search(r"(?:^|[\s/>'\"])(?:\.git|\.gitconfig)(?:[/\s'\";]|$)", command)
             or re.search(r"(?:\$\(|\x60)[^)]*\bgit\b|\bgit-[a-z]+\s", command)):
         return _deny("禁止直接操作 Git 元数据、环境覆盖或嵌入式 Git 命令", action="opaque_command")
+    if "--force-with-lease" in command and (len(_segments(command)) != 1 or not _parse_git(command)):
+        return _deny("带租约推送必须单独执行并重新核验远端", action="push")
     current_root = root
     best = GitPolicyDecision("allow")
     seen_git = False

@@ -166,7 +166,7 @@ async def bind_local_repair(manager, database, session, runtime, target, saved):
     elif candidate.pr_number is not None:
         scoped, workspace = await manager.workspaces.prepare_pull(
             session, runtime, number=candidate.pr_number, binding_id=candidate.binding_id, task_id=candidate.task_id,
-            expected_branch=candidate.branch, require_existing=original["prepared"] or bool(saved),
+            expected_branch=candidate.branch, base_commit=original["base_commit"], require_existing=original["prepared"] or bool(saved),
         )
     else:
         async with database.session() as db:

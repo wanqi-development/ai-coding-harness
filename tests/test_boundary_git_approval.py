@@ -48,11 +48,14 @@ async def git_db():
         ("allow", "unchanged", "executed"),
         ("allow", "changed", "Git 工作区已变化"),
         ("deny", "unchanged", "用户拒绝执行"),
+        ("allow", "switched", "任务分支已变化"),
     ],
 )
 async def test_git_tool_interrupt_and_resume(monkeypatch, git_db, nested, choice, fingerprint, expected):
     database, session_id = git_db
     executed = []
+    check = AsyncMock()
+    monkeypatch.setattr(boundary_module.TaskGit, "bound", lambda *_: SimpleNamespace(check=check))
     receipt = AsyncMock(return_value={"latest_commit_sha": "a" * 40})
     monkeypatch.setattr(boundary_module, "reconcile_git", receipt)
     task = TaskContext(session_id, 1, "/ai_coding/project/repo", task_id=1, operation="execute")
@@ -138,11 +141,13 @@ async def test_git_tool_interrupt_and_resume(monkeypatch, git_db, nested, choice
         assert context.guard.tool_attempts == 1
         resumed = turn_context(task=task)
         resumed.guard = context.guard.restore(context.guard.checkpoint())
+        if fingerprint == "switched":
+            check.side_effect = boundary_module.WorkspaceMismatch("任务分支已变化")
         resume = Command(resume={pending.id: response})
         result = await graph.ainvoke(resume, config, context=resumed)
         assert expected in result["result"]
     assert resumed.guard.tool_attempts == 1
-    assert receipt.await_count == (2 if nested and executed else 0)
+    assert receipt.await_count == (2 if executed else 0)
     assert executed == ([request] if expected == "executed" else [])
     async with database.session() as db:
         row = await interrupt_dao.get_interrupt(db, session_id=session_id, interrupt_id=approval_id)

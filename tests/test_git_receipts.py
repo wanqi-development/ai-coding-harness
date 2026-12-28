@@ -41,8 +41,9 @@ async def test_receipts_from_real_checkout(tmp_path, monkeypatch):
     base = git(checkout, "rev-parse", "HEAD").strip()
     shell = Path(GIT).parents[1] / "bin/bash.exe" if os.name == "nt" else "bash"
 
-    async def run(command, *, cwd, timeout):
-        assert cwd == task.repo_dir
+    async def run(command, *, cwd=None, timeout):
+        assert cwd in {None, task.repo_dir}
+        command = command.replace(task.repo_dir, ".")
         proc = await asyncio.to_thread(
             subprocess.run, [shell, "-c", command], cwd=checkout, capture_output=True, encoding="utf8", check=False,
         )
@@ -61,9 +62,9 @@ async def test_receipts_from_real_checkout(tmp_path, monkeypatch):
             row.base_commit, row.prepared = base, True
             task_id = parent.id
         path = f"/project/tasks/{task_id}/{session.get_repository(key).repository_id}"
-        task = TaskContext(sid, key, path, task_id=task_id, branch="topic", base_ref="main", operation="execute")
+        task = TaskContext(sid, key, path, task_id=task_id, branch="topic", base_ref="main", operation="execute", pr_number=1)
         turn = turn_context(session=session)
-        turn.bind_workspace(session, Workspace(SimpleNamespace(run=run), None, task))
+        turn.bind_workspace(session, Workspace(SimpleNamespace(run=run), None, task, {"base_commit": base}))
         middleware = BoundaryMiddleware(policy_for("coder"), database=database)
         request = ToolCallRequest(
             tool_call={"id": "one", "name": "execute", "args": {"command": "git commit -m docs"}},

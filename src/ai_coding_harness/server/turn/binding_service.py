@@ -4,9 +4,7 @@ import asyncio
 import hashlib
 import json
 import logging
-import shlex
 from collections.abc import Awaitable, Callable
-from datetime import timedelta
 from typing import Any
 
 from ai_coding_harness.agent.turn_context import TurnContext
@@ -15,6 +13,7 @@ from ai_coding_harness.db import Database, dao
 from ai_coding_harness.db.dao.session_repositories import has_repository_access
 from ai_coding_harness.safety.redact import redact
 from ai_coding_harness.server.pull_tracking import needs_pull_check, refresh_task_pulls
+from ai_coding_harness.server.task_git import TaskGit, WorkspaceMismatch
 from ai_coding_harness.session.context import Session
 from ai_coding_harness.session.manager import SessionManager
 from ai_coding_harness.session.sandbox_runtime import SandboxRuntime
@@ -83,6 +82,8 @@ class WorkspaceBindingService:
             if any(actual[key] != execution[key] for key in actual.keys() & execution.keys()):
                 raise ValueError("审批工作区身份已变化")
             return scoped, workspace
+        except WorkspaceMismatch:
+            raise
         except ValueError as exc:
             raise ValueError(f"无法核对审批对应的{kind}工作区，未执行 Git 操作。") from exc
 
@@ -167,15 +168,11 @@ class WorkspaceBindingService:
                     and task.pull_request_id == row["pull_request_id"] and row["pr_state"] not in {"closed", "merged"}
                 ):
                     if task_id:
-                        directory = shlex.quote(task.repo_dir)
-                        result = await runtime.sandbox.run(
-                            f'set -eu\n[ ! -L {directory} ]\ncd {directory}\n[ ! -L .git ]\n[ -e .git ]\n'
-                            'git rev-parse --verify HEAD >/dev/null',
-                            timeout=timedelta(seconds=10),
-                        )
-                        if result.exit_code != 0:
+                        try:
+                            await TaskGit.bound(*cached).check(runtime.sandbox)
+                        except WorkspaceMismatch as exc:
                             del turn.resources[resource]
-                            raise BindingError("WORKSPACE_UNAVAILABLE", "原任务工作区缺失或异常，禁止自动重建。")
+                            raise BindingError("WORKSPACE_UNAVAILABLE", str(exc)) from exc
                     return resource
             scoped, workspace = await self._bind_fn(
                 self._manager, self._database, self._records, session, runtime,

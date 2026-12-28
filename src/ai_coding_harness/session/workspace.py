@@ -26,6 +26,7 @@ from ai_coding_harness.server.plan_worktree import (
     repository_base,
     repository_checkout_command,
 )
+from ai_coding_harness.server.task_git import TaskGit
 from ai_coding_harness.session.context import Session
 from ai_coding_harness.session.sandbox_runtime import SandboxRuntime
 from ai_coding_harness.session.task_context import TaskContext
@@ -197,7 +198,12 @@ class WorkspaceManager:
         return repository_base(result.stdout or "", configured)
 
     async def _verify_tree(self, scoped, runtime, worktree, base_commit, *, required):
-        command = worktree.ensure_command(base_commit, require_existing=required)
+        guard = TaskGit(str(worktree.checkout), worktree.task_id, worktree.repository_id, worktree.branch,
+                        scoped.repo.web_url, base_commit, False)
+        if required:
+            await guard.check(runtime.sandbox)
+            return
+        command = worktree.ensure_command(base_commit) + guard.command()
         checked = await runtime.sandbox.run(
             "set -eu\n"
             f"[ \"$(git -C {shlex.quote(worktree.repository.as_posix())} remote get-url origin)\""
@@ -205,8 +211,6 @@ class WorkspaceManager:
             timeout=timedelta(seconds=120),
         )
         if checked.exit_code != 0:
-            if required:
-                raise ValueError("已登记的任务工作树或共享 Git 仓库缺失或异常，禁止自动重建。")
             raise ValueError("无法从已登记基线创建或续接工作树，已保留现场。")
 
     async def _prepare_linked(self, scoped, runtime, original, worktree):
@@ -316,7 +320,7 @@ class WorkspaceManager:
 
     async def prepare_pull(
         self, session: Session, runtime: SandboxRuntime, *, number: int, binding_id: int | None, task_id: int,
-        require_existing: bool, expected_branch: str,
+        require_existing: bool, expected_branch: str, base_commit: str,
     ) -> tuple[Session, Workspace]:
         from ai_coding_harness.server.pr_workspace import pull_head, pull_refs, sync_pull_workspace
         from ai_coding_harness.tools.pr_client import PrLookupError
@@ -340,6 +344,9 @@ class WorkspaceManager:
         if refs["head"] != expected_branch:
             raise ValueError("PR 来源分支与登记的任务分支不一致，已保留原工作区。")
         directory = (self._root / "tasks" / str(task_id) / str(binding.repository_id)).as_posix()
+        if require_existing:
+            guard = TaskGit(directory, task_id, binding.repository_id, expected_branch, repo.web_url, base_commit, True)
+            await guard.check(runtime.sandbox, {"fetch"})
         sync = await sync_pull_workspace(
             runtime, repo_url=repo.web_url, repo_dir=directory, pull=raw, verify_origin=True,
             require_existing=require_existing,

@@ -536,6 +536,7 @@ class TestHideTools:
 
     async def test_one_middleware_rechecks_file_write_against_current_workspace(self):
         from types import SimpleNamespace
+        from unittest.mock import AsyncMock
 
         from ai_coding_harness.agent.turn_context import TurnContext, TurnRequest
         from ai_coding_harness.session.task_context import TaskContext
@@ -548,7 +549,7 @@ class TestHideTools:
             policy_for("coder"), settings=Settings(), policy_role="coder",
         )
         request = ToolCallRequest(
-            tool_call={"name": "write_file", "args": {"file_path": "/ai_coding/project/repos/repo-7/new.py"}, "id": "call-1"},
+            tool_call={"name": "write_file", "args": {"file_path": "/ai_coding/project/tasks/19/7/new.py"}, "id": "call-1"},
             tool=None, state=None, runtime=SimpleNamespace(context=turn),
         )
 
@@ -556,11 +557,14 @@ class TestHideTools:
             return ToolMessage(content="written", name="write_file", tool_call_id="call-1")
 
         assert (await middleware.awrap_tool_call(request, handler)).status == "error"
-        scoped = SimpleNamespace(db_id=1, public_id="session", target_binding=object())
-        turn.bind_workspace(
-            scoped,
-            Workspace(None, backend, TaskContext(1, 7, "/ai_coding/project/repos/repo-7", task_id=19)),
+        binding = SimpleNamespace(id=7, repository_id=7)
+        scoped = SimpleNamespace(
+            db_id=1, public_id="session", target_binding=binding, get_repository=lambda _: binding,
+            for_repository=lambda _: SimpleNamespace(repo=SimpleNamespace(web_url="https://example.com/team/repo")),
         )
+        sandbox = SimpleNamespace(run=AsyncMock(return_value=SimpleNamespace(exit_code=0)))
+        task = TaskContext(1, 7, "/ai_coding/project/tasks/19/7", task_id=19, branch="harness/task-19-repo-7")
+        turn.bind_workspace(scoped, Workspace(sandbox, backend, task, {"base_commit": "a" * 40}))
         assert (await middleware.awrap_tool_call(request, handler)).status != "error"
 
 

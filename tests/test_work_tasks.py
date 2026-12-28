@@ -355,7 +355,7 @@ async def test_parallel_access_is_scoped_and_failure_is_local(tmp_path):
                 path = f"{settings.sandbox_project_dir}/{binding.checkout_subdir}"
             task = TaskContext(session.db_id, key, path, task_id=target.task_id,
                                operation=target.operation, branch="test", base_ref="main")
-            return session.for_repository(key), Workspace(runtime.sandbox, pair, task)
+            return session.for_repository(key), Workspace(runtime.sandbox, pair, task, {"base_commit": "a" * 40})
 
         turn.runtime.sandbox = SimpleNamespace(run=AsyncMock(return_value=SimpleNamespace(exit_code=0)))
         turn.binding_service._bind_fn = prepare

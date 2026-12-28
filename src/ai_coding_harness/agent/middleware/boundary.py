@@ -57,6 +57,7 @@ from ai_coding_harness.safety.permissions import CommandSafety
 from ai_coding_harness.safety.policy import AgentPolicy, policy_for
 from ai_coding_harness.server.git_receipts import reconcile_git
 from ai_coding_harness.server.interrupts import service as interrupts
+from ai_coding_harness.server.task_git import TaskGit, WorkspaceMismatch
 from ai_coding_harness.session.workspace import workspace_directory, workspace_task
 from ai_coding_harness.tools.context import get_configurable
 
@@ -235,6 +236,18 @@ class BoundaryMiddleware(AgentMiddleware, MiddlewareProvider):
         ):
             return self._tool_error(request, tool_error("TASK_REQUIRED", "仓库修改需要已打开的任务。"))
         reason = policy.check_tool(name, args)
+        if name in {"write_file", "edit_file"} and ".git" in str(args.get("file_path", "")).split("/"):
+            reason = "不允许直接修改 Git 元数据"
+        if name == "execute" and any(str(k).startswith("GIT_") for k in args.get("required_env") or ()):
+            reason = "禁止覆盖 Git 环境"
+        bound = isinstance(turn, TurnContext) and turn.task and turn.task.task_id
+        if bound and name in {"execute", "write_file", "edit_file", "create_pr"}:
+            original_handler = handler
+
+            async def guarded(req):
+                return await self._guarded(req, original_handler, turn, name, args)
+
+            handler = guarded
         if reason is None:
             command = args.get("command") if name == "execute" else None
             if isinstance(command, str):
@@ -258,13 +271,21 @@ class BoundaryMiddleware(AgentMiddleware, MiddlewareProvider):
                         reason = git.reason
                     elif policy.name == "coder" and isinstance(turn, TurnContext) and turn.task and turn.task.task_id:
                         actions = git_actions(command)
-                        if actions & {"commit", "push", "merge", "cherry-pick", "rebase", "revert", "ls-remote"}:
+                        if actions & {"commit", "push", "merge", "cherry-pick", "reset", "revert", "ls-remote", "fetch"}:
                             original = handler
 
                             async def tracked(req):
                                 return await self._tracked_git(req, original, turn, actions)
 
                             handler = tracked
+                    if reason is None and bound and (git.level == "approval" or git_actions(command) & {"commit", "push"}):
+                        try:
+                            guard = TaskGit.bound(turn.session, turn.workspace)
+                            await guard.check(turn.workspace.sandbox, git_actions(command), lease=git.risk == "force_push")
+                        except WorkspaceMismatch as exc:
+                            return self._tool_error(request, str(exc))
+                        except (RuntimeError, OSError, ValueError):
+                            return self._tool_error(request, "无法核验 Git 操作目标。")
                     if reason is None and git.level == "approval":
                         return await self._approval_result(
                             request,
@@ -284,6 +305,28 @@ class BoundaryMiddleware(AgentMiddleware, MiddlewareProvider):
             tool_call_id=call.get("id") or "",
             status="error",
         )
+
+    async def _guarded(self, request, handler, turn, name, args):
+        command = args.get("command", "") if name == "execute" else ""
+        actions = git_actions(command)
+        if name == "create_pr":
+            actions.add("push")
+        try:
+            guard = TaskGit.bound(turn.session, turn.workspace)
+            await guard.check(turn.workspace.sandbox, actions, lease="--force-with-lease" in command)
+        except WorkspaceMismatch as exc:
+            return self._tool_error(request, str(exc))
+        except (RuntimeError, OSError, ValueError):
+            return self._tool_error(request, "任务工作区核验失败，未执行操作。")
+        result = await handler(request)
+        if name == "execute":
+            try:
+                await guard.check(turn.workspace.sandbox)
+            except WorkspaceMismatch as exc:
+                return self._tool_error(request, f"命令已调用，{exc}")
+            except (RuntimeError, OSError, ValueError):
+                return self._tool_error(request, "命令已调用，无法复核任务工作区，请先核实现场。")
+        return result
 
     async def _tracked_git(self, request, handler, turn, actions):
         # Ordinary execution and consumed approvals enter here. Interrupts propagate unchanged.
