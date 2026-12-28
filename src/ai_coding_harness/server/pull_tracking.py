@@ -20,16 +20,52 @@ from ai_coding_harness.backends.composite import (
     memory_document_store_key,
 )
 from ai_coding_harness.config import Settings
-from ai_coding_harness.core.codeplatform import RepoSpec
+from ai_coding_harness.core.codeplatform import RepoSpec, parse_pr_url, parse_repo_url
+from ai_coding_harness.core.tool_errors import BindingError
 from ai_coding_harness.db import Database, dao
 from ai_coding_harness.db.dao.pull_requests import PullConflict
 from ai_coding_harness.db.models import PullRequest, WorkTask
 from ai_coding_harness.server.pr_workspace import PullSyncResult, pull_head, sync_pull_workspace
+from ai_coding_harness.session.context import Session, require_repository_access
 from ai_coding_harness.tools.pr_client import PrClient, PrLookupError, pull_state, pull_summary
 
 logger = logging.getLogger(__name__)
 # Serialize independent PR history edits within this worker.
 _memory_locks: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
+
+
+async def resolve_pull_repository(
+    database: Database, session: Session, binding_id: int | None, source: str | None = None,
+) -> tuple[Session, int | None]:
+    """Resolve only authorized session repositories, without an implicit default platform."""
+    candidates = [b for b in session.repositories.values() if binding_id is None or b.id == binding_id]
+    number = None
+    if source is not None:
+        text = source.strip()
+        explicit = "://" in text
+        # Parse a shorthand path with the same grammar but leave its platform unconstrained.
+        url = text if explicit else "https://gitee.com/" + text.lstrip("/")
+        try:
+            platform, owner, name, number = parse_pr_url(url)
+        except ValueError:
+            try:
+                platform, owner, name = parse_repo_url(url)
+            except ValueError as exc:
+                raise BindingError("PR_QUERY_FAILED", "无法解析仓库地址或 PR 链接。") from exc
+        if number is not None and number <= 0:
+            raise BindingError("PR_QUERY_FAILED", "PR 编号必须为正整数。")
+        candidates = [
+            b for b in candidates if (not explicit or b.platform == platform.value)
+            and (b.owner, b.name) == (owner.lower(), name.lower())
+        ]
+    if not candidates:
+        raise BindingError("REPOSITORY_MISMATCH", "目标仓库未绑定到当前会话，或与指定的仓库编号不一致。")
+    if len(candidates) != 1:
+        raise BindingError("REPOSITORY_REQUIRED", "无法唯一确定 PR 所属仓库，请指定 session_repo_id。",
+                           session_repo_ids=sorted(b.id for b in candidates))
+    binding, = candidates
+    await require_repository_access(database, session, binding)
+    return session.for_repository(binding.id), number
 
 
 def _timestamp(value: Any) -> datetime | None:

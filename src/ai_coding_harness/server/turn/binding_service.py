@@ -10,11 +10,10 @@ from typing import Any
 from ai_coding_harness.agent.turn_context import TurnContext
 from ai_coding_harness.core.tool_errors import BindingError, tool_error
 from ai_coding_harness.db import Database, dao
-from ai_coding_harness.db.dao.session_repositories import has_repository_access
 from ai_coding_harness.safety.redact import redact
 from ai_coding_harness.server.pull_tracking import needs_pull_check, refresh_task_pulls
 from ai_coding_harness.server.task_git import TaskGit, WorkspaceMismatch
-from ai_coding_harness.session.context import Session
+from ai_coding_harness.session.context import Session, require_repository_access
 from ai_coding_harness.session.manager import SessionManager
 from ai_coding_harness.session.sandbox_runtime import SandboxRuntime
 from ai_coding_harness.session.workspace import Workspace
@@ -133,9 +132,7 @@ class WorkspaceBindingService:
         binding = session.get_repository(key)
         resource = (task_id, key)
         async with turn.resource_locks.setdefault(resource, asyncio.Lock()):
-            async with self._database.session() as db:
-                if not await has_repository_access(db, session, binding):
-                    raise BindingError("REPOSITORY_MISMATCH", "会话仓库身份或权限已变化。")
+            await require_repository_access(self._database, session, binding)
             operation = "verify"
             if task_id:
                 snapshot = await self.snapshot(session, task_id)
