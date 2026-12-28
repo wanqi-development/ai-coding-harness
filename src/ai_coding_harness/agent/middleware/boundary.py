@@ -92,7 +92,7 @@ class BoundaryMiddleware(AgentMiddleware, MiddlewareProvider):
         if context.is_skill_creator:
             return cls(policy)
         if not (context.is_main and context.profile.can_deliver):
-            policy = replace(policy, hidden_tools=policy.hidden_tools | {"create_pr", "updateWorkTask", "closeWorkTask"})
+            policy = replace(policy, hidden_tools=policy.hidden_tools | {"create_pr", "updateWorkTask", "closeWorkTask", "recoverTaskBranch"})
         approval = GitApprovalContext(
             database=context.services.database,
             session_id=session.db_id,
@@ -144,7 +144,7 @@ class BoundaryMiddleware(AgentMiddleware, MiddlewareProvider):
             project_root_override=task.repo_dir if task else None,
         )
         if not (self._is_main and self._can_deliver):
-            policy = replace(policy, hidden_tools=policy.hidden_tools | {"create_pr", "updateWorkTask", "closeWorkTask"})
+            policy = replace(policy, hidden_tools=policy.hidden_tools | {"create_pr", "updateWorkTask", "closeWorkTask", "recoverTaskBranch"})
         if task and task.task_id is None:
             policy = replace(policy, writes_project=False, write_roots=())
         approval = None
@@ -197,8 +197,8 @@ class BoundaryMiddleware(AgentMiddleware, MiddlewareProvider):
                       if isinstance(message, AIMessage)
                       and any(item.get("id") == call.get("id") for item in message.tool_calls)), ())
         bindings = [item for item in batch if item["name"] == "openWorkTask"]
-        if any(item["name"] == "closeWorkTask" for item in batch) and len(batch) != 1:
-            return self._tool_error(request, tool_error("INVALID_TOOL_BATCH", "关闭任务不能与其他工具并行。"))
+        if any(item["name"] in {"closeWorkTask", "recoverTaskBranch"} for item in batch) and len(batch) != 1:
+            return self._tool_error(request, tool_error("INVALID_TOOL_BATCH", "关闭任务或切回分支不能与其他工具并行。"))
         turn = getattr(request.runtime, "context", None)
         if not isinstance(turn, TurnContext):
             turn = current_turn()

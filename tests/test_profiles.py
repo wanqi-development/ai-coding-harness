@@ -367,6 +367,7 @@ class TestMainTools:
         for name in (
             "sync_repo_code",
             "openWorkTask",
+            "recoverTaskBranch",
             "comment_pr",
             "close_pr",
             "create_pr",
@@ -397,6 +398,7 @@ class TestMainTools:
         for name in (
             "getWorkTask",
             "openWorkTask",
+            "recoverTaskBranch",
             "updateWorkTask",
         ):
             assert name in names

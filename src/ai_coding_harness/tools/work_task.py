@@ -182,6 +182,12 @@ class GetWorkTaskArgs(BaseModel):
     pr_number: PositiveInt | None = Field(None, description="该仓库下的 PR 编号")
 
 
+class RecoverTaskBranchArgs(DispatchArgs):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    task_id: PositiveInt = Field(description="本轮已打开的活跃任务编号")
+    session_repo_id: PositiveInt = Field(description="任务中需要切回原分支的会话仓库编号")
+
+
 class UpdateWorkTaskArgs(BaseModel):
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
 
@@ -263,6 +269,23 @@ def build_work_task_tools(ctx: WorkTaskContext) -> list[BaseTool]:
         """唯一创建或复用并绑定任务的入口。目标明确时直接打开，目标不明确先用 getWorkTask 查询。不启动方案，不授予写权限。"""
         return await dispatch(runtime, target=target.model_dump())
 
+    @tool(args_schema=RecoverTaskBranchArgs)
+    async def recoverTaskBranch(task_id: int, session_repo_id: int, runtime: ToolRuntime = None) -> str:
+        """单独申请安全切回已登记的任务分支。系统检查现场并要求用户确认，不清理或重建工作区。"""
+        turn = current_turn()
+        if (ctx.repository_only or not turn or not turn.binding_service or not ctx.session.user_id
+                or turn.session.db_id != ctx.session.db_id or turn.session.user_id != ctx.session.user_id):
+            return tool_error("TASK_MISMATCH", "无法核验当前用户和任务。")
+        try:
+            branch = await turn.binding_service.recover(
+                turn, task_id, session_repo_id, getattr(runtime, "tool_call_id", None),
+            )
+        except ValueError as exc:
+            return tool_error("RECOVERY_BLOCKED", str(exc))
+        except (OSError, RuntimeError):
+            return tool_error("RECOVERY_BLOCKED", "无法核实切回结果，请检查现场。")
+        return _json({"ok": True, "task_id": task_id, "session_repo_id": session_repo_id, "branch": branch})
+
     @tool(args_schema=UpdateWorkTaskArgs)
     async def updateWorkTask(
         task_id: int,
@@ -339,7 +362,7 @@ def build_work_task_tools(ctx: WorkTaskContext) -> list[BaseTool]:
             "credentials_cleanup_requested": cleanup,
         })
 
-    tools = [getWorkTask, openWorkTask, updateWorkTask, closeWorkTask]
+    tools = [getWorkTask, openWorkTask, recoverTaskBranch, updateWorkTask, closeWorkTask]
     for item in tools:
         item.handle_validation_error = invalid_arguments
     return tools

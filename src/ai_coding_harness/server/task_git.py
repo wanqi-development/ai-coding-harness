@@ -115,7 +115,7 @@ tracked=$(git rev-parse --verify "refs/remotes/origin/$expected") || fail lease
     def verify(self, result):
         if result.exit_code == 0 and not getattr(result, "truncated", False):
             return
-        match = re.search(r"^TASK_GIT:(\w+):(\w+):([^\r\n]+)", getattr(result, "stdout", "") or "", re.M)
+        match = re.search(r"^TASK_GIT:(\w+):(\w+):([^\r\n]+)", getattr(result, "stdout", "") or "", re.MULTILINE)
         reason, dirty, branch = match.groups() if match else ("unknown", "unknown", "unknown")
         cause = {
             "directory": "目录缺失或被重定向，禁止自动重建",
@@ -125,6 +125,12 @@ tracked=$(git rev-parse --verify "refs/remotes/origin/$expected") || fail lease
             "operation": "存在未完成或异常的 Git 操作",
             "config": "远端配置可能改写其他引用",
             "baseline": "当前提交不包含登记基线",
+            "unsafe": "工作区不干净、操作未结束或切回存在风险",
+            "current": "当前已在登记分支",
+            "unique": "当前 HEAD 含有目标分支未包含的提交",
+            "occupied": "目标分支已被其他工作树占用",
+            "target": "登记的本地任务分支不存在",
+            "changed": "确认期间分支或提交发生变化",
             "lease": "远端已变化或分叉，禁止覆盖",
         }.get(reason, "无法核验 Git 身份，禁止自动重建")
         changes = {"yes": "有本地修改", "no": "干净"}.get(dirty, "修改状态未知")

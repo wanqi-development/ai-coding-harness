@@ -78,6 +78,7 @@ _FORM_TOOLS: dict[str, tuple[str, ...]] = {
         "refreshRepositoryMemory",
         "read_repo_memory",
         "openWorkTask",
+        "recoverTaskBranch",
         "updateWorkTask",
         "closeWorkTask",
     ),

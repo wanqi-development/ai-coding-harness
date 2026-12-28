@@ -113,6 +113,12 @@ class WorkspaceBindingService:
                 context.binding_receipts[call_id] = signature, result
             return result
 
+    async def recover(self, turn, task_id, key, call_id):
+        from .branch_recovery import recover_branch
+
+        async with turn.resource_locks.setdefault((task_id, key), asyncio.Lock()):
+            return await recover_branch(self._database, self._manager, turn, task_id, key, call_id)
+
     async def snapshot(self, session, task_id):
         async with self._database.session() as db:
             task = await dao.get_task_by_id(db, session=session, task_id=task_id)

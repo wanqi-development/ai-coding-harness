@@ -67,4 +67,4 @@ def test_open_exposes_disjoint_target_objects_to_both_model_adapters(session):
 
 def test_removed_workspace_tools_are_not_registered(session):
     names = {t.name for t in build_work_task_tools(WorkTaskContext(None, session))}
-    assert names == {"getWorkTask", "openWorkTask", "updateWorkTask", "closeWorkTask"}
+    assert names == {"getWorkTask", "openWorkTask", "recoverTaskBranch", "updateWorkTask", "closeWorkTask"}

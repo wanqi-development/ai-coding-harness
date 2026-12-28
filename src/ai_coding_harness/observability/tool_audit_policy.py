@@ -250,6 +250,7 @@ _POLICIES: dict[str, ToolAuditPolicy] = {
     "getReview": ReviewLookupAuditPolicy(),
     "openWorkTask": _WORK_TASK,
     "closeWorkTask": _WORK_TASK,
+    "recoverTaskBranch": _WORK_TASK,
     "updateWorkTask": _WORK_TASK,
 }
 

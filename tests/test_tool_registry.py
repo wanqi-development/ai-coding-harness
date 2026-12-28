@@ -141,7 +141,7 @@ def test_main_can_read_and_post_pr_comments():
         "updatePlanStatus",
         "refreshRepositoryMemory",
         "read_repo_memory",
-        "openWorkTask", "updateWorkTask",
+        "openWorkTask", "recoverTaskBranch", "updateWorkTask",
         "closeWorkTask", "listPlanRepositories", "getReview", "getWorkTask",
     ]
 
@@ -156,6 +156,7 @@ def test_only_coding_main_can_request_memory_refresh():
     assert "save_repo_memory" not in _main()
     for names in (_main_with_handoff(QA_FORM), _main_with_handoff(PLAN_FORM),
                   _subagent("planner"), _subagent("coder"), _subagent("reviewer")):
+        assert "recoverTaskBranch" not in names
         assert "refreshRepositoryMemory" not in names
         assert "save_repo_memory" not in names
 

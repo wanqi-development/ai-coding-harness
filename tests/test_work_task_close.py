@@ -215,9 +215,10 @@ async def test_terminal_task_keeps_status_and_allows_metadata_updates(tmp_path, 
             assert task.status == status and task.finished_at == finished
 
 
-@pytest.mark.parametrize("name", ["closeWorkTask", "execute", "task", "openWorkTask"])
-async def test_closure_batch_cannot_run_with_binding_or_writes(name):
-    close = {"name": "closeWorkTask", "args": {"task_id": 17, "reason": "requested"}, "id": "close"}
+@pytest.mark.parametrize("name", ["closeWorkTask", "execute", "task", "openWorkTask", "recoverTaskBranch"])
+@pytest.mark.parametrize("exclusive", ["closeWorkTask", "recoverTaskBranch"])
+async def test_closure_batch_cannot_run_with_binding_or_writes(name, exclusive):
+    close = {"name": exclusive, "args": {"task_id": 17, "reason": "requested"}, "id": "close"}
     other = {"name": name, "args": {}, "id": "other"}
     batch = [close, other]
     handler = AsyncMock()
