@@ -19,6 +19,7 @@ if TYPE_CHECKING:
     from ai_coding_harness.db import Database
     from ai_coding_harness.infra.circuit import CircuitStore
     from ai_coding_harness.safety.permissions import CommandSafety
+    from ai_coding_harness.server.repository_memory import RepositoryMemoryService
     from ai_coding_harness.session.context import Session
     from ai_coding_harness.session.sandbox_runtime import SandboxRuntime
 
@@ -31,6 +32,7 @@ class MiddlewareServices:
     safety: CommandSafety
     circuit_store: CircuitStore | None
     fallback_model_for: Callable[[str, int | None], BaseChatModel | None]
+    repository_memory: RepositoryMemoryService | None = None
 
 
 @dataclass(frozen=True, slots=True)

@@ -153,15 +153,13 @@ class TestPlan:
             assert "失败步骤回到 pending" in section
             assert "revisePlan" not in before + section + after
 
-    def test_first_plan_saves_verified_repo_memory_before_design(self) -> None:
+    def test_first_plan_uses_platform_memory_without_duplicate_initialization(self) -> None:
         for prompt in (PLAN_AGENT_PROMPT, PLANNER_PROMPT):
             method = prompt.split("## 工作流程\n", 1)[1]
             memory_step = method.split("\n2. ", 1)[0]
-            assert "主索引缺失或没有已验证的仓库事实" in memory_step
-            assert memory_step.index("`repo-bootstrap-analysis`") < memory_step.index(
-                "`save_repo_memory(kind=...)`"
-            )
-            assert all(f"`{kind}`" in memory_step for kind in ("profile", "directory", "architecture"))
+            assert "系统首次使用时初始化" in memory_step
+            assert "直接按需核验代码" in memory_step
+            assert "save_repo_memory" not in memory_step
 
 
 class TestCoding:

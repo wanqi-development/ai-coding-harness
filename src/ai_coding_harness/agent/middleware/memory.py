@@ -1,9 +1,6 @@
 """仓库记忆加载 / 注入中间件。
 
-中间件负责两件事：
-
-1. ``abefore_agent`` 读取并必要时迁移仓库记忆主索引；
-2. ``awrap_model_call`` 按形态 / 角色决定注入索引还是不注入。
+模型调用前，按当前绑定按需初始化，按形态和角色选择主索引内容。
 
 详情文档不默认注入：功能流程、时序图、接口和历史由智能体通过记忆工具按需读取。
 注入只作用于本次模型调用，不写进对话历史与 checkpoint。没写过记忆的仓库不凭空造残篇。
@@ -84,7 +81,11 @@ class MemoryMiddleware(AgentMiddleware):
         dynamic: bool = False,
         prefix: str = "/memories/",
         settings: Settings | None = None,
+        service=None,
+        model_role: str = "orchestrate",
     ) -> None:
+        self._service = service
+        self._model_role = model_role
         self._backend = backend
         self._path = path
         self._owner = owner
@@ -117,6 +118,35 @@ class MemoryMiddleware(AgentMiddleware):
         part = digest(text, self._sections)
         return None if not part else _digest_block(path or self._path, part)
 
+    async def _bound_memory(self, turn: TurnContext) -> str | None:
+        repo = turn.session.repo
+        binding = turn.session.target_binding
+        if not repo or not binding:
+            return None
+        rid = binding.repository_id
+        if self._service is not None:
+            async with turn.memory_lock:
+                if rid not in turn.memory_status:
+                    turn.memory_status[rid] = await self._service.ensure_initialized(
+                        turn.session, turn.runtime, self._model_role,
+                    )
+            status = turn.memory_status[rid]
+            if status == "conflict":
+                return "目标分支与共享仓库记忆基准不一致，请统一配置。本轮请直接核验代码。"
+            if status != "ready":
+                return "仓库记忆暂不可用。请直接核验代码，不要自行初始化或覆盖记忆。"
+        path = memory_path(repo.platform.value, repo.owner, repo.repo, self._prefix)
+        try:
+            text, _changed = await ensure_memory_pack(
+                turn.runtime.backend, index_path=path, owner=repo.owner, repo=repo.repo,
+                now=now_stamp(), persist=self._persist_migration,
+            )
+        except Exception as exc:  # noqa: BLE001 - a store outage must not interrupt the main model
+            logger.warning("memory_read repository=%s error=%s", rid, type(exc).__name__)
+            turn.memory_status[rid] = "unavailable"
+            return "仓库记忆读取失败，本轮请直接核验代码。"
+        return self._block(text, path=path)
+
     async def awrap_model_call(
         self,
         request: ModelRequest,
@@ -128,16 +158,11 @@ class MemoryMiddleware(AgentMiddleware):
             turn = getattr(request.runtime, "context", None)
             if not isinstance(turn, TurnContext):
                 turn = current_turn()
-            if not isinstance(turn, TurnContext) or turn.workspace is None or turn.session.repo is None:
+            if (not isinstance(turn, TurnContext) or turn.workspace is None or turn.session.repo is None
+                    or self._sections == () or turn.binding_failed or turn.target_scope.failure):
                 memory = None
             else:
-                repo = turn.session.repo
-                path = memory_path(repo.platform.value, repo.owner, repo.repo, self._prefix)
-                text, _changed = await ensure_memory_pack(
-                    turn.runtime.backend, index_path=path, owner=repo.owner, repo=repo.repo,
-                    now=now_stamp(), persist=self._persist_migration,
-                )
-                memory = self._block(text, path=path)
+                memory = await self._bound_memory(turn)
         if memory is None:
             return await handler(request)
         base = request.system_message
@@ -172,6 +197,8 @@ def build_memory_middleware(
     persist_migration: bool = True,
     *,
     dynamic: bool = False,
+    service=None,
+    model_role: str = "orchestrate",
 ) -> MemoryMiddleware:
     """为已绑定工作区的智能体创建仓库记忆中间件，按形态和角色选择记忆章节。"""
     path = memory_path(
@@ -189,4 +216,5 @@ def build_memory_middleware(
         prefix=settings.memories_prefix,
         settings=settings,
         dynamic=dynamic,
+        service=service, model_role=model_role,
     )

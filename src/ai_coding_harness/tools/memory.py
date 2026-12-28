@@ -130,6 +130,9 @@ def build_memory_tools(ctx: MemoryContext) -> list[BaseTool]:
                 return None
             if not isinstance(turn, TurnContext) or turn.workspace is None or turn.session.repo is None:
                 return None
+            if (turn.binding_failed or turn.target_scope.failure
+                    or turn.memory_status.get(turn.session.target_binding.repository_id, "ready") != "ready"):
+                return None
             if (ctx.session_id is not None and turn.session.db_id != ctx.session_id
                     or ctx.user_id is not None and turn.session.user_id != ctx.user_id):
                 return None

@@ -35,6 +35,7 @@ class MemoryAdapter(MiddlewareProvider):
     @classmethod
     def build(cls, context: MiddlewareContext) -> MemoryMiddleware:
         repo = context.session.repo
+        service = context.services.repository_memory
         if repo is None:
             return MemoryMiddleware(
                 backend=context.runtime.backend,
@@ -45,6 +46,7 @@ class MemoryAdapter(MiddlewareProvider):
                 sections=memory_sections_for(form=context.main_form, role=None if context.is_main else context.role),
                 persist_migration=not context.planning_policy,
                 dynamic=True,
+                service=service, model_role=context.model_role,
                 prefix=context.settings.memories_prefix,
                 settings=context.settings,
             )
@@ -56,6 +58,7 @@ class MemoryAdapter(MiddlewareProvider):
             role=None if context.is_main else context.role,
             persist_migration=not context.planning_policy,
             dynamic=True,
+            service=service, model_role=context.model_role,
         )
 
 

@@ -88,6 +88,8 @@ class TurnContext:
         "expired_credential_names",
         "guard",
         "handoff",
+        "memory_lock",
+        "memory_status",
         "plan",
         "pr",
         "preferences",
@@ -110,6 +112,8 @@ class TurnContext:
         self.retry_scope = uuid4().hex
         self.binding_version = 2
         self.binding_lock = asyncio.Lock()
+        self.memory_lock = asyncio.Lock()
+        self.memory_status: dict[int, str] = {}
         self.binding_receipts: dict[str, tuple[str, str]] = {}
         self.base_workspace = (session, runtime)
         self.request = request
