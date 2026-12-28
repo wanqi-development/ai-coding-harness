@@ -151,11 +151,17 @@ async def verify_workspace_mount(client, settings: Settings, workspace_id: str, 
     root = SANDBOX_PROJECT_DIR
     try:
         result = await client.run("cat /proc/self/mountinfo", timeout=timedelta(seconds=10))
-        records = (line.split() for line in result.stdout.splitlines())
+        records = [line.split() for line in result.stdout.splitlines()]
+        if any(len(fields) > 4 and fields[4].startswith(root + "/") for fields in records):
+            raise WorkspaceMountError("工作区下存在覆盖持久卷的独立挂载")
         mounts = [fields for fields in records if fields[4:5] == [root]]
         if not result.ok or len(mounts) != 1:
             raise WorkspaceMountError("工作区缺少唯一的独立挂载点")
         mount = mounts[0]
+        # Docker exposes its volume name in the bind root. Kubernetes may expose only "/".
+        docker_volume = "/volumes/" in mount[3] and mount[3].endswith("/_data")
+        if volume.pvc and docker_volume and mount[3].split("/")[-2] != volume.pvc.claim_name:
+            raise WorkspaceMountError("Docker 实际挂载卷与请求不一致")
         if "rw" not in mount[5].split(",") or mount[mount.index("-") + 1] in {
             "tmpfs", "ramfs", "overlay", "rootfs",
         }:

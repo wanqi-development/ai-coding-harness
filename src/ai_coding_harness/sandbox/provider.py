@@ -48,8 +48,9 @@ def _read_asset(path: Path) -> str:
 class SandboxProvider:
     """Creates and destroys per-session OpenSandbox sandboxes."""
 
-    def __init__(self, settings: Settings) -> None:
+    def __init__(self, settings: Settings, *, persistent_projects: bool = True) -> None:
         self._settings = settings
+        self._persistent_projects = persistent_projects
         self._connection_config = build_connection_config(settings)
 
     async def create(
@@ -68,7 +69,7 @@ class SandboxProvider:
         （``sandbox_setup_command``，读沙箱内 ``$GIT_TOKEN`` 写 ``.secrets``）完成。
         """
         workspace_id = session_id or (env or {}).get("HARNESS_SESSION_ID", "")
-        if initialize:
+        if self._persistent_projects:
             expected = build_workspace_volume(self._settings, workspace_id)
             mounted = [v for v in volumes or () if v.name == "workspace" or v.mount_path == expected.mount_path]
             if mounted != [expected]:
@@ -83,8 +84,9 @@ class SandboxProvider:
         )
         client = SandboxClient(sandbox)
         try:
-            if initialize:
+            if self._persistent_projects:
                 await verify_workspace_mount(client, self._settings, workspace_id, creating=True)
+            if initialize:
                 await self.initialize(client)
         except Exception:
             await self.destroy(client)
@@ -113,8 +115,9 @@ class SandboxProvider:
                 skip_health_check=initialize,
             )
             client = SandboxClient(sandbox)
-            if initialize:
+            if self._persistent_projects:
                 await verify_workspace_mount(client, self._settings, workspace_id, creating=False)
+            if initialize:
                 await self.initialize(client, env=env)
         except WorkspaceMountError:
             await client.close()

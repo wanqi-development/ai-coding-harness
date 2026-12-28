@@ -66,6 +66,8 @@ def test_business_workspace_requires_persistence(options):
 
 @pytest.mark.parametrize("mount", [
     "", "1 0 8:1 / / rw - ext4 /dev/sda rw",
+    "1 0 8:1 /var/lib/docker/volumes/other/_data /ai_coding/project rw - ext4 /dev/sda rw",
+    "1 0 8:1 / /ai_coding/project rw - ext4 /dev/sda rw\n2 1 0:2 / /ai_coding/project/tasks rw - tmpfs tmpfs rw",
     "1 0 8:1 / /ai_coding/project ro - ext4 /dev/sda ro",
     "1 0 8:1 / /ai_coding/project rw - tmpfs tmpfs rw",
 ])
@@ -158,3 +160,18 @@ async def test_marker_survives_rebuild_and_cannot_be_reassigned(tmp_path):
         with pytest.raises(RuntimeError, match="卷标识"):
             await verify_workspace_mount(client, settings, "other", creating=creating)
     await verify_workspace_mount(client, settings, "ws", creating=False)
+
+
+async def test_skipping_setup_does_not_disable_workspace_protection(monkeypatch):
+    from ai_coding_harness.sandbox.factory import build_sandbox_provider
+    from ai_coding_harness.sandbox.provider import Sandbox
+
+    settings = Settings(_env_file=None)
+    create = AsyncMock()
+    monkeypatch.setattr(Sandbox, "create", create)
+    with pytest.raises(RuntimeError, match="工作区卷"):
+        await build_sandbox_provider(settings).create(session_id="ws", initialize=False)
+    create.assert_not_awaited()
+    isolated = build_sandbox_provider(settings, persistent_projects=False)
+    await isolated.create(session_id="skill-script", initialize=False)
+    create.assert_awaited_once()
