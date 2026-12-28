@@ -625,7 +625,7 @@ class Settings(BaseSettings):
     sandbox_volume_enabled: bool = True
     sandbox_volume_prefix: str = "ai-coding-ws"
     sandbox_volume_delete_on_termination: bool = False
-    # 卷后端：pvc（本地命名卷 / K8s PVC）| host（NFS 等共享路径）| ossfs | none
+    # 卷后端：pvc（本地命名卷 / K8s PVC）| host（NFS 等共享路径）| ossfs
     sandbox_volume_backend: str = "pvc"
     # host 后端：共享存储挂载根（如 NFS 挂载点），每会话用其子目录
     sandbox_volume_host_path: str = ""

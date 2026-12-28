@@ -603,7 +603,7 @@ class SessionManager:
 
     def _runtime_inputs(
         self, session: Session, *, workspace_id: str
-    ) -> tuple[list[Any] | None, dict[str, str]]:
+    ) -> tuple[list[Any], dict[str, str]]:
         """建/重连沙箱的入参：工作区卷（按 workspace_id 挂载，重建可复用）+ 环境变量。
 
         环境变量里带沙箱 git 凭据：git 经 GIT_ASKPASS 取（脚本由 provider 推入），令牌
@@ -612,19 +612,12 @@ class SessionManager:
         Maven 本地仓库另挂一个缓存卷（``/ai_coding/.m2``）：默认跨会话共享，让「每次构建
         都重新下依赖」变成最多只下一次（见 ``sandbox/volumes.py``）。
         """
-        volumes: list[Any] = []
-        if self._settings.sandbox_volume_enabled:
-            from ai_coding_harness.sandbox.volumes import (
-                build_maven_cache_volume,
-                build_workspace_volume,
-            )
+        from ai_coding_harness.sandbox.volumes import build_maven_cache_volume, build_workspace_volume
 
-            volume = build_workspace_volume(self._settings, workspace_id)
-            if volume is not None:
-                volumes.append(volume)
-            cache = build_maven_cache_volume(self._settings, workspace_id)
-            if cache is not None:
-                volumes.append(cache)
+        volumes = [build_workspace_volume(self._settings, workspace_id)]
+        cache = build_maven_cache_volume(self._settings, workspace_id)
+        if cache is not None:
+            volumes.append(cache)
         env = {
             "GIT_ASKPASS": self._settings.git_askpass_path,
             "GIT_TERMINAL_PROMPT": "0",
@@ -633,7 +626,7 @@ class SessionManager:
         env[self._settings.sandbox_git_token_env] = token
         env[self._settings.sandbox_git_username_env] = username
         env["HARNESS_SESSION_ID"] = workspace_id
-        return (volumes or None), env
+        return volumes, env
 
     async def release_workspace(self, public_id: str, sandbox_id: str | None) -> None:
         """Stop the old sandbox before committing a workspace handoff."""
