@@ -27,6 +27,7 @@ from ai_coding_harness.agent.middleware.base import MiddlewareContext, Middlewar
 from ai_coding_harness.agent.todo_state import merge_delegations
 from ai_coding_harness.agent.turn_context import TurnContext
 from ai_coding_harness.core.stream import TASK_TOOL, TODO_EVENT_KIND, TODO_TOOL
+from ai_coding_harness.core.tool_errors import invalid_arguments, tool_error
 from ai_coding_harness.server.output_run_context import current_logical_run
 
 TODO_BINDING_KEY = "_todo_binding"
@@ -103,7 +104,7 @@ def _batch(request: ToolCallRequest) -> list[dict[str, Any]]:
 
 
 def _error(request: ToolCallRequest, text: str) -> ToolMessage:
-    return ToolMessage(content=text, name=request.tool_call["name"],
+    return ToolMessage(content=tool_error("TODO_BINDING_FAILED", text), name=request.tool_call["name"],
                        tool_call_id=request.tool_call.get("id") or "", status="error")
 
 
@@ -186,32 +187,31 @@ class TodoBindingMiddleware(AgentMiddleware, MiddlewareProvider):
                 request.tool_call["args"],
             )
         except ValidationError as exc:
-            # Locations are useful for correction. Never echo user input values.
-            fields = ", ".join(".".join(map(str, error["loc"])) for error in exc.errors())
-            return _error(request, f"主待办参数无效，请检查 {fields}，本次工具未执行。")
+            return ToolMessage(content=invalid_arguments(exc), name=name,
+                               tool_call_id=request.tool_call.get("id") or "", status="error")
 
         arguments = dict(request.tool_call["args"])
         batch = _batch(request)
         if name == TASK_TOOL:
             if any(call["name"] == TODO_TOOL for call in batch):
-                return _error(request, "请等待 write_todos 成功后再单独调用 task，禁止同批更新和委派。")
+                return _error(request, "禁止同批更新待办和委派。")
             binding = _value(request.state, TODO_BINDING_KEY, {}) or {}
             if binding.get("run_id") != run_id:
-                return _error(request, "本轮尚无成功保存的带 ID 主清单，请先调用 write_todos。")
+                return _error(request, "本轮尚无成功保存的带 ID 主清单。")
             confirmed = [{key: value for key, value in todo.items() if key != "id"}
                          for todo in binding.get("todos", [])]
             if _value(request.state, "todos") != confirmed:
-                return _error(request, "主清单与已确认的 ID 状态不一致，请重新调用 write_todos。")
+                return _error(request, "主清单与已确认的 ID 状态不一致。")
             # A failed latest update cannot reuse an earlier successful write.
             latest = next((call for message in reversed(_value(request.state, "messages", []) or [])
                            if isinstance(message, AIMessage) for call in reversed(message.tool_calls)
                            if call["name"] == TODO_TOOL), None)
             if latest is None or latest.get("id") != binding.get("write_call_id"):
-                return _error(request, "最新主清单尚未成功保存，请重试 write_todos 后再委派。")
+                return _error(request, "最新主清单尚未成功保存。")
             parent = next((todo for todo in binding.get("todos", [])
                            if todo["id"] == parsed.parent_todo_id), None)
             if parent is None or parent["status"] != "in_progress":
-                return _error(request, "parent_todo_id 必须指向本轮主清单中 in_progress 的待办，请先更新清单。")
+                return _error(request, "parent_todo_id 必须指向本轮主清单中 in_progress 的待办。")
             arguments.pop("parent_todo_id")
             call_id = request.tool_call["id"]
             role = str(arguments.get("subagent_type") or "")
@@ -234,9 +234,9 @@ class TodoBindingMiddleware(AgentMiddleware, MiddlewareProvider):
 
         todos = parsed.model_dump()["todos"]
         if len({todo["id"] for todo in todos}) != len(todos):
-            return _error(request, "主待办 id 重复，请为不同事项使用唯一 ID。")
+            return _error(request, "主待办 id 重复。")
         if sum(call["name"] == TODO_TOOL for call in batch) > 1:
-            return _error(request, "请单独更新一次 write_todos，禁止同批多次覆盖主清单。")
+            return _error(request, "禁止同批多次覆盖主清单。")
         arguments["todos"] = [{key: value for key, value in todo.items() if key != "id"}
                               for todo in todos]
         result = await handler(request.override(tool_call={**request.tool_call, "args": arguments}))

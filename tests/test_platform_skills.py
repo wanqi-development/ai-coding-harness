@@ -153,7 +153,7 @@ class _TrialModel(BaseChatModel):
             assert messages[-1].status == "error"
             assert "private" not in messages[-1].content
             assert any(
-                item["field"] == "version" for item in json.loads(messages[-1].content)["fields"]
+                item["field"] == ["version"] for item in json.loads(messages[-1].content)["details"]["errors"]
             )
             reply = AIMessage(
                 content="",
@@ -190,7 +190,7 @@ class _TrialModel(BaseChatModel):
             and messages[-1].tool_call_id == "render-invalid"
         ):
             assert messages[-1].status == "error"
-            assert json.loads(messages[-1].content)["fields"][0]["field"] == "path"
+            assert json.loads(messages[-1].content)["details"]["errors"][0]["field"] == ["path"]
             assert "trial-private-file" not in messages[-1].content
             reply = AIMessage(
                 content="",
