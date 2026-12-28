@@ -6,7 +6,7 @@
  * store）。这一版把它摆到界面上，内容与中间件读的**是同一份**（StoreBackend 上那把 key）。
  *
  * 三条口径：
- * - **只读**：QA 可写分析文档，coding 主控可写缺口/约束；PR 头由平台同步，
+ * - **只读**：系统按 PR 目标分支生成和刷新记忆，
  *   面板只提供查看，不提供编辑；
  * - 「重新读取」按钮只是重新拉一次接口（记忆可能刚被别的轮次改过），不会去动记忆本身；
  * - 没写过记忆的仓库是**空态**（`content === null`），不是错误。
@@ -124,7 +124,7 @@ watch(() => props.sessionId, load, { immediate: true })
 
       <!-- 空态：这个仓库还没写过记忆（不是「写了个空文件」，也不是错误） -->
       <p v-if="snapshot.content === null" class="repo-hint">
-        这个仓库还没有仓库记忆 —— QA 分析、coding 收尾或「刷新仓库记忆」都可以首建。
+        首次使用时，系统会根据 PR 目标分支生成仓库记忆。也可以在对话中要求「刷新仓库记忆」。
       </p>
       <div v-else class="memory-layout">
         <aside class="memory-tree" role="tree" aria-label="仓库记忆目录">

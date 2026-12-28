@@ -508,8 +508,8 @@ def test_the_template_separates_confirmed_gaps_from_potential_risks():
     assert "已确认缺失或尚未完成" in text
     assert "### 当前风险" in text
     assert "潜在不利后果" in text
-    assert 'save_repo_memory(kind="gaps", ...)' in text
-    assert 'save_repo_memory(kind="risks", ...)' in text
+    assert "save_repo_memory" not in text
+    assert "refreshRepositoryMemory" in text
     assert "必须提供 `source_paths` 或 `verified_commit`" in text
 
 

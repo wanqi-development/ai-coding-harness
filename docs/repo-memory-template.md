@@ -56,10 +56,9 @@ flowchart LR
 
 ## 写入权限
 
-- QA：可写经过代码验证的 profile、目录、架构、领域、功能、契约、运维、缺口和风险文档；
-  缺口与风险必须提供 `source_paths` 或 `verified_commit`，不能写长期决策。
-- Plan、planner、coder、reviewer：只读，不写仓库记忆。
-- Coding 主控：可写分析文档、当前缺口、当前风险和长期约束；PR 历史由平台维护。
+- 所有对话角色只读共享记忆。平台按 PR 创建目标分支初始化，确认合并后增量刷新。
+- 用户明确要求全量核验时，由 Coding 主控调用 `refreshRepositoryMemory(session_repo_id)`。
+- 不从任务分支或工作树写回。PR 历史由平台独立维护。缺口与风险必须提供 `source_paths` 或 `verified_commit`。
 
 ---
 
@@ -83,7 +82,7 @@ flowchart LR
   - **状态**：{未开始 | 进行中 | 阻塞}
   - **证据**：`{src/path}`，说明缺口的判断依据
 
-存放在 `working/gaps.md`，用 `save_repo_memory(kind="gaps", ...)` 更新。
+存放在 `working/gaps.md`，由系统按目标分支核验后更新。
 
 ### 当前风险
 
@@ -97,7 +96,7 @@ flowchart LR
   - **状态**：{待处理 | 已缓解 | 已接受}
   - **证据**：`{src/path}`，说明判断依据
 
-存放在 `working/risks.md`，用 `save_repo_memory(kind="risks", ...)` 更新。
+存放在 `working/risks.md`，由系统按目标分支核验后更新。
 
 `gaps` 和 `risks` 都必须提供 `source_paths` 或 `verified_commit`。
 
@@ -156,6 +155,4 @@ operations/    decisions/  working/  history/
 - `working/decisions.md`：长期约束摘要。
 - `history/changes.md`：按 PR 记录的近期变化，只保留短摘要。
 
-写入统一使用文档级
-`save_repo_memory(kind, slug, title, content, summary, domain, ...)`。不要让模型自由决定路径；
-平台负责路径、长度、索引和 PR 状态。
+平台校验文档路径、代码证据与长度，统一发布主索引和详情文档。

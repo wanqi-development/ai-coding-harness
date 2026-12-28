@@ -834,8 +834,7 @@ async def get_memory(session_id: str, request: Request, session_repo_id: int | N
     记忆原先只活在系统提示词里 —— 模型看得到、用户看不到。这里把它显示出来（右栏「记忆」
     标签）：读的是 StoreBackend 上那一份，与中间件读写的是**同一个 key**。
 
-    **不提供写入、也不提供手动刷新**：QA 可写经过代码验证的分析文档，coding 主控可写
-    缺口和长期约束；平台维护 PR 头。界面只读，要更新就走对话。
+    面板只读。系统负责首次初始化及合并后的刷新，用户可以在对话中明确要求全量核验。
     """
     session = await resolve_session(request, session_id)
     repo = _target_repo(session, session_repo_id)
