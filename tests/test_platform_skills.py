@@ -1106,7 +1106,7 @@ async def test_turn_skill_snapshot_reuses_all_publications_across_roles(monkeypa
     ]
     runtime = SimpleNamespace(context=context)
     for role in ("qa", "orchestrate", "planner", "coder"):
-        middleware = role_skills.RoleSkillsMiddleware(None, "/skills", role)
+        middleware = role_skills.RoleSkillsMiddleware(None, "/skills", role, database=None)
         state = await middleware.abefore_agent({}, runtime, {})
         assert [item["name"] for item in state["skills_metadata"]] == (["compile"] if role == "coder" else [])
     query.assert_awaited_once()

@@ -45,6 +45,7 @@ from ai_coding_harness.agent.middleware.fallback import (
     reset_circuits,
 )
 from ai_coding_harness.agent.middleware.logging import LoggingMiddleware
+from ai_coding_harness.agent.middleware.todo_binding import TodoBindingMiddleware
 from ai_coding_harness.agent.model_errors import is_retryable_model_error
 from ai_coding_harness.agent.profiles import ORCHESTRATE_FORM
 from ai_coding_harness.agent.subagents import build_subagents
@@ -840,7 +841,9 @@ class TestWiring:
         model = _model("glm-5.3-flash")
         stack = graph_middleware(MAIN_AGENT, model)
 
-        assert isinstance(stack[-6], HistoryRepairMiddleware)
+        assert not any(isinstance(item, FallbackMiddleware) for item in stack)
+        assert isinstance(stack[-7], HistoryRepairMiddleware)
+        assert isinstance(stack[-6], TodoBindingMiddleware)
         assert isinstance(stack[-5], ReasoningHistoryMiddleware)
         assert isinstance(stack[-4], StreamUsageMiddleware)
         assert isinstance(stack[-3], ExecutionModelAuditMiddleware)

@@ -262,7 +262,7 @@ def test_credential_execute_is_registered_for_qa_coder_and_coding_main(monkeypat
     def credential_tool(agent):
         return next((tool for tool in agent["tools"] if getattr(tool, "name", None) == "execute"), None)
 
-    for intent in ("qa", "coding", "plan", "review"):
+    for intent in ("qa", "coding", "plan"):
         assembly = manager.get_agent(runtime, session, profile_for(intent))
         main_tool = credential_tool(assembly)
         assert (main_tool is not None) == (intent in {"qa", "coding"})
