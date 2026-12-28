@@ -11,10 +11,9 @@ from unittest.mock import AsyncMock
 from uuid import uuid4
 
 import pytest
-from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from ai_coding_harness.config import Settings
-from ai_coding_harness.db import Base, dao
+from ai_coding_harness.db import dao
 from ai_coding_harness.db.dao.session_repositories import (
     add_binding,
     list_bindings,
@@ -23,29 +22,14 @@ from ai_coding_harness.db.dao.session_repositories import (
 from ai_coding_harness.db.models import User
 from ai_coding_harness.session.context import Session
 from ai_coding_harness.tools.work_task import WorkTaskContext, build_work_task_tools
-from tests.postgres_database import postgres_url
+from tests.postgres_database import PostgresTestDatabase, postgres_url
 from tests.turn_context import tool_config, turn_context
 
 
 @asynccontextmanager
 async def _database(tmp_path: Path):
-    engine = create_async_engine(postgres_url())
-    factory = async_sessionmaker(engine, expire_on_commit=False)
-    async with engine.begin() as connection:
-        await connection.run_sync(Base.metadata.create_all)
-
-    class _Db:
-        @asynccontextmanager
-        async def session(self):
-            async with factory() as session:
-                try:
-                    yield session
-                    await session.commit()
-                except Exception:
-                    await session.rollback()
-                    raise
-
-    db = _Db()
+    db = PostgresTestDatabase(Settings(_env_file=None, database_url=postgres_url()))
+    await db.prepare()
     async with db.session() as session:
         row = User(username="owner")
         session.add(row)
@@ -62,7 +46,7 @@ async def _database(tmp_path: Path):
     try:
         yield db, user_id
     finally:
-        await engine.dispose()
+        await db.dispose()
 
 
 def _tool(db, user_id: int, name: str):
