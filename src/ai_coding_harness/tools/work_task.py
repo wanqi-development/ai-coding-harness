@@ -133,21 +133,29 @@ class DocumentTarget(BaseModel):
     requirement: str = Field(min_length=1, description="用户明确要求的独立文档变更")
 
 
-class OpenWorkTaskTarget(BaseModel):
+class _OpenTarget(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
-    task_id: PositiveInt | None = Field(None, description="要复用的已有任务编号")
-    plan_id: PositiveInt | None = Field(None, description="已确定的方案编号")
-    session_repo_id: PositiveInt | None = Field(None, description="指定 PR 所属的会话仓库编号")
-    pr_number: PositiveInt | None = Field(None, description="需要处理的 PR 编号")
-    document: DocumentTarget | None = Field(None, description="独立文档变更，仅在创建新文档任务时传入")
 
-    @model_validator(mode="after")
-    def validate_target(self):
-        if sum(bool(x) for x in (self.task_id, self.plan_id, self.pr_number, self.document)) != 1:
-            raise ValueError("请选择任务、方案、PR 或独立文档中的一个目标。")
-        if bool(self.pr_number) != bool(self.session_repo_id):
-            raise ValueError("PR 必须同时指定 session_repo_id 和 pr_number。")
-        return self
+
+class ExistingTaskTarget(_OpenTarget):
+    task_id: PositiveInt = Field(description="要复用的已有任务编号")
+
+
+class PlanTaskTarget(_OpenTarget):
+    plan_id: PositiveInt = Field(description="已确定的方案编号")
+
+
+class PullRequestTaskTarget(_OpenTarget):
+    session_repo_id: PositiveInt = Field(description="指定 PR 所属的会话仓库编号")
+    pr_number: PositiveInt = Field(description="需要处理的 PR 编号")
+
+
+class DocumentTaskTarget(_OpenTarget):
+    document: DocumentTarget = Field(description="独立文档变更，仅在创建新文档任务时传入")
+
+
+# Required keys and extra="forbid" make the four JSON Schema alternatives disjoint.
+WorkTaskTarget = ExistingTaskTarget | PlanTaskTarget | PullRequestTaskTarget | DocumentTaskTarget
 
 
 class DispatchArgs(BaseModel):
@@ -162,8 +170,7 @@ class DispatchArgs(BaseModel):
 
 
 class OpenWorkTaskArgs(DispatchArgs):
-    model_config = ConfigDict(extra="forbid")
-    target: OpenWorkTaskTarget = Field(description="创建或复用工作任务的唯一目标")
+    target: WorkTaskTarget = Field(description="创建或复用任务，已有任务、方案、PR、独立文档四选一，不混用字段")
 
 
 class GetWorkTaskArgs(BaseModel):
@@ -261,9 +268,9 @@ def build_work_task_tools(ctx: WorkTaskContext) -> list[BaseTool]:
             return _json([dao.work_task_payload(task, await dao.submissions_for(db, task.id)) for task in tasks])
 
     @tool(args_schema=OpenWorkTaskArgs)
-    async def openWorkTask(target: OpenWorkTaskTarget, runtime: ToolRuntime = None) -> str:
+    async def openWorkTask(target: WorkTaskTarget, runtime: ToolRuntime = None) -> str:
         """唯一创建或复用并绑定任务的入口。目标明确时直接打开，目标不明确先用 getWorkTask 查询。不启动方案，不授予写权限。"""
-        return await dispatch(runtime, target=target.model_dump(exclude_none=True))
+        return await dispatch(runtime, target=target.model_dump())
 
     @tool(args_schema=RepositoryArgs)
     async def inspectRepository(session_repo_id: int, runtime: ToolRuntime = None) -> str:
