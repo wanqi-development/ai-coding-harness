@@ -56,13 +56,26 @@ def test_upgrade_existing_pulls_and_rollback():
             for statement in (
                 "UPDATE pull_requests SET memory_status='completed' WHERE id=11",
                 "UPDATE pull_requests SET memory_status='pending' WHERE id=12",
+                "UPDATE pull_requests SET memory_synced_at=now() WHERE id=14",
                 "INSERT INTO repository_memory_states(repository_id,base_ref,status) VALUES(3,'main','ready')",
+                "INSERT INTO repository_memory_states(repository_id,base_ref) VALUES(3,'  ')",
+                "INSERT INTO repository_memory_states(repository_id,base_ref,version) VALUES(3,'main',-1)",
+                "INSERT INTO repository_memory_states(repository_id,base_ref) VALUES(4,'main')",
+                """INSERT INTO repository_memory_states
+                   (repository_id,base_ref,status,commit_sha,initialized_at,refreshed_at)
+                   VALUES(3,'main','ready','bad',now(),now())""",
             ):
                 with pytest.raises(sa.exc.IntegrityError), db.begin_nested():
                     q(statement)
+            q("""INSERT INTO repository_memory_states
+                    (repository_id,base_ref,status,commit_sha,initialized_at,refreshed_at,pr_scanned_until)
+                    VALUES(3,'main','ready',repeat('a',40),now(),now(),now());
+                 UPDATE pull_requests SET memory_status='completed',memory_synced_at=now() WHERE id=11""")
             revision.module.downgrade()
             assert snapshot() == original
             revision.module.upgrade()
-            assert q("SELECT synced_head_sha FROM pull_requests WHERE id=11").scalar_one() == "old"
+            assert q("SELECT synced_head_sha,memory_status FROM pull_requests WHERE id=11").one() == (
+                "old", "pending",
+            )
     finally:
         engine.dispose()
