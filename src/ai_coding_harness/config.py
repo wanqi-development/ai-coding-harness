@@ -786,11 +786,7 @@ class Settings(BaseSettings):
         )
 
     def default_branch_for(self, platform: Platform) -> str:
-        """该平台常见的默认基准分支：Gitee 多为 ``master``、GitHub 多为 ``main``。
-
-        目前只作为**口径**存在（实际 base 一直由模型给工具的入参决定），放在这里是为了
-        将来要读它时只有一个出处。
-        """
+        """读取平台基准分支配置。留空时由调用方探测仓库的远程默认分支。"""
         return (
             self.github_base_branch
             if platform is Platform.GITHUB

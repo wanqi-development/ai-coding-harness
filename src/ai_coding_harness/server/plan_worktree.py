@@ -57,9 +57,12 @@ fi
 """
 
 
-def repository_command(worktree: PlanWorktree, url: str, *, primary_branch: str = "") -> str:
-    """Initialize the base clone, verify origin, and report the current target head."""
-    return repository_checkout_command(worktree.repository, url, primary_branch=primary_branch)
+def repository_base(stdout: str, configured: str) -> tuple[str, str]:
+    lines = stdout.splitlines()
+    if (len(lines) != 2 or not lines[0] or not _SHA.fullmatch(lines[1])
+            or (configured and lines[0] != configured)):
+        raise ValueError("仓库返回的基准分支或提交与请求不符。")
+    return lines[0], lines[1]
 
 
 def repository_checkout_command(repository: PurePosixPath, url: str, *, primary_branch: str = "") -> str:
@@ -74,11 +77,12 @@ fi
 [ ! -L "$repo" ] && [ -d "$repo/.git" ]
 [ "$(git -C "$repo" remote get-url origin)" = "$url" ]
 if [ -z "$base" ]; then
-  base=$(git -C "$repo" symbolic-ref refs/remotes/origin/HEAD)
-  base=${{base#refs/remotes/origin/}}
+  remote=$(git -C "$repo" -c credential.helper= ls-remote --symref origin HEAD)
+  base=$(printf '%s\\n' "$remote" | awk '$1 == "ref:" && $3 == "HEAD" && index($2, "refs/heads/") == 1 {{print substr($2, 12)}}')
+  [ -n "$base" ]
 fi
 git check-ref-format --branch "$base" >/dev/null
 git -C "$repo" -c credential.helper= fetch -- origin "refs/heads/$base" >&2
 printf '%s\n' "$base"
-git -C "$repo" rev-parse FETCH_HEAD
+git -C "$repo" rev-parse --verify 'FETCH_HEAD^{{commit}}'
 """

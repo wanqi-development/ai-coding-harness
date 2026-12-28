@@ -23,8 +23,8 @@ from ai_coding_harness.sandbox.proxy import OpenSandboxProxy
 from ai_coding_harness.server.plan_delivery import list_repository_stages, next_repository_stage
 from ai_coding_harness.server.plan_worktree import (
     PlanWorktree,
+    repository_base,
     repository_checkout_command,
-    repository_command,
 )
 from ai_coding_harness.session.context import Session
 from ai_coding_harness.session.sandbox_runtime import SandboxRuntime
@@ -152,6 +152,29 @@ class WorkspaceManager:
         return await self.prepare_checkout(session, runtime, row, pinned=pinned,
                                            existing=delivery_only or resume_approval)
 
+    async def resolve_repository_base(
+        self, scoped: Session, runtime: SandboxRuntime,
+    ) -> tuple[str, str]:
+        """Fetch a verified base for a new task or memory snapshot without changing HEAD."""
+        binding, repo = scoped.target_binding, scoped.repo
+        if binding is None or repo is None:
+            raise ValueError("请先确定目标仓库。")
+        settings = self._settings
+        if scoped.runtime_settings is not None:
+            if scoped.runtime_settings.user_id != (scoped.user_id or 0):
+                raise ValueError("仓库基准配置与当前用户不一致。")
+            settings = settings_for_user(settings, scoped.runtime_settings)
+        configured = settings.default_branch_for(repo.platform).strip()
+        result = await runtime.sandbox.run(
+            repository_checkout_command(
+                self._root / binding.checkout_subdir, repo.web_url, primary_branch=configured,
+            ),
+            timeout=timedelta(seconds=180),
+        )
+        if result.exit_code != 0:
+            raise ValueError("无法更新仓库基准分支，请检查目标分支配置及仓库权限。")
+        return repository_base(result.stdout or "", configured)
+
     async def prepare_checkout(self, session, runtime, row, *, pinned=None, existing=False):
         binding = session.get_repository(row.session_repo_id)
         scoped = session.for_repository(binding.id)
@@ -166,14 +189,7 @@ class WorkspaceManager:
             # the identity of an existing worktree or require another fetch.
             base_ref, base_commit = pinned.base_ref, pinned.base_commit
         else:
-            base = await runtime.sandbox.run(
-                repository_command(worktree, scoped.repo.web_url),
-                timeout=timedelta(seconds=180),
-            )
-            lines = (base.stdout or "").splitlines()
-            if base.exit_code != 0 or len(lines) != 2:
-                raise ValueError("无法更新方案基准分支，请检查仓库权限及工作区。")
-            base_ref, base_commit = lines
+            base_ref, base_commit = await self.resolve_repository_base(scoped, runtime)
         command = worktree.ensure_command(
             base_commit, require_existing=pinned is not None or existing,
         )
