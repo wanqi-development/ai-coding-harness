@@ -104,7 +104,10 @@ class TurnContinuation:
             pr_refs=pr.refs,
             stream={
                 "text": result.text,
-                "parts": _redacted_parts(result.parts, terms),
+                "parts": _redacted_parts([
+                    *({"kind": "progress_text", "content": item} for item in getattr(result, "progress", ())),
+                    *result.parts,
+                ], terms),
                 "run_events": result.run_events,
                 "usage": collector.run_log.usage_snapshot(),
                 "todo_state": getattr(collector, "todo_checkpoint", dict)(),

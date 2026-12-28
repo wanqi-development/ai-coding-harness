@@ -21,6 +21,7 @@ from ai_coding_harness.server.output_run_context import (
     current_execution_id,
     current_execution_outcome,
     current_logical_run,
+    current_notice_writer,
 )
 from ai_coding_harness.server.run_frame_writer import QueuedRunOutput, RunFrameWriter
 from ai_coding_harness.server.run_queue import AgentJob, ChatJob, ResumeJob
@@ -133,6 +134,7 @@ class WorkerRunHub:
         )
 
         output = QueuedRunOutput(writer)
+        notice_token = current_notice_writer.set(output.notice)
         execution_token = current_execution_id.set(run.execution_id)
         run_token = current_logical_run.set(job.run_id)
         outcome = ExecutionOutcome()
@@ -190,6 +192,7 @@ class WorkerRunHub:
             outcome.status = ExecutionStatus.FAILED
             output.offer({"type": "error", "error": RUN_ERROR_MESSAGE})
         finally:
+            current_notice_writer.reset(notice_token)
             current_logical_run.reset(run_token)
             current_execution_id.reset(execution_token)
             current_execution_outcome.reset(outcome_token)

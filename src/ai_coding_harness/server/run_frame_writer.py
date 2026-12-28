@@ -87,11 +87,11 @@ class RunFrameWriter:
 
 
 class QueuedRunOutput:
-    """Best-effort live delivery: never backpressure the Agent on Redis I/O."""
+    """Best-effort frames, with explicit delivery barriers for workspace notices."""
 
     def __init__(self, writer: RunFrameWriter, *, capacity: int = 256) -> None:
         self._writer = writer
-        self._queue: asyncio.Queue[dict[str, Any] | None] = asyncio.Queue(maxsize=capacity)
+        self._queue: asyncio.Queue[dict[str, Any] | tuple[str, asyncio.Future[None]] | None] = asyncio.Queue(maxsize=capacity)
         self._task = asyncio.create_task(self._consume())
         self._aborted = False
 
@@ -105,11 +105,26 @@ class QueuedRunOutput:
             logger.warning("输出队列已满，停止本轮直播；会话继续执行并落库")
             self._task.cancel()
 
+    async def notice(self, message: str) -> bool:
+        ack = asyncio.get_running_loop().create_future()
+        try:
+            self._queue.put_nowait((message, ack))
+        except asyncio.QueueFull:
+            return False
+        done, _ = await asyncio.wait({ack, self._task}, timeout=10, return_when=asyncio.FIRST_COMPLETED)
+        return ack in done
+
     async def _consume(self) -> None:
         complete = False
         try:
             while (frame := await self._queue.get()) is not None:
-                await self._writer.push(frame)
+                if isinstance(frame, tuple):
+                    message, ack = frame
+                    await self._writer.push({"type": "progress_text", "content": message})
+                    await self._writer.flush()
+                    ack.set_result(None)
+                else:
+                    await self._writer.push(frame)
             await self._writer.flush()
             complete = True
         except Exception:

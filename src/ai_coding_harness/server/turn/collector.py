@@ -110,11 +110,18 @@ class TurnStreamCollector:
         for part in saved.get("parts", []):
             if part["kind"] == "text":
                 self._translator.parts.add_text(part["content"])
+            elif part["kind"] == "progress_text":
+                self._progress.append(part["content"])
             elif part["kind"] == "todos":
                 self._translator.parts.set_todos(part["items"])
         self._translator.restore(saved.get("todo_state") or {})
         self._names = ToolNames()
         self._delegated: dict[str, str] = {}
+
+    def workspace_notice(self, message: str) -> str:
+        safe = redact(message, self._terms)
+        self._progress.append(safe)
+        return safe
 
     def feed(self, event: dict) -> Iterator[dict | StreamSignal | ToolFinished]:
         method = method_of(event)

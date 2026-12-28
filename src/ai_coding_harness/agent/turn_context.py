@@ -20,6 +20,8 @@ from ai_coding_harness.agent.todo_state import TodoBindings
 from ai_coding_harness.backends.user_preferences import TurnPreferences
 
 if TYPE_CHECKING:
+    from collections.abc import Awaitable, Callable
+
     from ai_coding_harness.observability.execution_audit import ExecutionRecorder
     from ai_coding_harness.server.turn.binding_service import WorkspaceBindingService
     from ai_coding_harness.session.context import Session
@@ -64,6 +66,7 @@ class TurnEvents:
     """Transient notifications emitted after a successful tool transaction."""
 
     def __init__(self) -> None:
+        self.workspace_notice: Callable[[str], Awaitable[bool]] | None = None
         self._pending: list[dict[str, object]] = []
 
     def review_saved(self, payload: dict) -> None:
