@@ -76,6 +76,8 @@ async def publish_documents(store, files, index, publication):
     keys = sorted(set(files) | owned.keys())
     previous = await store.abatch([GetOp(MEMORIES_NAMESPACE, key) for key in keys])
     writes = []
+    root = index.removesuffix("index.md")
+    changes = {"added": [], "modified": [], "removed": []}
     for key, old in zip(keys, previous, strict=True):
         if old is not None:
             if key.endswith(_INDEPENDENT):
@@ -85,7 +87,15 @@ async def publish_documents(store, files, index, publication):
             writes.append(PutOp(("memory_backups", str(publication.version)), key, old.value))
         if key in files and not key.endswith(_INDEPENDENT):
             publication.digests[key] = _digest(files[key])
+        if not key.endswith(_INDEPENDENT):
+            if old is None and key in files:
+                changes["added"].append(key.removeprefix(root))
+            elif old is not None and key not in files:
+                changes["removed"].append(key.removeprefix(root))
+            elif old is not None and _digest(old.value) != publication.digests[key]:
+                changes["modified"].append(key.removeprefix(root))
         # A missing file is a deletion only if this repository previously published it.
         writes.append(PutOp(MEMORIES_NAMESPACE, key, files.get(key)))
     writes.append(PutOp(_RECEIPTS, index, publication.model_dump(mode="json")))
     await store.abatch(writes)
+    return changes
