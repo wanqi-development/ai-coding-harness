@@ -273,3 +273,21 @@ async def test_confirmed_todo_ids_survive_redis_projection_and_refresh(redis_nam
     assert latest["items"] == sink.snapshot().record_parts("", ())[-1]["items"]
     assert latest["items"][0]["id"] == "t2"
     assert latest["items"][0]["children"][0]["id"] == "call-a.0"
+
+
+async def test_replay_keeps_original_plan_record_and_each_changed_resource(redis_namespace):
+    redis, prefix = redis_namespace
+    output = RedisStreamRunBuffer(redis, prefix=prefix, ttl_seconds=30, max_frames=2)
+    key = run_buffer_key("session", "execution")
+    events = [
+        {"type": "plan_changed", "plan_id": 2, "record_id": 8, "change_id": "first"},
+        {"type": "plan_changed", "plan_id": 9, "change_id": "other"},
+        {"type": "memory_changed", "repository_id": 2, "change_id": "publish"},
+        {"type": "plan_changed", "plan_id": 2, "change_id": "progress"},
+        {"type": "done", "paused": True},
+    ]
+    for event in events:
+        await output.append(key, event)
+    snapshot = await output.snapshot(key)
+    assert snapshot["last_seq"] == len(events)
+    assert snapshot["events"] == events

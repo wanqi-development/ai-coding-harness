@@ -9,19 +9,25 @@ coder 可以**读**评论（自己拉审查原文）、但只回报、不自己�
 
 from __future__ import annotations
 
+import json
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
+from langchain_core.tools import BaseTool
 
+from ai_coding_harness.agent.chat_model import ReasoningContentChatOpenAI
 from ai_coding_harness.agent.profiles import (
     ORCHESTRATE_FORM,
     PLAN_FORM,
     QA_FORM,
 )
+from ai_coding_harness.agent.tokens.model_observation import ObservedChatAnthropic
 from ai_coding_harness.config import Settings
 from ai_coding_harness.session.sandbox_runtime import SandboxRuntime
 from ai_coding_harness.session.task_context import TaskContext
 from ai_coding_harness.session.workspace import Workspace
+from ai_coding_harness.tools.environment import build_environment_tools
 from ai_coding_harness.tools.git import GiteeRepo
 from ai_coding_harness.tools.handoff import HandoffContext
 from ai_coding_harness.tools.register import build_main_tools, build_subagent_tools
@@ -251,3 +257,59 @@ async def test_same_role_tool_names_and_schemas_without_database_or_checkout(for
     for name in present:
         assert absent[name].args == present[name].args
     assert "数据库" in await absent["getWorkTask"].ainvoke({})
+
+
+@pytest.mark.parametrize("role", [QA_FORM, PLAN_FORM, ORCHESTRATE_FORM, "planner", "coder", "reviewer"])
+def test_registered_role_tools_bind_offline_for_both_providers(role):
+    session = single_repo_session("s", 1, REPO, user_id=1)
+    args = (Settings(_env_file=None), _fake("search"), _fake("fetch"), session, SandboxRuntime(None, _fake_backend()))
+    if role in (QA_FORM, PLAN_FORM, ORCHESTRATE_FORM):
+        registered = build_main_tools(*args, database=object(), form=role, handoff=_handoff(role))
+    else:
+        registered = build_subagent_tools(role, *args, database=object())
+    tools = [item for item in registered if isinstance(item, BaseTool)]
+    names = [item.name for item in tools]
+    assert len(names) == len(set(names)) and "read_repo_memory" in names
+    assert not set(names).intersection({"startTaskWork", "startTaskGit", "inspectRepository",
+                                        "prepareTaskRepository", "latestReview", "recordTaskSubmission"})
+    options = {"model": "test", "api_key": "test", "base_url": "https://offline.test"}
+    openai = ReasoningContentChatOpenAI(**options).bind_tools(tools).kwargs["tools"]
+    anthropic = ObservedChatAnthropic(**options).bind_tools(tools).kwargs["tools"]
+    for name, left, right in zip(names, openai, anthropic, strict=True):
+        assert name == left["function"]["name"] == right["name"]
+        a, b = left["function"]["parameters"], right["input_schema"]
+        assert a["type"] == b["type"] == "object"
+        assert set(a.get("required", [])) == set(b.get("required", []))
+        assert set(a["properties"]) == set(b["properties"])
+        assert not {"runtime", "tool_call_id", "allowed_actions"} & a["properties"].keys()
+
+
+async def test_missing_services_and_invalid_inputs_are_fact_only_errors():
+    session = single_repo_session("s", 1, REPO, user_id=1)
+    args = (Settings(_env_file=None), _fake("search"), _fake("fetch"), session, SandboxRuntime(None, _fake_backend()))
+    tools = {item.name: item for item in build_main_tools(*args)}
+    for name, params, code in (
+        ("getWorkTask", {}, "SERVICE_UNAVAILABLE"),
+        ("openWorkTask", {"target": {"unknown_secret": "private_value"}}, "INVALID_ARGUMENTS"),
+        ("refreshRepositoryMemory", {"session_repo_id": 1}, "SERVICE_UNAVAILABLE"),
+        ("read_repo_memory", {"path": "index.md"}, "MEMORY_UNAVAILABLE"),
+    ):
+        error = json.loads(await tools[name].ainvoke(params))
+        assert error["ok"] is False and error["code"] == code
+        assert error["message"] and set(error) <= {"ok", "code", "message", "details"}
+        assert "unknown_secret" not in str(error) and "private_value" not in str(error)
+
+
+@pytest.mark.parametrize("exception", [False, True])
+async def test_environment_probe_does_not_expose_raw_failure(exception):
+    probe = AsyncMock(return_value=SimpleNamespace(exit_code=2, output="private_output"))
+    if exception:
+        probe.side_effect = RuntimeError("private_error")
+    [tool] = build_environment_tools(SimpleNamespace(aexecute=probe), "/project")
+    invalid = json.loads(await tool.ainvoke({"commands": ["private_input;"]}))
+    assert invalid["code"] == "INVALID_ARGUMENTS" and "private_input" not in str(invalid)
+    probe.assert_not_awaited()
+    result = json.loads(await tool.ainvoke({}))
+    assert result["ok"] is False and result["code"] == "PROBE_FAILED"
+    assert result["details"] == ({"error_type": "RuntimeError"} if exception else {"exit_code": 2})
+    assert "private_" not in str(result)
