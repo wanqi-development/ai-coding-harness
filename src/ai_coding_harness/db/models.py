@@ -656,6 +656,8 @@ class WorkTaskRepository(Base):
     __tablename__ = "work_task_repositories"
     __table_args__ = (
         UniqueConstraint("pull_request_id", name="work_task_pull_uq"),
+        CheckConstraint("workspace_version = 1 OR (workspace_version = 0 AND NOT prepared)",
+                        name="work_task_repository_version_ck"),
         CheckConstraint(
             "NOT prepared OR (branch ~ '[^[:space:]]' AND base_ref ~ '[^[:space:]]' "
             "AND base_commit ~ '[^[:space:]]')", name="work_task_repositories_prepared_ck",
@@ -669,6 +671,7 @@ class WorkTaskRepository(Base):
     )
     pull: Mapped[PullRequest | None] = relationship(lazy="selectin")
     task: Mapped[WorkTask] = relationship(back_populates="repositories", lazy="joined", innerjoin=True)
+    workspace_version: Mapped[int] = mapped_column(Integer, server_default="1")
     prepared: Mapped[bool] = mapped_column(Boolean, server_default=sa_false())
     base_commit: Mapped[str] = mapped_column(Text, server_default="")
     branch: Mapped[str] = mapped_column(

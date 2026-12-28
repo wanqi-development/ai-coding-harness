@@ -31,6 +31,13 @@ from ai_coding_harness.session.task_context import TaskContext
 from ai_coding_harness.session.user_runtime import settings_for_user
 
 
+def check_workspace_version(row, repository_id: int | None = None) -> None:
+    """External PRs retain their own branch. Linked checkouts must use the task namespace."""
+    if row.workspace_version != 1 or (
+        repository_id is not None and row.branch and row.branch != f"harness/task-{row.task_id}-repo-{repository_id}"
+    ):
+        raise ValueError("历史工作区不支持自动初始化或接管，请使用新任务。")
+
 
 def default_repo_dir(settings: Settings, session: Session) -> str:
     """Use a bound repository's checkout, or the sandbox project root before binding."""
@@ -175,6 +182,7 @@ class WorkspaceManager:
         binding = session.get_repository(row.session_repo_id)
         scoped = session.for_repository(binding.id)
         plan_id = row.task.plan_id
+        check_workspace_version(row, binding.repository_id)
         worktree = PlanWorktree(self._root, row.task_id, binding.repository_id)
         if row.prepared:
             pinned = row

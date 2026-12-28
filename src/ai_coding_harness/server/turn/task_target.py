@@ -7,6 +7,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from ai_coding_harness.db import dao
 from ai_coding_harness.db.dao.pull_requests import PR_SOURCE_EXTERNAL, PR_SOURCE_UNKNOWN
 from ai_coding_harness.session.task_context import TaskOperation
+from ai_coding_harness.session.workspace import check_workspace_version
 
 
 class WorkTarget(BaseModel):
@@ -39,6 +40,7 @@ async def bind_work_target(manager, database, records, session, runtime, target:
         row = next((item for item in rows if item.session_repo_id == key), None)
         if row is None or row.task.status not in dao.ACTIVE_TASK_STATUSES:
             raise ValueError("当前任务缺少唯一匹配的 session_repo_id。")
+        check_workspace_version(row)
         plan_id = row.task.plan_id
         if target.operation == "deliver" and not row.prepared:
             raise ValueError("Git 操作只能复用已准备的任务工作区。")

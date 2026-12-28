@@ -17,7 +17,7 @@ from ai_coding_harness.db.models import (
     WorkTask,
     WorkTaskRepository,
 )
-from ai_coding_harness.session.workspace import Workspace
+from ai_coding_harness.session.workspace import Workspace, check_workspace_version
 
 
 @dataclass(frozen=True)
@@ -109,6 +109,7 @@ async def _resolve(db, session, target, review_id, saved):
     if len(rows) != 1:
         raise BindingError("REVIEW_TARGET_AMBIGUOUS", "审查无法关联唯一任务，请核对 task_id 及审查来源。")
     row, submission = rows[0]
+    check_workspace_version(row)
     parent = row.task
     identity = row.identity
     if (parent.status not in dao.ACTIVE_TASK_STATUSES or row.session_repo_id not in session.repositories
