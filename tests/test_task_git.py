@@ -25,7 +25,7 @@ from tests.test_work_tasks import _context, _database, _invoke
 
 
 @pytest.fixture
-async def linked(tmp_path):
+async def linked(tmp_path, request):
     git_shell = Path(GIT).resolve().parent.parent / "bin" / "sh.exe"
     shell = str(git_shell) if git_shell.is_file() else shutil.which("sh")
     if not shell:
@@ -34,6 +34,10 @@ async def linked(tmp_path):
     origin.mkdir()
     git(origin, "init", "-q", "-b", "main")
     git(origin, "commit", "--allow-empty", "-qm", "base")
+    if getattr(request, "param", None) == "bare":
+        seed = tmp_path / "seed"
+        origin.rename(seed)
+        git(tmp_path, "clone", "--bare", seed.as_posix(), origin.as_posix())
     root = tmp_path.as_posix()
     if tmp_path.drive:
         root = "/" + root[0].lower() + root[2:]
@@ -67,6 +71,51 @@ async def linked(tmp_path):
         checkout = tmp_path / "tasks" / str(opened["task_id"]) / str(guard.repository_id)
         middleware = BoundaryMiddleware(policy_for("coder", settings), settings=settings, database=database)
         yield turn, guard, checkout, runtime, middleware
+
+
+@requires_git
+@pytest.mark.parametrize("linked", ["bare"], indirect=True)
+async def test_reopen_preserves_work_and_missing_checkout_never_reinitializes(linked):
+    first, guard, checkout, runtime, middleware = linked
+    db = middleware._database
+    key = db.binding_id
+    saved = first.resources[(guard.task_id, key)][1].task.checkpoint()
+    (checkout / "staged").write_text("index")
+    git(checkout, "add", "staged")
+    (checkout / "staged").write_text("working")
+    (checkout / "draft").write_text("untracked")
+    origin = checkout.parents[2] / "origin"
+    assert git(origin, "rev-parse", "--is-bare-repository").strip() == "true"
+
+    # Rebuild the runtime and binding service without carrying the first turn's cache.
+    settings = Settings(_env_file=None)
+    manager = SimpleNamespace(workspaces=WorkspaceManager(
+        settings=settings, database=db, store=None, safety=None,
+    ))
+    later = _context(db, manager)
+    sandbox = SimpleNamespace(run=AsyncMock(wraps=runtime.sandbox.run))
+    later.runtime = SandboxRuntime(sandbox=sandbox, backend=object())
+    later.base_workspace = db.owner, later.runtime
+    await _invoke(db, later, "openWorkTask", target={"task_id": guard.task_id})
+    resource = await later.binding_service.prepare(later, key)
+    assert TaskGit.bound(*later.resources[resource]) == guard
+    await later.binding_service.restore(db.owner, later.runtime, saved)
+    assert git(checkout, "show", ":staged").strip() == "index"
+    assert (checkout / "staged").read_text() == "working"
+    assert (checkout / "draft").read_text() == "untracked"
+
+    moved = checkout.with_name("preserved")
+    checkout.rename(moved)
+    sandbox.run.reset_mock()
+    with pytest.raises(ValueError, match="工作区"):
+        await later.binding_service.prepare(later, key)
+    assert resource not in later.resources
+    with pytest.raises(ValueError, match="工作区"):
+        await later.binding_service.restore(db.owner, later.runtime, saved)
+    with pytest.raises(ValueError, match="工作区"):
+        await later.binding_service.prepare(later, key)
+    assert not checkout.exists() and (moved / "draft").read_text() == "untracked"
+    assert all("git clone" not in call.args[0] for call in sandbox.run.await_args_list)
 
 
 @requires_git
