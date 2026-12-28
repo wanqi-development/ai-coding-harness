@@ -9,8 +9,10 @@ from datetime import UTC, datetime
 
 from deepagents.backends.protocol import BackendProtocol
 from langchain_core.tools import BaseTool, tool
+from pydantic import Field
 
 from ai_coding_harness.agent.turn_context import TurnContext, current_turn
+from ai_coding_harness.tools.repository_args import RepositoryArgs
 
 _COMMANDS = (
     "git", "python", "python3", "pytest", "uv", "poetry", "pip", "pip3",
@@ -76,14 +78,18 @@ printf 'service\\tmysql_localhost_3306\\t%s\\n' "${{service:-unknown}}"
 """
 
 
+class EnvironmentArgs(RepositoryArgs):
+    commands: list[str] | None = Field(None, description="需要检查的命令名称列表。")
+
+
 def build_environment_tools(
     backend: BackendProtocol, repo_dir: str, *, dynamic: bool = False, qa_read_only: bool = False,
     session_id: int | None = None, user_id: int | None = None,
 ) -> list[BaseTool]:
     """Expose a bounded, read-only capability probe to planning and coding agents."""
 
-    @tool
-    async def getExecutionEnvironment(commands: list[str] | None = None) -> str:
+    @tool(args_schema=EnvironmentArgs)
+    async def getExecutionEnvironment(commands: list[str] | None = None, session_repo_id: int | None = None) -> str:
         """检查当前项目沙箱的常见工具和指定命令，并探测本地 MySQL 默认端口。"""
         additional = commands or []
         if len(additional) > 20 or any(
@@ -99,18 +105,18 @@ def build_environment_tools(
             if (not isinstance(turn, TurnContext) or turn.session.db_id <= 0
                     or (session_id is not None and turn.session.db_id != session_id)
                     or (user_id is not None and turn.session.user_id != user_id)):
-                return "当前工作区未绑定，无法查询项目环境。"
+                return "未定位目标仓库，无法查询项目环境。"
             if qa_read_only:
                 default_backend = getattr(turn.runtime.backend, "default", None)
                 if default_backend is None:
                     return "QA 当前会话只读工作区不可用。"
                 active_backend = default_backend
-                active_dir = default_backend.cwd or repo_dir
+                active_dir = turn.task.repo_dir if turn.task else repo_dir
             elif turn.task is not None:
                 active_backend = turn.runtime.backend
                 active_dir = turn.task.repo_dir
             else:
-                return "当前工作区未绑定，无法查询项目环境。"
+                return "未定位目标仓库，无法查询项目环境。"
 
         try:
             result = await active_backend.aexecute(_probe_command(active_dir, requested), timeout=20)

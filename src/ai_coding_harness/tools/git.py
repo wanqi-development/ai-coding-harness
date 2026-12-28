@@ -16,7 +16,7 @@ from typing import Any
 
 import httpx
 from langchain_core.tools import BaseTool, StructuredTool, tool
-from pydantic import BaseModel, Field
+from pydantic import Field
 
 from ai_coding_harness.agent.turn_context import TurnContext, current_pr, current_turn
 from ai_coding_harness.config import Settings
@@ -39,6 +39,7 @@ from ai_coding_harness.tools.pr_client import (
     _format_pr_comments,
     _format_pr_list,
 )
+from ai_coding_harness.tools.repository_args import RepositoryArgs
 from ai_coding_harness.tools.work_task import WorkTaskContext
 
 logger = logging.getLogger(__name__)
@@ -95,15 +96,15 @@ def _spec_for(
     )
 
 
-class CreatePullRequestArgs(BaseModel):
+class CreatePullRequestArgs(RepositoryArgs):
     title: str = Field(description="PR 标题。")
     body: str = Field(description="PR 描述，包含改动内容、原因和验证结果。")
-    task_id: int | None = Field(default=None, description="当前工作区已绑定的代码任务编号。")
+    task_id: int | None = Field(default=None, description="本轮已打开的代码任务编号。")
     head: str = Field(default="", description="兼容参数，绑定任务后从任务读取源分支。")
     base: str = Field(default="", description="兼容参数，绑定任务后从任务读取目标分支。")
 
 
-class PullRequestNumberArgs(BaseModel):
+class PullRequestNumberArgs(RepositoryArgs):
     number: int = Field(description="PR 编号。")
 
 
@@ -115,7 +116,7 @@ class ClosePullRequestArgs(PullRequestNumberArgs):
     comment: str = Field(default="", description="关闭原因，非空时先发布评论再关闭。")
 
 
-class GetPullRequestArgs(BaseModel):
+class GetPullRequestArgs(RepositoryArgs):
     source: str = Field(description="仓库地址、owner/repo 或 PR 链接。")
     state: str = Field(default="all", description="仓库 PR 状态筛选，open / closed / merged / all。")
 
@@ -209,6 +210,7 @@ def build_pr_tools(
         task_id: int | None = None,
         head: str = "",
         base: str = "",
+        session_repo_id: int | None = None,
     ) -> str:
         """在代码平台（Gitee / GitHub，按本会话仓库所在平台）上创建 Pull Request。
 
@@ -360,7 +362,7 @@ def build_pr_tools(
         )
 
     @tool(args_schema=CommentPullRequestArgs)
-    async def comment_pr(number: int, body: str) -> str:
+    async def comment_pr(number: int, body: str, session_repo_id: int | None = None) -> str:
         """在指定 PR 上发布评论（用于代码审查结论）。
 
         Args:
@@ -386,7 +388,7 @@ def build_pr_tools(
         return f"评论已发布：{data.get('html_url')}"
 
     @tool(args_schema=PullRequestNumberArgs)
-    async def list_pr_comments(number: int) -> str:
+    async def list_pr_comments(number: int, session_repo_id: int | None = None) -> str:
         """读取指定 PR 上已有的评论（含审查结论与问题清单）。
 
         用于**取回审查原文**：回应某条问题、或据此生成修复方案前先调用它，
@@ -407,7 +409,7 @@ def build_pr_tools(
         return _format_pr_comments(data)
 
     @tool(args_schema=GetPullRequestArgs)
-    async def get_pr_info(source: str, state: str = "all") -> str:
+    async def get_pr_info(source: str, state: str = "all", session_repo_id: int | None = None) -> str:
         """查看仓库的 PR（输入可以是仓库，也可以是某个 PR 链接）。
 
         Gitee 与 GitHub 都支持；**贴的是哪个平台的链接就查哪个**，与会话仓库不必同平台。
@@ -464,7 +466,7 @@ def build_pr_tools(
         return _format_pr_list(owner, name, pulls)
 
     @tool(args_schema=ClosePullRequestArgs)
-    async def close_pr(number: int, comment: str = "") -> str:
+    async def close_pr(number: int, comment: str = "", session_repo_id: int | None = None) -> str:
         """关闭指定 PR（不合并）。
 
         **调用前必须先向用户说明并获得用户明确同意**。

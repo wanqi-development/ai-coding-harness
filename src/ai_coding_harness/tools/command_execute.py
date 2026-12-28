@@ -27,6 +27,7 @@ from ai_coding_harness.tools.command_credentials import (
     request_command_variables,
 )
 from ai_coding_harness.tools.context import get_redact_terms
+from ai_coding_harness.tools.repository_args import RepositoryArgs
 
 logger = logging.getLogger(__name__)
 
@@ -40,8 +41,8 @@ class EnvironmentHint(BaseModel):
     example: str = Field(default="", max_length=240, description="虚构的格式示例，严禁填写真实凭证。")
 
 
-class ExecuteInput(BaseModel):
-    command: str = Field(description="在当前工作区的沙箱中运行的 Shell 命令。")
+class ExecuteInput(RepositoryArgs):
+    command: str = Field(description="在本次指定的仓库目录中运行的 Shell 命令。")
     timeout: int | None = Field(default=None, ge=0, le=3600, description="超时秒数，省略时使用沙箱默认值。")
     required_env: list[EnvironmentName] = Field(
         default_factory=list, max_length=32,
@@ -53,7 +54,7 @@ class ExecuteInput(BaseModel):
     )
 
 
-class InvalidateTaskEnvInput(BaseModel):
+class InvalidateTaskEnvInput(RepositoryArgs):
     name: EnvironmentName = Field(description="要清除的任务级临时环境变量名，例如 API_TOKEN。")
 
 
@@ -62,7 +63,7 @@ def build_invalidate_task_env_tool(
     temporary_credentials: TemporaryCredentials,
 ) -> BaseTool:
     @tool("invalidateTaskEnv", args_schema=InvalidateTaskEnvInput)
-    async def invalidate_task_env(name: str) -> str:
+    async def invalidate_task_env(name: str, session_repo_id: int | None = None) -> str:
         """按用户要求清除当前任务和当前仓库的单个临时变量。先完成清除，再执行依赖该变量的命令。"""
         task = current_task()
         task_id = task.task_id if task else None
@@ -106,12 +107,14 @@ def build_execute_tool(
     temporary_credentials: TemporaryCredentials | None = None,
     qa_read_only: bool = False,
 ) -> BaseTool:
+    default_binding = session_repo_id
+
     @tool("execute", args_schema=ExecuteInput)
     async def execute(
         command: str, runtime: ToolRuntime, timeout: int | None = None, required_env: list[str] | None = None,
-        env_hints: dict[str, EnvironmentHint] | None = None,
+        env_hints: dict[str, EnvironmentHint] | None = None, session_repo_id: int | None = None,
     ) -> ToolMessage:
-        """在当前仓库工作区执行命令。需要测试凭证时，通过 required_env 声明变量名。"""
+        """在本次指定的仓库目录中执行命令。需要测试凭证时，通过 required_env 声明变量名。"""
 
         def error(message: str) -> ToolMessage:
             return ToolMessage(content=message, name="execute", tool_call_id=runtime.tool_call_id, status="error")
@@ -119,8 +122,8 @@ def build_execute_tool(
         turn = getattr(runtime, "context", None)
         active_task = getattr(turn, "task", None) if turn is not None and not qa_read_only else None
         active_backend = getattr(getattr(turn, "runtime", None), "backend", None) or backend
-        active_cwd = active_task.repo_dir if active_task is not None else cwd
-        active_repo_id = active_task.session_repo_id if active_task is not None else session_repo_id
+        active_cwd = turn.task.repo_dir if getattr(turn, "resource_key", None) or active_task else cwd
+        active_repo_id = active_task.session_repo_id if active_task is not None else default_binding
         if turn is not None and not qa_read_only and active_task is None:
             return error("当前轮次尚未绑定工作区，命令未执行。")
         if turn is not None and not qa_read_only:
@@ -128,7 +131,7 @@ def build_execute_tool(
             active_user_id = getattr(active_session, "user_id", None)
             if (active_session is None or active_session.db_id != session_id
                     or (active_user_id is not None and active_user_id != user_id)):
-                return error("当前工作区会话身份与命令工具不一致，命令未执行。")
+                return error("目标工作区会话身份与命令工具不一致，命令未执行。")
         elif qa_read_only:
             active_session = getattr(turn, "session", None)
             if active_session is not None and active_session.db_id != session_id:
@@ -214,7 +217,7 @@ def build_execute_tool(
         active_sandbox_backend = getattr(active_backend, "default", None) or sandbox_backend
         if not isinstance(active_sandbox_backend, OpenSandboxBackend):
             return ToolMessage(
-                content="当前工作区不支持安全的凭证注入，命令未执行。",
+                content="目标工作区不支持安全的凭证注入，命令未执行。",
                 name="execute", tool_call_id=tool_call_id, status="error",
             )
         result = await active_sandbox_backend.aexecute(command, timeout=timeout, envs=envs, cwd=active_cwd)
