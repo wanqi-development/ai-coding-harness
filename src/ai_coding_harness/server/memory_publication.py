@@ -24,7 +24,6 @@ class Publication(BaseModel):
     base_ref: str
     previous: str | None
     commit: str
-    covered: dict[int, str | None]
     draft: Draft
     digests: dict[str, str]
 
@@ -37,6 +36,7 @@ async def read_publication(store, index, rid):
     item = await store.aget(_RECEIPTS, index)
     if not item:
         return None
+    # Old receipts included PR coverage. Only the verified snapshot and files matter.
     result = Publication.model_validate(item.value)
     root = index.removesuffix("index.md")
     if (result.repository_id != rid or index not in result.digests

@@ -75,8 +75,7 @@ async def env(tmp_path):
                 assert f"for oid in {BLOB};" in cmd
                 out = BLOB + ":" + base64.b64encode(b"print('hello')").decode()
             else:
-                assert f"merge-base --is-ancestor {MERGE} {COMMIT}" in cmd
-                out = "1"
+                raise AssertionError(cmd)
             return SimpleNamespace(stdout=out, exit_code=0)
 
         sandbox.run = AsyncMock(side_effect=run)
@@ -127,7 +126,7 @@ async def test_bound_first_use_injects_memory_without_work_task(env):
     async with env.db.session() as db:
         state = await dao.get_memory_state(db, repository_id=env.rid)
         assert state.status == "ready" and state.commit_sha == COMMIT
-        assert not await dao.pending_memory_pulls(db, repository_id=env.rid)
+        assert (await db.get(type(pull), pull.id)).state == "merged"
         assert not await db.scalar(select(WorkTask.id))
 
 

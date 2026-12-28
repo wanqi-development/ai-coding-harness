@@ -1,15 +1,13 @@
-"""First-use initialization and merge-driven repository memory updates. The caller's workspace and task stay untouched."""
+"""First-use initialization and target-branch repository memory updates. The caller's workspace and task stay untouched."""
 
 from __future__ import annotations
 
 import asyncio
 import contextvars
 import logging
-import shlex
 from contextlib import nullcontext
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
-from itertools import islice
 from pathlib import PurePosixPath
 from time import perf_counter
 
@@ -44,8 +42,6 @@ class _RefreshLog:
     mode: str = "none"
     base: str | None = None
     target: str | None = None
-    pulls: dict[int, int] = field(default_factory=dict)
-    processed: tuple[int, ...] = ()
 
     def emit(self, status):
         def sha(value):
@@ -57,48 +53,37 @@ class _RefreshLog:
         logger.log(
             level,
             "repository_memory repository_id=%s trigger=%s mode=%s status=%s base_commit=%s target_commit=%s "
-            "pending_count=%d pending_prs=%s processed_count=%d processed_prs=%s duration_ms=%d failure_stage=%s",
+            "duration_ms=%d failure_stage=%s",
             self.repository_id, self.trigger, self.mode, status, sha(self.base), sha(self.target),
-            len(self.pulls), list(islice(self.pulls.values(), 20)), len(self.processed),
-            [self.pulls[i] for i in self.processed[:20]], int((perf_counter() - self.started) * 1000),
-            self.stage if failed else "-",
+            int((perf_counter() - self.started) * 1000), self.stage if failed else "-",
         )
 
 
-async def _covered_pulls(sandbox, directory, commit, pulls):
-    # Only acknowledge merges demonstrably present in this frozen snapshot.
-    candidates = {p.id: p.merge_commit_sha for p in pulls if _SHA.fullmatch(p.merge_commit_sha or "")}
-    covered = []
-    ids = list(candidates)
-    for offset in range(0, len(ids), 100):
-        batch = ids[offset:offset + 100]
-        script = f"cd {shlex.quote(str(directory))} || exit 1\n" + "".join(
-            f"if git merge-base --is-ancestor {candidates[i]} {commit} 2>/dev/null; then echo {i}; fi\n"
-            for i in batch
-        )
-        result = await sandbox.run(script, timeout=timedelta(seconds=20))
-        if result.exit_code == 0:
-            found = set(result.stdout.splitlines())
-            covered.extend(i for i in batch if str(i) in found)
-    return tuple(covered)
+def _platform_client(settings, repo):
+    from ai_coding_harness.tools.git import build_git_client
+
+    return build_git_client(settings, repo)
 
 
-async def _refresh_mode(sandbox, directory, old, commit, pending, covered):
-    if len(covered) != len(pending):
-        # A known future merge means the remote tracking branch is behind. A new
-        # snapshot cannot yet cover it. Missing IDs and rebases require a rebuild.
-        for pull in pending:
-            sha = pull.merge_commit_sha or ""
-            if (pull.id not in covered and _SHA.fullmatch(sha)
-                    and await is_ancestor(sandbox, directory, commit, sha)):
-                raise ValueError("远端目标分支尚未包含合并提交。")
-        return "rebuild"
-    if old == commit:
-        return "covered"
-    if not await is_ancestor(sandbox, directory, old, commit):
-        return "rebuild"
-    previous = await _covered_pulls(sandbox, directory, old, pending)
-    return "covered" if len(previous) == len(pending) else "incremental"
+async def remote_target(client, repo, configured):
+    """Read the platform branch tip without fetching a checkout."""
+    coordinates = {"owner": repo.owner, "repo": repo.repo}
+    base = configured
+    if not base:
+        data = await client.get_repo(**coordinates)
+        if not isinstance(data, dict) or data.get("error") or not isinstance(data.get("default_branch"), str):
+            raise ValueError("无法核验默认分支。")
+        base = data["default_branch"].strip()
+    if not base:
+        raise ValueError("仓库没有可用的默认分支。")
+    data = await client.get_branch(**coordinates, branch=base)
+    if not isinstance(data, dict) or data.get("error") or data.get("name") != base:
+        raise ValueError("无法核验目标分支。")
+    commit = data.get("commit")
+    sha = commit.get("sha") if isinstance(commit, dict) else None
+    if not isinstance(sha, str) or not _SHA.fullmatch(sha) or not sha.strip("0"):
+        raise ValueError("无法核验目标提交。")
+    return base, sha
 
 
 class RepositoryMemoryService:
@@ -134,7 +119,7 @@ class RepositoryMemoryService:
             base = settings.default_branch_for(repo.platform).strip()
             if not base:
                 async with asyncio.timeout(settings.model_primary_timeout_seconds):
-                    base, _ = await self.workspaces.resolve_repository_base(session, runtime)
+                    base, _ = await remote_target(_platform_client(settings, repo), repo, base)
             if state.base_ref != base:
                 return "conflict"
             index = memory_store_key(repo.platform.value, repo.owner, repo.repo)
@@ -171,8 +156,8 @@ class RepositoryMemoryService:
             result.setdefault("reason", "无法核验当前用户的仓库配置和权限。")
         return result
 
-    async def refresh_pending(self, session, runtime, role):
-        """Process independent outstanding merges even if today's remote listing failed."""
+    async def refresh_changed(self, session, runtime, role):
+        """Compare initialized repositories to their remote target tips, independently of PRs."""
         slots = asyncio.Semaphore(3)
 
         async def refresh(binding):
@@ -189,7 +174,7 @@ class RepositoryMemoryService:
         return await self._run(session, runtime, role)
 
     async def _run(self, session, runtime, role, *, incremental=False, manual=None, slots=None):
-        trace = _RefreshLog("manual" if manual is not None else "merge" if incremental else "initial")
+        trace = _RefreshLog("manual" if manual is not None else "branch" if incremental else "initial")
         status = "failed"
         try:
             trace.repository_id = getattr(session.target_binding, "repository_id", None)
@@ -227,16 +212,23 @@ class RepositoryMemoryService:
                 return "unavailable"
             state = await dao.get_memory_state(db, repository_id=rid)
             trace.base = state.commit_sha if state else None
-            if incremental:
-                # Never initialize every attached repository just because a turn started.
-                if not state or not state.commit_sha or not await dao.pending_memory_pulls(db, repository_id=rid):
-                    return "idle"
-                base = base or state.base_ref
+            # Never initialize every attached repository just because a turn started.
+            if incremental and (not state or not state.commit_sha):
+                return "idle"
         if manual is not None:
             manual.update(base_ref=base or None, reason="无法获取目标分支快照，请核对目标分支和仓库读取权限。")
         trace.stage = "resolve_base"
         commit = None
-        if not base:
+        if incremental:
+            client = _platform_client(settings, repo)
+            base, commit = await remote_target(client, repo, base)
+            if state.base_ref == base and state.commit_sha == commit and state.status == "ready":
+                trace.mode = "cached"
+                trace.target = commit
+                return "idle"
+        elif not base and manual is None and state and state.commit_sha:
+            base, _ = await remote_target(_platform_client(settings, repo), repo, base)
+        elif not base:
             base, commit = await self.workspaces.resolve_repository_base(session, runtime)
             if manual is not None:
                 manual.update(base_ref=base, commit_sha=commit)
@@ -252,10 +244,10 @@ class RepositoryMemoryService:
         if not incremental and commit is None:
             base, commit = await self.workspaces.resolve_repository_base(session, runtime)
 
+        configured = settings.default_branch_for(repo.platform).strip()
+        if not base or (configured and configured != base) or not _SHA.fullmatch(commit or "") or not commit.strip("0"):
+            raise ValueError("未核验目标分支。")
         if manual is not None:
-            configured = settings.default_branch_for(repo.platform).strip()
-            if not base or (configured and configured != base) or not _SHA.fullmatch(commit or ""):
-                raise ValueError("未核验目标分支。")
             manual.update(base_ref=base, commit_sha=commit, reason="无法领取发布权限，请检查仓库绑定或稍后重试。")
         trace.target = commit
         trace.stage = "claim"
@@ -266,7 +258,7 @@ class RepositoryMemoryService:
             row = await dao.get_memory_state(db, repository_id=rid, lock=True)
             if manual is not None and row and (not state or row.version != state.version):
                 return "busy"
-            if incremental and (not row or row.base_ref != base or row.version != state.version):
+            if incremental and (not row or row.base_ref != base or row.version != state.version or row.commit_sha != state.commit_sha):
                 return "busy"
             if row and row.status in ("initializing", "refreshing"):
                 if row.updated_at > datetime.now(UTC) - timedelta(seconds=timeout + 60):
@@ -277,10 +269,6 @@ class RepositoryMemoryService:
                 if row.commit_sha and (not state or not state.commit_sha or state.version != row.version):
                     return "ready"
             recovering = row.status == "failed"
-            pending = await dao.pending_memory_pulls(db, repository_id=rid)
-            if incremental and not pending:
-                return "idle"
-            trace.pulls = {p.id: p.number for p in pending}
             old = row.commit_sha
             trace.base = old
             version = await dao.begin_memory_update(db, repository_id=rid, base_ref=base, version=row.version)
@@ -288,42 +276,31 @@ class RepositoryMemoryService:
             async with asyncio.timeout(timeout):
                 trace.stage = "receipt"
                 receipt = await read_publication(self.store, index, rid)
-                if (manual is None and recovering and receipt and receipt.base_ref == base and receipt.previous == old
-                        and (receipt.commit != old or set(receipt.covered).intersection(p.id for p in pending))):
-                    # The independent Store transaction succeeded before the business DB was interrupted.
-                    if receipt.version >= version or not await intact(self.store, receipt):
-                        raise ValueError("无法核对上次发布结果。")
-                    matched = {
-                        p.id: p.merge_commit_sha for p in pending
-                        if p.id in receipt.covered and receipt.covered[p.id] == p.merge_commit_sha
-                    }
+                if (manual is None and recovering and receipt and receipt.base_ref == base
+                        and receipt.previous == old and receipt.commit == commit
+                        and receipt.version < version and await intact(self.store, receipt)):
+                    # A separate Store transaction may have committed before the business DB.
                     trace.mode = "recovery"
-                    trace.target = receipt.commit
-                    await self._finish(session, trace, version, receipt.commit, matched)
+                    await self._finish(session, trace, version, commit)
                     return "ready"
 
-                if incremental:
-                    trace.stage = "resolve_base"
-                    actual, commit = await self.workspaces.resolve_repository_base(session, runtime)
-                    if actual != base or not _SHA.fullmatch(commit):
-                        raise ValueError("仓库目标分支已变化。")
-                trace.target = commit
-                trace.stage = "coverage"
                 directory = PurePosixPath(settings.sandbox_project_dir) / binding.checkout_subdir
                 sandbox = runtime.sandbox
-                verified = set(await _covered_pulls(sandbox, directory, commit, pending))
-                covered = {p.id: p.merge_commit_sha for p in pending if incremental or p.id in verified}
                 docs = None
                 if incremental:
-                    mode = await _refresh_mode(sandbox, directory, old, commit, pending, verified)
-                    trace.mode = mode
-                    if mode == "covered":
-                        trace.stage = "acknowledge"
-                        trace.target = old
-                        await self._finish(session, trace, version, old, covered)
+                    trusted = (receipt and receipt.base_ref == base and receipt.commit == old
+                               and await intact(self.store, receipt))
+                    if old == commit and trusted:
+                        trace.mode = "cached"
+                        await self._finish(session, trace, version, old)
                         return "ready"
-                    if (mode == "incremental" and receipt and receipt.commit == old
-                            and receipt.base_ref == base and await intact(self.store, receipt)):
+                    trace.stage = "fetch"
+                    actual = await self.workspaces.resolve_repository_base(session, runtime)
+                    if actual != (base, commit):
+                        raise ValueError("拉取结果与固定目标分支或提交不符。")
+                    trace.stage = "ancestry"
+                    if trusted and await is_ancestor(sandbox, directory, old, commit):
+                        trace.mode = "incremental"
                         trace.stage = "revise"
                         docs = await revise_documents(
                             sandbox, directory, old, commit, receipt.draft.documents,
@@ -345,18 +322,18 @@ class RepositoryMemoryService:
                 files = await render_documents(repo, docs, commit)
                 publication = Publication(
                     repository_id=rid, version=version, base_ref=base, previous=old, commit=commit,
-                    covered=covered, draft=Draft(documents=docs), digests={},
+                    draft=Draft(documents=docs), digests={},
                 )
                 if manual is not None:
-                    manual["reason"] = "发布未确认，请检查权限、合并状态或存储服务后重试。"
+                    manual["reason"] = "发布未确认，请检查权限或存储服务后重试。"
                     if (receipt and old == commit == receipt.commit and receipt.base_ref == base
                             and receipt.draft == publication.draft and await intact(self.store, receipt)):
                         trace.mode = "unchanged"
                         trace.stage = "acknowledge"
-                        await self._finish(session, trace, version, commit, covered)
+                        await self._finish(session, trace, version, commit)
                         return "ready"
                 trace.stage = "publish"
-                changes = await self._finish(session, trace, version, commit, covered, files, index, publication)
+                changes = await self._finish(session, trace, version, commit, files, index, publication)
                 if manual is not None:
                     manual.update(updated=True, changes=changes)
                 return "ready"
@@ -367,7 +344,7 @@ class RepositoryMemoryService:
                     await dao.finish_memory_update(db, repository_id=rid, version=version)
             raise
 
-    async def _finish(self, session, trace, version, commit, covered, files=None, index=None, publication=None):
+    async def _finish(self, session, trace, version, commit, files=None, index=None, publication=None):
         changes = None
         binding = session.target_binding
         async with self.database.session() as db:
@@ -376,11 +353,8 @@ class RepositoryMemoryService:
             # The row lock and generation fence remain held until the Store batch is durable.
             await dao.finish_memory_update(
                 db, repository_id=binding.repository_id, version=version, commit_sha=commit,
-                covered_pull_ids=tuple(covered), expected_merges=covered,
             )
             if files is not None:
                 async with publication_store(self.store, self.settings_for(session), db) as store:
                     changes = await publish_documents(store, files, index, publication)
-        # The business transaction must have committed before reporting any PR as processed.
-        trace.processed = tuple(covered)
         return changes

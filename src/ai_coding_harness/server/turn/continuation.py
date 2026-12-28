@@ -78,6 +78,7 @@ class TurnContinuation:
                 "task_context": checkpoint,
                 "opened_task_id": context.task_id,
                 "open_receipts": context.binding_receipts,
+                "pull_sync": context.pull_sync,
                 "repository_pr": {
                     str(key): {**state.checkpoint(), "refs": state.refs, "runtime_state": {
                         "review_id": state.review_id, "review_payload": state.review_payload,
@@ -191,6 +192,7 @@ class TurnContinuation:
                 raise ValueError("审批对应任务编号不一致。")
             context.task_id = opened_id
         context.binding_receipts = dict(saved.get("open_receipts", {}))
+        context.pull_sync = {int(rid): result for rid, result in saved.get("pull_sync", {}).items()}
         context.guard = GuardState.restore({
             **saved, "validation_version": runtime_state.get("validation_version", ""),
         })

@@ -106,6 +106,8 @@ class TurnContext:
         "opened_task",
         "plan",
         "preferences",
+        "pull_locks",
+        "pull_sync",
         "repository_pr",
         "request",
         "resource_locks",
@@ -130,6 +132,8 @@ class TurnContext:
         self.memory_lock = asyncio.Lock()
         self.memory_status: dict[int, str] = {}
         self.memory_warnings: set[int] = set()
+        self.pull_sync: dict[int, dict] = {}
+        self.pull_locks: dict[int, asyncio.Lock] = {}
         self.binding_receipts: dict[str, tuple[str, str]] = {}
         self.base_workspace = (session, runtime)
         self.request = request

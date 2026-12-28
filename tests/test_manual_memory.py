@@ -14,7 +14,6 @@ from ai_coding_harness.agent.middleware.memory import build_memory_middleware
 from ai_coding_harness.agent.profiles import ORCHESTRATE_FORM
 from ai_coding_harness.agent.turn_context import TurnContext, TurnRequest
 from ai_coding_harness.backends.composite import MEMORIES_NAMESPACE
-from ai_coding_harness.db import dao
 from ai_coding_harness.db.dao.session_repositories import (
     add_binding,
     list_bindings,
@@ -170,12 +169,20 @@ async def test_refresh_timeout_does_not_retry_generation_on_next_model_call(env)
     env.model.ainvoke.assert_awaited_once()
 
 
-async def test_concurrent_auto_and_manual_share_generation_claim(env):  # noqa: F811
+async def test_concurrent_auto_and_manual_share_generation_claim(env, monkeypatch):  # noqa: F811
     assert await env.service.ensure_initialized(env.session, env.runtime, ORCHESTRATE_FORM) == "ready"
-    async with env.db.session() as db:
-        await dao.upsert_pull_request(
-            db, platform="gitee", owner="owner", repo="repo", state="merged", base_ref="main", number=42,
-        )
+    sha = "d" * 40
+    env.service.workspaces.resolve_repository_base.return_value = ("main", sha)
+    remote = SimpleNamespace()
+    monkeypatch.setattr("ai_coding_harness.server.repository_memory._platform_client", lambda *_: remote)
+    remote.get_branch = AsyncMock(
+        return_value={"name": "main", "commit": {"sha": sha}},
+    )
+    env.runtime.sandbox.run.side_effect = lambda cmd, **kw: SimpleNamespace(
+        exit_code=0, stdout="no" if "merge-base" in cmd else (
+            "100644 blob " + "b" * 40 + "\tapp.py" if "ls-tree" in cmd else "b"*40 + ":YXBw"
+        ),
+    )
     started, finish = asyncio.Event(), asyncio.Event()
 
     async def generate(*args, **kwargs):
@@ -184,7 +191,7 @@ async def test_concurrent_auto_and_manual_share_generation_claim(env):  # noqa: 
         return reply(response())
 
     env.model.ainvoke.side_effect = generate
-    worker = asyncio.create_task(env.service.refresh_pending(env.session, env.runtime, "qa"))
+    worker = asyncio.create_task(env.service.refresh_changed(env.session, env.runtime, "qa"))
     try:
         await asyncio.wait_for(started.wait(), timeout=5)
         report = await refresh(env, unbound(env))

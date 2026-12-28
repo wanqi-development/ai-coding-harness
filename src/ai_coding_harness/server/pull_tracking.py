@@ -164,8 +164,18 @@ class PullTracker:
             )
 
 
-async def refresh_task_pulls(database, session, *, task_id=None, plan_id=None, factory=None, settings=None):
-    """Read owned links locally, release the transaction, then refresh the exact PRs."""
+def needs_pull_check(result, pull_id):
+    """Absent turn data requires fresh verification (e.g. an archive request)."""
+    if result is None:
+        return True
+    failed = result["failed"]
+    return pull_id not in result["verified"] and (failed is None or pull_id in failed)
+
+
+async def refresh_task_pulls(
+    database, session, *, task_id=None, plan_id=None, factory=None, settings=None, turn=None, binding_id=None,
+):
+    """Compensate failed checks for decisions, or verify a single explicit write target."""
     async with database.session() as db:
         if task_id is None:
             task_id = await db.scalar(select(WorkTask.id).where(
@@ -177,8 +187,12 @@ async def refresh_task_pulls(database, session, *, task_id=None, plan_id=None, f
         if not task or task.status != "active":
             return None
         links = {r.session_repo_id: r.pull_request_id for r in task.repositories}
+        if plan_id and len(links) < 2:
+            return links  # Single-repository plan completion depends on steps, not its PR.
         pending = []
         for row in task.repositories:
+            if binding_id is not None and row.session_repo_id != binding_id:
+                continue
             if row.pull_request_id is None:
                 continue
             pull = row.pull
@@ -189,20 +203,30 @@ async def refresh_task_pulls(database, session, *, task_id=None, plan_id=None, f
             ):
                 raise ValueError("任务关联的 PR 与仓库不一致。")
             if pull.state != "merged":
-                pending.append((scoped, pull.number, pull.id))
-    for scoped, number, pull_id in pending:
-        if factory:
-            tracker = factory(scoped)
-        else:
-            from ai_coding_harness.tools.git import build_git_client
+                rid = scoped.target_binding.repository_id
+                result = turn.pull_sync.get(rid) if turn else None
+                if needs_pull_check(result, pull.id):
+                    pending.append((scoped, pull.number, pull.id, result))
+    for scoped, number, pull_id, result in pending:
+        lock = turn.pull_locks.setdefault(pull_id, asyncio.Lock()) if turn else asyncio.Lock()
+        async with lock:
+            if not needs_pull_check(result, pull_id):
+                continue
+            if factory:
+                tracker = factory(scoped)
+            else:
+                from ai_coding_harness.tools.git import build_git_client
 
-            if settings is None:
-                raise ValueError("无法核验 PR，缺少平台配置。")
-            tracker = PullTracker(settings, database, scoped.repo, scoped.db_id, build_git_client(settings, scoped.repo))
-        try:
-            _, refreshed = await tracker.lookup(number)
-        except PrLookupError as exc:
-            raise ValueError(str(exc)) from exc
-        if refreshed.id != pull_id:
-            raise ValueError("PR 关联已变化，请重新核验。")
+                if settings is None:
+                    raise ValueError("无法核验 PR，缺少平台配置。")
+                tracker = PullTracker(settings, database, scoped.repo, scoped.db_id, build_git_client(settings, scoped.repo))
+            try:
+                async with asyncio.timeout(10):
+                    _, refreshed = await tracker.lookup(number)
+            except Exception as exc:
+                raise ValueError(f"无法核验关联 PR #{number} 的平台状态。") from exc
+            if refreshed.id != pull_id:
+                raise ValueError("PR 关联已变化，请重新核验。")
+            if result is not None:
+                result["verified"].append(pull_id)
     return links

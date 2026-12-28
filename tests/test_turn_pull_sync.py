@@ -1,4 +1,4 @@
-"""New user turns discover merges independently from memory generation and task binding."""
+"""New user turns check registered PRs independently from memory generation and task binding."""
 
 import asyncio
 from dataclasses import replace
@@ -20,7 +20,7 @@ from ai_coding_harness.db.dao.session_repositories import (
 from ai_coding_harness.db.models import PullRequest, WorkTask
 from ai_coding_harness.server.intent import SOURCE_LLM, IntentDecision
 from ai_coding_harness.server.output_run_context import current_logical_run
-from ai_coding_harness.server.pull_tracking import PullTracker
+from ai_coding_harness.server.pull_tracking import PullTracker, needs_pull_check
 from ai_coding_harness.server.service import HarnessService
 from ai_coding_harness.server.turn import chat, pull_sync, resume
 from ai_coding_harness.server.turn.pull_sync import TurnPullSync
@@ -69,62 +69,77 @@ async def github(db):
         return next(b for b in bindings if b.platform == "github")
 
 
-async def test_external_merge_full_pages_replay_and_failed_scan(tmp_path, monkeypatch):
-    monkeypatch.setattr(pull_sync, "_PAGE_SIZE", 2)
+@pytest.mark.parametrize("client_type", [GitHubClient, GiteeClient])
+async def test_only_registered_pulls_are_polled_open_first(tmp_path, client_type):
     async with _database(tmp_path) as (db, _):
-        rid = db.owner.target_binding.repository_id
-        client = platform()
-        sync = service(db, client, branch="")
-        first = [pull(90), pull(80, base="other")]
-        client.list_pulls.side_effect = [first, {"error": "offline"}]
-        await sync.run(db.owner)
+        session = db.owner
+        if client_type is GitHubClient:
+            binding = await github(db)
+            session = db.owner.for_repository(binding.id)
+            session.repositories = {binding.id: binding}
+        seen = []
+
+        def handle(request):
+            number = int(request.url.path.split("/")[-1])
+            assert request.url.path.lower() == f"/repos/owner/repo/pulls/{number}"
+            seen.append(number)
+            return httpx.Response(200, json=pull(number, minutes=2))
+
+        remote = client_type("https://example.test", replace(session.repo, token="test"),
+                             transport=httpx.MockTransport(handle))
+        tracker = PullTracker(None, db, session.repo, session.db_id, remote)
+        await tracker.record(pull(1, "open"), source="agent", mark_synced=True)
+        closed = await tracker.record(pull(2, "closed"))
+        await tracker.record(pull(3))
         async with db.session() as sql:
-            assert (await dao.get_memory_state(sql, repository_id=rid)).pr_scanned_until is None
-            row = (await sql.scalars(select(PullRequest))).one()
-            assert (row.number, row.source, row.session_id, row.plan_id) == (90, "external", None, None)
-            assert row.memory_status == "pending" and row.synced_head_sha is None
-            row.memory_status = "completed"
-            row.memory_synced_at = datetime.now(UTC)
-        # Explicit Gitee fallback. Even if the first page is old, inspect the rest.
-        client.list_pulls.side_effect = [first, [pull(2, minutes=20)], first, [pull(2, minutes=20)]]
-        await sync.run(db.owner)
-        await sync.run(db.owner)
+            (await sql.get(PullRequest, closed.id)).last_synced_at = datetime.now(UTC) - timedelta(hours=2)
+        sync = service(db, remote)
+        result = await sync.run(session)
+        assert not result[session.target_binding.repository_id]["reason"]
+        await sync.run(session)
+        assert seen == [1, 2]
         async with db.session() as sql:
-            rows = list(await sql.scalars(select(PullRequest).order_by(PullRequest.number)))
-            assert [(p.number, p.memory_status) for p in rows] == [(2, "pending"), (90, "completed")]
-            assert await sql.scalar(select(WorkTask)) is None
-            state = await dao.get_memory_state(sql, repository_id=rid)
-            assert state.pr_scanned_until == T0 + timedelta(minutes=20)
-            assert state.commit_sha is None
-        assert client.get_repo.await_count == 3
-        client.get_pull.assert_not_awaited()
+            rows = await dao.list_pull_requests(sql, platform=session.target_binding.platform, owner="owner", repo="repo")
+            assert [r.state for r in rows] == ["merged"] * 3
+            assert (rows[-1].source, rows[-1].synced_head_sha) == ("agent", "a"*40)
+            assert await dao.get_memory_state(sql, repository_id=session.target_binding.repository_id) is None
 
 
-async def test_github_overlap_old_number_and_isolated_repository_failure(tmp_path, monkeypatch):
-    monkeypatch.setattr(pull_sync, "_PAGE_SIZE", 2)
+async def test_isolated_failure_compensates_only_failed_links(tmp_path):
+    from ai_coding_harness.server.pull_tracking import refresh_task_pulls
+    from tests.turn_context import turn_context
+
     async with _database(tmp_path) as (db, _):
-        other = await github(db)
+        gh_binding = await github(db)
+        session = db.owner
+        turn = turn_context(session=session)
         gh, ge = platform(), platform()
-        ge.list_pulls.side_effect = TimeoutError
+        gh.get_pull.return_value = pull(7, "open", minutes=1)
+        ge.get_pull.side_effect = TimeoutError("private error")
         sync = service(db, {"github": gh, "gitee": ge})
-        gh.list_pulls.return_value = [pull(80, "closed", minutes=10)]
-        await sync.run(db.owner)
-        gh.list_pulls.side_effect = [
-            [pull(99, "open", minutes=13), pull(80, "closed", minutes=8)],
-            [{**pull(1, minutes=7), "state": "closed"}, pull(10, "closed")],
-        ]
-        await sync.run(db.owner)
-        assert [call.kwargs["page"] for call in gh.list_pulls.await_args_list] == [1, 1, 2]
-        assert all(call.kwargs["state"] == "all" for call in gh.list_pulls.await_args_list)
-        assert db.owner.target_binding.platform == "gitee"
         async with db.session() as sql:
-            row = (await sql.scalars(select(PullRequest))).one()
-            assert (row.platform, row.number, row.state) == ("github", 1, "merged")
-            assert (await dao.get_memory_state(sql, repository_id=other.repository_id)).pr_scanned_until == (
-                T0 + timedelta(minutes=13)
-            )
-            rid = db.owner.target_binding.repository_id
-            assert await dao.get_memory_state(sql, repository_id=rid) is None
+            task = await dao.create_work_task(sql, session=session, session_repo_id=db.binding_id,
+                                              repository_ids=list(session.repositories), title="multi", requirement_summary="multi")
+            for binding in session.repositories.values():
+                row = await dao.upsert_pull_request(sql, platform=binding.platform, owner=binding.owner,
+                                                    repo=binding.name, number=7, state="open", source="agent",
+                                                    remote_updated_at=T0)
+                await dao.link_work_task_pull(sql, session=session, task_id=task.id, session_repo_id=binding.id,
+                                              pull_request_id=row.id)
+        turn.pull_sync = await sync.run(session)
+        assert turn.pull_sync[gh_binding.repository_id]["reason"] is None
+        assert turn.pull_sync[session.target_binding.repository_id]["reason"] == "lookup_failed"
+        assert "private" not in str(turn.pull_sync)
+        ge.get_pull.side_effect = None
+        ge.get_pull.return_value = pull(7, "closed", minutes=2)
+        for _ in range(2):
+            await refresh_task_pulls(db, session, task_id=task.id, turn=turn, factory=sync._manager.workspaces.pull_tracker)
+        assert gh.get_pull.await_count == 1 and ge.get_pull.await_count == 2
+        gh.list_pulls.assert_not_called()
+        ge.list_pulls.assert_not_called()
+        async with db.session() as sql:
+            current = await dao.get_task_by_id(sql, session=session, task_id=task.id)
+            assert current.status == "active" and {r.pull.state for r in current.repositories} == {"open", "closed"}
 
 
 async def test_closed_reopens_then_non_target_merge_completes_task(tmp_path):
@@ -155,66 +170,64 @@ async def test_closed_reopens_then_non_target_merge_completes_task(tmp_path):
             assert (await sql.get(WorkTask, task.id)).status == "merged"
             row = (await sql.scalars(select(PullRequest))).one()
             assert (row.source, row.session_id, row.base_ref) == ("agent", session.db_id, "release")
-            assert await dao.pending_memory_pulls(sql, repository_id=session.target_binding.repository_id) == []
 
 
-async def test_independent_pending_merge_and_logical_turn_dedup(tmp_path):
+async def test_timeout_and_invalid_response_preserve_known_state(tmp_path, monkeypatch):
     async with _database(tmp_path) as (db, _):
         session = db.owner
         rid = session.target_binding.repository_id
         client = platform()
+        sync = service(db, client)
         tracker = PullTracker(None, db, session.repo, session.db_id, client)
-        client.get_pull.return_value = pull(7)
-        _, row = await tracker.lookup(7)
-        sync = service(db, client)
-        token = current_logical_run.set("logical-1")
-        try:
-            await asyncio.gather(sync.run(session), sync.run(session))
-            assert client.list_pulls.await_count == 1
-            current_logical_run.set("logical-2")
-            await sync.run(session)
-        finally:
-            current_logical_run.reset(token)
-        assert client.list_pulls.await_count == 2
+        known = await tracker.record(pull(7, "open"), source="agent")
+        client.get_pull.return_value = {**pull(7, minutes=1), "base": {"repo": {"full_name": "other/other"}}}
+        result = await sync.run(session)
+        assert result[rid]["failed"] == [known.id]
+        client.get_pull.reset_mock()
+        assert (await sync.run(replace(session, user_id=session.user_id+1)))[rid]["reason"] == "access"
+        client.get_pull.assert_not_awaited()
+
+        first = await tracker.record(pull(8, "open"), source="agent")
+
+        async def stalled(**kwargs):
+            if client.get_pull.await_count == 1:
+                return pull(8, "open", minutes=1)
+            await asyncio.Event().wait()
+
+        monkeypatch.setattr(pull_sync, "_REPO_TIMEOUT", 1)
+        client.get_pull.side_effect = stalled
+        result = (await asyncio.wait_for(sync.run(session), 3))[rid]
+        assert result["reason"] == "timeout"
+        assert not needs_pull_check(result, first.id)
+        assert needs_pull_check(result, known.id)
         async with db.session() as sql:
-            assert [item.id for item in await dao.pending_memory_pulls(sql, repository_id=rid)] == [row.id]
-            assert (await sql.get(PullRequest, row.id)).source == "unknown"
+            assert (await sql.get(PullRequest, known.id)).state == "open"
+            assert await sql.scalar(select(WorkTask)) is None
 
 
-async def test_access_branch_and_wrong_remote_fail_closed(tmp_path):
-    async with _database(tmp_path) as (db, user_id):
-        session = db.owner
-        client = platform()
-        sync = service(db, client)
-        await sync.run(replace(session, user_id=user_id + 1))
-        client.get_branch.assert_not_awaited()
-        client.get_branch.return_value = {"error": "invalid branch"}
-        await sync.run(session)
-        client.list_pulls.assert_not_awaited()
-        client.get_branch.return_value = {"name": "main"}
-        client.list_pulls.return_value = [
-            {**pull(3), "base": {"ref": "main", "repo": {"full_name": "other/repo"}}},
-        ]
-        await sync.run(session)
-        async with db.session() as sql:
-            state = await dao.get_memory_state(sql, repository_id=session.target_binding.repository_id)
-            assert state.pr_scanned_until is None
-            assert await sql.scalar(select(PullRequest)) is None
-
-
-@pytest.mark.parametrize("intent", ["plan", "qa", "coding", "skill-manager"])
-async def test_before_main_agent_only_for_new_conversation_turns(tmp_path, monkeypatch, intent):
+@pytest.mark.parametrize(("intent", "failure"), [
+    ("plan", "pr"), ("qa", "pr"), ("coding", "pr"), ("coding", "memory"), ("skill-manager", None),
+])
+async def test_before_main_agent_only_for_new_conversation_turns(tmp_path, monkeypatch, intent, failure):
     async with _database(tmp_path) as (db, _):
         session = db.owner
         settings = Settings(_env_file=None, intent_history_turns=0)
         events = []
 
+        started = asyncio.Event()
+
         async def sync(_session):
             events.append("sync")
-            return True
+            await asyncio.wait_for(started.wait(), 2)
+            if failure == "pr":
+                raise RuntimeError("sync unavailable")
+            return {}
 
         async def refresh(_session, _runtime, role):
+            started.set()
             events.append(("refresh", role))
+            if failure == "memory":
+                raise RuntimeError("memory unavailable")
             return {}
 
         async def execute(*args, **kwargs):
@@ -222,7 +235,7 @@ async def test_before_main_agent_only_for_new_conversation_turns(tmp_path, monke
             yield {"type": "ai"}
 
         manager = SimpleNamespace(
-            repository_memory=SimpleNamespace(refresh_pending=refresh),
+            repository_memory=SimpleNamespace(refresh_changed=refresh),
             settings_for=lambda _: settings, ensure_runtime=AsyncMock(), get_agent=lambda *a: object(),
         )
         harness = HarnessService(settings=settings, manager=manager, database=db)
@@ -233,7 +246,14 @@ async def test_before_main_agent_only_for_new_conversation_turns(tmp_path, monke
         monkeypatch.setattr(harness._chat_turn._pull_sync, "run", sync)
         monkeypatch.setattr(harness._executor, "execute", execute)
         monkeypatch.setattr(chat, "inherited_checkpoint_messages", AsyncMock(return_value=[]))
-        assert [frame async for frame in harness.chat(session, "hello")] == [{"type": "ai"}, {"type": "done"}]
+        token = current_logical_run.set("logical")
+        try:
+            assert [frame async for frame in harness.chat(session, "hello")] == [{"type": "ai"}, {"type": "done"}]
+            if intent != "skill-manager":
+                assert not harness._chat_turn._claim_turn(session)
+                assert started.is_set()
+        finally:
+            current_logical_run.reset(token)
         role = "orchestrate" if intent == "coding" else intent
         assert events == (["execute"] if intent == "skill-manager" else ["sync", ("refresh", role), "execute"])
         events.clear()
@@ -254,31 +274,3 @@ async def test_verify_new_target_as_one_branch_path_segment(client):
     remote = client("https://example.test", SimpleNamespace(token=""), transport=httpx.MockTransport(handle))
     branch = await remote.get_branch(owner="team", repo="app", branch="release/spring")
     assert branch["name"] == "release/spring"
-
-
-async def test_page_updates_known_pulls_once_and_timeout_preserves_cursor(tmp_path, monkeypatch):
-    async with _database(tmp_path) as (db, _):
-        session = db.owner
-        rid = session.target_binding.repository_id
-        client = platform()
-        sync = service(db, client)
-        tracker = PullTracker(None, db, session.repo, session.db_id, client)
-        await tracker.record(pull(4, "open"), source="agent", mark_synced=True)
-        client.list_pulls.return_value = [pull(4, minutes=3), pull(9, minutes=2)]
-        await sync.run(session)
-        client.get_pull.assert_not_awaited()
-        async with db.session() as sql:
-            rows = await dao.list_pull_requests(sql, platform="gitee", owner="Owner", repo="REPO")
-            assert [(r.number, r.source, r.state) for r in rows] == [(9, "external", "merged"), (4, "agent", "merged")]
-            assert rows[1].synced_head_sha == "a" * 40
-
-        async def stalled(**kwargs):
-            await asyncio.Event().wait()
-
-        monkeypatch.setattr(pull_sync, "_REPO_TIMEOUT", 0.25)
-        client.list_pulls.side_effect = stalled
-        await asyncio.wait_for(sync.run(session), timeout=2)
-        assert client.list_pulls.await_count == 2
-        async with db.session() as sql:
-            state = await dao.get_memory_state(sql, repository_id=rid)
-            assert state.pr_scanned_until == T0 + timedelta(minutes=3)

@@ -30,12 +30,19 @@ async def list_pull_requests(
     owner: str,
     repo: str,
     numbers: list[int] | tuple[int, ...] | None = None,
+    tracking_since: datetime | None = None,
 ) -> list[PullRequest]:
     query = select(PullRequest).where(
         PullRequest.platform == platform,
         func.lower(PullRequest.repo_owner) == owner.lower(),
         func.lower(PullRequest.repo_name) == repo.lower(),
     )
+    if tracking_since is not None:
+        query = query.where(
+            PullRequest.state != "merged",
+            (PullRequest.state != "closed") | PullRequest.last_synced_at.is_(None)
+            | (PullRequest.last_synced_at <= tracking_since),
+        )
     if numbers:
         query = query.where(PullRequest.number.in_(tuple(numbers)))
     rows = await db.scalars(query.order_by(PullRequest.number.desc()))
@@ -135,7 +142,6 @@ async def upsert_pull_request(
             remote_updated_at=remote_updated_at,
             merged_at=merged_at if state == "merged" else None,
             merge_commit_sha=merge_commit_sha if state == "merged" else None,
-            memory_status="pending" if state == "merged" else None,
             last_synced_at=now,
         )
         db.add(row)
@@ -180,11 +186,8 @@ async def upsert_pull_request(
     row.head_ref = head_ref or row.head_ref
     row.head_sha = head_sha or row.head_sha
     if state == "merged":
-        # Ordinary reads of a merged PR must not requeue a published change.
         row.merged_at = merged_at or row.merged_at
         row.merge_commit_sha = merge_commit_sha or row.merge_commit_sha
-        if row.memory_status is None:
-            row.memory_status = "pending"
     row.base_ref = base_ref or row.base_ref
     row.remote_created_at = remote_created_at or row.remote_created_at
     row.remote_updated_at = remote_updated_at or row.remote_updated_at
