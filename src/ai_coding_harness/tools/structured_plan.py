@@ -33,7 +33,7 @@ from ai_coding_harness.db.models import AgentSession, Plan, PlanCheckout, PlanSt
 from ai_coding_harness.server.interrupts import service as interrupts
 from ai_coding_harness.server.output_run_context import current_logical_run
 from ai_coding_harness.server.plan_delivery import list_repository_stages, next_repository_stage
-from ai_coding_harness.server.pull_tracking import refresh_task_pulls
+from ai_coding_harness.server.pull_tracking import needs_pull_check, refresh_task_pulls
 from ai_coding_harness.session.context import Session
 from ai_coding_harness.session.task_context import TaskContext
 from ai_coding_harness.tools.context import get_thread_id
@@ -676,7 +676,7 @@ def build_structured_plan_tools(
         expected, status = transition[action]
         if action == "complete":
             try:
-                await refresh_task_pulls(database, session, plan_id=plan_id, settings=settings)
+                await refresh_task_pulls(database, session, plan_id=plan_id, settings=settings, turn=turn)
             except ValueError:
                 return tool_error("PR_SYNC_FAILED", "无法核验方案关联 PR 的最新状态。")
         async with database.session() as db:
@@ -749,10 +749,6 @@ def build_structured_plan_tools(
     @tool(args_schema=GetPlanDeliveryArgs)
     async def getPlanDelivery(plan_id: int) -> str:
         """查看本会话方案的合并顺序、各仓验收和 PR 状态，以及下一段目标。"""
-        try:
-            await refresh_task_pulls(database, session, plan_id=plan_id, settings=settings)
-        except ValueError as exc:
-            return str(exc)
         async with database.session() as db:
             plan = await dao.get_plan(db, session_id=session.db_id, plan_id=plan_id)
             if plan is None:
@@ -762,9 +758,17 @@ def build_structured_plan_tools(
             except ValueError as exc:
                 return str(exc)
             next_stage = next_repository_stage(stages)
+            turn = current_turn()
+            repositories = []
+            for stage in stages:
+                item = stage.payload()
+                result = turn.pull_sync.get(stage.binding.repository_id) if turn else None
+                if result and result["reason"] and (not stage.pull or needs_pull_check(result, stage.pull.id)):
+                    item["sync_warning"] = {"reason": result["reason"], "checked_at": result["checked_at"]}
+                repositories.append(item)
             return _json({
                 "plan_id": plan_id,
-                "repositories": [stage.payload() for stage in stages],
+                "repositories": repositories,
                 "next_session_repo_id": next_stage.binding.id if next_stage else None,
             })
 

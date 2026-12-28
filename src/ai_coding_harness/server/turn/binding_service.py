@@ -12,6 +12,7 @@ from ai_coding_harness.core.tool_errors import BindingError, tool_error
 from ai_coding_harness.db import Database, dao
 from ai_coding_harness.db.dao.session_repositories import has_repository_access
 from ai_coding_harness.safety.redact import redact
+from ai_coding_harness.server.pull_tracking import needs_pull_check, refresh_task_pulls
 from ai_coding_harness.session.context import Session
 from ai_coding_harness.session.manager import SessionManager
 from ai_coding_harness.session.sandbox_runtime import SandboxRuntime
@@ -132,6 +133,20 @@ class WorkspaceBindingService:
                 row = next((r for r in snapshot["repositories"] if r["session_repo_id"] == key), None)
                 if not row or row["repository_id"] != binding.repository_id:
                     raise BindingError("REPOSITORY_MISMATCH", "目标仓库不属于本轮任务。")
+                sync = turn.pull_sync.get(binding.repository_id)
+                pull_id = row["pull_request_id"]
+                if sync and pull_id and needs_pull_check(sync, pull_id):
+                    try:
+                        await refresh_task_pulls(
+                            self._database, session, turn=turn, task_id=task_id, binding_id=key,
+                            factory=self._manager.workspaces.pull_tracker,
+                        )
+                    except ValueError as exc:
+                        raise BindingError("PR_SYNC_FAILED", "目标仓库的关联 PR 无法核验。") from exc
+                    snapshot = await self.snapshot(session, task_id)
+                    row = next((r for r in snapshot["repositories"] if r["session_repo_id"] == key), None)
+                    if not row or row["repository_id"] != binding.repository_id or row["pull_request_id"] != pull_id:
+                        raise BindingError("REPOSITORY_MISMATCH", "核验期间任务仓库或 PR 关联已变化。")
                 if existing and not row["prepared"]:
                     raise BindingError("WORKSPACE_REQUIRED", "此操作需要已有的任务工作区。")
                 if snapshot["plan_id"] and snapshot["plan_status"] != "executing":

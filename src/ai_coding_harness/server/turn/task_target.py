@@ -6,7 +6,6 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from ai_coding_harness.db import dao
 from ai_coding_harness.db.dao.pull_requests import PR_SOURCE_EXTERNAL, PR_SOURCE_UNKNOWN
-from ai_coding_harness.server.pull_tracking import refresh_task_pulls
 from ai_coding_harness.session.task_context import TaskOperation
 
 
@@ -33,8 +32,6 @@ async def bind_work_target(manager, database, records, session, runtime, target:
         if target.operation != "verify" or not key or target.plan_id or target.pr_number:
             raise ValueError("仅允许只读访问基础仓库。")
         return await manager.workspaces.prepare_repository(session, runtime, binding_id=key)
-    await refresh_task_pulls(database, session, task_id=target.task_id,
-                             factory=lambda scoped: manager.workspaces.pull_tracker(scoped))
     async with database.session() as db:
         rows = await repositories(db, session, target.task_id)
         if key is None and len(rows) == 1:

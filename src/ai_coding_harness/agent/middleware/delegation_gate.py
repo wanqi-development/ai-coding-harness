@@ -47,7 +47,6 @@ from ai_coding_harness.core.stream import TASK_TOOL, TODO_TOOL, subagent_name
 from ai_coding_harness.core.tool_errors import tool_error
 from ai_coding_harness.db import Database
 from ai_coding_harness.observability.logging import MAIN_AGENT
-from ai_coding_harness.server.pull_tracking import refresh_task_pulls
 
 logger = logging.getLogger(__name__)
 
@@ -55,13 +54,12 @@ logger = logging.getLogger(__name__)
 class DelegationGateMiddleware(AgentMiddleware, MiddlewareProvider):
     """主控专用：每次 ``task`` 之前都必须有一段新的 ``write_todos``。"""
 
-    def __init__(self, database: Database | None = None, settings=None):
-        self._settings = settings
+    def __init__(self, database: Database | None = None):
         self._database = database
 
     @classmethod
     def build(cls, context: MiddlewareContext) -> DelegationGateMiddleware:
-        return cls(context.services.database, context.settings)
+        return cls(context.services.database)
 
     @classmethod
     def should_load(cls, context: MiddlewareContext) -> bool:
@@ -117,9 +115,6 @@ class DelegationGateMiddleware(AgentMiddleware, MiddlewareProvider):
                 turn = current_turn()
                 target = TaskGrant.capture(turn) if turn.opened_task else CoderTarget.capture(turn)
                 if self._database is not None:
-                    if self._settings is not None and isinstance(target, CoderTarget):
-                        await refresh_task_pulls(self._database, turn.session, task_id=target.task.task_id,
-                                                 settings=self._settings)
                     await target.verify(self._database, turn.session)
                     if target != type(target).capture(turn):
                         raise ValueError("核验期间委派目标已变化。")

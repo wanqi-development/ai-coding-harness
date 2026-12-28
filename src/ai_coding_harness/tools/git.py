@@ -246,7 +246,7 @@ def build_pr_tools(
                 return "创建 PR 被拒绝：任务与本轮绑定不一致。"
             try:
                 links = await refresh_task_pulls(work_task_ctx.database, context.session,
-                                                 task_id=task_id, settings=settings)
+                                                 task_id=task_id, settings=settings, binding_id=active_task.session_repo_id)
                 if links and links.get(active_task.session_repo_id):
                     async with work_task_ctx.database.session() as db:
                         row = await dao.get_task_repository(
@@ -399,10 +399,11 @@ def build_pr_tools(
         if not target or not saved_id or review_id != saved_id:
             return tool_error("REVIEW_MISMATCH", "评论未发布，审查报告与目标 PR 不匹配。")
         if database is not None:
+            try:
+                _, pull = await _active_tracker.lookup(number)
+            except PrLookupError:
+                return tool_error("PR_SYNC_FAILED", "评论未发布，无法核验目标 PR。")
             async with database.session() as db:
-                pull = await dao.get_pull_request(
-                    db, platform=binding.platform, owner=binding.owner, repo=binding.name, number=number,
-                )
                 result = await dao.get_review(db, session_id=session_id, review_id=review_id)
                 if (not pull or pull.id != target.pull_request_id or not result
                         or result[0].stage != "pr" or result[0].pull_request_id != pull.id):

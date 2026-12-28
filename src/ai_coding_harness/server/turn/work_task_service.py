@@ -16,7 +16,6 @@ from ai_coding_harness.db.models import (
     WorkTaskRepository,
 )
 from ai_coding_harness.server.output_run_context import current_execution_id
-from ai_coding_harness.server.pull_tracking import refresh_task_pulls
 from ai_coding_harness.tools.pr_client import PrLookupError
 
 
@@ -125,15 +124,15 @@ async def open_task(manager, database, session, target, turn):
     document = target.get("document")
     if turn.task_id and (document or task_id and task_id != turn.task_id):
         raise BindingError("TARGET_MISMATCH", "本轮不能切换到其他任务。", task_id=turn.task_id)
-    if task_id or plan_id:
-        await refresh_task_pulls(database, session, task_id=task_id, plan_id=plan_id,
-                                 factory=lambda scoped: manager.workspaces.pull_tracker(scoped))
     if number:
         tracker = manager.workspaces.pull_tracker(session.for_repository(key))
         try:
             _, pull = await tracker.lookup(number)
         except PrLookupError as exc:
             raise ValueError(str(exc)) from exc
+        result = turn.pull_sync.get(session.get_repository(key).repository_id)
+        if result and pull.id not in result["verified"]:
+            result["verified"].append(pull.id)
         if pull.state != "open":
             raise ValueError("PR 已结束，不能打开工作任务。")
     execution_id = current_execution_id.get()

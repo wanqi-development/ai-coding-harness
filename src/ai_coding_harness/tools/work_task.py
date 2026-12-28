@@ -311,7 +311,8 @@ def build_work_task_tools(ctx: WorkTaskContext) -> list[BaseTool]:
         if not reason.strip():
             return tool_error("INVALID_CLOSE_REQUEST", "关闭原因不能为空。")
         try:
-            links = await refresh_task_pulls(ctx.database, ctx.session, task_id=task_id, settings=ctx.settings)
+            links = await refresh_task_pulls(ctx.database, ctx.session, task_id=task_id,
+                                             settings=ctx.settings, turn=current_turn())
             async with ctx.database.session() as db:
                 task = await dao.close_work_task(
                     db, session=ctx.session, task_id=task_id, execution_id=current_execution_id.get(),
