@@ -1072,7 +1072,9 @@ async def test_prepare_plan_execution_reuses_sandbox_and_pins_repository_and_bas
     async with database.session() as db:
         assert (await db.get(PlanCheckout, (1, binding.id))).base_commit == sha
         assert (await db.get(PlanCheckout, (2, binding.id))).base_commit == "b" * 40
-    assert "fetch -- origin" in sandbox.run.await_args_list[0].args[0]
+    fetch = sandbox.run.await_args_list[0].args[0]
+    assert 'fetch --no-write-fetch-head -- origin "+refs/heads/$base:$target"' in fetch
+    assert 'target="refs/remotes/origin/$base"' in fetch
     assert "base=" + "b" * 40 in sandbox.run.await_args_list[3].args[0]
     _, resumed = await workspaces.prepare_plan(session, shared, 1, expected_binding=binding.id)
     assert resumed.task.branch == first.task.branch

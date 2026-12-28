@@ -82,7 +82,9 @@ if [ -z "$base" ]; then
   [ -n "$base" ]
 fi
 git check-ref-format --branch "$base" >/dev/null
-git -C "$repo" -c credential.helper= fetch -- origin "refs/heads/$base" >&2
+# A simultaneous PR checkout can update FETCH_HEAD in the same clone.
+target="refs/remotes/origin/$base"
+git -C "$repo" -c credential.helper= fetch --no-write-fetch-head -- origin "+refs/heads/$base:$target" >&2
 printf '%s\n' "$base"
-git -C "$repo" rev-parse --verify 'FETCH_HEAD^{{commit}}'
+git -C "$repo" rev-parse --verify "$target^{{commit}}"
 """

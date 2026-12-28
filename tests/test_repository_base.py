@@ -71,9 +71,14 @@ def test_live_remote_head_overrides_stale_clone_without_switching_branch(tmp_pat
     initial = fetch()
     assert initial.returncode == 0, initial.stderr
     assert repository_base(initial.stdout, "") == ("main", sha)
-    assert repository_base(fetch("dev").stdout, "dev") == ("dev", sha)
+    run("-C", "clone", "fetch", "origin", "main")
     run("-C", "remote", "switch", "dev")
-    assert repository_base(fetch().stdout, "") == ("dev", sha)
+    run("-C", "remote", "-c", "user.name=Tester", "-c", "user.email=test@example.org",
+        "-c", "commit.gpgsign=false", "commit", "--allow-empty", "-qm", "dev")
+    dev = run("-C", "remote", "rev-parse", "HEAD")
+    assert repository_base(fetch("dev").stdout, "dev") == ("dev", dev)
+    assert run("-C", "clone", "rev-parse", "FETCH_HEAD") == sha
+    assert repository_base(fetch().stdout, "") == ("dev", dev)
     assert run("-C", "clone", "branch", "--show-current") == "main"
     assert fetch("missing").returncode != 0
     assert fetch("bad:ref").returncode != 0
