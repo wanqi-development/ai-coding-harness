@@ -215,6 +215,9 @@ async def test_lease_does_not_authorize_overwriting_advanced_remote(linked):
 
 @requires_git
 async def test_qa_reads_task_without_execution_or_sync(linked):
+    from ai_coding_harness.db import dao
+    from ai_coding_harness.server.pull_tracking import PullTracker
+
     turn, guard, checkout, runtime, _ = linked
     settings = Settings(_env_file=None)
     middleware = BoundaryMiddleware(policy_for("qa", settings), settings=settings)
@@ -222,12 +225,29 @@ async def test_qa_reads_task_without_execution_or_sync(linked):
     original = runtime.sandbox.run
     runtime.sandbox.run = AsyncMock(wraps=original)
     session = turn.base_workspace[0]
-    qa = _context(turn.binding_service._database)
+    db = turn.binding_service._database
+    qa = _context(db)
     qa.base_workspace = session, runtime
     qa.runtime = runtime
+
+    # The current PR can fast-forward. QA must still read the local version.
+    origin = checkout.parents[2] / "origin"
+    git(origin, "commit", "--allow-empty", "-qm", "remote only")
+    git(origin, "branch", guard.branch)
+    tip = git(origin, "rev-parse", "HEAD").strip()
+    raw = {"number": 3, "state": "open", "base": {"ref": "main", "sha": guard.base},
+           "head": {"ref": guard.branch, "sha": guard.base, "repo": {"full_name": "owner/repo"}}}
+    client = SimpleNamespace(get_pull=AsyncMock(return_value=raw))
+    tracker = PullTracker(None, db, session.repo, session.db_id, client)
+    pull = await tracker.record(raw, source="agent", mark_synced=True)
+    async with db.session() as sql:
+        row = await dao.get_task_repository(sql, session=session, task_id=guard.task_id, session_repo_id=db.binding_id)
+        row.pull_request_id = pull.id
+    raw["head"]["sha"] = tip
+    assert (await tracker.record(raw)).synced_head_sha == guard.base
     draft = checkout / "draft.py"
-    draft.write_text("only-in-task")
     head = git(checkout, "rev-parse", "HEAD").strip()
+    assert head == guard.base != tip
 
     async def call(name, **args):
         request = ToolCallRequest(
@@ -237,6 +257,13 @@ async def test_qa_reads_task_without_execution_or_sync(linked):
         return await middleware.awrap_tool_call(request, handler)
 
     path = guard.directory
+    status = await call("execute", command=f"git -C {path} status --short")
+    assert status.status == "success" and head in status.text
+    assert git(checkout, "rev-parse", "HEAD").strip() == head
+    async with db.session() as sql:
+        row = await dao.get_task_repository(sql, session=session, task_id=guard.task_id, session_repo_id=db.binding_id)
+        assert row.pull.head_sha == tip and row.pull.synced_head_sha == head
+    draft.write_text("only-in-task")
     for name, args, detail in [
         ("read_file", {"file_path": path + "/draft.py", "limit": 10}, "only-in-task"),
         ("ls", {"path": path}, "draft.py"),
@@ -270,7 +297,7 @@ async def test_qa_reads_task_without_execution_or_sync(linked):
     assert not (checkout / "bad").exists() and draft.read_text() == "only-in-task"
     handler.assert_not_called()
     for c in runtime.sandbox.run.await_args_list:
-        assert "git fetch" not in c.args[0] and "git checkout" not in c.args[0]
+        assert all(token not in c.args[0] for token in (" fetch ", " ls-remote ", "git checkout", "git clone"))
 
 
 @requires_git
