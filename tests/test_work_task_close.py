@@ -251,3 +251,20 @@ async def test_closed_unmerged_pull_keeps_task_in_archive_scope(tmp_path):
         async with db.session() as sql:
             task, = await unfinished_session_tasks(sql, session_id=db.owner.db_id, user_id=db.owner.user_id)
             assert task.id == task_id and task.status == "active"
+
+
+@pytest.mark.parametrize("status", ["executing", "done"])
+async def test_only_actual_plan_closure_notifies_once(tmp_path, status):
+    async with _database(tmp_path) as (db, _):
+        task_id = await _task(db)
+        async with db.session() as sql:
+            sql.add(Plan(id=84, session_id=db.owner.db_id, content="plan", status=status))
+            await sql.flush()
+            (await sql.get(WorkTask, task_id)).plan_id = 84
+        owner = replace(db.owner, _target_id=None)
+        turn = turn_context(TurnRequest(message="关闭任务"), session=owner)
+        close = _tools(db, owner)["closeWorkTask"]
+        for _ in range(2):
+            receipt = await close.ainvoke({"task_id": task_id, "reason": "用户要求关闭"}, config=tool_config(turn))
+            assert json.loads(receipt)["status"] == "closed"
+        assert [e["plan_id"] for e in turn.events.drain()] == ([84] if status == "executing" else [])

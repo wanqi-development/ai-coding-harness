@@ -25,18 +25,6 @@ _TITLE_MAX = 30
 # 代码工作区建不出来时对用户说的话（原始异常只进日志与 sessions.workspace_error）
 WORKSPACE_ERROR_MESSAGE = "代码工作区创建异常，请重试"
 
-# 会改动方案的那几个：跑完就重读一份快照推给前端（幂等，同一状态只推一帧）。
-# ``get_plan`` 不在里面 —— 它只读，读了不该动面板。
-_PLAN_TOOLS = frozenset(
-    {
-        "deletePlan",
-        "create_plan",
-        "updatePlanStatus",
-        "recordPlanStep",
-        "update_step_definition",
-    }
-)
-
 # 一轮跑到一半炸了时的标记：已经有正文就说明上面是部分输出，一条都没有就是未产出。
 INTERRUPTED_PARTIAL = "〔本轮中断，以上为部分输出〕"
 INTERRUPTED_EMPTY = "〔本轮中断，未产出内容〕"
@@ -45,7 +33,7 @@ CANCELLED_BY_USER = "〔已由用户终止〕"
 
 
 def plan_payload(plan: Any, structured_steps=None) -> dict[str, Any]:
-    """把方案行序列化成前端要的快照（SSE 的 plan 事件与 GET plan 接口共用）。
+    """把方案行序列化成前端要的快照（首发记录与资源接口共用）。
 
     ``steps`` 容忍历史脏数据（整列不是 list、元素不是 dict）：跳掉渲染不了的条目，
     而不是让一个坏步骤把整个面板打挂。

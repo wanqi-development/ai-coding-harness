@@ -22,7 +22,6 @@ from .turn.chat import ChatTurn
 from .turn.clarify import TurnClarifications
 from .turn.common import (
     _CHANGES_MAX_FILES,
-    _PLAN_TOOLS,
     _TITLE_MAX,
     _USAGE_FRAME_MIN_GAP,
     CANCELLED_BY_USER,
@@ -135,7 +134,6 @@ __all__ = [
     "INTERRUPTED_PARTIAL",
     "WORKSPACE_ERROR_MESSAGE",
     "_CHANGES_MAX_FILES",
-    "_PLAN_TOOLS",
     "_TITLE_MAX",
     "_USAGE_FRAME_MIN_GAP",
     "HarnessService",

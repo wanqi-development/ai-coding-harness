@@ -164,38 +164,6 @@ class TurnRecords:
             logger.exception("写入本轮累计快照失败：run_id=%s", run_id)
             return None
 
-    async def record_plan_once(self, session: Session, plan: dict[str, Any]) -> None:
-        """把「方案已生成」写进聊天流（``type='plan'``），**同一份方案只写一条**。
-
-        方案发布后会多次更新步骤进度和整体状态；每次改都追加一条记录，
-        聊天流就会变成「方案已更新」的流水。所以按 ``plan_id`` 去重，判据放在库里
-        （``dao.plan_record_exists``）—— 一次新的运行里内存标记从零起步，只靠内存会重复写。
-
-        记录里存**方案全文**：前端那条链接点开就地展开，不必再补一次请求；刷新页面走
-        ``/records`` 拿到的也是同一份内容。
-        """
-        plan_id = int(plan["plan_id"])
-        try:
-            async with self._db.session() as db:
-                if await dao.plan_record_exists(db, session_id=session.db_id, plan_id=plan_id):
-                    return
-        except Exception:
-            logger.exception("查方案记录失败（不影响主流程）")
-            return
-        await self.record(
-            session,
-            type="plan",
-            summary=plan.get("title") or "实施计划",
-            ref_id=plan_id,
-            content=plan.get("content"),
-            extra={
-                "plan_id": plan_id,
-                "status": plan.get("status"),
-                "steps": plan.get("steps") or [],
-                **({"format_version": plan["format_version"]} if "format_version" in plan else {}),
-            },
-        )
-
     async def record_interrupted(
         self,
         session: Session,
@@ -280,17 +248,14 @@ class TurnRecords:
         except Exception:
             logger.exception("写会话标题失败（不影响主流程）")
 
-    async def plan_snapshot(self, session: Session, *, plan_id: int | None = None) -> dict[str, Any] | None:
-        """读取正在更新的方案，未指定时才取会话最新可见方案。"""
+    async def plan_snapshot(self, session: Session, *, plan_id: int) -> dict[str, Any] | None:
+        """仅按本轮方案编号读取收尾回执所需的快照。"""
         try:
             async with self._db.session() as db:
-                if plan_id is None:
-                    plan = await dao.get_latest_plan(db, session_id=session.db_id)
-                else:
-                    plan = await dao.get_plan(db, session_id=session.db_id, plan_id=plan_id)
-                    if plan is not None and plan.status in {"draft", "closed", "superseded"}:
-                        return None
-                return None if plan is None else await load_plan_payload(db, plan)
+                plan = await dao.get_plan(db, session_id=session.db_id, plan_id=plan_id)
+                if plan is None or plan.status in {"draft", "closed", "superseded"}:
+                    return None
+                return await load_plan_payload(db, plan)
         except Exception:
             logger.exception("读方案失败（不影响主流程）")
             return None

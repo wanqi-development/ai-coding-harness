@@ -207,6 +207,7 @@ async def _run(
     pr_refs: dict[str, str] | None = None,
     review: dict | None = None,
     bound_plan: int | None = None,
+    notify: bool = False,
 ) -> list[dict]:
     class Agent(FakeAgent):
         async def astream_events(self, *args, context, **kwargs):
@@ -216,6 +217,10 @@ async def _run(
 
                 context.runtime = turn_context(task=TaskContext(42, 5, "/repo", plan_id=bound_plan)).runtime
                 context.plan.bind(bound_plan)
+            if notify:
+                context.events.plan_changed(2)
+                context.events.plan_changed(5, 9)
+                context.events.memory_changed(23)
             context.pr.refs = pr_refs
             context.pr.review_payload = review
             return await super().astream_events(*args, context=context, **kwargs)
@@ -313,104 +318,22 @@ class TestPlanEventWiring:
             for event in saved
         )
 
-    async def test_emits_plan_snapshot_after_plan_tool(self, plan_reads):
-        out = await _run(_tool_call("recordPlanStep"))
-        plans = [e for e in out if e["type"] == "plan"]
-        assert len(plans) == 1
-        assert plans[0]["plan"]["plan_id"] == 1
-        assert plans[0]["plan"]["steps"][0]["status"] == "running"
-        assert plan_reads == [42]
-
-    @pytest.mark.parametrize(
-        "tool", ["openWorkTask", "recordPlanStep", "update_step_definition", "create_pr", "updatePlanStatus"],
-    )
-    async def test_resumed_plan_updates_its_own_card(self, monkeypatch, plan_reads, tool):
-        async def get_selected(db, *, session_id, plan_id):
-            assert (session_id, plan_id) == (42, 17)
-            return _plan(id=17, status="done" if tool == "create_pr" else "executing")
-
-        monkeypatch.setattr(service_mod.dao, "get_plan", get_selected)
-        events = await _run(_tool_call(tool), bound_plan=17)
-        plan, = [e["plan"] for e in events if e["type"] == "plan"]
-        assert plan["plan_id"] == 17
-        if tool == "create_pr":
-            assert plan["status"] == "done"
+    @pytest.mark.parametrize("name", [
+        "create_plan", "updatePlanStatus", "recordPlanStep", "update_step_definition",
+        "deletePlan", "openWorkTask", "get_plan", "create_pr",
+    ])
+    async def test_tool_name_and_workspace_never_infer_changes(self, name, plan_reads):
+        frames = await _run(_tool_call(name), bound_plan=17)
+        assert not [e for e in frames if e["type"] in {"plan", "plan_changed"}]
         assert not plan_reads
 
-    async def test_dedupes_identical_snapshots(self, plan_reads):
-        """同一状态连推两次工具调用，只发一帧（读还是每次都读，读的是最新值）。"""
-        out = await _run([*_tool_call("recordPlanStep"), *_tool_call("recordPlanStep", call_id="t2")])
-        assert len([e for e in out if e["type"] == "plan"]) == 1
-        assert len(plan_reads) == 2
-
-    @pytest.mark.parametrize("name", ["execute", "read_file", "write_todos", "create_pr"])
-    async def test_ignores_other_tools(self, name, plan_reads):
-        out = await _run(_tool_call(name))
-        assert [e for e in out if e["type"] == "plan"] == []
-        assert plan_reads == []
-
-    async def test_tool_event_still_emitted_for_plan_tools(self, plan_reads):
-        """加钩子不能把原来的 tool 事件吃掉（起止各一帧）。"""
-        out = await _run(_tool_call("updatePlanStatus"))
-        # usage 帧的数量不在这里钉（跑动中每个进度点都会推一帧，见 test_token_usage）
-        assert [e["type"] for e in out if e["type"] != "usage"] == ["tool", "tool", "plan", "ai"]
-        assert out[-1]["type"] == "usage"
-
-    @pytest.mark.parametrize(
-        "name",
-        ["create_plan", "deletePlan", "updatePlanStatus", "recordPlanStep", "update_step_definition"],
-    )
-    async def test_every_plan_writing_tool_pushes_a_snapshot(self, name, plan_reads):
-        """改方案的每一个工具都要推快照 —— 漏一个，前端面板就停在旧状态上。"""
-        out = await _run(_tool_call(name))
-
-        assert [e for e in out if e["type"] == "plan"], name
-
-    async def test_a_read_only_plan_tool_pushes_nothing(self, plan_reads):
-        """``get_plan`` 只读：读了不该动面板。"""
-        out = await _run(_tool_call("get_plan"))
-
-        assert [e for e in out if e["type"] == "plan"] == []
-        assert plan_reads == []
-
-    async def test_a_deleted_plan_pushes_a_null_snapshot(self, monkeypatch, plan_reads):
-        """软删之后库里可能一份方案都不剩：这时也得推一帧 ``plan: null`` ——
-        不推的话前端会一直显示那份已经不存在的方案。"""
-        reads: list[object] = []
-
-        async def fake(db, *, session_id):
-            reads.append(session_id)
-            return _plan() if len(reads) == 1 else None
-
-        monkeypatch.setattr(service_mod.dao, "get_latest_plan", fake)
-
-        out = await _run(
-            [*_tool_call("updatePlanStatus"), *_tool_call("deletePlan", call_id="t2")]
-        )
-
-        plans = [e for e in out if e["type"] == "plan"]
-        assert len(plans) == 2, "写入推一帧、删除再推一帧"
-        assert plans[0]["plan"] is not None
-        assert plans[1]["plan"] is None
-
-    async def test_no_plan_row_means_no_event(self, monkeypatch, plan_reads):
-        async def no_plan(db, *, session_id):
-            return None
-
-        monkeypatch.setattr(service_mod.dao, "get_latest_plan", no_plan)
-        out = await _run(_tool_call("recordPlanStep"))
-        assert [e for e in out if e["type"] == "plan"] == []
-
-    async def test_read_failure_does_not_break_the_stream(self, monkeypatch, plan_reads):
-        async def boom(db, *, session_id):
-            raise RuntimeError("库挂了")
-
-        monkeypatch.setattr(service_mod.dao, "get_latest_plan", boom)
-        out = await _run(_tool_call("recordPlanStep"))
-        # 最后一帧固定是本轮的账（usage）：读方案失败不该把它也带走
-        assert [e["type"] for e in out if e["type"] != "usage"] == ["tool", "tool", "ai"]
-        assert "未取得可确认的执行结论" in out[-2]["content"]
-        assert out[-1]["type"] == "usage"
+    async def test_committed_events_forwarded_once_without_snapshot_queries(self, plan_reads):
+        frames = await _run(_tool_call("task"), bound_plan=17, notify=True)
+        changed = [e for e in frames if e["type"] in {"plan_changed", "memory_changed"}]
+        assert [e.get("plan_id") for e in changed] == [2, 5, None]
+        assert changed[1]["record_id"] == 9
+        assert changed[2]["repository_id"] == 23
+        assert not plan_reads
 
     async def test_finished_frame_carries_the_name_resolved_from_started(self, plan_reads):
         """v3 的 tool-finished 不带工具名，得靠 tool_call_id 从 started 那帧配对回来。"""
@@ -437,78 +360,6 @@ def recorded(monkeypatch) -> list[dict]:
     monkeypatch.setattr(service_mod.dao, "add_record", fake_add_record)
     monkeypatch.setattr(service_mod.dao, "get_latest_plan", no_plan)
     return records
-
-
-class TestPlanRecord:
-    """方案要作为**聊天记录**出现（前端那条链接就靠它），且同一份方案只写一条。
-
-    回归背景：方案原先只在右侧面板显示，``session_records`` 里从来没有 ``type='plan'``
-    的行；面板取消之后，方案改由聊天流承载，就必须落库 —— 否则刷新页面方案就没了。
-    """
-
-    async def test_the_first_plan_is_recorded_once(self, monkeypatch):
-        records: list[dict] = []
-        written: set[int] = set()
-
-        async def fake_get_latest_plan(db, *, session_id):
-            return _plan()
-
-        async def fake_plan_record_exists(db, *, session_id, plan_id):
-            return plan_id in written
-
-        async def fake_add_record(db, **kwargs):
-            records.append(kwargs)
-            if kwargs.get("ref_id") is not None:
-                written.add(int(kwargs["ref_id"]))
-
-        monkeypatch.setattr(service_mod.dao, "get_latest_plan", fake_get_latest_plan)
-        monkeypatch.setattr(service_mod.dao, "plan_record_exists", fake_plan_record_exists)
-        monkeypatch.setattr(service_mod.dao, "add_record", fake_add_record)
-
-        await _run(_tool_call("recordPlanStep"))
-
-        # 轮末还会回填一条 assistant，这里只看方案那条
-        plans = [r for r in records if r["type"] == "plan"]
-        assert len(plans) == 1
-        record = plans[0]
-        assert record["ref_id"] == 1, "按 plan_id 关联，去重与「点开看哪份」都靠它"
-        assert record["summary"] == "测试方案"
-        assert record["content"] == "# 测试方案\n\n一、二、三。", "全文进记录：链接就地展开靠它"
-        assert record["extra"]["steps"][0]["goal"] == "第一步"
-
-        # 同一份方案再改一次（另起一轮）：不再追加第二条
-        await _run(_tool_call("recordPlanStep", call_id="t2"))
-
-        assert len([r for r in records if r["type"] == "plan"]) == 1, (
-            "方案被反复改也只该在聊天流里出现一次"
-        )
-
-    async def test_a_deleted_plan_writes_nothing(self, monkeypatch):
-        """方案被删（``plan: null``）时不再写第二条 —— 没有内容可展示。"""
-        records: list[dict] = []
-        reads: list[int] = []
-
-        async def fake_get_latest_plan(db, *, session_id):
-            reads.append(session_id)
-            return _plan() if len(reads) == 1 else None
-
-        async def fake_plan_record_exists(db, *, session_id, plan_id):
-            return any(r.get("ref_id") == plan_id for r in records)
-
-        async def fake_add_record(db, **kwargs):
-            records.append(kwargs)
-
-        monkeypatch.setattr(service_mod.dao, "get_latest_plan", fake_get_latest_plan)
-        monkeypatch.setattr(service_mod.dao, "plan_record_exists", fake_plan_record_exists)
-        monkeypatch.setattr(service_mod.dao, "add_record", fake_add_record)
-
-        out = await _run(
-            [*_tool_call("updatePlanStatus"), *_tool_call("deletePlan", call_id="t2")]
-        )
-
-        plans = [e for e in out if e["type"] == "plan"]
-        assert plans[-1]["plan"] is None, "删掉之后要推一帧 plan: null"
-        assert [r["type"] for r in records].count("plan") == 1, "删除不该再写第二条"
 
 
 class TestUserVisibleStream:

@@ -143,6 +143,12 @@ async def test_historical_plan_is_selected_by_id_with_session_scope(resources):
     first = await client.get(f"/sessions/{sessions[0]}/resources/plan/1")
     assert first.status_code == 200
     assert first.json()["content"] == "原方案"
+    async with sandbox.database.session() as db:
+        plan = await db.get(Plan, 1)
+        plan.status = "closed"
+    removed = await client.get(f"/sessions/{sessions[0]}/resources/plan/1")
+    assert removed.status_code == 200 and not removed.json()["content"]
+    assert "删除" in removed.json()["message"]
     assert (await client.get(f"/sessions/{sessions[1]}/resources/plan/1")).status_code == 404
     assert sandbox.calls == []
 

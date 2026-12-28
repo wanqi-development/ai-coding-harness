@@ -178,7 +178,7 @@ async def get_task_repository(
     return next(row for row in parent.repositories if row.session_repo_id == session_repo_id)
 
 
-async def close_locked_task(db: AsyncSession, task: WorkTask, execution_id: str | None = None) -> None:
+async def close_locked_task(db: AsyncSession, task: WorkTask, execution_id: str | None = None) -> int | None:
     """Close an owned, row-locked task and its unfinished plan in one transaction."""
     if task.status not in ACTIVE_TASK_STATUSES:
         return
@@ -213,22 +213,29 @@ async def close_locked_task(db: AsyncSession, task: WorkTask, execution_id: str 
         raise ValueError("会话有挂起或待恢复的审批。")
     task.status = "closed"
     task.finished_at = datetime.now(UTC)
+    changed_plan = None
     if plan is not None and plan.status not in {"done", "closed"}:
+        if plan.status != "draft":
+            changed_plan = plan.id
         plan.status = "closed"
         plan.finished_at = task.finished_at
     await db.flush()
     await db.refresh(task, ["updated_at"])
+    return changed_plan
 
 
 async def close_work_task(
     db: AsyncSession, *, session: Session, task_id: int, execution_id: str | None = None,
     expected_links: dict[int, int | None] | None = None,
+    changed_plans: list[int] | None = None,
 ) -> WorkTask | None:
     task = await get_task_by_id(db, session=session, task_id=task_id, lock=True)
     if task is not None:
         if expected_links is not None and {r.session_repo_id: r.pull_request_id for r in task.repositories} != expected_links:
             raise ValueError("核验期间任务 PR 关联已变化。")
-        await close_locked_task(db, task, execution_id)
+        changed_plan = await close_locked_task(db, task, execution_id)
+        if changed_plans is not None and changed_plan is not None:
+            changed_plans.append(changed_plan)
     return task
 
 

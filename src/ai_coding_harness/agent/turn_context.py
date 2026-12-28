@@ -7,6 +7,7 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
+from uuid import uuid4
 
 from langgraph.runtime import get_runtime
 
@@ -68,8 +69,14 @@ class TurnEvents:
     def review_saved(self, payload: dict) -> None:
         self._pending.append({"type": "review", "review": payload})
 
-    def plan_closed(self, plan_id: int) -> None:
-        self._pending.append({"type": "plan_closed", "plan_id": plan_id})
+    def plan_changed(self, plan_id: int, record_id: int | None = None) -> None:
+        self._pending.append({
+            "type": "plan_changed", "plan_id": plan_id, "change_id": uuid4().hex,
+            **({"record_id": record_id} if record_id is not None else {}),
+        })
+
+    def memory_changed(self, repository_id: int) -> None:
+        self._pending.append({"type": "memory_changed", "repository_id": repository_id, "change_id": uuid4().hex})
 
     def drain(self) -> list[dict[str, object]]:
         pending, self._pending = self._pending, []
@@ -124,7 +131,6 @@ class TurnContext:
         request: TurnRequest, accounting: TurnAccounting | None = None,
     ) -> None:
         self.binding_service: WorkspaceBindingService | None = None
-        from uuid import uuid4
 
         self.retry_scope = uuid4().hex
         self.binding_version = 2

@@ -36,9 +36,17 @@ from ai_coding_harness.server.plan_delivery import list_repository_stages, next_
 from ai_coding_harness.server.pull_tracking import needs_pull_check, refresh_task_pulls
 from ai_coding_harness.session.context import Session
 from ai_coding_harness.session.task_context import TaskContext
-from ai_coding_harness.tools.context import get_thread_id
+from ai_coding_harness.tools.context import get_configurable, get_thread_id
 
 logger = logging.getLogger(__name__)
+
+def notify_plan_changed(plan_id, record_id=None):
+    """Call after the write transaction exits, including subagent and resumed calls."""
+    turn = current_turn()
+    events = turn.events if turn else get_configurable("turn_events")
+    if events is not None:
+        events.plan_changed(plan_id, record_id)
+
 
 DRAFT_TOOLS = ("listPlanRepositories", "create_plan", "get_plan", "updatePlanStatus")
 PLANNER_TOOLS = (*DRAFT_TOOLS, "deletePlan")
@@ -462,6 +470,8 @@ def build_structured_plan_tools(
         except ValueError as exc:
             return str(exc)
 
+        if repairing:
+            notify_plan_changed(result["plan_id"])
         if repairing and state is not None:
             if result["status"] == structured.AWAITING_CONFIRMATION:
                 state.published_for_confirmation(result["plan_id"])
@@ -524,6 +534,8 @@ def build_structured_plan_tools(
             approval = await request_replacement(plan_id, replaces_plan_id, call_id)
             if isinstance(approval, str):
                 return approval
+        published = False
+        record_id = None
         async with database.session() as db:
             owner = await db.scalar(select(AgentSession.id).where(
                 AgentSession.id == session.db_id, AgentSession.user_id == session.user_id,
@@ -582,6 +594,19 @@ def build_structured_plan_tools(
                     )
                     plan.replaces_plan_id = previous.id
                 plan.status = structured.AWAITING_CONFIRMATION
+                published = True
+                # The session and draft are locked. The first link and publication commit together.
+                if not await dao.plan_record_exists(db, session_id=session.db_id, plan_id=plan.id):
+                    record = await dao.add_record(
+                        db, session_id=session.db_id, type="plan", summary=plan.title or "实施方案",
+                        ref_id=plan.id, content=structured.plan_document(plan, rows),
+                        extra={"plan_id": plan.id, "status": plan.status, "format_version": plan.format_version},
+                    )
+                    record_id = record.id
+        if published:
+            if replaces_plan_id is not None:
+                notify_plan_changed(replaces_plan_id)
+            notify_plan_changed(plan_id, record_id)
         state = current_plan()
         if state is not None:
             state.published_for_confirmation(plan_id)
@@ -736,6 +761,7 @@ def build_structured_plan_tools(
             if status == "pending":
                 await db.refresh(plan, ["updated_at"])
                 version = _version(plan)
+        notify_plan_changed(plan_id)
         if turn and turn.opened_task.get("plan_id") == plan_id:
             turn.opened_task["plan_status"] = status
         if state is not None:
@@ -815,6 +841,7 @@ def build_structured_plan_tools(
                 }
         except ValueError as exc:
             return str(exc)
+        notify_plan_changed(plan_id)
         return _json(result)
 
     @tool(args_schema=RecordPlanStepArgs)
@@ -1013,6 +1040,7 @@ def build_structured_plan_tools(
                 await _refresh_execution(db, plan, settings, target_id)
                 logger.info("plan=%s step=%s result=%s plan_status=%s", plan_id, step_id, status, plan.status)
             plan_status = plan.status
+        notify_plan_changed(plan_id)
         if status == "running" and state is not None:
             state.record_attempt(plan_id, step_id, attempt_number)
         result = {"plan_id": plan_id, "step_id": step_id, "status": status, "plan_status": plan_status}

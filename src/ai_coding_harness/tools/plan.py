@@ -209,12 +209,12 @@ def build_plan_tools(
                 or plan.updated_at.isoformat() != interrupts.details_for(approval)["_plan_updated_at"]
             ):
                 return "方案状态已变化，请重新发起关闭确认。"
-            await dao.set_plan_status(db, plan_id, "closed", session_id=session.db_id)
-            await dao.delete_plan_record(db, session_id=session.db_id, plan_id=plan_id)
+            visible = plan.status != "draft"
+            changed = await dao.set_plan_status(db, plan_id, "closed", session_id=session.db_id)
         context = current_turn()
         events = context.events if context else get_configurable("turn_events")
-        if events is not None:
-            events.plan_closed(plan_id)
+        if visible and changed and events is not None:
+            events.plan_changed(plan_id)
         return f"方案 {plan_id} 已删除（状态改为 closed）。"
 
     return [

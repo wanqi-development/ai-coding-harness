@@ -18,7 +18,6 @@ from ai_coding_harness.tools.review import SAVE_REVIEW_TOOL
 from .approvals import ApprovalStore
 from .binding_service import WorkspaceBindingService
 from .collector import StreamSignal, ToolFinished, TurnStreamCollector, redact_run_payload
-from .common import _PLAN_TOOLS
 from .continuation import TurnContinuation
 from .execution import TurnExecution
 from .records import TurnRecords
@@ -35,7 +34,6 @@ class TurnGraphState:
     config: RunnableConfig
     profile: AgentProfile
     collector: TurnStreamCollector
-    last_plan: dict[str, Any] | None = None
 
 
 class TurnGraphRunner:
@@ -50,7 +48,6 @@ class TurnGraphRunner:
     ) -> None:
         self._manager = manager
         self._approvals = approvals
-        self._records = records
         self._usage = usage
         self._database = database
         self._binding = WorkspaceBindingService(
@@ -111,23 +108,6 @@ class TurnGraphRunner:
                 elif isinstance(item, ToolFinished):
                     if item.name == SAVE_REVIEW_TOOL and context.pr.review_payload:
                         yield {"type": "review", "review": context.pr.review_payload}
-                    # A resumed plan may predate another visible plan in the same session.
-                    task = context.task
-                    bound_id = task.plan_id if task else context.opened_task.get("plan_id")
-                    plan_bound = bound_id is not None and item.name in {"openWorkTask", "create_pr"}
-                    if item.name in _PLAN_TOOLS or plan_bound:
-                        if item.name == "deletePlan":
-                            plan_id = None
-                        elif plan_bound or item.name in {"recordPlanStep", "update_step_definition"}:
-                            plan_id = bound_id or context.plan.confirmed_plan_id
-                        else:
-                            plan_id = context.plan.plan_id
-                        latest = await self._records.plan_snapshot(session, plan_id=plan_id)
-                        if latest != graph.last_plan:
-                            graph.last_plan = latest
-                            if latest is not None:
-                                await self._records.record_plan_once(session, latest)
-                            yield {"type": "plan", "plan": latest}
                     for pending in context.events.drain():
                         yield pending
                 else:

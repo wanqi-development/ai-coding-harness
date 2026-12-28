@@ -306,6 +306,16 @@ async def _repo_resource(settings, session, name, ref, linked):
     )
 
 
+def plan_progress(payload):
+    labels = {"awaiting_confirmation": "待确认", "pending": "待执行", "executing": "执行中",
+              "failed": "执行失败", "done": "已完成", "superseded": "已被新方案替代"}
+    status = labels.get(payload["status"], payload["status"])
+    steps = payload["steps"]
+    if steps:
+        status += f" · 步骤已完成 {sum(item['status'] == 'done' for item in steps)}/{len(steps)}"
+    return status
+
+
 @router.get("/{session_id}/resources/{resource_ref:path}", response_model=ResourcePreview)
 async def read_resource(
     session_id: str, resource_ref: str, request: Request,
@@ -332,12 +342,15 @@ async def read_resource(
         if kind == "plan":
             async with db.session() as sql:
                 plan = await dao.get_plan(sql, session_id=session.db_id, plan_id=_number(name))
-                if plan is None:
+                if plan is None or plan.status == "draft":
                     raise ResourceError("本会话中没有这份方案。", 404)
+                if plan.status == "closed":
+                    return ResourcePreview(title=f"方案 #{plan.id}", format="markdown",
+                                           message="方案已关闭，已从可执行方案中删除。")
                 payload = await load_plan_payload(sql, plan)
             return ResourcePreview(
                 title=payload["title"] or f'方案 #{payload["plan_id"]}',
-                format="markdown", content=payload["content"],
+                format="markdown", content=payload["content"], message=plan_progress(payload),
             )
         if kind == "review":
             async with db.session() as sql:

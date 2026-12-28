@@ -32,7 +32,6 @@ from ai_coding_harness.safety.git_approval import APPROVAL_OPTIONS
 from ai_coding_harness.server.interrupts import service as interrupts
 from ai_coding_harness.server.service import HarnessService
 from ai_coding_harness.server.turn.common import load_plan_payload
-from ai_coding_harness.server.turn.records import TurnRecords
 from ai_coding_harness.session.manager import Session
 from ai_coding_harness.session.sandbox_runtime import SandboxRuntime
 from ai_coding_harness.session.workspace import WorkspaceManager
@@ -111,7 +110,7 @@ async def _create_close_test_plan(database, session_id, status):
     async with database.session() as db:
         if status != "draft":
             await dao.set_plan_status(db, 1, status, session_id=session_id)
-        await dao.add_record(db, session_id=session_id, type="plan", ref_id=1, content="方案卡片")
+            await dao.add_record(db, session_id=session_id, type="plan", ref_id=1, content="方案卡片")
 
 
 @pytest.mark.parametrize(("status", "admitted", "choice", "final_status"), [
@@ -165,8 +164,9 @@ async def test_delete_plan_requires_confirmed_interrupt(plans, status, admitted,
         step = await db.get(PlanStep, (1, "S1"))
         assert plan.status == final_status and plan.content == "实施细节"
         assert step is not None and step.goal == "保留步骤记录"
-        assert await dao.plan_record_exists(db, session_id=session_id, plan_id=1) == (final_status != "closed")
-    assert [e["plan_id"] for e in events.drain()] == ([1] if final_status == "closed" else [])
+        assert await dao.plan_record_exists(db, session_id=session_id, plan_id=1) == (status != "draft")
+    changes = [e["plan_id"] for e in events.drain() if e["type"] == "plan_changed"]
+    assert changes == ([1] if final_status == "closed" and status != "draft" else [])
     if final_status == "closed":
         assert "已删除" in result["messages"][-1].text
 
@@ -188,7 +188,8 @@ async def test_replacement_requires_consent_for_unchanged_plans(plans, choice):
     builder.add_edge(START, "publish")
     builder.add_edge("publish", END)
     graph = builder.compile(checkpointer=InMemorySaver())
-    config = {"configurable": {"thread_id": "replace-plan"}}
+    events = TurnEvents()
+    config = {"configurable": {"thread_id": "replace-plan", "turn_events": events}}
     first = await graph.ainvoke({"messages": [_call("updatePlanStatus", "publish-new", **args)]}, config)
     assert first.get("__interrupt__"), first["messages"][-1].text
     [pending] = (await graph.aget_state(config)).interrupts
@@ -218,7 +219,10 @@ async def test_replacement_requires_consent_for_unchanged_plans(plans, choice):
         new = await dao.get_plan(db, session_id=sid, plan_id=2)
         row = await interrupts.get_request(db, session_id=sid, interrupt_id=approval_id)
         assert interrupts.response_consumed(row) == (choice == "allow")
+        changes = events.drain()
+        assert [e["plan_id"] for e in changes] == ([1, 2] if choice == "allow" else [])
         if choice == "allow":
+            assert "record_id" not in changes[0] and changes[1]["record_id"]
             assert (old.status, new.status, new.replaces_plan_id) == ("superseded", "awaiting_confirmation", 1)
         else:
             assert (old.status, new.status, new.replaces_plan_id) == ("executing", "draft", None)
@@ -303,7 +307,7 @@ async def test_plan_delete_resumes_through_turn_approval(plans):
         await submit_choice(db, row, "allow")
 
     after = [event async for event in service.resume_interrupt(session, approval["approval_id"], "allow")]
-    assert {"type": "plan_closed", "plan_id": 1} in after
+    assert [e["plan_id"] for e in after if e["type"] == "plan_changed"] == [1]
     usage = [event["usage"] for event in after if event["type"] == "usage"][-1]
     assert usage["model"] == "plan-model"
     assert usage["tool_calls"] == 1 and usage["calls_by_role"] == {"main": (2, 1)}
@@ -568,8 +572,6 @@ async def test_revision_resumes_same_plan_through_main_planner_and_coder(plans, 
     tools = await _published_revision_fixture(database, session_id, binding_id=binding.id, user_id=2)
     repo = RepoSpec(owner="team", repo="project")
     session = single_repo_session(str(uuid.uuid4()), session_id, repo)
-    records = TurnRecords(database=database)
-    await records.record_plan_once(session, await records.plan_snapshot(session))
     async with database.session() as db:
         [(original_record, _)] = await dao.list_records_with_detail(db, session_id=session_id)
         record_id = original_record.id
@@ -1551,3 +1553,50 @@ async def test_replan_after_dependency_edit_and_bound_operation_guards(plans):
         assert (await db.get(PlanStep, (1, "A"))).evidence["reset_history"][0]["evidence"]["requires_replan"]
         assert (await dao.get_plan(db, session_id=sid, plan_id=1)).summary is None
         assert await dao.plan_status(db, session_id=sid, plan_id=2) == "executing"
+
+
+async def test_notifications_follow_committed_visible_changes_only(plans, monkeypatch):
+    database, sid, _ = plans
+    tools = _tools(database, sid)
+    events = TurnEvents()
+    config = {"configurable": {"turn_events": events}}
+    payload = {"title": "支付", "content": "约束", "steps": [
+        {"step_id": "S1", "goal": "接口", "content_md": "实现", "done_criteria": ["通过"]},
+    ]}
+    await tools["create_plan"].ainvoke(payload, config=config)
+    assert not events.drain()
+    publish = {"plan_id": 1, "action": "publish"}
+    with monkeypatch.context() as patch:
+        async def reject(*args, **kwargs):
+            raise RuntimeError("rollback")
+        patch.setattr(dao, "add_record", reject)
+        with pytest.raises(RuntimeError, match="rollback"):
+            await tools["updatePlanStatus"].ainvoke(publish, config=config)
+    assert not events.drain()
+    async with database.session() as db:
+        assert await dao.plan_status(db, session_id=sid, plan_id=1) == "draft"
+    await tools["updatePlanStatus"].ainvoke(publish, config=config)
+    [event] = events.drain()
+    assert event["type"] == "plan_changed" and event["plan_id"] == 1 and event["record_id"]
+    await tools["updatePlanStatus"].ainvoke(publish, config=config)
+    await tools["get_plan"].ainvoke({"plan_id": 1, "key": "steps"}, config=config)
+    assert not events.drain()
+    await tools["create_plan"].ainvoke({"plan_id": 1, "content": "新约束"}, config=config)
+    [update] = events.drain()
+    assert update["plan_id"] == 1 and "record_id" not in update and update["change_id"] != event["change_id"]
+    await tools["create_plan"].ainvoke({"plan_id": 1, "content": "新约束"}, config=config)
+    assert not events.drain()
+    async with database.session() as db:
+        [(row, _)] = await dao.list_records_with_detail(db, session_id=sid)
+        assert row.id == event["record_id"]
+        plan = await dao.get_plan(db, session_id=sid, plan_id=1)
+        plan.status = "closed"
+
+    async def resolve(*args, **kwargs):
+        return SimpleNamespace(db_id=sid)
+
+    monkeypatch.setattr(session_routes, "resolve_session", resolve)
+    request = SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace(database=database)))
+    [card] = (await session_routes.get_records("session", request)).items
+    assert card.id == event["record_id"] and card.content is None
+    assert card.extra == {"plan_id": 1, "status": "closed", "steps": []}

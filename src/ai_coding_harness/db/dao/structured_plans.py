@@ -161,14 +161,24 @@ def plan_document(plan: Plan, steps: Sequence[PlanStep]) -> str:
     fence = "`" * 3
     sections = [
         f"# {plan.title or '实施方案'} (#{plan.id})",
+        *([plan.summary] if plan.summary else []),
         plan.content,
         *(["允许按依赖与写入范围并行执行。"] if plan.parallel_execution else []),
+        *([f"并行上限：{plan.max_parallelism}"] if plan.max_parallelism else []),
         "\n".join([f"{fence}mermaid", *diagram, fence]),
     ]
     for step in steps:
         criteria = "\n".join(f"- {item}" for item in step.done_criteria)
+        status = {"running": "执行中", "done": "已完成", "failed": "失败", "pending": "待执行"}.get(step.status, step.status)
+        details = [f"状态：{status}"]
+        if step.session_repo_id:
+            details.append(f"仓库 #{step.session_repo_id}")
+        if step.read_scope:
+            details.append("读取范围：" + "、".join(step.read_scope))
+        if step.write_scope:
+            details.append("修改范围：" + "、".join(step.write_scope))
         sections.append(
-            f"### {step.step_id} {step.goal}\n\n{step.content_md or ''}"
+            f"### {step.step_id} {step.goal}\n\n{' · '.join(details)}\n\n{step.content_md or ''}"
             f"\n\n**验收标准**\n\n{criteria}"
         )
         if step.evidence:

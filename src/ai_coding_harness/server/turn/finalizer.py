@@ -189,9 +189,7 @@ class TurnFinalizer:
         )
         plan = None
         if plan_id is not None:
-            plan = graph.last_plan
-            if plan is None or plan.get("plan_id") != plan_id:
-                plan = await self._records.plan_snapshot(context.session, plan_id=plan_id)
+            plan = await self._records.plan_snapshot(context.session, plan_id=plan_id)
         if plan:
             steps = plan.get("steps") or []
             state_text = {

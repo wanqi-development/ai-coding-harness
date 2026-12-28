@@ -12,10 +12,10 @@ from tests.turn_context import turn_context
 from tests.v3_events import text, todo_finish, todo_start
 
 
-def _setup(*, last_plan=None, stored_plan=None, terms=()):
+def _setup(*, stored_plan=None, terms=()):
     context = turn_context(session=SimpleNamespace(public_id="test-turn"))
     collector = TurnStreamCollector(terms=terms, allow_todos=True, show_progress=True)
-    graph = TurnGraphState(None, {}, {}, SimpleNamespace(form="coding"), collector, last_plan)
+    graph = TurnGraphState(None, {}, {}, SimpleNamespace(form="coding"), collector)
     records = SimpleNamespace(record=AsyncMock(return_value=42), plan_snapshot=AsyncMock(return_value=stored_plan))
     finalizer = TurnFinalizer(
         manager=None, changes=None, clarifications=None, records=records,
@@ -33,7 +33,6 @@ async def _finish(finalizer, execution, graph, output):
 
 async def test_whitespace_reply_reports_bound_plan_result_to_stream_and_history():
     execution, graph, records, finalizer = _setup(
-        last_plan={"plan_id": 85, "status": "done"},
         stored_plan={"plan_id": 84, "status": "failed", "steps": [
             {"index": 1, "status": "done"}, {"index": 2, "status": "failed"},
         ]},

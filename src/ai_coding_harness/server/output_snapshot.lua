@@ -12,6 +12,8 @@ if redis.call('HEXISTS', snapshot, 'complete') == 0 then
 end
 local kind = frame.type
 if kind == 'stream_reset' then redis.call('HSET', snapshot, 'complete', '0') end
+-- Keep plan_changed and memory_changed in order. A single slot would lose
+-- other resource IDs and could overwrite the initial plan record link.
 local slot = nil
 if kind == 'usage' or kind == 'todos' or kind == 'tool' or
    kind == 'plan' or kind == 'review' or kind == 'changes' then

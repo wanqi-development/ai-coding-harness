@@ -313,13 +313,17 @@ def build_work_task_tools(ctx: WorkTaskContext) -> list[BaseTool]:
         try:
             links = await refresh_task_pulls(ctx.database, ctx.session, task_id=task_id,
                                              settings=ctx.settings, turn=current_turn())
+            changed_plans = []
             async with ctx.database.session() as db:
                 task = await dao.close_work_task(
                     db, session=ctx.session, task_id=task_id, execution_id=current_execution_id.get(),
-                    expected_links=links,
+                    expected_links=links, changed_plans=changed_plans,
                 )
                 if task is None:
                     raise ValueError("当前用户及会话下未找到该任务。")
+            if turn := current_turn():
+                for plan_id in changed_plans:
+                    turn.events.plan_changed(plan_id)
             # Confirm the committed result before reporting closure or revoking the binding.
             async with ctx.database.session() as db:
                 task = await dao.get_task_by_id(db, session=ctx.session, task_id=task_id)

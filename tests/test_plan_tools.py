@@ -101,15 +101,10 @@ class TestPlanCrud:
             calls.append(("set_status", plan_id, status, session_id))
             return True
 
-        async def fake_delete_record(db, *, session_id, plan_id):
-            calls.append(("delete_record", plan_id, session_id))
-            return 1
-
         for attr, fn in (
             ("get_plan", fake_get_plan),
             ("get_latest_plan", fake_get_latest),
             ("set_plan_status", fake_set_status),
-            ("delete_plan_record", fake_delete_record),
         ):
             monkeypatch.setattr(plan_mod.dao, attr, fn)
         tool = next(t for t in build_plan_tools(self._Db(), _session(), Settings(_env_file=None)) if t.name == name)
@@ -121,7 +116,7 @@ class TestPlanCrud:
         )
 
         assert "需要用户确认" in msg
-        assert not [c for c in calls if c[0] in ("set_status", "delete_record")]
+        assert not [c for c in calls if c[0] == "set_status"]
 
     async def test_deleting_twice_says_so(self, monkeypatch):
         msg, calls = await self._call(
@@ -137,7 +132,7 @@ class TestPlanCrud:
         )
 
         assert "已被新方案替代" in msg
-        assert not [c for c in calls if c[0] in ("set_status", "delete_record")]
+        assert not [c for c in calls if c[0] == "set_status"]
 
     async def test_a_missing_plan_reports_not_found(self, monkeypatch):
         msg, _ = await self._call(monkeypatch, "deletePlan", plan=None, plan_id=7)

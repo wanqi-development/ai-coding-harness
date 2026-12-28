@@ -308,12 +308,13 @@ async def get_records(
             content = det.content if det else None
             extra = det.extra if det else None
             # An in-place revision keeps the original chat record and its timeline position.
-            if (
-                rec.type == "plan" and rec.ref_id is not None and isinstance(extra, dict)
-                and extra.get("format_version") == STRUCTURED_FORMAT
-            ):
+            if rec.type == "plan" and rec.ref_id is not None:
+                extra = {**(extra if isinstance(extra, dict) else {}), "plan_id": rec.ref_id}
                 plan = await dao.get_plan(s, session_id=session.db_id, plan_id=rec.ref_id)
-                if plan is not None:
+                if plan is None or plan.status == "closed":
+                    content = None
+                    extra = {"plan_id": rec.ref_id, "status": "closed", "steps": []}
+                elif plan.format_version == STRUCTURED_FORMAT:
                     snapshot = await load_plan_payload(s, plan)
                     summary = snapshot["title"] or summary
                     content = snapshot["content"]
@@ -620,7 +621,7 @@ async def download_archive(session_id: str, request: Request):
 async def get_plan(session_id: str, request: Request) -> PlanInfo | None:
     """该会话最新方案的快照；没有方案返回 null。
 
-    给「打开历史会话 / 刷新页面」还原进度面板用 —— SSE 的 plan 事件只在对话进行中推。
+    指定方案的展示和刷新使用按 ID 查询的资源接口。
     """
     session = await resolve_session(request, session_id)
     db = request.app.state.database

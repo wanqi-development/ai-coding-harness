@@ -70,7 +70,6 @@ from .pull_requests import (
 )
 from .records import (
     add_record,
-    delete_plan_record,
     get_record_detail,
     latest_assistant_intent,
     latest_assistant_tail,
@@ -147,7 +146,6 @@ __all__ = [
     "delete_all_auth_sessions",
     "delete_clarification",
     "delete_model_endpoint",
-    "delete_plan_record",
     "delete_session",
     "delete_user_identities",
     "ensure_memory_base",
