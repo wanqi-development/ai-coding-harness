@@ -20,13 +20,12 @@ from ai_coding_harness.config import Settings
 from ai_coding_harness.core.tool_errors import invalid_arguments, tool_error
 from ai_coding_harness.db import Database
 from ai_coding_harness.infra.temporary_credentials import TemporaryCredentials
-from ai_coding_harness.server.pull_tracking import PullTracker
 from ai_coding_harness.session.context import Session
 from ai_coding_harness.session.sandbox_runtime import SandboxRuntime
 from ai_coding_harness.session.workspace import Workspace, workspace_directory, workspace_task
 from ai_coding_harness.tools.environment import build_environment_tools
 from ai_coding_harness.tools.execution_audit import build_execution_audit_tools
-from ai_coding_harness.tools.git import build_git_client, build_pr_tools
+from ai_coding_harness.tools.git import build_pr_tools
 from ai_coding_harness.tools.handoff import HandoffContext, build_handoff_tools
 from ai_coding_harness.tools.memory import (
     MemoryContext,
@@ -164,14 +163,6 @@ def build_main_tools(
         dynamic=True,
         user_id=user_id,
     )
-    pulls = (
-        PullTracker(
-            settings, database, repo, session.db_id, build_git_client(settings, repo),
-            store=store, runtime=runtime,
-            repo_url=f"{repo.web_url}.git", repo_dir=repo_dir,
-        )
-        if form != QA_FORM and database is not None and repo is not None else None
-    )
     work_task_ctx = WorkTaskContext(
         database,
         session,
@@ -189,7 +180,6 @@ def build_main_tools(
             database=database,
             session_id=session.db_id,
             work_task_ctx=work_task_ctx,
-            pull_tracker=pulls,
             dynamic=True,
             user_id=user_id,
         )
@@ -233,7 +223,6 @@ def build_main_tools(
     if database is None:
         db_tools = [t for name, t in pool.items() if name not in {
             "listPlanRepositories", "getExecutionEnvironment", "read_repo_memory",
-            "get_pr_info", "list_pr_comments",
         }]
         pool.update({t.name: t for t in _require(db_tools, False, "数据库未连接，无法核对当前会话或任务。")})
     handoff_tools = (
@@ -269,16 +258,11 @@ def build_subagent_tools(
     repo = session.repo
     backend = runtime.backend
     repo_dir = workspace_directory(settings, session, runtime)
-    pulls = (
-        PullTracker(settings, database, repo, session.db_id, build_git_client(settings, repo), store)
-        if database is not None and repo is not None else None
-    )
     pr_tools = build_pr_tools(
         settings,
         repo,
         database=database,
         session_id=session.db_id,
-        pull_tracker=pulls,
         dynamic=True,
         user_id=session.user_id,
     )
@@ -297,8 +281,6 @@ def build_subagent_tools(
                 repo_dir=repo_dir,
                 backend=backend,
                 plan_id=task.plan_id if task else None,
-                pr_client=build_git_client(settings, repo) if repo is not None else None,
-                pull_tracker=pulls,
                 settings=settings,
                 dynamic=True,
                 user_id=session.user_id,

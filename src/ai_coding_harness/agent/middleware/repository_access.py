@@ -7,8 +7,8 @@ from ai_coding_harness.core.tool_errors import BindingError
 from ai_coding_harness.safety.git_policy import git_actions
 
 FILES = {"ls", "read_file", "glob", "grep", "edit_file", "write_file"}
-BASE = {"sync_repo_code", "get_pr_info", "list_pr_comments", "comment_pr", "close_pr",
-        "prepare_pr_review"}
+PLATFORM_PR_TOOLS = frozenset({"get_pr_info", "list_pr_comments", "comment_pr", "close_pr"})
+BASE = {"sync_repo_code", "prepare_pr_review"}
 STEPS = {"recordPlanStep", "update_step_definition"}
 ROUTED = FILES | BASE | STEPS | {
     "execute", "getExecutionEnvironment", "create_pr", "save_review", "invalidateTaskEnv",

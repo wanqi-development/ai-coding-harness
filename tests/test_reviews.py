@@ -44,7 +44,6 @@ from ai_coding_harness.tools.review import (
 )
 from ai_coding_harness.tools.work_task import WorkTaskContext
 from tests.postgres_database import postgres_url
-from tests.session_factory import single_repo_session
 from tests.turn_context import tool_config, turn_context
 
 
@@ -98,7 +97,7 @@ def _version(revision: str = "a" * 64) -> CodeVersion:
     )
 
 
-async def test_dynamic_pr_tool_resolves_repository_from_current_turn(monkeypatch):
+async def test_dynamic_pr_tool_resolves_repository_from_current_turn(tmp_path, monkeypatch):
     resolved = []
 
     class Client:
@@ -107,17 +106,13 @@ async def test_dynamic_pr_tool_resolves_repository_from_current_turn(monkeypatch
             return []
 
     monkeypatch.setattr(git_mod, "build_git_client", lambda _settings, repo: (resolved.append(repo.full_name) or Client()))
-    session = single_repo_session("s", 1, GiteeRepo(owner="new-owner", repo="new-repo"), user_id=7)
-    task = TaskContext(session_id=1, session_repo_id=1, repo_dir="/project/new")
-    turn = turn_context(session=session, task=task)
-    tools = build_pr_tools(Settings(_env_file=None), None, session_id=1, dynamic=True, user_id=7)
-    get_info = next(item for item in tools if item.name == "get_pr_info")
-
-    result = await get_info.ainvoke({"source": "new-owner/new-repo"}, config=tool_config(turn))
-
-    assert "new-owner/new-repo 没有符合条件的 PR" in result
-    assert resolved[0] == "new-owner/new-repo"
-    assert resolved[-1] == ("new-owner", "new-repo", "all")
+    async with _database(tmp_path) as (db, sid):
+        turn = turn_context(session=db.owner)
+        tools = build_pr_tools(Settings(_env_file=None), None, database=db, session_id=sid, dynamic=True, user_id=1)
+        get_info = next(item for item in tools if item.name == "get_pr_info")
+        result = await get_info.ainvoke({"source": "owner/repo"}, config=tool_config(turn))
+        assert "owner/repo 没有符合条件的 PR" in result
+        assert resolved == ["owner/repo", ("owner", "repo", "all")]
 
 
 async def _store(
@@ -314,7 +309,7 @@ async def test_review_intent_saves_pinned_pr_without_using_workspace_head(
                 )
             )}
             comment = next(tool for tool in build_pr_tools(
-                Settings(), GiteeRepo(owner="owner", repo="repo"), session_id=session_id,
+                Settings(), GiteeRepo(owner="owner", repo="repo"), session_id=session_id, database=db,
             ) if tool.name == "comment_pr")
             report = {
                 "report_markdown": "# Review", "findings": [],
@@ -702,14 +697,12 @@ async def test_multi_repo_review_isolation_lookup_comment_and_resume(tmp_path, m
             var_child_runnable_config.reset(token)
         token = var_child_runnable_config.set(tool_config(resumed))
         try:
-            args = {"number": 42, "body": "review", "review_id": one}
-            with resumed.use_resource((None, b)):
-                assert "未发布" in await comment.ainvoke(args)
-            with resumed.use_resource((None, a)):
-                assert "未发布" in await comment.ainvoke({**args, "number": 43})
-                assert "未发布" in await comment.ainvoke({**args, "review_id": None})
-                client.comment_pr.assert_not_called()
-                assert "已发布" in await comment.ainvoke(args)
+            args = {"number": 42, "body": "review", "review_id": one, "session_repo_id": a}
+            assert "未发布" in await comment.ainvoke({**args, "session_repo_id": b})
+            assert "未发布" in await comment.ainvoke({**args, "number": 43})
+            assert "未发布" in await comment.ainvoke({**args, "review_id": None})
+            client.comment_pr.assert_not_called()
+            assert "已发布" in await comment.ainvoke(args)
             client.comment_pr.assert_awaited_once_with(number=42, body="review")
         finally:
             var_child_runnable_config.reset(token)

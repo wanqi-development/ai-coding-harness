@@ -37,6 +37,7 @@ from langgraph.types import Command, interrupt
 from ai_coding_harness.agent.coder_target import coder_target_changed
 from ai_coding_harness.agent.middleware.base import MiddlewareContext, MiddlewareProvider
 from ai_coding_harness.agent.middleware.repository_access import (
+    PLATFORM_PR_TOOLS,
     resolve_resource,
     snapshot_directory,
 )
@@ -228,7 +229,7 @@ class BoundaryMiddleware(AgentMiddleware, MiddlewareProvider):
 
     async def _checked(self, request, handler, turn, name, args):
         call = request.tool_call
-        policy, approval = self._resolve_turn(turn)
+        policy, approval = self._resolve_turn(None if name in PLATFORM_PR_TOOLS else turn)
         if isinstance(turn, TurnContext) and turn.task_closed and name in {"execute", "write_file", "edit_file", "create_pr", "task"}:
             return self._tool_error(request, tool_error("TASK_CLOSED", "本轮任务已关闭。"))
         if policy.name == "coder" and name in {"write_file", "edit_file", "execute"} and (
@@ -240,7 +241,7 @@ class BoundaryMiddleware(AgentMiddleware, MiddlewareProvider):
             reason = "不允许直接修改 Git 元数据"
         if name == "execute" and any(str(k).startswith("GIT_") for k in args.get("required_env") or ()):
             reason = "禁止覆盖 Git 环境"
-        bound = isinstance(turn, TurnContext) and turn.task and turn.task.task_id
+        bound = name not in PLATFORM_PR_TOOLS and isinstance(turn, TurnContext) and turn.task and turn.task.task_id
         if bound and name in {"execute", "write_file", "edit_file", "create_pr"}:
             original_handler = handler
 

@@ -11,26 +11,26 @@
 from __future__ import annotations
 
 import logging
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from typing import Any
 
 import httpx
 from langchain_core.tools import BaseTool, StructuredTool, tool
-from pydantic import Field
+from pydantic import ConfigDict, Field
 
-from ai_coding_harness.agent.turn_context import TurnContext, current_pr, current_turn
+from ai_coding_harness.agent.turn_context import TurnContext, current_turn
 from ai_coding_harness.config import Settings
-from ai_coding_harness.core.codeplatform import (
-    Platform,
-    RepoSpec,
-    parse_pr_url,
-    parse_repo_url,
-)
-from ai_coding_harness.core.tool_errors import invalid_arguments, tool_error
+from ai_coding_harness.core.codeplatform import Platform, RepoSpec
+from ai_coding_harness.core.tool_errors import BindingError, invalid_arguments, tool_error
 from ai_coding_harness.db import Database, dao
+from ai_coding_harness.db.dao.session_repositories import RepositoryBinding
 from ai_coding_harness.server.git_receipts import reconcile_git
 from ai_coding_harness.server.plan_delivery import list_repository_stages
-from ai_coding_harness.server.pull_tracking import PullTracker, refresh_task_pulls
+from ai_coding_harness.server.pull_tracking import (
+    PullTracker,
+    refresh_task_pulls,
+    resolve_pull_repository,
+)
 from ai_coding_harness.tools.gitee_client import GiteeClient
 from ai_coding_harness.tools.github_client import GitHubClient
 from ai_coding_harness.tools.pr_client import (
@@ -67,34 +67,12 @@ def build_git_client(settings: Settings, repo: RepoSpec) -> PrClient:
     return GiteeClient(base_url, repo)
 
 
-def _normalize_source(source: str, platform: Platform) -> str:
-    """把 ``owner/repo`` 或 ``owner/repo/pulls|pull/n`` 归一化为完整 URL。
-
-    只写了 ``owner/repo`` 时按**本会话**的平台补域名（贴的链接则自带域名，不受影响）。
-    """
-    text = source.strip()
-    if "://" not in text:
-        text = f"https://{platform.host}/" + text.lstrip("/")
-    return text
-
-
-def _spec_for(
-    settings: Settings,
-    repo: RepoSpec,
-    platform: Platform,
-    owner: str,
-    name: str,
-) -> RepoSpec:
-    """给「按链接 / 按地址查」的目标仓库造一份规格。
-
-    就是本会话这个仓库时沿用会话凭据；换了平台就取该平台配置里的令牌 ——
-    跨平台查别人的 PR 只能这样（会话里只装着一个平台的令牌）。
-    """
-    if platform is repo.platform and owner == repo.owner and name == repo.repo:
-        return repo
-    return RepoSpec(
-        platform=platform, owner=owner, repo=name, token=settings.token_for(platform)
-    )
+@dataclass(frozen=True)
+class _PlatformTarget:
+    turn: TurnContext
+    binding: RepositoryBinding
+    tracker: PullTracker
+    number: int | None
 
 
 class CreatePullRequestArgs(RepositoryArgs):
@@ -106,7 +84,8 @@ class CreatePullRequestArgs(RepositoryArgs):
 
 
 class PullRequestNumberArgs(RepositoryArgs):
-    number: int = Field(description="PR 编号。")
+    model_config = ConfigDict(extra="forbid")
+    number: int = Field(gt=0, strict=True, description="PR 编号。")
 
 
 class CommentPullRequestArgs(PullRequestNumberArgs):
@@ -119,7 +98,8 @@ class ClosePullRequestArgs(PullRequestNumberArgs):
 
 
 class GetPullRequestArgs(RepositoryArgs):
-    source: str = Field(description="仓库地址、owner/repo 或 PR 链接。")
+    model_config = ConfigDict(extra="forbid")
+    source: str = Field(description="当前会话已绑定的仓库地址、owner/repo 或 PR 链接。")
     state: str = Field(default="all", description="仓库 PR 状态筛选，open / closed / merged / all。")
 
 
@@ -154,10 +134,27 @@ def build_pr_tools(
                 ("close_pr", "按用户授权关闭指定仓库的 PR。", ClosePullRequestArgs),
             )
         ]
-    client = build_git_client(settings, repo) if repo is not None else None
+    client = build_git_client(settings, repo) if repo is not None and not dynamic else None
     tracker = pull_tracker
     if tracker is None and database is not None and session_id is not None and repo is not None and client is not None:
         tracker = PullTracker(settings, database, repo, session_id, client)
+
+    async def platform_target(key: int | None, source: str | None = None) -> _PlatformTarget | str:
+        turn = current_turn()
+        if (not turn or turn.session.db_id != session_id or not turn.session.user_id
+                or (user_id is not None and turn.session.user_id != user_id)):
+            return tool_error("SESSION_MISMATCH", "无法核对当前 PR 操作的会话和用户。")
+        if database is None:
+            return tool_error("SERVICE_UNAVAILABLE", "无法核验会话仓库权限，未执行 PR 操作。")
+        try:
+            scoped, number = await resolve_pull_repository(database, turn.session, key, source)
+            selected = scoped.repo
+            api = build_git_client(settings, selected)
+        except BindingError as exc:
+            return tool_error(exc.code, str(exc), **exc.details)
+        except ValueError:
+            return tool_error("REPOSITORY_MISMATCH", "无法核对会话仓库地址或平台配置。")
+        return _PlatformTarget(turn, scoped.target_binding, PullTracker(settings, database, selected, session_id, api), number)
 
     def active_target() -> tuple[RepoSpec | None, PrClient | None, PullTracker | None]:
         turn = current_turn()
@@ -369,16 +366,11 @@ def build_pr_tools(
             number: PR 编号。
             body: 评论内容（审查结论与关键问题）。
         """
-        _active_repo, active_client, _active_tracker = active_target()
-        if active_client is None:
-            return tool_error("REPOSITORY_MISMATCH", "当前轮次没有匹配的仓库工作区，PR 工具未执行。")
-        state = current_pr()
-        if state is None:
-            return tool_error("PR_COMMENT_FAILED", "评论未发布：本轮没有已保存的 PR 审查。")
-        turn = current_turn()
-        binding = turn.session.target_binding
-        if not binding or session_repo_id not in (None, binding.id):
-            return tool_error("REPOSITORY_MISMATCH", "评论未发布，目标仓库不一致。")
+        selected = await platform_target(session_repo_id)
+        if isinstance(selected, str):
+            return selected
+        turn, binding = selected.turn, selected.binding
+        state = turn.repository_pr.get(binding.id) or turn.pr
         key = binding.repository_id, number
         target = state.review_targets.get(key)
         saved_id = state.reports.get(key)
@@ -388,20 +380,21 @@ def build_pr_tools(
                 review_id = saved_id
         if not target or not saved_id or review_id != saved_id:
             return tool_error("REVIEW_MISMATCH", "评论未发布，审查报告与目标 PR 不匹配。")
-        if database is not None:
-            try:
-                _, pull = await _active_tracker.lookup(number)
-            except PrLookupError:
-                return tool_error("PR_SYNC_FAILED", "评论未发布，无法核验目标 PR。")
-            async with database.session() as db:
-                result = await dao.get_review(db, session_id=session_id, review_id=review_id)
-                if (not pull or pull.id != target.pull_request_id or not result
-                        or result[0].stage != "pr" or result[0].pull_request_id != pull.id):
-                    return tool_error("REVIEW_MISMATCH", "评论未发布，审查记录与仓库或 PR 不一致。")
         try:
-            data = await active_client.comment_pr(number=number, body=body)
+            _, pull = await selected.tracker.lookup(number)
+        except PrLookupError:
+            return tool_error("PR_SYNC_FAILED", "评论未发布，无法核验目标 PR。")
+        async with database.session() as db:
+            result = await dao.get_review(db, session_id=session_id, review_id=review_id)
+            if (not pull or pull.id != target.pull_request_id or not result
+                    or result[0].stage != "pr" or result[0].pull_request_id != pull.id):
+                return tool_error("REVIEW_MISMATCH", "评论未发布，审查记录与仓库或 PR 不一致。")
+        try:
+            data = await selected.tracker.client.comment_pr(number=number, body=body)
         except httpx.HTTPStatusError as exc:
             return tool_error("PR_COMMENT_FAILED", f"评论失败：HTTP {exc.response.status_code}")
+        except httpx.RequestError:
+            return tool_error("PR_COMMENT_FAILED", "平台请求失败，请核对远端状态。")
         if "error" in data:
             return tool_error("PR_COMMENT_FAILED", "评论失败，平台返回异常。")
         return f"评论已发布：{data.get('html_url')}"
@@ -416,13 +409,15 @@ def build_pr_tools(
         Args:
             number: PR 编号。
         """
-        _active_repo, active_client, _active_tracker = active_target()
-        if active_client is None:
-            return tool_error("REPOSITORY_MISMATCH", "当前轮次没有匹配的仓库工作区，PR 工具未执行。")
+        selected = await platform_target(session_repo_id)
+        if isinstance(selected, str):
+            return selected
         try:
-            data = await active_client.list_pull_comments(number=number)
+            data = await selected.tracker.client.list_pull_comments(number=number)
         except httpx.HTTPStatusError as exc:
             return tool_error("PR_QUERY_FAILED", f"获取 PR 评论失败：HTTP {exc.response.status_code}")
+        except httpx.RequestError:
+            return tool_error("PR_QUERY_FAILED", "平台请求失败，请核对远端状态。")
         if isinstance(data, dict):
             return tool_error("PR_QUERY_FAILED", "获取 PR 评论失败，平台返回异常。")
         return _format_pr_comments(data)
@@ -431,7 +426,7 @@ def build_pr_tools(
     async def get_pr_info(source: str, state: str = "all", session_repo_id: int | None = None) -> str:
         """查看仓库的 PR（输入可以是仓库，也可以是某个 PR 链接）。
 
-        Gitee 与 GitHub 都支持；**贴的是哪个平台的链接就查哪个**，与会话仓库不必同平台。
+        支持本会话绑定的 Gitee 与 GitHub 仓库，链接与 session_repo_id 必须指向同一仓库。
 
         Args:
             source: 仓库地址（``https://gitee.com/<owner>/<repo>``、
@@ -439,45 +434,23 @@ def build_pr_tools(
                     或 PR 链接（Gitee ``/pulls/<n>``、GitHub ``/pull/<n>``）。
             state: 当 source 为仓库时，筛选 PR 状态：open / closed / merged / all（默认 all）。
         """
-        active_repo, _active_client, active_tracker = active_target()
-        if active_repo is None:
-            return tool_error("REPOSITORY_MISMATCH", "当前轮次没有匹配的仓库工作区，PR 工具未执行。")
-        normalized = _normalize_source(source, active_repo.platform)
-
-        # 1) PR 链接 → 单个 PR 详情
-        try:
-            platform, owner, name, number = parse_pr_url(normalized)
-        except ValueError:
-            number = None
-        if number is not None:
+        selected = await platform_target(session_repo_id, source)
+        if isinstance(selected, str):
+            return selected
+        if selected.number is not None:
             try:
-                if (active_tracker is not None and platform is active_repo.platform
-                        and owner.casefold() == active_repo.owner.casefold()
-                        and name.casefold() == active_repo.repo.casefold()):
-                    data, _ = await active_tracker.lookup(number)
-                else:
-                    target = build_git_client(settings, _spec_for(settings, active_repo, platform, owner, name))
-                    data = await target.get_pull(owner=owner, repo=name, number=number)
+                data, _ = await selected.tracker.lookup(selected.number)
             except PrLookupError as exc:
                 return tool_error("PR_QUERY_FAILED", f"获取 PR 失败：{exc}")
-            except httpx.HTTPError:
-                return tool_error("PR_QUERY_FAILED", "获取 PR 失败。")
-            if not isinstance(data, dict) or data.get("error") or str(data.get("number")) != str(number):
-                return tool_error("PR_QUERY_FAILED", "获取 PR 失败：平台未返回指定 PR。")
             return _format_pr(data)
 
-        # 2) 仓库 → PR 列表
+        owner, name = selected.tracker.repo.owner, selected.tracker.repo.repo
         try:
-            platform, owner, name = parse_repo_url(normalized)
-        except ValueError:
-            return tool_error("PR_QUERY_FAILED", "无法解析仓库地址或 PR 链接。")
-        target = build_git_client(
-            settings, _spec_for(settings, active_repo, platform, owner, name)
-        )
-        try:
-            pulls = await target.list_pulls(owner=owner, repo=name, state=state)
+            pulls = await selected.tracker.client.list_pulls(owner=owner, repo=name, state=state)
         except httpx.HTTPStatusError as exc:
             return tool_error("PR_QUERY_FAILED", f"获取 PR 列表失败：HTTP {exc.response.status_code}")
+        except httpx.RequestError:
+            return tool_error("PR_QUERY_FAILED", "平台请求失败，请核对远端状态。")
         if isinstance(pulls, dict) and "error" in pulls:
             return tool_error("PR_QUERY_FAILED", "获取 PR 列表失败，平台返回异常。")
         if not pulls:
@@ -494,36 +467,40 @@ def build_pr_tools(
             number: PR 编号。
             comment: 关闭原因；非空时先作为评论发布到该 PR，再关闭。
         """
-        _active_repo, active_client, active_tracker = active_target()
-        if active_client is None:
-            return tool_error("REPOSITORY_MISMATCH", "当前轮次没有匹配的仓库工作区，PR 工具未执行。")
-        if active_tracker is not None:
-            try:
-                _, current = await active_tracker.lookup(number)
-            except PrLookupError as exc:
-                return tool_error("PR_CLOSE_FAILED", f"关闭 PR 失败：{exc}")
-            if current.state != "open":
-                return f"PR #{number} 已结束（{current.state}），未重复关闭。"
+        selected = await platform_target(session_repo_id)
+        if isinstance(selected, str):
+            return selected
+        active_tracker = selected.tracker
+        active_client = active_tracker.client
+        try:
+            _, current = await active_tracker.lookup(number)
+        except PrLookupError as exc:
+            return tool_error("PR_CLOSE_FAILED", f"关闭 PR 失败：{exc}")
+        if current.state != "open":
+            return f"PR #{number} 已结束（{current.state}），未重复关闭。"
         if comment.strip():
             try:
                 posted = await active_client.comment_pr(number=number, body=comment)
             except httpx.HTTPStatusError as exc:
                 return tool_error("PR_CLOSE_FAILED", f"关闭 PR 失败：发布评论出错 HTTP {exc.response.status_code}")
+            except httpx.RequestError:
+                return tool_error("PR_CLOSE_FAILED", "平台请求失败，请核对远端状态。")
             if isinstance(posted, dict) and "error" in posted:
                 return tool_error("PR_CLOSE_FAILED", "关闭 PR 失败：发布评论出错，平台返回异常。")
         try:
             data = await active_client.close_pull(number=number)
         except httpx.HTTPStatusError as exc:
             return tool_error("PR_CLOSE_FAILED", f"关闭 PR 失败：HTTP {exc.response.status_code}")
+        except httpx.RequestError:
+            return tool_error("PR_CLOSE_FAILED", "平台请求失败，请核对远端状态。")
         if isinstance(data, dict) and "error" in data:
             return tool_error("PR_CLOSE_FAILED", "关闭 PR 失败，平台返回异常。")
-        if active_tracker is not None:
-            try:
-                _, current = await active_tracker.lookup(number)
-            except PrLookupError as exc:
-                return f"已发送关闭请求，PR #{number} 状态待核验：{exc}"
-            if current.state != "closed":
-                return f"已发送关闭请求，PR #{number} 当前状态为 {current.state}。"
+        try:
+            _, current = await active_tracker.lookup(number)
+        except PrLookupError as exc:
+            return f"已发送关闭请求，PR #{number} 状态待核验：{exc}"
+        if current.state != "closed":
+            return f"已发送关闭请求，PR #{number} 当前状态为 {current.state}。"
         return f"PR #{number} 已关闭"
 
     tools = [create_pr, comment_pr, list_pr_comments, get_pr_info, close_pr]
