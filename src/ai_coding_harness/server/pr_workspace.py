@@ -177,3 +177,90 @@ async def sync_pull_workspace(
             local_head_sha=synced[1],
         )
     return PullSyncResult(True, pull=pull, local_head_sha=synced[1])
+
+
+@dataclass(frozen=True)
+class SourceState:
+    relation: str
+    local: str
+    remote: str
+
+    @property
+    def blocked(self):
+        return self.relation in {"dirty", "diverged", "behind"}
+
+    @property
+    def message(self):
+        reason = {
+            "dirty": "本地落后且有未提交修改，保留现场，只允许只读核对差异",
+            "diverged": "双方分叉，保留现场，须经用户批准后由 Coding 合并已核验的来源提交",
+            "behind": "远端已推进，未沿用原操作，请重新核验",
+            "advanced": "已安全快进，远端新增提交不计入 Coding 成果",
+        }.get(self.relation, "来源版本已核验")
+        return f"{reason}。本地 HEAD {self.local}，PR HEAD {self.remote}。"
+
+
+class SourceMoved(ValueError):
+    """The platform, fetched ref or checkout changed between observations."""
+
+
+async def check_source(sandbox, guard, tip: str, previous: str, *, advance_from: str = "") -> SourceState:
+    """Fetch into an isolated ref. Only a second, pinned pass may fast-forward."""
+    from uuid import uuid4
+
+    if not all(re.fullmatch(r"[0-9a-f]{40}(?:[0-9a-f]{24})?", sha or "")
+               for sha in (tip, previous, advance_from or tip)):
+        raise ValueError("缺少可信的 PR 来源提交，无法判断远端历史。")
+    command = guard.command({"fetch"}) + f"""
+tip={tip}
+prior={previous}
+advance={shlex.quote(advance_from)}
+scratch=refs/harness/verify/{uuid4().hex}
+""" + r"""
+ref="refs/heads/$expected"
+trap 'git update-ref -d "$scratch"' EXIT
+git -c credential.helper= fetch --no-write-fetch-head --no-tags --no-recurse-submodules --refmap= \
+  -- origin "+$ref:$scratch" >&2 || exit 50
+[ "$(git rev-parse --verify "$scratch^{commit}")" = "$tip" ] || exit 51
+git merge-base --is-ancestor "$prior" "$tip" || exit 52
+git merge-base --is-ancestor "$base" "$tip" || exit 52
+if [ "$head" = "$tip" ]; then
+  relation=equal
+elif git merge-base --is-ancestor "$tip" "$head"; then
+  relation=ahead
+elif git merge-base --is-ancestor "$head" "$tip"; then
+  relation=behind
+  if [ "$dirty" = yes ] || [ "$pending" = yes ]; then relation=dirty; fi
+else
+  git merge-base "$head" "$tip" >/dev/null || exit 52
+  relation=diverged
+fi
+live=$(git -c credential.helper= ls-remote --refs origin "$ref") || exit 50
+[ "$live" = "$(printf '%s\t%s' "$tip" "$ref")" ] || exit 51
+[ "$(git rev-parse HEAD)" = "$head" ] && [ "$(git symbolic-ref HEAD)" = "$actual" ] || exit 51
+if [ -n "$advance" ]; then
+  [ "$advance" = "$head" ] && [ "$relation" = behind ] || exit 51
+  status=$(git status --porcelain --untracked-files=all --ignore-submodules=none)
+  [ -z "$status" ] || exit 51
+  git -c core.hooksPath=/dev/null merge --no-overwrite-ignore --ff-only --no-edit "$tip" >&2 || exit 53
+  head=$(git rev-parse HEAD)
+  [ "$head" = "$tip" ] && [ "$(git symbolic-ref HEAD)" = "$actual" ] || exit 53
+  relation=advanced
+fi
+printf '%s %s\n' "$relation" "$head"
+"""
+    result = await sandbox.run(command, timeout=timedelta(seconds=180), allow_replay=False)
+    if result.exit_code == 51:
+        raise SourceMoved("核验期间来源分支或工作区发生变化。")
+    if result.exit_code == 52:
+        raise ValueError("PR 来源分支回退、改写或历史无法确认，已阻断同步和写入。")
+    if result.exit_code == 50:
+        raise ValueError("PR 来源分支不存在或无法读取，不会补建分支。")
+    if result.exit_code == 53:
+        raise ValueError("快进或快进后核验失败，请核对本地现场。")
+    guard.verify(result)
+    match = re.fullmatch(r"(equal|ahead|behind|dirty|diverged|advanced) ([0-9a-f]{40}(?:[0-9a-f]{24})?)",
+                         result.stdout.strip())
+    if not match:
+        raise ValueError("无法确认 PR 来源核验结果。")
+    return SourceState(match[1], match[2], tip)
