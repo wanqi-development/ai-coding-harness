@@ -55,7 +55,6 @@ class _Local:
     cancel_requested: bool = False
     done: bool = False
     watcher: asyncio.Task | None = None
-    session: Any = None
 
 
 class WorkerRunHub:
@@ -101,7 +100,7 @@ class WorkerRunHub:
             execution_id = job.execution_id
         finally:
             self._starting.discard(session_id)
-        run = _Local(execution_id=execution_id, session=session)
+        run = _Local(execution_id=execution_id)
         self._runs[session_id] = run
         run.task = asyncio.create_task(self._pump(session, job, run, finalize), name=f"run:{session_id}")
         if self.execution_lock.cross_process:
@@ -268,10 +267,7 @@ class WorkerRunHub:
     async def shutdown(self) -> None:
         """进程退出前收掉所有在跑的轮次，别让它们在后端已经拆池子时还去写库。"""
         tasks: list[asyncio.Task] = []
-        sessions: list[Any] = []
         for run in list(self._runs.values()):
-            if run.session is not None:
-                sessions.append(run.session)
             if run.watcher is not None and not run.watcher.done():
                 run.watcher.cancel()
                 tasks.append(run.watcher)
@@ -281,7 +277,3 @@ class WorkerRunHub:
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
         self._runs.clear()
-        capture = getattr(self._service, "capture_restart_recovery", None)
-        if capture is not None:
-            for session in sessions:
-                await capture(session)

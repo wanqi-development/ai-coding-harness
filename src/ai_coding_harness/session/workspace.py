@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import logging
 import shlex
 from dataclasses import dataclass, field, replace
 from datetime import timedelta
@@ -31,7 +30,6 @@ from ai_coding_harness.session.sandbox_runtime import SandboxRuntime
 from ai_coding_harness.session.task_context import TaskContext
 from ai_coding_harness.session.user_runtime import settings_for_user
 
-logger = logging.getLogger(__name__)
 
 
 def default_repo_dir(settings: Settings, session: Session) -> str:
@@ -273,53 +271,3 @@ class WorkspaceManager:
             base_ref=refs["base"], pull_request_id=pull.id,
         )
         return scoped, self._workspace(runtime, task)
-
-    async def capture_restart_recovery(self, session: Session, runtime: SandboxRuntime) -> str | None:
-        """Persist uncommitted workspace work before a graceful process restart.
-
-        The volume remains the source of truth. This snapshot lives inside ``.git`` so
-        it neither dirties the worktree nor changes branch history; it gives operators
-        an auditable patch/status copy if a later sandbox rebuild loses the volume.
-        """
-        repo_dir = default_repo_dir(self._settings, session)
-        command = f"""set -eu
-repo_dir={shlex.quote(repo_dir)}
-cd "$repo_dir"
-if [ -z "$(git status --porcelain)" ]; then
-  echo "__HARNESS_RECOVERY_CLEAN__"
-  exit 0
-fi
-recovery_dir=.git/harness-recovery
-mkdir -p "$recovery_dir"
-stamp=$(date -u +%Y%m%dT%H%M%SZ)-$$
-git status --porcelain=v1 > "$recovery_dir/$stamp.status"
-git diff --binary > "$recovery_dir/$stamp.unstaged.patch"
-git diff --cached --binary > "$recovery_dir/$stamp.staged.patch"
-git rev-parse HEAD > "$recovery_dir/$stamp.head"
-echo "__HARNESS_RECOVERY_SAVED__ $recovery_dir/$stamp"
-"""
-        try:
-            result = await runtime.sandbox.run(
-                command,
-                timeout=timedelta(seconds=30),
-            )
-        except Exception:
-            logger.exception(
-                "重启前保存工作区快照失败：public_id=%s", session.public_id
-            )
-            return None
-        if not result.ok:
-            logger.warning(
-                "重启前保存工作区快照失败：public_id=%s %s",
-                session.public_id,
-                result.stderr or result.text,
-            )
-            return None
-        if "__HARNESS_RECOVERY_SAVED__" in result.text:
-            logger.info(
-                "重启前已保存工作区快照：public_id=%s %s",
-                session.public_id,
-                result.text.strip(),
-            )
-            return result.text.strip()
-        return None

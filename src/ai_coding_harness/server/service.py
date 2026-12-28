@@ -123,10 +123,6 @@ class HarnessService:
     async def invalidate_model_cache(self, user_id: int) -> None:
         self._intents.invalidate_model_cache(user_id)
 
-    async def capture_restart_recovery(self, session: Any) -> str | None:
-        """Save the active workspace before graceful shutdown."""
-        return await self._manager.capture_restart_recovery(session)
-
 
 __all__ = [
     "CANCELLED_BY_USER",

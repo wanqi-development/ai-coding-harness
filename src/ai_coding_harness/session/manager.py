@@ -286,12 +286,6 @@ class SessionManager:
         except TimeoutError as exc:
             raise WorkspaceError("等待代码工作区超时") from exc
 
-    async def capture_restart_recovery(self, session: Session) -> str | None:
-        runtime = self._runtimes.get(session.public_id)
-        if runtime is None:
-            return None
-        return await self.workspaces.capture_restart_recovery(session, runtime)
-
     def get_agent(
         self, runtime: SandboxRuntime | Workspace, session: Session, profile: AgentProfile
     ) -> CompiledStateGraph:

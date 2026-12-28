@@ -347,7 +347,6 @@ async def test_shutdown_cancels_the_in_flight_runs() -> None:
         (1, {"type": "ai", "content": "published"}),
         (2, {"type": "done", "cancelled": True}),
     ]
-    assert len(svc.recovery_calls) == 1, "优雅重启前必须保存工作区"
 
 
 # -- 路由：POST /sessions/{id}/cancel ---------------------------------------
