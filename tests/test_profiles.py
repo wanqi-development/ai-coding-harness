@@ -113,17 +113,17 @@ class TestMiddlewareAssembly:
         assert not any(isinstance(item, (First, Second)) for item in get_middleware(qa))
 
     @pytest.mark.parametrize(
-        ("intent", "role", "policy_name", "memory_writable"),
+        ("intent", "role", "policy_name"),
         [
-            ("qa", "main", "qa", True),
-            ("plan", "main", "planning", False),
-            ("coding", "main", "orchestrate", True),
-            ("coding", "planner", "planner", False),
-            ("coding", "coder", "coder", True),
-            ("coding", "reviewer", "reviewer", True),
+            ("qa", "main", "qa"),
+            ("plan", "main", "planning"),
+            ("coding", "main", "orchestrate"),
+            ("coding", "planner", "planner"),
+            ("coding", "coder", "coder"),
+            ("coding", "reviewer", "reviewer"),
         ],
     )
-    def test_order_and_policy_per_intent(self, intent, role, policy_name, memory_writable):
+    def test_order_and_policy_per_intent(self, intent, role, policy_name):
         profile = profiles_module.profile_for(intent)
         context = middleware_context(
             role, SimpleNamespace(), profile=profile,
@@ -159,7 +159,7 @@ class TestMiddlewareAssembly:
         expected_root = context.settings.sandbox_project_dir if intent == "qa" else context.runtime.task.repo_dir
         assert boundary._approval.repo_dir == boundary._policy.project_root == expected_root
         assert boundary._approval.backend is context.runtime.backend
-        assert memory._persist_migration is memory_writable
+        assert memory._persist_migration is False
         [skills] = [mw for mw in stack if isinstance(mw, RoleSkillsMiddleware)]
         assert skills._role == ("planner" if intent == "plan" else context.model_role)
 
@@ -355,13 +355,14 @@ class TestMiddlewareAssembly:
 
 
 class TestMainTools:
-    def test_qa_can_write_analysis_memory_but_no_pr_or_plan_writes(self) -> None:
+    def test_qa_can_read_memory_but_has_no_memory_pr_or_plan_writes(self) -> None:
         names = _main_tools(QA_FORM)
 
         assert "get_pr_info" in names
         assert "list_pr_comments" in names
         assert "read_repo_memory" in names
-        assert "save_repo_memory" in names
+        assert "save_repo_memory" not in names
+        assert "refreshRepositoryMemory" not in names
         assert "listPlanRepositories" in names
         for name in (
             "sync_repo_code",
@@ -378,7 +379,7 @@ class TestMainTools:
     def test_independent_plan_has_planning_but_no_execution_tools(self) -> None:
         assert set(_main_tools(PLAN_FORM)) == {
             "web_search_tool", "fetch_url_tool", "get_pr_info", "list_pr_comments",
-            "getPlanReference", "read_repo_memory", "save_repo_memory",
+            "getPlanReference", "read_repo_memory",
             "inspectRepository", "getWorkTask", "create_plan", "get_plan",
             "handoffTask", "latestReview", "deletePlan", "updatePlanStatus", "getExecutionEnvironment", "listPlanRepositories",
         }
@@ -386,7 +387,8 @@ class TestMainTools:
     def test_orchestrate_has_the_full_crew_tools(self) -> None:
         names = _main_tools(ORCHESTRATE_FORM)
 
-        assert "save_repo_memory" in names
+        assert "save_repo_memory" not in names
+        assert "refreshRepositoryMemory" in names
         assert "comment_pr" in names
         assert "close_pr" in names
         assert "create_pr" in names

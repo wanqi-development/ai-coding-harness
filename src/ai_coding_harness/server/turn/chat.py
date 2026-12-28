@@ -155,9 +155,10 @@ class ChatTurn:
             yield {"type": "error", "error": WORKSPACE_ERROR_MESSAGE}
             yield {"type": "done"}
             return
-        if intent in {"coding", "plan", "qa"} and await self._pull_sync.run(session):
-            await self._manager.repository_memory.refresh_pending(session, runtime, profile_for(intent).form)
         context = TurnContext(session, runtime, request, accounting)
+        if intent in {"coding", "plan", "qa"} and await self._pull_sync.run(session):
+            results = await self._manager.repository_memory.refresh_pending(session, runtime, profile_for(intent).form)
+            context.memory_warnings.update(rid for rid, status in results.items() if status in {"busy", "unavailable"})
         paused = False
         try:
             agent = self._manager.get_agent(runtime, session, profile_for(intent))

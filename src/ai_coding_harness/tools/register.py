@@ -28,10 +28,9 @@ from ai_coding_harness.tools.execution_audit import build_execution_audit_tools
 from ai_coding_harness.tools.git import build_git_client, build_pr_tools
 from ai_coding_harness.tools.handoff import HandoffContext, build_handoff_tools
 from ai_coding_harness.tools.memory import (
-    QA_KINDS,
-    SAVE_KINDS,
     MemoryContext,
     build_memory_tools,
+    build_refresh_memory_tool,
 )
 from ai_coding_harness.tools.plan import build_plan_tools
 from ai_coding_harness.tools.review import ReviewContext, build_review_tools
@@ -51,14 +50,11 @@ from ai_coding_harness.tools.work_task import WorkTaskContext, build_work_task_t
 # 那里定「挂哪些子智能体」、这里定「给哪些主工具」、``prompts._MAIN_PROMPTS`` 定「用哪套
 # 角色段」—— 三处必须同时改，只改一处就会配出「有工具但提示词不让用」这类错配。
 _FORM_TOOLS: dict[str, tuple[str, ...]] = {
-    # 问答：可写经过代码验证的仓库分析文档，但不能写 PR、方案或 coding 任务状态。
-    # QA 的 save_repo_memory 还会按 allowed_kinds 限制：可写有证据的 gaps / risks，
-    # 但不能写 decision。
+    # 对话仅按需读取已发布的记忆。
     QA_FORM: (
         "get_pr_info",
         "list_pr_comments",
         "read_repo_memory",
-        "save_repo_memory",
         "listPlanRepositories",
         "get_skill",
         "list_skill_versions",
@@ -78,7 +74,7 @@ _FORM_TOOLS: dict[str, tuple[str, ...]] = {
         "getPlanDelivery",
         "get_plan",
         "updatePlanStatus",
-        "save_repo_memory",
+        "refreshRepositoryMemory",
         "read_repo_memory",
         "prepareTaskRepository",
         "startTaskGit", "startTaskWork",
@@ -93,7 +89,6 @@ _PLAN_MAIN_TOOLS = (
     "list_pr_comments",
     "getPlanReference",
     "read_repo_memory",
-    "save_repo_memory",
     *DRAFT_TOOLS,
     "deletePlan",
     "getExecutionEnvironment",
@@ -133,10 +128,11 @@ def build_main_tools(
     audit_thread_id: str | None = None,
     audit_checkpointer: BaseCheckpointSaver | None = None,
     temporary_credentials: TemporaryCredentials | None = None,
+    repository_memory=None,
 ) -> list[BaseTool | Callable[[Callable[..., Any] | Runnable[Any, Any]], BaseTool]]:
     """主智能体工具：联网 + 该形态该有的那几个（表见 ``_FORM_TOOLS``）。
 
-    仓库记忆由主控写入。独立 Plan 直接使用现有规划工具。
+    仓库记忆由系统发布，Coding 主控可按用户要求发起全量核验。独立 Plan 直接使用现有规划工具。
 
     交接工具由 ``handoff`` 提供。交接保留原授权范围。
     """
@@ -197,13 +193,9 @@ def build_main_tools(
             user_id=user_id,
         )
     }
-    memory_kinds = (
-        QA_KINDS
-        if form in (QA_FORM, PLAN_FORM)
-        else SAVE_KINDS
-        if form == ORCHESTRATE_FORM
-        else frozenset()
-    )
+    if form == ORCHESTRATE_FORM:
+        refresh = build_refresh_memory_tool(session, repository_memory, role=form)
+        pool[refresh.name] = refresh
     memory_tools = build_memory_tools(
         MemoryContext(
             platform=repo.platform.value if repo is not None else "",
@@ -211,8 +203,7 @@ def build_main_tools(
             repo=repo.repo if repo is not None else "",
             backend=backend,
             prefix=settings.memories_prefix,
-            allowed_kinds=memory_kinds,
-            persist_migration=form != PLAN_FORM,
+            persist_migration=False,
             dynamic=True,
             session_id=session.db_id,
             user_id=user_id,
@@ -240,7 +231,7 @@ def build_main_tools(
         pool.update({t.name: t for t in _require(audit, bool(audit_thread_id), "缺少当前会话的执行线程。")})
     if database is None:
         db_tools = [t for name, t in pool.items() if name not in {
-            "listPlanRepositories", "getExecutionEnvironment", "read_repo_memory", "save_repo_memory",
+            "listPlanRepositories", "getExecutionEnvironment", "read_repo_memory",
             "get_pr_info", "list_pr_comments",
         }]
         pool.update({t.name: t for t in _require(db_tools, False, "数据库未连接，无法核对当前会话或任务。")})
@@ -264,10 +255,11 @@ def build_subagent_tools(
     database: Database | None = None,
     store: BaseStore | None = None,
     assigned_skill_script: BaseTool | None = None,
+    repository_memory=None,
 ) -> list[BaseTool]:
     """子智能体工具：
 
-    - planner: 方案草稿、查询与维护工具，以及有证据的仓库记忆读写
+    - planner: 方案草稿、查询与维护工具，以及仓库记忆读取
     - coder: get_plan + recordPlanStep + update_step_definition + list_pr_comments
       （**只读**评论；写代码、commit、push 归 coder，建 PR 归主控）
     - reviewer: list_pr_comments + get_pr_info + 本地审查记录工具
@@ -323,12 +315,11 @@ def build_subagent_tools(
                 repo=repo.repo if repo is not None else "",
                 backend=backend,
                 prefix=settings.memories_prefix,
-                allowed_kinds=QA_KINDS if role == "planner" else frozenset(),
                 persist_migration=False,
                 dynamic=True,
                 session_id=session.db_id,
                 user_id=session.user_id,
-            )
+            ), service=repository_memory,
         )
     )
     memory_tools = _require(memory_tools, backend is not None, "工作区后端尚未就绪。")
@@ -347,7 +338,6 @@ def build_subagent_tools(
             [web_search_tool, fetch_url_tool]
             + [plan_tool for plan_tool in plan_tools if plan_tool.name in PLANNER_TOOLS]
             + memory_reads
-            + _by_name(memory_tools, "save_repo_memory")
             + environment_tools
             + skills
         )

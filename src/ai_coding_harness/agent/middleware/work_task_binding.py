@@ -80,6 +80,8 @@ class WorkTaskBindingMiddleware(AgentMiddleware, MiddlewareProvider):
             lines.append("本轮尚未成功绑定目标工作区。PR 与任务业务工具已展示，调用前须先单独调用 openWorkTask。"
                          "仓库文件和命令需要先准备对应目录。禁止在尝试绑定前认定平台缺少这些能力。"
                          "纯问答、诊断结果解释可直接回答。")
+        lines.append("用户明确要求刷新仓库记忆时，直接按会话仓库编号调用 refreshRepositoryMemory。"
+                     "此操作无需绑定任务或工作区，目标不明确时先询问用户。")
         if turn.binding_failed:
             lines.append("上次绑定失败，必须核对原目标后重试，禁止切换目标或降级新建普通任务。")
         if turn.target_scope.model_dump(exclude_none=True):

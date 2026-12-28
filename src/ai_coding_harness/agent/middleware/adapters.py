@@ -44,7 +44,7 @@ class MemoryAdapter(MiddlewareProvider):
                 repo="",
                 platform=None,
                 sections=memory_sections_for(form=context.main_form, role=None if context.is_main else context.role),
-                persist_migration=not context.planning_policy,
+                persist_migration=False,
                 dynamic=True,
                 service=service, model_role=context.model_role,
                 prefix=context.settings.memories_prefix,
@@ -56,7 +56,7 @@ class MemoryAdapter(MiddlewareProvider):
             context.runtime.backend,
             form=context.main_form,
             role=None if context.is_main else context.role,
-            persist_migration=not context.planning_policy,
+            persist_migration=False,
             dynamic=True,
             service=service, model_role=context.model_role,
         )

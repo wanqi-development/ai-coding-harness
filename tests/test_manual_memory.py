@@ -1,0 +1,192 @@
+"""Coding-only, session-scoped full verification through the deployed tool registry."""
+
+import asyncio
+import json
+from dataclasses import replace
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+
+import pytest
+from pydantic import ValidationError
+from sqlalchemy import select
+
+from ai_coding_harness.agent.middleware.memory import build_memory_middleware
+from ai_coding_harness.agent.profiles import ORCHESTRATE_FORM
+from ai_coding_harness.agent.turn_context import TurnContext, TurnRequest
+from ai_coding_harness.backends.composite import MEMORIES_NAMESPACE
+from ai_coding_harness.db import dao
+from ai_coding_harness.db.dao.session_repositories import (
+    add_binding,
+    list_bindings,
+    repository_index,
+)
+from ai_coding_harness.db.models import SessionRepository, User, WorkTask
+from ai_coding_harness.session.sandbox_runtime import SandboxRuntime
+from ai_coding_harness.session.task_context import TaskContext
+from ai_coding_harness.session.workspace import Workspace
+from ai_coding_harness.tools.register import build_main_tools
+from tests.test_memory_initialization import (
+    COMMIT,
+    env,  # noqa: F401 - shared PostgreSQL fixture
+    reply,
+    response,
+)
+from tests.turn_context import tool_config
+
+
+def tools(fixture, session, runtime):
+    available = build_main_tools(
+        fixture.settings, SimpleNamespace(name="search"), SimpleNamespace(name="fetch"),
+        session, runtime, database=fixture.db, repository_memory=fixture.service, store=fixture.store,
+    )
+    return {item.name: item for item in available}
+
+
+def unbound(fixture):
+    session = replace(fixture.session, _target_id=None)
+    runtime = SandboxRuntime(fixture.runtime.sandbox, fixture.runtime.backend)
+    return TurnContext(session, runtime, TurnRequest(message="刷新仓库记忆"))
+
+
+async def refresh(fixture, turn):
+    tool = tools(fixture, turn.session, turn.runtime)["refreshRepositoryMemory"]
+    return json.loads(await tool.ainvoke({"session_repo_id": fixture.db.binding_id}, config=tool_config(turn)))
+
+
+async def inject(fixture, turn):
+    middleware = build_memory_middleware(
+        fixture.settings, turn.session.repo, turn.runtime.backend, form="qa", dynamic=True,
+        service=fixture.service, model_role="qa",
+    )
+    request = SimpleNamespace(runtime=SimpleNamespace(context=turn), system_message=None,
+                              override=lambda system_message: system_message)
+    return await middleware.awrap_model_call(request, AsyncMock(side_effect=lambda message: message.content))
+
+
+async def test_unbound_refresh_reports_changes_and_reverifies_same_commit(env):  # noqa: F811
+    turn = unbound(env)
+    result = await refresh(env, turn)
+    assert (result["status"], result["base_ref"], result["commit_sha"]) == ("ready", "main", COMMIT)
+    assert result["updated"] and "features/login.md" in result["changes"]["added"]
+    again = await refresh(env, turn)
+    assert again["status"] == "ready" and not again["updated"]
+    assert not any(again["changes"].values())
+    assert env.model.ainvoke.await_count == 2
+    assert turn.workspace is None and turn.session.target_binding is None
+    async with env.db.session() as db:
+        assert await db.scalar(select(WorkTask)) is None
+
+
+async def test_multiple_repositories_requires_binding_and_preserves_active_task(env):  # noqa: F811
+    async with env.db.session() as db:
+        await add_binding(db, session_id=env.session.db_id, platform="gitee", owner="another", name="project",
+                          url="https://gitee.com/another/project")
+        env.session.repositories = repository_index(await list_bindings(db, env.session.db_id))
+    other = next(key for key in env.session.repositories if key != env.db.binding_id)
+    session = env.session.for_repository(other)
+    task = TaskContext(session.db_id, other, "/project/task", task_id=77, branch="work")
+    runtime = Workspace(env.runtime.sandbox, env.runtime.backend, task)
+    turn = TurnContext(session, runtime, TurnRequest(message="刷新 owner/repo 的仓库记忆"))
+    tool = tools(env, session, runtime)["refreshRepositoryMemory"]
+    assert tool.args["session_repo_id"]["description"]
+    for args in ({}, {"session_repo_id": 0}, {"session_repo_id": True}, {"session_repo_id": other, "branch": "work"}):
+        with pytest.raises(ValidationError):
+            await tool.ainvoke(args, config=tool_config(turn))
+    assert "未绑定" in await tool.ainvoke({"session_repo_id": 9999}, config=tool_config(turn))
+    env.model.ainvoke.assert_not_awaited()
+    assert (await refresh(env, turn))["updated"]
+    assert turn.session is session and turn.runtime is runtime and turn.task == task
+    assert set(turn.memory_status) == {env.rid}
+    assert env.service.workspaces.resolve_repository_base.await_args.args[0].target_binding.id == env.db.binding_id
+
+
+async def test_no_write_with_wrong_actor_role_or_revoked_binding(env):  # noqa: F811
+    turn = unbound(env)
+    tool = tools(env, turn.session, turn.runtime)["refreshRepositoryMemory"]
+    args = {"session_repo_id": env.db.binding_id}
+    assert "缺少" in await tool.ainvoke(args)
+    turn.session.request_actor_id = env.user_id + 1
+    assert "不匹配" in await tool.ainvoke(args, config=tool_config(turn))
+    turn.session.request_actor_id = env.user_id
+    denied = await env.service.refresh_manual(env.session, env.runtime, role="qa")
+    assert denied["status"] == "unavailable"
+    async with env.db.session() as db:
+        (await db.get(User, env.user_id)).is_active = False
+    assert (await refresh(env, turn))["status"] == "unavailable"
+    async with env.db.session() as db:
+        (await db.get(User, env.user_id)).is_active = True
+        await db.delete(await db.get(SessionRepository, env.db.binding_id))
+    assert (await refresh(env, turn))["status"] == "unavailable"
+    env.service.workspaces.resolve_repository_base.assert_not_awaited()
+    env.model.ainvoke.assert_not_awaited()
+
+
+async def test_refresh_reinjects_updated_index_and_drops_deleted_document(env):  # noqa: F811
+    turn = TurnContext(env.session, env.runtime, TurnRequest(message="刷新仓库记忆"))
+    assert "Python" in await inject(env, turn)
+    draft = response()
+    draft["documents"][0]["content"] = "- **技术栈**：Rust"
+    draft["documents"].pop(4)
+    env.model.ainvoke.return_value = reply(draft)
+    result = await refresh(env, turn)
+    assert result["changes"]["removed"] == ["features/login.md"]
+    assert "index.md" in result["changes"]["modified"]
+    body = await inject(env, turn)
+    assert "Rust" in body and "features/login.md" not in body
+    assert env.model.ainvoke.await_count == 2
+
+
+async def test_failure_uses_only_a_trusted_same_branch_version(env):  # noqa: F811
+    turn = TurnContext(env.session, env.runtime, TurnRequest())
+    assert (await refresh(env, turn))["updated"]
+    env.model.ainvoke.side_effect = RuntimeError("raw private error")
+    failed = await refresh(env, turn)
+    assert not failed["updated"] and "生成" in failed["reason"] and "raw private" not in str(failed)
+    body = await inject(env, turn)
+    assert "旧版" in body and "Python" in body
+    assert "旧版" in await inject(env, TurnContext(env.session, env.runtime, TurnRequest()))
+    env.settings.gitee_base_branch = "release"
+    env.service.workspaces.resolve_repository_base.side_effect = ValueError("raw private error")
+    failed = await refresh(env, turn)
+    assert "目标分支" in failed["reason"] and failed["base_ref"] == "release"
+    body = await inject(env, turn)
+    assert "Python" not in body and "直接核验代码" in body
+    assert await env.store.aget(MEMORIES_NAMESPACE, env.key)
+
+
+async def test_refresh_timeout_does_not_retry_generation_on_next_model_call(env):  # noqa: F811
+    async def slow(*args, **kwargs):
+        await asyncio.Event().wait()
+
+    env.settings.model_primary_timeout_seconds = 1
+    env.model.ainvoke.side_effect = slow
+    turn = TurnContext(env.session, env.runtime, TurnRequest())
+    failed = await refresh(env, turn)
+    assert "超时" in failed["reason"] and not failed["updated"]
+    assert "直接核验代码" in await inject(env, turn)
+    env.model.ainvoke.assert_awaited_once()
+
+
+async def test_concurrent_auto_and_manual_share_generation_claim(env):  # noqa: F811
+    assert await env.service.ensure_initialized(env.session, env.runtime, ORCHESTRATE_FORM) == "ready"
+    async with env.db.session() as db:
+        await dao.upsert_pull_request(
+            db, platform="gitee", owner="owner", repo="repo", state="merged", base_ref="main", number=42,
+        )
+    started, finish = asyncio.Event(), asyncio.Event()
+
+    async def generate(*args, **kwargs):
+        started.set()
+        await finish.wait()
+        return reply(response())
+
+    env.model.ainvoke.side_effect = generate
+    worker = asyncio.create_task(env.service.refresh_pending(env.session, env.runtime, "qa"))
+    try:
+        await asyncio.wait_for(started.wait(), timeout=5)
+        report = await refresh(env, unbound(env))
+        assert report["status"] == "busy" and not report["updated"]
+    finally:
+        finish.set()
+    assert await worker == {env.rid: "ready"}
+    assert env.model.ainvoke.await_count == 2

@@ -70,8 +70,8 @@ def _phase_change(call: dict, result: ToolMessage) -> bool:
         return bool(args.get("plan_id") and _receipt(text).get("plan_id") == args["plan_id"])
     if name == "save_user_preference":
         return _receipt(text).get("effective") == "next_turn"
-    if name == "save_repo_memory":
-        return text.startswith("仓库记忆已更新：")
+    if name == "refreshRepositoryMemory":
+        return _receipt(text).get("status") == "ready"
     if name == "execute":
         return text.endswith("[Command succeeded with exit code 0]") and bool(re.search(
             r"(?:^|&&|\|\||;)\s*(?:uv run |python -m )?(?:pytest|ruff|mvnw?|gradlew?|"

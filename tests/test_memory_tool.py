@@ -102,7 +102,9 @@ def _context(backend: _FakeBackend) -> TurnContext:
     binding = session.target_binding
     assert binding is not None
     task = TaskContext(session.db_id, binding.id, "/project")
-    return TurnContext(session, Workspace(None, backend, task), TurnRequest())
+    turn = TurnContext(session, Workspace(None, backend, task), TurnRequest())
+    turn.memory_status[binding.repository_id] = "ready"
+    return turn
 
 
 async def _invoke(tool, backend: _FakeBackend, args: dict) -> str:
@@ -123,7 +125,13 @@ def _planning_tools(backend: _FakeBackend, role: str):
 
 
 async def _save(backend: _FakeBackend, form: str = ORCHESTRATE_FORM, **payload) -> str:
-    return await _invoke(_tool(backend, "save_repo_memory", form), backend, payload)
+    # Template writes only run against the independent staging backend.
+    ctx = memory_mod.MemoryContext(
+        "gitee", "acme", "demo", backend,
+        allowed_kinds=memory_mod.QA_KINDS if form == QA_FORM else None,
+    )
+    _, writer = memory_mod.build_memory_tools(ctx)
+    return await writer.ainvoke(payload)
 
 
 async def test_profile_updates_the_small_main_index(clock):
@@ -261,6 +269,7 @@ async def test_dynamic_memory_tool_uses_the_current_repository_and_fails_without
     task = TaskContext(session.db_id, 1, "/project/second")
     turn = TurnContext(session, Workspace(None, second, task), TurnRequest())
 
+    turn.memory_status[session.target_binding.repository_id] = "ready"
     output = await tool.ainvoke({"path": "index"}, config=tool_config(turn))
     no_context = await tool.ainvoke({"path": "index"})
 
@@ -268,8 +277,9 @@ async def test_dynamic_memory_tool_uses_the_current_repository_and_fails_without
     assert no_context.startswith("仓库记忆不可用")
 
 
-async def test_new_memory_pack_creates_gaps_and_risks_skeletons(clock):
+async def test_staging_creates_gaps_and_risks_skeletons(clock):
     backend = _FakeBackend()
+    await _save(backend, kind="profile", content="- **技术栈**：Python")
 
     index = await _invoke(_tool(backend, "read_repo_memory"), backend, {"path": "index"})
 
@@ -280,7 +290,7 @@ async def test_new_memory_pack_creates_gaps_and_risks_skeletons(clock):
     assert "## 风险登记" in backend.files[RISKS]
 
 
-async def test_qa_can_write_verified_gaps_and_risks_but_not_decisions():
+async def test_restricted_staging_validates_gaps_and_risks_but_not_decisions():
     backend = _FakeBackend()
 
     feature = await _save(
@@ -331,7 +341,7 @@ async def test_qa_can_write_verified_gaps_and_risks_but_not_decisions():
 
 
 @pytest.mark.parametrize("role", [PLAN_FORM, "planner"])
-async def test_planning_read_does_not_migrate_and_explicit_write_is_limited(clock, role):
+async def test_planning_read_does_not_migrate_or_expose_a_writer(clock, role):
     backend = _FakeBackend()
     legacy = """# 仓库记忆：acme/demo
 
@@ -356,35 +366,16 @@ async def test_planning_read_does_not_migrate_and_explicit_write_is_limited(cloc
     assert backend.files[INDEX] == legacy
     assert backend.writes == []
     assert backend.edits == []
-    denied = await _invoke(tools["save_repo_memory"], backend, {
-        "kind": "decision", "content": "不在规划阶段写的长期决策",
-    })
-    assert "当前角色不能写 kind=decision" in denied
-    saved = await _invoke(tools["save_repo_memory"], backend, {
-        "kind": "gaps", "content": "- **支付**：退款未实现。",
-        "source_paths": ["src/payment/refund.py"],
-    })
-    assert "`working/gaps.md`" in saved
+    assert "save_repo_memory" not in tools
 
 
 @pytest.mark.parametrize("role", [PLAN_FORM, "planner"])
-async def test_first_plan_can_create_repo_memory(role):
+async def test_first_plan_cannot_create_a_partial_index(role):
     backend = _FakeBackend()
     tools = _planning_tools(backend, role)
-    save = tools["save_repo_memory"]
-
-    await _invoke(save, backend, {"kind": "profile", "content": "- **技术栈**：Python"})
-    await _invoke(save, backend, {"kind": "directory", "content": "`src/` 存放业务代码。"})
-    await _invoke(save, backend, {
-        "kind": "architecture", "slug": "overview", "content": "服务层编排业务流程。",
-    })
-
-    index = await _invoke(tools["read_repo_memory"], backend, {"path": "index"})
-    assert "**技术栈**：Python" in index
-    assert "`src/` 存放业务代码。" in index
-    assert "服务层编排业务流程。" in index
-    assert "`src/` 存放业务代码。" in backend.files[DIRECTORY]
-    assert "服务层编排业务流程。" in backend.files[OVERVIEW]
+    assert "save_repo_memory" not in tools
+    await _invoke(tools["read_repo_memory"], backend, {"path": "index"})
+    assert not backend.files
 
 
 async def test_gaps_and_risks_use_separate_documents_and_enter_the_catalog():

@@ -10,10 +10,7 @@ from ai_coding_harness.agent.llm import (
     resolve_model,
     resolve_window,
 )
-from ai_coding_harness.agent.profiles import (
-    ORCHESTRATE_FORM,
-    profile_for,
-)
+from ai_coding_harness.agent.profiles import profile_for
 from ai_coding_harness.config import Settings
 from ai_coding_harness.db.dao import structured_plans as structured
 from ai_coding_harness.safety.redact import (
@@ -39,9 +36,6 @@ _PLAN_TOOLS = frozenset(
         "update_step_definition",
     }
 )
-
-#: 收尾时该给仓库记忆打底的形态 —— 只有 coding 的 orchestrate。
-_MEMORY_WRITE_FORMS: frozenset[str] = frozenset({ORCHESTRATE_FORM})
 
 # 一轮跑到一半炸了时的标记：已经有正文就说明上面是部分输出，一条都没有就是未产出。
 INTERRUPTED_PARTIAL = "〔本轮中断，以上为部分输出〕"

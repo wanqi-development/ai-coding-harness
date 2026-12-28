@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import json
 import re
 from dataclasses import dataclass
 
 from deepagents.backends.protocol import BackendProtocol
 from langchain_core.tools import BaseTool, tool
+from pydantic import BaseModel, ConfigDict, Field
 
 from ai_coding_harness.agent.middleware.context_inject import now_stamp
 from ai_coding_harness.agent.middleware.memory_reconcile import (
@@ -119,8 +121,54 @@ def _mirror_excerpt(content: str, *, path: str, summary: str, limit: int) -> str
     return f"- {first}\n- 详情：`{path}`"
 
 
-def build_memory_tools(ctx: MemoryContext) -> list[BaseTool]:
-    """构建仓库记忆工具：读取一份文档，或按文档写入记忆。"""
+class RefreshRepositoryMemoryArgs(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    session_repo_id: int = Field(
+        gt=0, strict=True, description="本会话中用户明确指定的仓库绑定 ID，由 listPlanRepositories 返回。",
+    )
+
+
+class ReadRepositoryMemoryArgs(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    path: str = Field(description="主索引中的单份记忆文档路径，或 index.md。")
+
+
+def build_refresh_memory_tool(session, service, *, role: str) -> BaseTool:
+    session_id, user_id = session.db_id, session.user_id
+
+    @tool("refreshRepositoryMemory", args_schema=RefreshRepositoryMemoryArgs)
+    async def refresh(session_repo_id: int) -> str:
+        """仅在用户明确要求刷新仓库记忆时，按配置的 PR 目标分支全量核验并发布。
+        仓库不明确时先澄清。无需任务、工作树或 Git 写权限，不改变本轮工作区。
+        """
+        turn = current_turn()
+        if not isinstance(turn, TurnContext) or not user_id:
+            return "无法刷新仓库记忆，缺少已授权的会话。"
+        if ((turn.session.db_id, turn.session.user_id) != (session_id, user_id)
+                or turn.session.request_actor_id not in (None, user_id)):
+            return "无法刷新仓库记忆，当前会话或用户不匹配。"
+        if service is None:
+            return "仓库记忆服务尚未就绪。"
+        try:
+            scoped = turn.session.for_repository(session_repo_id)
+        except ValueError:
+            return "目标仓库未绑定到本会话。请用 listPlanRepositories 核对，目标不明确时先询问用户。"
+        rid = scoped.target_binding.repository_id
+        async with turn.memory_lock:
+            result = await service.refresh_manual(scoped, turn.base_workspace[1], role=role)
+            if result["status"] == "ready":
+                turn.memory_status[rid] = "ready"
+                turn.memory_warnings.discard(rid)
+            else:
+                turn.memory_warnings.add(rid)
+                turn.memory_status[rid] = await service.published_status(scoped, turn.base_workspace[1])
+        return json.dumps({"session_repo_id": session_repo_id, **result}, ensure_ascii=False)
+
+    return refresh
+
+
+def build_memory_tools(ctx: MemoryContext, *, service=None) -> list[BaseTool]:
+    """对话只读已发布文档，内部暂存区使用同一套模板渲染写入。"""
     allowed = SAVE_KINDS if ctx.allowed_kinds is None else ctx.allowed_kinds
 
     def active_context() -> MemoryContext | None:
@@ -131,7 +179,7 @@ def build_memory_tools(ctx: MemoryContext) -> list[BaseTool]:
             if not isinstance(turn, TurnContext) or turn.workspace is None or turn.session.repo is None:
                 return None
             if (turn.binding_failed or turn.target_scope.failure
-                    or turn.memory_status.get(turn.session.target_binding.repository_id, "ready") != "ready"):
+                    or turn.memory_status.get(turn.session.target_binding.repository_id) not in {"ready", "stale"}):
                 return None
             if (ctx.session_id is not None and turn.session.db_id != ctx.session_id
                     or ctx.user_id is not None and turn.session.user_id != ctx.user_id):
@@ -140,7 +188,7 @@ def build_memory_tools(ctx: MemoryContext) -> list[BaseTool]:
             return MemoryContext(
                 platform=repo.platform.value, owner=repo.owner, repo=repo.repo,
                 backend=turn.runtime.backend, prefix=ctx.prefix,
-                allowed_kinds=ctx.allowed_kinds, persist_migration=ctx.persist_migration,
+                allowed_kinds=ctx.allowed_kinds, persist_migration=False,
             )
         return ctx
 
@@ -189,7 +237,7 @@ def build_memory_tools(ctx: MemoryContext) -> list[BaseTool]:
             problems.append(f"主索引 {len(rendered)}/{MAX_INDEX}")
         return problems
 
-    @tool
+    @tool(args_schema=ReadRepositoryMemoryArgs)
     async def read_repo_memory(path: str) -> str:
         """按主索引“记忆目录”中的路径读取一份完整记忆文档。
 
@@ -198,23 +246,37 @@ def build_memory_tools(ctx: MemoryContext) -> list[BaseTool]:
         `architecture/overview.md`。本工具一次只读一份，不做搜索。
         """
         raw = str(path or "").strip()
+        turn = current_turn()
+        if (ctx.dynamic and service is not None and isinstance(turn, TurnContext)
+                and turn.workspace and turn.session.target_binding and not turn.binding_failed
+                and not turn.target_scope.failure and turn.session.db_id == ctx.session_id
+                and turn.session.user_id == ctx.user_id):
+            rid = turn.session.target_binding.repository_id
+            if rid not in turn.memory_status:
+                turn.memory_status[rid] = await service.published_status(turn.session, turn.runtime)
         active = active_context()
         if active is None:
-            return "仓库记忆不可用：当前轮次没有已绑定的目标仓库。"
+            return "仓库记忆不可用：请核对仓库绑定和已发布版本，必要时直接核验代码。"
         index_path, root_path = paths(active)
         if not raw:
             return "path 不能为空。"
         try:
             if raw in {"index", "index.md"} or raw == index_path:
+                if ctx.dynamic:
+                    text, _ = await ensure_memory_pack(
+                        active.backend, index_path=index_path, owner=active.owner,
+                        repo=active.repo, now=now_stamp(), persist=False,
+                    )
+                    return text or "仓库记忆暂不可用，请直接核验代码。"
                 text, _ = await ensure_index(active, index_path, root_path, persist=active.persist_migration)
                 return text
             target = document_path_for_access(root_path, raw)
             text = await read_text(active.backend, target)
-        except RuntimeError as exc:
-            return f"读取仓库记忆失败：{exc}"
+        except Exception:  # noqa: BLE001 - do not expose Store errors
+            return "读取仓库记忆失败，请直接核验代码。"
         return text if text is not None else f"仓库记忆文档不存在：`{raw}`"
 
-    if not allowed:
+    if ctx.dynamic or not allowed:
         return [read_repo_memory]
 
     @tool
@@ -242,7 +304,7 @@ def build_memory_tools(ctx: MemoryContext) -> list[BaseTool]:
         - operation：写构建、测试、部署或排障手册；
         - gaps：更新 `working/gaps.md`，只写已确认缺失或未完成的能力；
         - risks：更新 `working/risks.md`，写安全、数据完整性、并发、兼容性等潜在不利后果；
-        - decision：写长期约束或 ADR，只在 coding 收尾使用。
+        - decision：长期约束或 ADR。
 
         `content` 是完整 Markdown 正文，不写文件头、路径、更新时间或主索引目录。
         gaps / risks 至少提供一项证据：`source_paths` 写仓库相对的代码依据，
@@ -448,4 +510,5 @@ __all__ = [
     "SAVE_KINDS",
     "MemoryContext",
     "build_memory_tools",
+    "build_refresh_memory_tool",
 ]

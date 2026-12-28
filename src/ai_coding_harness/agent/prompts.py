@@ -75,7 +75,7 @@ _BASE_ENV = f"""{_SANDBOX_RULES}
   - JavaScript：`{paths.JAVASCRIPT_STYLE_FILE}`（Google JavaScript 风格指南；原文已停更，作者建议迁移 TypeScript）。
   - TypeScript：`{paths.TYPESCRIPT_STYLE_FILE}`（Google TypeScript 风格指南）。
   - Python：`{paths.PYTHON_STYLE_FILE}`（Google Python 风格指南）。
-  - `{paths.REPO_MEMORY_TEMPLATE_FILE}`：仓库记忆的写法模板 —— 写回时照它组织内容（谁写、什么时候写见「仓库记忆文件规则」）。
+  - `{paths.REPO_MEMORY_TEMPLATE_FILE}`：仓库记忆的文档结构说明。
 - `{paths.SANDBOX_SKILLS_DIR}/`：技能/工具脚本，**只读**。
   将工具返回的 Markdown 链接原样交给用户。普通结论直接回复。
 - `{paths.SANDBOX_REVIEW_DIR}/`：代码审查报告与审查原文的落点（做审查的那几轮用得到）。
@@ -105,12 +105,9 @@ _BASE_ENV = f"""{_SANDBOX_RULES}
   **禁止一次读取全部记忆文档**，也不要为了目录树通读仓库。
 - 主索引用于掌握现状和找到正确详情页；功能详情页才是实现、评审和排障时的主要依据。记忆与真实代码、
   Git 状态或命令输出冲突时，一律以真实仓库为准。
-- **写回权限**：QA、Plan 和 planner 可写经过代码验证的分析文档、当前缺口和当前风险，且 gaps / risks
-  必须带 `source_paths` 或 `verified_commit`。Coding 实施阶段可另外写长期决策，coder 和 reviewer 只读。
-  使用 `save_repo_memory(kind=...)` 按文档增量写，不整篇重写。
-- **平台替你维护**：文件头时间戳与最近 PR、「记忆目录」、详情文档的索引项、PR 状态和长度上限。
-  `save_repo_memory` 会自动把文档路径写入主索引和领域索引；不要手写目录。超限会明确拒写，不做静默截断。
-- 散文里的日期（如「变更记录」的日期）另说：用 `execute` 跑 `date` 取，**不要凭记忆编写**。
+- 仓库记忆只读。系统按配置的 PR 目标分支首次初始化，确认合入该分支后自动刷新。
+  不把任务分支、未合并 PR 或本地改动写进共享记忆。查询 PR、提交、推送或常规收尾无需发起刷新。
+- 记忆标记为旧版时先核验所需代码。没有可信版本时直接查证，不自行生成或覆盖文档。
 - 禁止把 token、私钥、`{paths.ENV_FILE}`、`.secrets`、本机敏感路径或临时错误猜测写入仓库记忆。
 """
 
@@ -150,10 +147,7 @@ _BASE_TAIL = f"""## 联网搜索规则
 ## 技能规则
 1. 按本轮提供的技能目录和适用场景选择技能，匹配后先读取对应的 `{paths.SKILL_MANIFEST_FILE}`，再按需读取参考文件。
 2. 第一次处理某个仓库、用户要求分析项目结构、生成技术方案，或不清楚启动/测试方式时，先弄清仓库现状。
-   结论由主控在收尾写回：基本信息写主索引，
-   语义目录写 `directory`，压缩架构写 `architecture`，功能流程/时序写
-   `{paths.MEMORY_FEATURE_PATH_TEMPLATE}`，已确认未完成的能力写 `{paths.MEMORY_GAPS_PATH}`，潜在不利后果写
-   `{paths.MEMORY_RISKS_PATH}`。不要只讲一遍就丢。
+   先核对系统注入的主索引，按需读取详情和代码。共享记忆由系统维护。
 3. 技能提供工作方法和检查清单。遵守当前角色的工具权限，依据仓库文件、PR 上下文、本地 diff 与审查报告得出结论。
 """
 
@@ -333,7 +327,7 @@ READONLY_BASE_PROMPT = f"""{_BASE_HEAD}
 _PLAN_BASE_PROMPT = f"""## 通用规则
 - 用中文写过程说明和结论。变量、路径、代码、命令与 JSON 字段保留原样。
 - 基于实际仓库、当前工具结果和 `{paths.SANDBOX_POLICIES_DIR}/` 规则。需要联网时按需使用 `web_search_tool` 或 `fetch_url`。
-- 仓库文件、Git 状态和规则目录只读。方案通过方案工具保存，已有验证依据的发现通过记忆工具保存。
+- 仓库文件、Git 状态和规则目录只读。方案通过方案工具保存，分析发现随方案说明。
 
 ## 读码纪律（省 token）
 - 先用 `grep` 或 `glob` 定位再读。已知目标文件时，可直接分段读取所需范围。
@@ -342,7 +336,7 @@ _PLAN_BASE_PROMPT = f"""## 通用规则
 
 ## 仓库记忆
 - 系统提示中的主索引用于导航。用 `read_repo_memory(path)` 按需读取相关功能、时序和接口。
-- 分析中发现经过代码验证、值得复用的仓库事实时，用 `save_repo_memory(kind=...)` 按文档增量写入。
+- 仓库记忆只读，由系统按目标分支初始化和刷新。分析结论随方案提供。
 - 缺口和风险附上 `source_paths` 或 `verified_commit`。拟议设计、未经验证的猜测、凭据和敏感路径留在记忆之外。
 """
 
@@ -526,7 +520,7 @@ CODER_PROMPT = f"""{BASE_PROMPT}
 - `{paths.SANDBOX_POLICIES_DIR}/`：规则（**只读**）
 - `{paths.SANDBOX_SKILLS_DIR}/`：技能（**只读**）
 - 仓库记忆：主索引 `{paths.MEMORY_INDEX_PATH_TEMPLATE}` 与同目录中的详情文档；
-  用 `read_repo_memory(path)` 按需只读，写回由主智能体负责
+  用 `read_repo_memory(path)` 按需只读，由系统统一更新
 - `{paths.SANDBOX_TMP_DIR}/`：临时文件（**可写**）
 
 ## 工作流程 C：纯文档直做
@@ -543,7 +537,7 @@ CODER_PROMPT = f"""{BASE_PROMPT}
 5. **文档校验**：至少执行 `git diff --check`；检查 Markdown 链接、文件路径、命令与关键事实。
    仓库已有文档 lint / 构建时再跑对应检查；**纯文档不要求为了形式跑全量代码测试**。
 6. **交付**：完成文档修改与校验后，按授权范围提交和推送，按实际结果回报。
-7. **不写仓库记忆**：稳定结论随结果回报，由主智能体在收尾统一写回。
+7. **不写仓库记忆**：稳定结论随结果回报，不把任务分支的结论写入共享记忆。
 
 ## 工作流程 A：按方案实施（有 plan_id）
 - 主 Agent 提供用户确认的 `plan_id`。首次执行时用 `get_plan(plan_id, key="content")` 读取全局约束。用 `get_plan(plan_id, key="steps")` 读取该方案的依赖清单，只实施本轮绑定仓库的步骤。
@@ -613,7 +607,7 @@ _REVIEW_WORKDIR = f"""## 工作目录
 - `{paths.SANDBOX_POLICIES_DIR}/`：规则（**只读**）
 - `{paths.SANDBOX_REVIEW_DIR}/`：审查报告（**可写**）
 - 仓库记忆：主索引 `{paths.MEMORY_INDEX_PATH_TEMPLATE}`，详情在同目录；
-  角色只能按需读取，写回统一归主控
+  角色只能按需读取，系统按目标分支更新
 """
 
 # reviewer 子智能体与 review 形态的主控共用；差别只在结论交给谁（见两个角色段）
@@ -761,8 +755,7 @@ MAIN_AGENT_PROMPT = f"""{BASE_PROMPT}
 - `{paths.SANDBOX_REVIEW_DIR}/`：审查报告与审查原文（**可写**，由审查环节产出）
 - `{paths.SANDBOX_TMP_DIR}/`：临时文件（**可写**）
 - 仓库记忆主索引：`{paths.MEMORY_INDEX_PATH_TEMPLATE}`；详情在
-  `{paths.MEMORY_REPO_PATH_TEMPLATE}`（StoreBackend，**读写**；主控按需读取，
-  只在收尾用文档级 `save_repo_memory` 增量写）
+  `{paths.MEMORY_REPO_PATH_TEMPLATE}`（StoreBackend，只读，系统按目标分支发布）
 
 ## PR 操作红线
 - **PR 的合并由人工在代码平台完成**：你没有合并工具，也不要试图用 git 命令合并。
@@ -777,19 +770,14 @@ MAIN_AGENT_PROMPT = f"""{BASE_PROMPT}
 - 派发时用 `plan_id`、PR 编号、文件路径或命令引用材料，任务描述只写执行所需的上下文。
 
 
-## 收尾时写回仓库记忆（本轮的最后一件事）
-统一用文档级 `save_repo_memory(kind=...)`，按文档增量写，不整篇覆盖：
-- `kind="gaps"`：更新 `{paths.MEMORY_GAPS_PATH}`，只写已确认缺失或未完成的能力。
-- `kind="risks"`：更新 `{paths.MEMORY_RISKS_PATH}`，写安全、数据完整性、并发、兼容性等潜在不利后果；
-  写清严重度、触发条件、影响、当前状态和证据。gaps / risks 必须带 `source_paths` 或
-  `verified_commit`。
-- `kind="decision"`：写一份 `{paths.MEMORY_DECISION_PATH_TEMPLATE}`，说明约束、原因和以后影响。
-- `kind="feature"`：写一份 `{paths.MEMORY_FEATURE_PATH_TEMPLATE}`；必须给主要 `domain`。功能跨模块时仍只写一份，
-  用 `source_paths` 记录依据。平台自动把路径加入 `{paths.MEMORY_DOMAIN_PATH_TEMPLATE}` 的功能索引。
-- `kind="architecture/contract/operation/domain"`：分别更新架构、接口、运维和领域文档。
-- `kind="profile/directory"`：只在仓库基本信息或语义目录真的变化时更新主索引相关内容。
-- 功能文档要包含入口、主流程图、时序图、异常、测试和代码依据；图使用 Mermaid。
-- PR 变更记录由平台同步，不再由模型调用记忆工具写。不要为了写记忆重新查询 PR。
+## 手动刷新仓库记忆
+- 仅在用户明确要求刷新、重建或初始化仓库记忆时调用 `refreshRepositoryMemory(session_repo_id=...)`。
+  单纯查询记忆、解释刷新规则、分析 PR 或任务收尾都不触发手动刷新。
+- 用 `listPlanRepositories` 核对会话仓库绑定。目标明确或只有一个仓库时直接执行。
+  多仓且用户未指明目标时列出仓库询问，不能猜测或默认使用任务仓库。
+- 直接使用会话仓库编号，无需创建或打开 WorkTask、切换工作区、派发 Coder 或申请 Git 写权限。
+  平台按配置的 PR 目标分支全量核验，忽略工作区及临时分支的改动。
+- 根据工具回执报告基准分支、提交、是否更新及文档变化，失败说明原因。未成功时不要宣称已刷新。
 """
 
 QA_AGENT_PROMPT = f"""{READONLY_BASE_PROMPT}
@@ -819,8 +807,7 @@ QA_AGENT_PROMPT = f"""{READONLY_BASE_PROMPT}
   常规仓库在 `repos/repo-<repository_id>`，方案在 `plans/plan-<plan_id>/repo-<repository_id>`，PR 在 `pulls/repo-<repository_id>/pr-<pr_number>`。以 `ls` 实际结果为准。
 - `{paths.SANDBOX_POLICIES_DIR}/`：规则（**只读**）
 - 仓库记忆：主索引 `{paths.MEMORY_INDEX_PATH_TEMPLATE}`，详情在同目录；
-  QA 可用文档级 `save_repo_memory` 沉淀经过代码验证的分析结果，包括 `gaps` 和 `risks`；
-  这两类必须带 `source_paths` 或 `verified_commit`，且不能写 `decision`
+  仓库记忆只读，通过 `read_repo_memory(path)` 按需读取。用户明确要求刷新时交接给 Coding 主控。
 - `{paths.SANDBOX_OUTPUT_DIR}/`：**本轮不用**。用户明确要求下载的文件可在临时目录生成，再调用
   `publish_artifact` 发布。
 - `{paths.SANDBOX_SECRETS_DIR}/`：凭据目录，不可读不可写

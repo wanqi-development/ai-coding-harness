@@ -90,6 +90,7 @@ class TurnContext:
         "handoff",
         "memory_lock",
         "memory_status",
+        "memory_warnings",
         "plan",
         "pr",
         "preferences",
@@ -114,6 +115,7 @@ class TurnContext:
         self.binding_lock = asyncio.Lock()
         self.memory_lock = asyncio.Lock()
         self.memory_status: dict[int, str] = {}
+        self.memory_warnings: set[int] = set()
         self.binding_receipts: dict[str, tuple[str, str]] = {}
         self.base_workspace = (session, runtime)
         self.request = request

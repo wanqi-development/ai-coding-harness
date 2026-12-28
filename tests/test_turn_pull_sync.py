@@ -215,6 +215,7 @@ async def test_before_main_agent_only_for_new_conversation_turns(tmp_path, monke
 
         async def refresh(_session, _runtime, role):
             events.append(("refresh", role))
+            return {}
 
         async def execute(*args, **kwargs):
             events.append("execute")

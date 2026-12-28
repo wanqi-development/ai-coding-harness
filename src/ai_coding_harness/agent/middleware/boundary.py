@@ -91,7 +91,7 @@ class BoundaryMiddleware(AgentMiddleware, MiddlewareProvider):
             } if context.is_main and context.profile.can_deliver else set()
             policy = replace(policy, writes_project=False, write_roots=(), hidden_tools=policy.hidden_tools | {
                 "execute", "ls", "read_file", "glob", "grep", "edit_file", "write_file",
-                "sync_repo_code", "getExecutionEnvironment", "read_repo_memory", "save_repo_memory",
+                "sync_repo_code", "getExecutionEnvironment", "read_repo_memory",
                 "updateWorkTask",
                 "get_pr_info", "list_pr_comments", "create_pr", "comment_pr", "close_pr",
             } - business_tools)
@@ -158,7 +158,7 @@ class BoundaryMiddleware(AgentMiddleware, MiddlewareProvider):
             } if self._is_main and self._can_deliver else set()
             policy = replace(policy, writes_project=False, write_roots=(), hidden_tools=policy.hidden_tools | {
                 "execute", "ls", "read_file", "glob", "grep", "edit_file", "write_file",
-                "sync_repo_code", "getExecutionEnvironment", "read_repo_memory", "save_repo_memory",
+                "sync_repo_code", "getExecutionEnvironment", "read_repo_memory",
                 "updateWorkTask",
                 "get_pr_info", "list_pr_comments", "create_pr", "comment_pr", "close_pr",
             } - business_tools)

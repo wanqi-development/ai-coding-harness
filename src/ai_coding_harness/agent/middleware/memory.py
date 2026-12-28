@@ -5,7 +5,7 @@
 详情文档不默认注入：功能流程、时序图、接口和历史由智能体通过记忆工具按需读取。
 注入只作用于本次模型调用，不写进对话历史与 checkpoint。没写过记忆的仓库不凭空造残篇。
 
-指定 PR 的查询和记忆增量更新由 ``server/pull_tracking.py`` 负责。
+目标分支记忆由 RepositoryMemoryService 统一发布。
 """
 
 from __future__ import annotations
@@ -62,11 +62,7 @@ def _digest_block(path: str, text: str) -> str:
 
 
 class MemoryMiddleware(AgentMiddleware):
-    """只负责读仓库记忆并注入系统提示。
-
-    PR 状态拦截已经移到 ``server/turn/runner.py`` 的意图后函数闸门：分类前先拿状态，
-    判定完立刻决定放行还是停下，模型不会先拿到任务、再在中间件里被拦。
-    """
+    """只读注入可信版本的仓库记忆。"""
 
     def __init__(
         self,
@@ -98,7 +94,7 @@ class MemoryMiddleware(AgentMiddleware):
         #: 注入哪些节：``None`` ＝ 全文；空元组 ＝ **不注入**（reviewer）；
         #: 其余 ＝ 只注入这几节（见 ``memory_sections.digest``）。
         self._sections = sections
-        self._persist_migration = persist_migration
+        self._persist_migration = persist_migration and not dynamic
         self._dynamic = dynamic
         self._prefix = prefix
         self._settings = settings
@@ -124,6 +120,7 @@ class MemoryMiddleware(AgentMiddleware):
         if not repo or not binding:
             return None
         rid = binding.repository_id
+        stale = False
         if self._service is not None:
             async with turn.memory_lock:
                 if rid not in turn.memory_status:
@@ -133,8 +130,9 @@ class MemoryMiddleware(AgentMiddleware):
             status = turn.memory_status[rid]
             if status == "conflict":
                 return "目标分支与共享仓库记忆基准不一致，请统一配置。本轮请直接核验代码。"
-            if status != "ready":
+            if status not in {"ready", "stale"}:
                 return "仓库记忆暂不可用。请直接核验代码，不要自行初始化或覆盖记忆。"
+            stale = status == "stale" or rid in turn.memory_warnings
         path = memory_path(repo.platform.value, repo.owner, repo.repo, self._prefix)
         try:
             text, _changed = await ensure_memory_pack(
@@ -145,7 +143,12 @@ class MemoryMiddleware(AgentMiddleware):
             logger.warning("memory_read repository=%s error=%s", rid, type(exc).__name__)
             turn.memory_status[rid] = "unavailable"
             return "仓库记忆读取失败，本轮请直接核验代码。"
-        return self._block(text, path=path)
+        block = self._block(text, path=path)
+        if not block:
+            return "没有可用的仓库记忆，请直接核验代码。"
+        if stale:
+            return "仓库记忆刷新尚未成功，以下为同一目标分支的旧版，可能未覆盖最新合并。请直接核验相关代码。\n" + block
+        return block
 
     async def awrap_model_call(
         self,

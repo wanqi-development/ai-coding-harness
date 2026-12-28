@@ -69,12 +69,10 @@ class TestQa:
         assert "`git add`" in QA_AGENT_PROMPT
         assert "`git commit`" in QA_AGENT_PROMPT
 
-    def test_it_can_write_verified_analysis_memory(self) -> None:
-        assert "QA 可用文档级 `save_repo_memory`" in QA_AGENT_PROMPT
-        assert "包括 `gaps` 和 `risks`" in QA_AGENT_PROMPT
-        assert "不能写 `decision`" in QA_AGENT_PROMPT
-        assert "写回不归问答轮" not in QA_AGENT_PROMPT
-        assert "这一轮唯一的一处写入" not in QA_AGENT_PROMPT
+    def test_qa_only_reads_published_memory(self) -> None:
+        assert "仓库记忆只读" in QA_AGENT_PROMPT
+        assert "save_repo_memory" not in QA_AGENT_PROMPT
+        assert "明确要求刷新时交接" in QA_AGENT_PROMPT
 
     def test_requirement_discussion_is_forwarded_to_plan(self) -> None:
         assert 'handoffTask(target_intent="plan")' in QA_AGENT_PROMPT
@@ -102,9 +100,10 @@ class TestPlan:
         for obsolete in ("storePlan", "updatePlanSteps", "handoffTask", "委派 `planner`"):
             assert obsolete not in PLAN_AGENT_PROMPT
 
-    def test_planning_forms_write_verified_memory_and_preserve_readonly_scope(self) -> None:
+    def test_planning_forms_read_published_memory_and_preserve_readonly_scope(self) -> None:
         for prompt in (PLAN_AGENT_PROMPT, PLANNER_PROMPT):
-            assert "`save_repo_memory(kind=...)`" in prompt
+            assert "save_repo_memory" not in prompt
+            assert "仓库记忆只读" in prompt
             assert "仓库文件" in prompt and "只读" in prompt
             assert re.search(r"\b(?:coding|coder|reviewer)\b", prompt, re.IGNORECASE) is None
             assert "handoffTask" not in prompt
@@ -186,9 +185,10 @@ class TestCoding:
         assert "默认停在待验收" in CODING_PROMPT
         assert "`create_pr(task_id=..., title=..., body=...)`" in CODING_PROMPT
 
-    def test_memory_writeback_is_limited_to_code_changing_forms(self) -> None:
-        assert "save_repo_memory" in CODING_PROMPT
-        assert "经过代码验证、值得复用的仓库事实" in PLAN_AGENT_PROMPT
+    def test_only_coding_can_request_a_refresh(self) -> None:
+        assert "refreshRepositoryMemory" in CODING_PROMPT
+        for prompt in (QA_AGENT_PROMPT, PLAN_AGENT_PROMPT, CODER_PROMPT, PLANNER_PROMPT, REVIEWER_PROMPT):
+            assert "refreshRepositoryMemory" not in prompt
 
     def test_confirmed_failed_plan_restarts_without_a_second_confirmation(self) -> None:
         duties = CODING_PROMPT.split("## 你的职责\n", 1)[1].split("\n## ", 1)[0]
@@ -241,7 +241,7 @@ class TestQA:
         assert "pulls/repo-<repository_id>/pr-<pr_number>" in QA_AGENT_PROMPT
         assert "不要凭默认分支缺少文件推断改动丢失" in QA_AGENT_PROMPT
         assert 'handoffTask(target_intent="coding")' in QA_AGENT_PROMPT
-        assert "QA 可用文档级 `save_repo_memory`" in QA_AGENT_PROMPT
+        assert "仓库记忆只读" in QA_AGENT_PROMPT
         assert "写回不归问答轮" not in QA_AGENT_PROMPT
 
 
@@ -331,10 +331,10 @@ class TestIntentDirectives:
         assert "真实 PR 继续按 PR 编号绑定" not in MAIN_AGENT_PROMPT
 
     def test_memory_rules_are_split_between_stable_rules_and_turn_payload(self) -> None:
-        assert "save_repo_memory(kind=...)" in CODING_PROMPT
-        assert 'kind="gaps"' in CODING_PROMPT
-        assert 'kind="risks"' in CODING_PROMPT
-        assert 'kind="feature"' in CODING_PROMPT
+        assert "save_repo_memory" not in CODING_PROMPT
+        assert "多仓且用户未指明目标" in CODING_PROMPT
+        assert "无需创建或打开 WorkTask" in CODING_PROMPT
+        assert "不把任务分支" in CODING_PROMPT
 
 
 class TestCapabilityExit:

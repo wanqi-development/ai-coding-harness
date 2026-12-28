@@ -133,7 +133,7 @@ def test_main_can_read_and_post_pr_comments():
         "getPlanDelivery",
         "get_plan",
         "updatePlanStatus",
-        "save_repo_memory",
+        "refreshRepositoryMemory",
         "read_repo_memory",
         "prepareTaskRepository", "startTaskGit", "startTaskWork", "openWorkTask", "updateWorkTask",
         "closeWorkTask", "listPlanRepositories", "latestReview", "getWorkTask", "inspectRepository",
@@ -145,13 +145,13 @@ def test_main_cannot_merge_pr():
     assert "merge_pr" not in _main()
 
 
-def test_main_agents_and_planner_can_write_memory():
-    assert "save_repo_memory" in _main()
-    assert "save_repo_memory" in _main_with_handoff(QA_FORM)
-    assert "save_repo_memory" in _main_with_handoff(PLAN_FORM)
-    assert "save_repo_memory" in _subagent("planner")
-    for role in ("coder", "reviewer"):
-        assert "save_repo_memory" not in _subagent(role)
+def test_only_coding_main_can_request_memory_refresh():
+    assert "refreshRepositoryMemory" in _main()
+    assert "save_repo_memory" not in _main()
+    for names in (_main_with_handoff(QA_FORM), _main_with_handoff(PLAN_FORM),
+                  _subagent("planner"), _subagent("coder"), _subagent("reviewer")):
+        assert "refreshRepositoryMemory" not in names
+        assert "save_repo_memory" not in names
 
 
 def test_coder_can_read_but_not_post_pr_comments():
@@ -199,7 +199,6 @@ def test_planner_gets_no_pr_tools():
         "getExecutionEnvironment",
         "updatePlanStatus",
         "read_repo_memory",
-        "save_repo_memory",
     }
 
 

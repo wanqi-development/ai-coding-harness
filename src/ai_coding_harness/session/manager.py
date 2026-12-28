@@ -365,6 +365,7 @@ class SessionManager:
             session,
             runtime,
             form=profile.form,
+            repository_memory=getattr(self, "repository_memory", None),
             database=self._db,
             audit_thread_id=SessionManager.thread_id(session),
             audit_checkpointer=self._checkpointer,
@@ -421,6 +422,7 @@ class SessionManager:
                     role, settings, self._web_search, self._fetch_url,
                     session, runtime, database=self._db,
                     store=self._store,
+                    repository_memory=getattr(self, "repository_memory", None),
                     assigned_skill_script=assigned_script_tool(role),
                 ) + preference_tools
                 + (artifact_tools if role in {"coder", "reviewer"} else [])
