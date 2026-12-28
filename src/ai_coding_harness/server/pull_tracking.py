@@ -18,7 +18,6 @@ from sqlalchemy.exc import IntegrityError
 from ai_coding_harness.backends.composite import (
     MEMORIES_NAMESPACE,
     memory_document_store_key,
-    memory_store_key,
 )
 from ai_coding_harness.config import Settings
 from ai_coding_harness.core.codeplatform import RepoSpec
@@ -29,7 +28,7 @@ from ai_coding_harness.server.pr_workspace import PullSyncResult, pull_head, syn
 from ai_coding_harness.tools.pr_client import PrClient, PrLookupError, pull_state, pull_summary
 
 logger = logging.getLogger(__name__)
-# A repo's two memory documents must be reconciled together in a worker.
+# Serialize independent PR history edits within this worker.
 _memory_locks: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
 
 
@@ -53,7 +52,7 @@ class PullTracker:
     settings: Settings | None
     database: Database
     repo: RepoSpec
-    session_id: int
+    session_id: int | None
     client: PrClient
     store: BaseStore | None = None
     runtime: Any = None
@@ -89,6 +88,10 @@ class PullTracker:
         summary = pull_summary(raw)
         head_ref, head_sha = pull_head(raw)
         base = raw.get("base")
+        target = base.get("repo") if isinstance(base, dict) else None
+        full_name = target.get("full_name") if isinstance(target, dict) else None
+        if full_name and str(full_name).lower() != f"{self.repo.owner}/{self.repo.repo}".lower():
+            raise PrLookupError("PR 的目标仓库与当前仓库不匹配。")
         fields = {
             "platform": self.repo.platform.value, "owner": self.repo.owner, "repo": self.repo.repo,
             "number": number, "title": str(raw.get("title") or "").strip(),
@@ -124,9 +127,9 @@ class PullTracker:
                 raise PrLookupError(str(exc)) from exc
         if self.store is not None and self.settings is not None:
             try:
-                await self._sync_memory(raw)
+                await self._sync_history(raw)
             except Exception:
-                logger.exception("同步 PR #%s 的仓库记忆失败", number)
+                logger.exception("同步 PR #%s 的历史记录失败", number)
         return row
 
     async def sync_workspace(self, raw: dict, pull_id: int) -> PullSyncResult:
@@ -145,21 +148,18 @@ class PullTracker:
             logger.exception("PR 工作区已同步但同步水位保存失败：#%s", _number(raw))
         return result
 
-    async def _sync_memory(self, raw: dict) -> None:
+    async def _sync_history(self, raw: dict) -> None:
         from ai_coding_harness.agent.middleware.context_inject import now_stamp
-        from ai_coding_harness.agent.middleware.repo_memory_pack import ensure_memory_pack
         from ai_coding_harness.server.repo_memory_sync import sync_repo_memory
 
         platform, owner, repo = self.repo.platform.value, self.repo.owner, self.repo.repo
         prefix = self.settings.memories_prefix
-        index = memory_store_key(platform, owner, repo, prefix)
         path = memory_document_store_key(platform, owner, repo, "history/changes.md", prefix)
         backend = StoreBackend(store=self.store, namespace=lambda _: MEMORIES_NAMESPACE)
         now = now_stamp()
-        async with _memory_locks.setdefault(index, asyncio.Lock()):
-            await ensure_memory_pack(backend, index_path=index, owner=owner, repo=repo, now=now)
+        async with _memory_locks.setdefault(path, asyncio.Lock()):
             await sync_repo_memory(
-                backend, path, index_path=index, owner=owner, repo=repo, pulls=(raw,),
+                backend, path, owner=owner, repo=repo, pulls=(raw,),
                 now=now, partial=True,
             )
 
