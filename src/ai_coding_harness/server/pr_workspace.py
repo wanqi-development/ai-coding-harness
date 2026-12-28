@@ -187,17 +187,34 @@ class SourceState:
 
     @property
     def blocked(self):
-        return self.relation in {"dirty", "diverged", "behind"}
+        return self.relation in {"dirty", "diverged", "behind", "unverified"}
+
+    def permits(self, name, command, *, coder):
+        if not self.blocked:
+            return True
+        if name in {"ls", "read_file", "glob", "grep"}:
+            return True
+        if name != "execute":
+            return False
+        if coder and self.relation == "diverged" and command == f"git merge {self.remote}":
+            return True
+        return command in {
+            "git status", "git status --short", "git status --short --branch", "git diff", "git diff --cached",
+            f"git diff HEAD {self.remote}", f"git diff --stat HEAD {self.remote}",
+            f"git log --oneline HEAD..{self.remote}", f"git log --oneline {self.remote}..HEAD",
+        }
 
     @property
     def message(self):
         reason = {
+            "unverified": "原 PR 来源已无法核验，禁止继续写入",
             "dirty": "本地落后且有未提交修改，保留现场，只允许只读核对差异",
             "diverged": "双方分叉，保留现场，须经用户批准后由 Coding 合并已核验的来源提交",
             "behind": "远端已推进，未沿用原操作，请重新核验",
             "advanced": "已安全快进，远端新增提交不计入 Coding 成果",
         }.get(self.relation, "来源版本已核验")
-        return f"{reason}。本地 HEAD {self.local}，PR HEAD {self.remote}。"
+        hint = f" 可用 git diff HEAD {self.remote} 核对差异。" if self.blocked else ""
+        return f"{reason}。本地 HEAD {self.local}，PR HEAD {self.remote}。{hint}"
 
 
 class SourceMoved(ValueError):
@@ -234,6 +251,8 @@ elif git merge-base --is-ancestor "$head" "$tip"; then
 else
   git merge-base "$head" "$tip" >/dev/null || exit 52
   relation=diverged
+  if [ "$pending" = yes ] && [ -f "$gitdir/MERGE_HEAD" ] &&
+     [ "$(git rev-parse MERGE_HEAD)" = "$tip" ]; then relation=resolving; fi
 fi
 live=$(git -c credential.helper= ls-remote --refs origin "$ref") || exit 50
 [ "$live" = "$(printf '%s\t%s' "$tip" "$ref")" ] || exit 51
@@ -259,7 +278,7 @@ printf '%s %s\n' "$relation" "$head"
     if result.exit_code == 53:
         raise ValueError("快进或快进后核验失败，请核对本地现场。")
     guard.verify(result)
-    match = re.fullmatch(r"(equal|ahead|behind|dirty|diverged|advanced) ([0-9a-f]{40}(?:[0-9a-f]{24})?)",
+    match = re.fullmatch(r"(equal|ahead|behind|dirty|diverged|resolving|advanced) ([0-9a-f]{40}(?:[0-9a-f]{24})?)",
                          result.stdout.strip())
     if not match:
         raise ValueError("无法确认 PR 来源核验结果。")

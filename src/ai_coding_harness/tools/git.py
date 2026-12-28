@@ -230,6 +230,7 @@ def build_pr_tools(
         state = context.pr if context else None
         bound = context.task if context else None
         work_task_id: int | None = None
+        pushed_sha = ""
         if work_task_ctx is not None:
             if context is None or context.session.db_id != session_id:
                 return tool_error("SESSION_MISMATCH", "当前轮次没有匹配的会话，PR 创建未执行。")
@@ -292,6 +293,7 @@ def build_pr_tools(
             latest = next((s for s in submissions if s.commit_sha == row.latest_commit_sha), None)
             if latest is None or latest.head_sha != latest.commit_sha:
                 return tool_error("PR_CREATE_BLOCKED", "创建 PR 被拒绝：最新提交缺少推送证据。")
+            pushed_sha = latest.head_sha
             head = latest.branch.strip()
             base = latest.base_ref.strip()
             if not head or not base:
@@ -316,7 +318,7 @@ def build_pr_tools(
         if "error" in data:
             return tool_error("PR_CREATE_BLOCKED", "创建 PR 失败，平台返回异常。")
         number = int(data.get("number") or 0)
-        warning, pull_id = await register_pull(data, mark_synced=True)
+        warning, pull_id = await register_pull(data, mark_synced=work_task_ctx is None)
         if number > 0 and state is not None:
             refs = {"head": head, "base": base}
             binding = getattr(context.session, "target_binding", None)
@@ -336,7 +338,7 @@ def build_pr_tools(
                     session=context.session, session_repo_id=active_task.session_repo_id,
                     plan_id=active_task.plan_id,
                     task_id=work_task_id,
-                    pull_request_id=pull_id,
+                    pull_request_id=pull_id, pushed_sha=pushed_sha,
                 )
             if linked is not None and context and context.workspace:
                 workspace = context.workspace

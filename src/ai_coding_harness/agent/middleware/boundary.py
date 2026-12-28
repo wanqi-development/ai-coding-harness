@@ -51,6 +51,7 @@ from ai_coding_harness.safety.git_approval import (
     workspace_fingerprint,
 )
 from ai_coding_harness.safety.git_policy import (
+    GitPolicyDecision,
     configured_protected_branches,
     evaluate_git_command,
     git_actions,
@@ -236,6 +237,10 @@ class BoundaryMiddleware(AgentMiddleware, MiddlewareProvider):
                                 return self._tool_error(request, tool_error(
                                     "WORKSPACE_UNAVAILABLE", "读取期间无法核验基础工作区版本，已丢弃本次结果。",
                                 ))
+                        if (workspace and workspace.source and isinstance(result, ToolMessage)
+                                and result.status != "error" and isinstance(result.content, str)
+                                and workspace.source.relation in {"advanced", "dirty", "diverged", "behind"}):
+                            return result.model_copy(update={"content": workspace.source.message + "\n" + result.text})
                         return result
                     except GraphInterrupt:
                         turn.approval_task = turn.task
@@ -257,6 +262,11 @@ class BoundaryMiddleware(AgentMiddleware, MiddlewareProvider):
         if name == "execute" and any(str(k).startswith("GIT_") for k in args.get("required_env") or ()):
             reason = "禁止覆盖 Git 环境"
         bound = name not in PLATFORM_PR_TOOLS and isinstance(turn, TurnContext) and turn.task and turn.task.task_id
+        source = turn.workspace.source if bound else None
+        if source and source.blocked and (args.get("required_env") or not source.permits(
+            name, args.get("command"), coder=policy.name == "coder",
+        )):
+            return self._tool_error(request, tool_error("PR_SYNC_BLOCKED", source.message))
         if bound and name in {"execute", "write_file", "edit_file", "create_pr"}:
             original_handler = handler
 
@@ -283,6 +293,8 @@ class BoundaryMiddleware(AgentMiddleware, MiddlewareProvider):
                         protected_branches=configured_protected_branches(),
                         workspace_inspection=policy.name in {"qa", "orchestrate", "reviewer"},
                     )
+                    if git.level != "deny" and source and source.relation == "diverged" and command == f"git merge {source.remote}":
+                        git = GitPolicyDecision("approval", "merge", source.message, "pr_source_merge", (source.remote,))
                     if git.level == "deny":
                         reason = git.reason
                     elif policy.name == "coder" and isinstance(turn, TurnContext) and turn.task and turn.task.task_id:
@@ -330,10 +342,19 @@ class BoundaryMiddleware(AgentMiddleware, MiddlewareProvider):
         try:
             guard = TaskGit.bound(turn.session, turn.workspace)
             await guard.check(turn.workspace.sandbox, actions, lease="--force-with-lease" in command)
+            if turn.task.pull_request_id and actions & {"push", "merge", "fetch", "ls-remote"} and name == "execute":
+                if not turn.binding_service:
+                    raise ValueError("缺少任务来源核验服务。")
+                source = await turn.binding_service.check_remote(turn)
+                if ("push" in actions and source.relation not in {"equal", "ahead"}) or not source.permits(
+                    name, command, coder=self._policy_role == "coder",
+                ):
+                    return self._tool_error(request, tool_error("PR_SYNC_BLOCKED", source.message))
+
         except WorkspaceMismatch as exc:
             return self._tool_error(request, str(exc))
         except (RuntimeError, OSError, ValueError):
-            return self._tool_error(request, "任务工作区核验失败，未执行操作。")
+            return self._tool_error(request, "任务工作区或 PR 来源已变化或无法核验，原操作与审批失效，未执行操作。")
         result = await handler(request)
         if name == "execute":
             try:
@@ -355,6 +376,7 @@ class BoundaryMiddleware(AgentMiddleware, MiddlewareProvider):
         try:
             after = await reconcile_git(self._database, turn, remote=remote)
         except Exception:  # noqa: BLE001 - preserve the original result on receipt failure
+            after = None
             note = "命令已调用，Git 回执待补记，操作结果尚未核实。"
         else:
             note = f"任务提交 {after['latest_commit_sha'] or '无'}"
@@ -362,6 +384,14 @@ class BoundaryMiddleware(AgentMiddleware, MiddlewareProvider):
                 note += f"，远端分支 HEAD {after['latest_head_sha'] or '不存在'}"
             elif before["latest_commit_sha"] == after["latest_commit_sha"]:
                 note += "（未变化）"
+        if turn.task.pull_request_id and turn.binding_service and actions & {"push", "merge", "commit"}:
+            try:
+                state = await turn.binding_service.check_remote(turn, observe=after is not None)
+                note += "。" + state.message
+            except (ValueError, OSError, RuntimeError, TimeoutError):
+                note += "。PR 来源复核失败，请重新核验，禁止自动重试或强推。"
+            if isinstance(result, ToolMessage) and (result.status == "error" or is_tool_error(result.content)):
+                return self._tool_error(request, tool_error("PR_COMMAND_FAILED", note, result=result.text))
         if isinstance(result, ToolMessage) and result.status != "error" and not is_tool_error(result.content):
             return result.model_copy(update={"content": result.text + "\n" + note})
         return result

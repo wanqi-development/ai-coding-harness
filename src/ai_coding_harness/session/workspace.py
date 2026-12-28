@@ -26,6 +26,7 @@ from ai_coding_harness.server.plan_worktree import (
     repository_base,
     repository_checkout_command,
 )
+from ai_coding_harness.server.pr_workspace import SourceState
 from ai_coding_harness.server.task_git import TaskGit
 from ai_coding_harness.session.context import Session, require_repository_access
 from ai_coding_harness.session.sandbox_runtime import SandboxRuntime
@@ -58,6 +59,7 @@ class Workspace:
     task: TaskContext
     details: dict[str, Any] | None = field(default=None, compare=False, repr=False)
     base_version: BaseVersion | None = None
+    source: SourceState | None = None
 
     async def check_base(self, url: str) -> None:
         if self.base_version is None:
@@ -338,39 +340,22 @@ class WorkspaceManager:
         self, session: Session, runtime: SandboxRuntime, *, number: int, binding_id: int | None, task_id: int,
         require_existing: bool, expected_branch: str, base_commit: str,
     ) -> tuple[Session, Workspace]:
-        from ai_coding_harness.server.pr_workspace import pull_head, pull_refs, sync_pull_workspace
-        from ai_coding_harness.tools.pr_client import PrLookupError
-
         binding = session.get_repository(binding_id)
         scoped = session.for_repository(binding.id)
-        repo = scoped.repo
-        tracker = self.pull_tracker(scoped)
-        try:
-            raw, pull = await tracker.lookup(number)
-        except PrLookupError as exc:
-            raise ValueError(str(exc)) from exc
-        refs = pull_refs(raw)
-        head = raw.get("head") or {}
-        head_repo = head.get("repo") or {} if isinstance(head, dict) else {}
-        head_full_name = head_repo.get("full_name") if isinstance(head_repo, dict) else None
-        if isinstance(head_full_name, str) and head_full_name.casefold() != repo.full_name.casefold():
-            raise ValueError(f"PR #{number} 来自其他仓库，不能用当前仓库凭据直接续接。")
-        if pull.state != "open" or not refs or refs["base"] == refs["head"] or not pull_head(raw)[1]:
-            raise ValueError(f"PR #{number} 不可续接，或缺少可信的分支和提交信息。")
-        if refs["head"] != expected_branch:
-            raise ValueError("PR 来源分支与登记的任务分支不一致，已保留原工作区。")
-        directory = (self._root / "tasks" / str(task_id) / str(binding.repository_id)).as_posix()
-        if require_existing:
-            guard = TaskGit(directory, task_id, binding.repository_id, expected_branch, repo.web_url, base_commit, True)
-            await guard.check(runtime.sandbox, {"fetch"})
-        sync = await sync_pull_workspace(
-            runtime, repo_url=repo.web_url, repo_dir=directory, pull=raw, verify_origin=True,
-            require_existing=require_existing,
-        )
-        if not sync.ok:
-            raise ValueError(sync.message)
-        task = TaskContext(
-            session.db_id, binding.id, directory, branch=refs["head"],
-            base_ref=refs["base"], pull_request_id=pull.id,
-        )
+        async with self._db.session() as db:
+            row = await dao.get_task_repository(db, session=scoped, task_id=task_id, session_repo_id=binding.id)
+            if (not row or not row.pull or row.pull.number != number or row.branch != expected_branch
+                    or row.base_commit != base_commit or (require_existing and not row.prepared)):
+                raise ValueError("外部 PR 任务工作区登记不符。")
+            check_workspace_version(row)
+            directory = PlanWorktree(self._root, task_id, binding.repository_id).checkout
+            task = TaskContext(session.db_id, binding.id, str(directory), task_id=task_id, branch=row.branch,
+                               base_ref=row.base_ref, pull_request_id=row.pull_request_id, pr_number=number)
         return scoped, self._workspace(runtime, task)
+
+    async def sync_source(self, scoped, workspace, *, expected=None, allow_advance=True):
+        from ai_coding_harness.server.pr_source import sync_task_source
+
+        return await sync_task_source(
+            self._db, self.pull_tracker(scoped), scoped, workspace, expected=expected, allow_advance=allow_advance,
+        )

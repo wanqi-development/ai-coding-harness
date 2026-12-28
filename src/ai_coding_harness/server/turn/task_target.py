@@ -65,6 +65,8 @@ async def bind_work_target(manager, database, records, session, runtime, target:
         return await bind_local_repair(manager, database, session, runtime,
                                        target.model_copy(update={"session_repo_id": key}), saved)
     execute = target.operation in {"execute", "resume"}
+    if row.pull_request_id and not number and not row.prepared:
+        raise ValueError("平台 PR 原工作区未准备，不能自动初始化。")
     if plan_id and execute:
         async with database.session() as db:
             if await dao.plan_status(db, session_id=session.db_id, plan_id=plan_id) != "executing":
@@ -81,6 +83,12 @@ async def bind_work_target(manager, database, records, session, runtime, target:
         scoped, workspace = await manager.workspaces.prepare_checkout(
             session, runtime, row, existing=bool(saved) or target.operation == "deliver",
         )
+    if row.pull_request_id:
+        workspace = replace(workspace, task=replace(workspace.task, pull_request_id=row.pull_request_id))
+        workspace = await manager.workspaces.sync_source(
+            scoped, workspace, expected=saved.get("source_sha", "") if saved else None,
+            allow_advance=not saved,
+        )
     prepared = workspace.task
     async with database.session() as db:
         current = await dao.get_task_repository(db, session=session, task_id=row.task_id, session_repo_id=key, lock=True)
@@ -89,15 +97,9 @@ async def bind_work_target(manager, database, records, session, runtime, target:
                 or (number and prepared.pull_request_id != row.pull_request_id)
                 or (current.branch, current.base_ref) != (prepared.branch, prepared.base_ref)):
             raise ValueError("任务、分支或关联 PR 已变化。")
-        if number and not current.base_commit:
-            if not current.pull or not current.pull.head_sha:
-                raise ValueError("无法确认外部 PR 的初始提交。")
-            current.base_commit = current.pull.head_sha
         if not all(value.strip() for value in (current.branch, current.base_ref, current.base_commit)):
             raise ValueError("任务工作区缺少分支或基准提交，不能标记为已准备。")
-        if number:
-            current.prepared = True
-        elif not current.prepared:
+        if not current.prepared:
             raise ValueError("任务工作树尚未完成准备，不能绑定。")
         await db.flush()
         await db.refresh(current)

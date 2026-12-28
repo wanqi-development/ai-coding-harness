@@ -475,6 +475,7 @@ async def link_work_task_pull(
     plan_id: int | None = None,
     task_id: int,
     pull_request_id: int,
+    pushed_sha: str = "",
 ) -> WorkTaskRepository | None:
     row = await get_task_repository(
         db, session=session, session_repo_id=session_repo_id, task_id=task_id, lock=True,
@@ -487,6 +488,12 @@ async def link_work_task_pull(
         raise ValueError("该仓库已关联其他 PR，不能替换。")
     identity = row.identity
     await _validate_pull(db, pull_request_id, identity.platform, identity.owner_key, identity.name_key)
+    if pushed_sha:
+        pull = await db.get(PullRequest, pull_request_id, with_for_update=True, populate_existing=True)
+        if row.latest_commit_sha != pushed_sha or row.latest_head_sha != pushed_sha:
+            raise ValueError("关联 PR 期间任务推送版本已变化。")
+        if not pull.synced_head_sha:
+            pull.synced_head_sha = pushed_sha
     row.pull_request_id = pull_request_id
     await db.flush()
     await reconcile_delivery(db, task_id)

@@ -5,6 +5,7 @@ import hashlib
 import json
 import logging
 from collections.abc import Awaitable, Callable
+from dataclasses import replace
 from typing import Any
 
 from ai_coding_harness.agent.turn_context import TurnContext
@@ -123,6 +124,25 @@ class WorkspaceBindingService:
             task = await dao.get_task_by_id(db, session=session, task_id=task_id)
             return await describe_task(self._manager, db, session, task)
 
+    async def check_remote(self, turn, *, observe=False):
+        """Preflight pins the original version. Postflight only observes, never retries a push."""
+        workspace = turn.workspace
+        if not workspace or not workspace.source or not workspace.task.source_sha:
+            raise ValueError("缺少已核验的 PR 来源版本。")
+        try:
+            verified = await self._manager.workspaces.sync_source(
+                turn.session, workspace, expected=None if observe else workspace.task.source_sha,
+                allow_advance=False,
+            )
+        except (ValueError, OSError, RuntimeError, TimeoutError):
+            if turn.workspace is workspace:
+                turn.bind_workspace(turn.session, replace(workspace, source=replace(workspace.source, relation="unverified")))
+            raise
+        if turn.workspace is not workspace:
+            raise ValueError("核验期间任务工作区已变化。")
+        turn.bind_workspace(turn.session, verified)
+        return verified.source
+
     async def inspect_task(self, turn, query):
         from .qa_read import inspect_task
 
@@ -181,6 +201,7 @@ class WorkspaceBindingService:
                     row["prepared"] and task.operation == operation and task.branch == row["branch"]
                     and task.base_ref == row["base_ref"] and task.repo_dir == row["worktree"]
                     and task.plan_id == snapshot["plan_id"] and cached[0].target_binding == binding
+                    and (not pull_id or (cached[1].source and cached[1].source.relation != "unverified"))
                     and task.pull_request_id == row["pull_request_id"] and row["pr_state"] not in {"closed", "merged"}
                 ):
                     try:
@@ -206,6 +227,10 @@ class WorkspaceBindingService:
                 for item in turn.opened_task["repositories"]:
                     if item["session_repo_id"] == key:
                         item.update(prepared=True, branch=task.branch, base_ref=task.base_ref)
+            if task_id and workspace.source and workspace.source.relation == "advanced":
+                message = f"任务 {task_id} · {binding.full_name} {workspace.source.message}"
+                if turn.events.workspace_notice:
+                    await turn.events.workspace_notice(message)
             turn.resources[resource] = scoped, workspace
             return resource
 

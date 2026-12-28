@@ -24,6 +24,7 @@ class TaskContext:
     submission_id: int | None = None
     reviewed_sha: str | None = None
     progress_sha: str | None = None
+    source_sha: str | None = None
 
     @property
     def plan_read_only(self) -> bool:
@@ -45,6 +46,7 @@ class TaskContext:
             "branch": self.branch,
             "base_ref": self.base_ref,
             "operation": self.operation,
+            **({"source_sha": self.source_sha} if self.source_sha else {}),
             **({
                 "review_id": self.review_id, "submission_id": self.submission_id,
                 "reviewed_sha": self.reviewed_sha, "progress_sha": self.progress_sha,

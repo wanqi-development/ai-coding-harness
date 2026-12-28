@@ -178,6 +178,12 @@ async def bind_local_repair(manager, database, session, runtime, target, saved):
         branch=candidate.branch, base_ref=candidate.base_ref, operation="repair", review_id=candidate.review_id,
         submission_id=candidate.submission_id, reviewed_sha=candidate.reviewed_sha, progress_sha=candidate.progress_sha,
     )
+    if task.pull_request_id:
+        workspace = await manager.workspaces.sync_source(
+            scoped, replace(workspace, task=task), expected=saved.get("source_sha", "") if saved else None,
+            allow_advance=not saved,
+        )
+        task = workspace.task
     # Approval risk snapshots are verified separately by the safety middleware.
     # A repair binding pins identity, not the historical content of the worktree.
     identity = task.checkpoint()
@@ -193,15 +199,6 @@ async def bind_local_repair(manager, database, session, runtime, target, saved):
         verified, payload = await _resolve(db, session, target, candidate.review_id, saved)
         if verified != candidate:
             raise BindingError("TARGET_MISMATCH", "核对工作区期间任务或审查关联已变化。")
-        if candidate.pr_number is not None:
-            row = await dao.get_task_repository(
-                db, session=session, task_id=candidate.task_id, session_repo_id=candidate.binding_id, lock=True,
-            )
-            if not row or row.task.status != "active" or row.pull_request_id != candidate.pull_request_id:
-                raise BindingError("TARGET_MISMATCH", "原 PR 任务已变化。")
-            row.base_commit = row.base_commit or candidate.reviewed_sha
-            row.prepared = True
-            payload.update(base_commit=row.base_commit, prepared=True)
     return scoped, workspace.with_task(task, payload)
 
 

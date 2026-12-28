@@ -116,7 +116,7 @@ async def test_repair_reuses_plan_workspace_after_task_is_linked_to_open_pr(tmp_
         workspace = Workspace(None, None, original)
         prepare = AsyncMock(return_value=(db.owner, workspace))
         manager = SimpleNamespace(workspaces=SimpleNamespace(prepare_plan=prepare))
-        manager.workspaces.pull_tracker = lambda _: SimpleNamespace(lookup=AsyncMock(return_value=({}, pull)))
+        manager.workspaces.sync_source = AsyncMock(side_effect=lambda scoped, workspace, **kw: workspace)
         version = CodeVersion("main", "a" * 40, "plan", "b" * 40, "e" * 64, False)
         probe = AsyncMock(return_value=version)
         monkeypatch.setattr("ai_coding_harness.server.turn.local_repair.read_workspace_head", probe)
@@ -306,7 +306,13 @@ async def test_pr_review_without_plan_or_submission_reuses_pr_task_checkout(tmp_
         ))
         prepare = AsyncMock(return_value=(db.owner, workspace))
         manager = SimpleNamespace(workspaces=SimpleNamespace(prepare_pull=prepare))
-        manager.workspaces.pull_tracker = lambda _: SimpleNamespace(lookup=AsyncMock(return_value=({}, pull)))
+        async def sync_source(scoped, workspace, **kwargs):
+            async with db.session() as sql:
+                row = await dao.get_task_repository(sql, session=scoped, task_id=task_id, session_repo_id=db.binding_id)
+                row.base_commit, row.prepared = "c" * 40, True
+            return workspace
+
+        manager.workspaces.sync_source = AsyncMock(side_effect=sync_source)
         monkeypatch.setattr("ai_coding_harness.server.turn.local_repair.read_workspace_head", AsyncMock(
             return_value=CodeVersion("main", "a" * 40, "feature/existing", "c" * 40, "f" * 64, True),
         ))
@@ -318,6 +324,7 @@ async def test_pr_review_without_plan_or_submission_reuses_pr_task_checkout(tmp_
         prepare.assert_awaited_once()
         assert not prepare.await_args.kwargs["require_existing"]
         await bind_work_target(manager, db, None, db.owner, object(), target)
+        assert manager.workspaces.sync_source.await_count == 2
         assert prepare.await_args.kwargs["require_existing"]
 
 

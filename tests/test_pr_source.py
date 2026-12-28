@@ -91,3 +91,134 @@ async def test_source_relations_and_races(source):
     with pytest.raises(ValueError):
         await check(tip, tip)
     assert git(task, "rev-parse", "HEAD").strip() == local
+
+
+@requires_git
+async def test_binding_preserves_watermark_across_poll_and_resume(source, tmp_path):
+    from unittest.mock import AsyncMock
+
+    from ai_coding_harness.config import Settings
+    from ai_coding_harness.db import dao
+    from ai_coding_harness.server.pull_tracking import PullTracker
+    from ai_coding_harness.server.turn.task_target import WorkTarget, bind_work_target
+    from ai_coding_harness.session.workspace import WorkspaceManager
+    from tests.test_work_tasks import _database
+
+    remote, task, guard, sandbox = source
+    async with _database(tmp_path) as (db, _):
+        session = db.owner
+        raw = {"number": 3, "state": "open", "base": {"ref": "main", "sha": guard.base},
+               "head": {"ref": guard.branch, "sha": guard.base, "repo": {"full_name": "owner/repo"}}}
+        tracker = PullTracker(None, db, session.repo, session.db_id, SimpleNamespace(get_pull=AsyncMock(return_value=raw)))
+        pull = await tracker.record(raw, source="external" if guard.external else "agent", mark_synced=not guard.external)
+        if guard.external:
+            task.rename(tmp_path / "original-clone")
+        async with db.session() as sql:
+            parent = await dao.create_work_task(sql, session=session, session_repo_id=db.binding_id, title="PR",
+                                                requirement_summary="sync", branch=guard.branch, base_ref="main",
+                                                pull_request_id=pull.id)
+            row, = parent.repositories
+            if not guard.external:
+                row.base_commit, row.prepared = guard.base, True
+            task_id = parent.id
+            rid = session.target_binding.repository_id
+            if not guard.external and (task_id, rid) != (1, 7):
+                branch = f"harness/task-{task_id}-repo-{rid}"
+                git(remote, "branch", "-m", branch)
+                git(task, "branch", "-m", branch)
+                raw["head"]["ref"] = row.branch = branch
+
+        async def run(command, **kwargs):
+            script = command.replace(session.repo.web_url, guard.url)
+            script = script.replace(f"/tasks/{task_id}/{rid}", "/tasks/1/7").replace(f"/repos/repo-{rid}", "/repos/repo-7")
+            return await sandbox.run(script, allow_replay=False)
+
+        runtime = SimpleNamespace(sandbox=SimpleNamespace(run=run))
+        manager = SimpleNamespace(workspaces=WorkspaceManager(
+            settings=Settings(_env_file=None, sandbox_project_dir="/project"), database=db, store=None, safety=None,
+        ))
+        manager.workspaces.pull_tracker = lambda _: tracker
+        target = WorkTarget(task_id=task_id, session_repo_id=db.binding_id, operation="execute")
+
+        async def bind(saved=None):
+            _, workspace = await bind_work_target(manager, db, None, session, runtime, target, saved=saved)
+            return workspace
+
+        initial = await bind()
+        saved = initial.task.checkpoint()
+        raw["base"]["sha"] = "c" * 40
+        assert (await bind()).source.relation == "equal"
+        git(remote, "commit", "--allow-empty", "-qm", "advanced")
+        tip = raw["head"]["sha"] = git(remote, "rev-parse", "HEAD").strip()
+        assert (await tracker.record(raw)).synced_head_sha == guard.base
+        with pytest.raises(ValueError, match="审批失效"):
+            await bind(saved)
+        assert git(task, "rev-parse", "HEAD").strip() == guard.base
+        advanced = await bind()
+        assert advanced.source.relation == "advanced" and advanced.task.source_sha == tip
+        assert advanced.details["base_commit"] == guard.base
+        assert (await tracker.record(raw)).synced_head_sha == tip
+        assert advanced.task.source_sha != initial.task.source_sha
+        raw["head"]["repo"]["full_name"] = "fork/repo"
+        with pytest.raises(ValueError, match="来源仓库"):
+            await bind()
+        raw["head"]["repo"]["full_name"] = "owner/repo"
+        git(remote, "switch", "main")
+        git(remote, "branch", "-f", raw["head"]["ref"], guard.base)
+        raw["head"]["sha"] = guard.base
+        await tracker.record(raw)
+        with pytest.raises(ValueError, match="回退"):
+            await bind()
+        if guard.external:
+            task.rename(tmp_path / "preserved")
+            with pytest.raises(ValueError, match="目录缺失"):
+                await bind()
+            assert not task.exists()
+
+
+async def test_write_gate_and_push_recheck(monkeypatch):
+    from unittest.mock import AsyncMock
+
+    from langchain.agents.middleware import ToolCallRequest
+    from langchain_core.messages import ToolMessage
+
+    from ai_coding_harness.agent.middleware import boundary
+    from ai_coding_harness.safety.policy import policy_for
+    from ai_coding_harness.server.pr_workspace import SourceState
+    from ai_coding_harness.session.task_context import TaskContext
+    from ai_coding_harness.session.workspace import Workspace
+    from tests.turn_context import turn_context
+
+    tip = "b" * 40
+    task = TaskContext(1, 2, "/project/tasks/3/4", task_id=3, branch="topic", pull_request_id=5, source_sha=tip)
+    turn = turn_context()
+    service = turn.binding_service = SimpleNamespace(check_remote=AsyncMock())
+    guard = SimpleNamespace(check=AsyncMock())
+    monkeypatch.setattr(boundary.TaskGit, "bound", lambda *_: guard)
+    monkeypatch.setattr(boundary, "reconcile_git", AsyncMock(return_value={"latest_commit_sha": "", "latest_head_sha": tip}))
+    middleware = boundary.BoundaryMiddleware(policy_for("coder"))
+    handler = AsyncMock(return_value=ToolMessage(content="remote rejected", status="error", tool_call_id="id"))
+
+    async def call(relation, command):
+        turn.runtime = Workspace(None, None, task, source=SourceState(relation, "a"*40, tip))
+        request = ToolCallRequest(tool_call={"id": "id", "name": "execute", "args": {"command": command}},
+                                  tool=None, state=None, runtime=SimpleNamespace(context=turn))
+        return await middleware.awrap_tool_call(request, handler)
+
+    for relation in ("dirty", "diverged"):
+        assert "PR_SYNC_BLOCKED" in (await call(relation, "touch file")).text
+        assert "PR_SYNC_BLOCKED" in (await call(relation, "git push origin topic")).text
+        assert "PR_SYNC_BLOCKED" in (await call(relation, "git merge other")).text
+    handler.assert_not_awaited()
+    approval = AsyncMock(return_value=ToolMessage(content="approval", tool_call_id="id"))
+    monkeypatch.setattr(middleware, "_approval_result", approval)
+    assert (await call("diverged", "git merge " + tip)).text == "approval"
+    assert approval.await_args.kwargs["decision"].risk == "pr_source_merge"
+    service.check_remote.side_effect = [ValueError("changed"), SourceState("behind", "a"*40, "c"*40)]
+    assert (await call("ahead", "git push origin topic")).status == "error"
+    handler.assert_not_awaited()
+    service.check_remote.side_effect = [SourceState("ahead", "a"*40, tip), SourceState("diverged", "a"*40, "c"*40)]
+    result = await call("ahead", "git push origin topic")
+    assert result.status == "error" and "分叉" in result.text
+    assert service.check_remote.await_args.kwargs == {"observe": True}
+    handler.assert_awaited_once()

@@ -125,9 +125,10 @@ def _set_task(ctx: WorkTaskContext, payload: dict) -> None:
         pull_request_id=payload["pull_request_id"], branch=payload["branch"] or None,
         base_ref=payload["base_ref"] or None, operation=previous.operation if previous else None,
         pr_number=previous.pr_number if previous else payload.get("pr_number"),
+        source_sha=previous.source_sha if previous and previous.pull_request_id == payload["pull_request_id"] else None,
     )
     if previous and previous.operation == "repair":
-        task = replace(previous, progress_sha=payload["latest_commit_sha"])
+        task = previous  # The last Coding receipt can predate a verified source fast-forward.
     workspace = context.workspace or Workspace(context.runtime.sandbox, context.runtime.backend, task)
     context.bind_workspace(ctx.session, workspace.with_task(task, payload))
 
