@@ -510,15 +510,6 @@ class PullRequest(Base):
         Index("pull_requests_repo_state_idx", "platform", "repo_owner", "repo_name", "state"),
         Index("pull_requests_plan_idx", "plan_id"),
         Index("pull_requests_session_idx", "session_id"),
-        CheckConstraint(
-            "memory_status IS NULL OR (state = 'merged' AND memory_status IN "
-            "('pending','processing','completed','failed','skipped'))",
-            name="pull_requests_memory_status_ck",
-        ),
-        CheckConstraint(
-            "(memory_status IS NOT DISTINCT FROM 'completed') = (memory_synced_at IS NOT NULL)",
-            name="pull_requests_memory_synced_ck",
-        ),
         {"comment": "PR 镜像：归属、状态、方案关联与工作区同步水位"},
     )
 
@@ -581,8 +572,6 @@ class PullRequest(Base):
     )
     merged_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     merge_commit_sha: Mapped[str | None] = mapped_column(Text)
-    memory_status: Mapped[str | None] = mapped_column(Text)
-    memory_synced_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     last_synced_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),
         nullable=False,
@@ -1449,7 +1438,6 @@ class RepositoryMemoryState(Base):
     version: Mapped[int] = mapped_column(BigInteger, server_default="0")
     initialized_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     refreshed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
-    pr_scanned_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     last_error: Mapped[str | None] = mapped_column(Text)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
     updated_at: Mapped[datetime] = mapped_column(

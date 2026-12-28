@@ -83,12 +83,10 @@ from .records import (
     recent_user_summaries,
 )
 from .repository_memory import (
-    advance_memory_scan,
     begin_memory_update,
     ensure_memory_base,
     finish_memory_update,
     get_memory_state,
-    pending_memory_pulls,
 )
 from .reviews import (
     findings_for,
@@ -135,7 +133,6 @@ __all__ = [
     "PR_SOURCE_OWNED",
     "PR_SOURCE_UNKNOWN",
     "add_record",
-    "advance_memory_scan",
     "append_task_submission",
     "begin_memory_update",
     "claim_unowned_sessions",
@@ -198,7 +195,6 @@ __all__ = [
     "mark_code_revision_stale",
     "mark_pull_synced",
     "newest_pull_number",
-    "pending_memory_pulls",
     "plan_record_exists",
     "plan_status",
     "pull_row_payload",

@@ -71,6 +71,24 @@ def test_upgrade_existing_pulls_and_rollback():
                     (repository_id,base_ref,status,commit_sha,initialized_at,refreshed_at,pr_scanned_until)
                     VALUES(3,'main','ready',repeat('a',40),now(),now(),now());
                  UPDATE pull_requests SET memory_status='completed',memory_synced_at=now() WHERE id=11""")
+            head = scripts.get_revision("ea1f57bd6924")
+            assert head.down_revision == revision.revision
+            q("UPDATE pull_requests SET merged_at=now(), merge_commit_sha=repeat('b',40) WHERE id=11")
+            query = """SELECT source, synced_head_sha, merged_at, merge_commit_sha FROM pull_requests WHERE id=11"""
+            metadata = "SELECT commit_sha, base_ref, version, status, refreshed_at FROM repository_memory_states"
+            prior = q(query).one(), q(metadata).one()
+            head.module.upgrade()
+            for table, fields in (("pull_requests", {"memory_status", "memory_synced_at"}),
+                                  ("repository_memory_states", {"pr_scanned_until"})):
+                assert not fields.intersection(q(f"SELECT * FROM {table} LIMIT 0").keys())
+            assert (q(query).one(), q(metadata).one()) == prior
+            assert snapshot()[1:] == original[1:]
+            head.module.downgrade()
+            assert q("SELECT memory_status, memory_synced_at FROM pull_requests WHERE id=11").one() == (None, None)
+            assert q("SELECT pr_scanned_until FROM repository_memory_states").scalar_one() is None
+            head.module.upgrade()
+            assert (q(query).one(), q(metadata).one()) == prior
+            head.module.downgrade()
             revision.module.downgrade()
             assert snapshot() == original
             revision.module.upgrade()
