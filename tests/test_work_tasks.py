@@ -180,6 +180,7 @@ async def test_multi_document_prepares_only_requested_repository_and_restores(tm
         sandbox = SimpleNamespace(run=AsyncMock(return_value=SimpleNamespace(exit_code=0, stdout=f"main\n{sha}")))
         turn.runtime.sandbox = sandbox
         keys = list(db.owner.repositories)
+        assert not await manager.workspaces._requires_original_repository(keys[0])
         doc = {"document": {"session_repo_ids": keys, "requirement": "更新 API 文档"}}
         task_id = (await _invoke(db, turn, "openWorkTask", target=doc))["task_id"]
         updated = await _invoke(db, turn, "updateWorkTask", task_id=task_id, title="API 文档")
@@ -202,6 +203,7 @@ async def test_multi_document_prepares_only_requested_repository_and_restores(tm
             assert turn.task is None
             rows = await _invoke(db, turn, "getWorkTask", task_id=task_id)
             assert sum(row["prepared"] for row in rows[0]["repositories"]) == n + 1
+            assert await manager.workspaces._requires_original_repository(key)
         before = sandbox.run.await_count
         assert await turn.binding_service.prepare(turn, keys[-1], existing=True) == (task_id, keys[-1])
         assert sandbox.run.await_count == before + 1

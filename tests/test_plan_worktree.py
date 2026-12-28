@@ -42,12 +42,24 @@ def test_worktrees_preserve_each_plans_uncommitted_changes(tmp_path):
     ensure(first)
     left = tmp_path / "tasks" / "1" / "1" / "sample.txt"
     left.write_text("draft from plan 1", encoding="utf-8")
+    subprocess.run([git, "-C", str(left.parent), "add", "sample.txt"], check=True)
+    left.write_text("newer draft", encoding="utf-8")
+    untracked = left.parent / "draft.txt"
+    untracked.write_text("not committed", encoding="utf-8")
     ensure(second)
     ensure(first)
     right = tmp_path / "tasks" / "2" / "1" / "sample.txt"
     assert right.read_text(encoding="utf-8") == "baseline"
     assert tracked.read_text(encoding="utf-8") == "baseline"
-    assert left.read_text(encoding="utf-8") == "draft from plan 1"
+    assert left.read_text(encoding="utf-8") == "newer draft"
+    assert untracked.read_text(encoding="utf-8") == "not committed"
+    assert subprocess.check_output([git, "-C", str(left.parent), "show", ":sample.txt"]) == b"draft from plan 1"
+    left.parent.rename(tmp_path / "saved")
+    result = subprocess.run([shell, "-s"], input=first.ensure_command(sha, require_existing=True),
+                            text=True, capture_output=True, check=False)
+    assert result.returncode != 0 and not left.parent.exists()
+    assert "worktree add" not in first.ensure_command(sha, require_existing=True)
+
 
 @pytest.mark.asyncio
 async def test_plan_paths_survive_rebinding_but_task_uses_current_binding(monkeypatch):

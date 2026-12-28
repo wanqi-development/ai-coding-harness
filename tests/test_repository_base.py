@@ -23,6 +23,7 @@ async def test_scoped_base_for_new_tasks(platform, branch):
         settings=Settings(_env_file=None, github_base_branch="global"),
         database=None, store=None, safety=None,
     )
+    manager._requires_original_repository = AsyncMock(return_value=False)
     binding = RepositoryBinding(5, 6, f"https://{platform}.com/team/demo", platform, "team", "demo")
     session = Session("session", 1, user_id=7, repositories={5: binding}).for_repository(5)
     session.runtime_settings = UserRuntimeSettings(
@@ -68,6 +69,11 @@ def test_live_remote_head_overrides_stale_clone_without_switching_branch(tmp_pat
         return subprocess.run([shell, "-s"], input=command, text=True, capture_output=True,
                               cwd=tmp_path, check=False)
 
+    required = repository_checkout_command(PurePosixPath("clone"), remote, require_existing=True)
+    assert "clone --" not in required
+    missing = subprocess.run([shell, "-s"], input=required, text=True, capture_output=True,
+                             cwd=tmp_path, check=False)
+    assert missing.returncode != 0 and not (tmp_path / "clone").exists()
     initial = fetch()
     assert initial.returncode == 0, initial.stderr
     assert repository_base(initial.stdout, "") == ("main", sha)

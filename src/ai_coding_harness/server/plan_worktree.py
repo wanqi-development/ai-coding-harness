@@ -36,24 +36,31 @@ class PlanWorktree:
         """Create once, or verify the existing checkout without changing its HEAD."""
         if not _SHA.fullmatch(base_commit):
             raise ValueError("base_commit must be a full Git object ID")
-        required = '[ -f "$checkout/.git" ]' if require_existing else ""
+        create = "" if require_existing else """
+if [ ! -e "$checkout" ]; then
+  git -C "$repo" cat-file -e "$base^{commit}"
+  mkdir -p "$(dirname "$checkout")"
+  git -C "$repo" worktree add -b "$branch" "$checkout" "$base"
+fi"""
         return f"""set -eu
 repo={shlex.quote(self.repository.as_posix())}
 checkout={shlex.quote(self.checkout.as_posix())}
 branch={shlex.quote(self.branch)}
 base={shlex.quote(base_commit)}
-{required}
+[ ! -L "$repo" ]
+[ ! -L "$repo/.git" ]
+[ -d "$repo/.git" ]
+[ ! -L "$(dirname "$repo")" ]
+[ ! -L "$checkout" ]
+[ ! -L "$(dirname "$checkout")" ]
+[ ! -L "$(dirname "$(dirname "$checkout")")" ]
 common=$(git -C "$repo" rev-parse --path-format=absolute --git-common-dir)
-if [ -e "$checkout" ] || [ -L "$checkout" ]; then
-  [ ! -L "$checkout" ] && [ -f "$checkout/.git" ]
-  [ "$(git -C "$checkout" rev-parse --path-format=absolute --git-common-dir)" = "$common" ]
-  [ "$(git -C "$checkout" symbolic-ref --quiet HEAD)" = "refs/heads/$branch" ]
-  git -C "$checkout" merge-base --is-ancestor "$base" HEAD
-else
-  git -C "$repo" cat-file -e "$base^{{commit}}"
-  mkdir -p "$(dirname "$checkout")"
-  git -C "$repo" worktree add -b "$branch" "$checkout" "$base"
-fi
+{create}
+[ -f "$checkout/.git" ]
+[ ! -L "$checkout/.git" ]
+[ "$(git -C "$checkout" rev-parse --path-format=absolute --git-common-dir)" = "$common" ]
+[ "$(git -C "$checkout" symbolic-ref --quiet HEAD)" = "refs/heads/$branch" ]
+git -C "$checkout" merge-base --is-ancestor "$base" HEAD
 """
 
 
@@ -65,16 +72,23 @@ def repository_base(stdout: str, configured: str) -> tuple[str, str]:
     return lines[0], lines[1]
 
 
-def repository_checkout_command(repository: PurePosixPath, url: str, *, primary_branch: str = "") -> str:
+def repository_checkout_command(
+    repository: PurePosixPath, url: str, *, primary_branch: str = "", require_existing: bool = False,
+) -> str:
+    clone = "" if require_existing else """
+if [ ! -e "$repo" ]; then
+  mkdir -p "$(dirname "$repo")"
+  git -c credential.helper= clone -- "$url" "$repo" >&2
+fi"""
     return f"""set -eu
 repo={shlex.quote(repository.as_posix())}
 url={shlex.quote(url)}
 base={shlex.quote(primary_branch)}
-if [ ! -e "$repo" ]; then
-  mkdir -p "$(dirname "$repo")"
-  git -c credential.helper= clone -- "$url" "$repo" >&2
-fi
-[ ! -L "$repo" ] && [ -d "$repo/.git" ]
+[ ! -L "$repo" ]
+[ ! -L "$(dirname "$repo")" ]
+{clone}
+[ ! -L "$repo/.git" ]
+[ -d "$repo/.git" ]
 [ "$(git -C "$repo" remote get-url origin)" = "$url" ]
 if [ -z "$base" ]; then
   remote=$(git -C "$repo" -c credential.helper= ls-remote --symref origin HEAD)

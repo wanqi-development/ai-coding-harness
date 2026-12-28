@@ -10,13 +10,14 @@ from typing import Any
 
 from deepagents.backends import BackendProtocol
 from langgraph.store.base import BaseStore
+from sqlalchemy import select
 
 from ai_coding_harness.backends.composite import build_composite_backend
 from ai_coding_harness.backends.opensandbox_backend import OpenSandboxBackend
 from ai_coding_harness.config import Settings
 from ai_coding_harness.db import Database, dao
 from ai_coding_harness.db.dao.session_repositories import RepositoryBinding
-from ai_coding_harness.db.models import PlanCheckout
+from ai_coding_harness.db.models import PlanCheckout, PullRequest, WorkTaskRepository
 from ai_coding_harness.safety.permissions import CommandSafety
 from ai_coding_harness.sandbox.proxy import OpenSandboxProxy
 from ai_coding_harness.server.plan_delivery import list_repository_stages, next_repository_stage
@@ -155,6 +156,16 @@ class WorkspaceManager:
         return await self.prepare_checkout(session, runtime, row, pinned=pinned,
                                            existing=delivery_only or resume_approval)
 
+    async def _requires_original_repository(self, binding_id: int) -> bool:
+        """A fresh clone cannot restore the common Git directory of linked worktrees."""
+        row = WorkTaskRepository
+        query = select(row.task_id).outerjoin(PullRequest, PullRequest.id == row.pull_request_id).where(
+            row.session_repo_id == binding_id, row.prepared.is_(True),
+            PullRequest.source.is_distinct_from(dao.PR_SOURCE_EXTERNAL),
+        ).limit(1)
+        async with self._db.session() as db:
+            return await db.scalar(query) is not None
+
     async def resolve_repository_base(
         self, scoped: Session, runtime: SandboxRuntime,
     ) -> tuple[str, str]:
@@ -171,6 +182,7 @@ class WorkspaceManager:
         result = await runtime.sandbox.run(
             repository_checkout_command(
                 self._root / binding.checkout_subdir, repo.web_url, primary_branch=configured,
+                require_existing=await self._requires_original_repository(binding.id),
             ),
             timeout=timedelta(seconds=180),
         )
@@ -205,6 +217,8 @@ class WorkspaceManager:
             )
         checked = await runtime.sandbox.run(command, timeout=timedelta(seconds=120))
         if checked.exit_code != 0:
+            if pinned is not None or existing:
+                raise ValueError("已登记的任务工作树或共享 Git 仓库缺失或异常，禁止自动重建。")
             raise ValueError("无法创建或验证方案 worktree。")
         async with self._db.session() as db:
             current = await dao.get_task_repository(db, session=session, task_id=row.task_id, session_repo_id=binding.id, lock=True)
@@ -229,7 +243,9 @@ class WorkspaceManager:
         scoped = session.for_repository(binding.id)
         directory = self._root / binding.checkout_subdir
         result = await runtime.sandbox.run(
-            repository_checkout_command(directory, scoped.repo.web_url),
+            repository_checkout_command(
+                directory, scoped.repo.web_url, require_existing=await self._requires_original_repository(binding.id),
+            ),
             timeout=timedelta(seconds=180),
         )
         if result.exit_code != 0:

@@ -137,7 +137,7 @@ async def test_only_explicit_start_allows_plan_checkout_and_step_claims(initial_
             ))
             assert claim["status"] == "running" and claim["execution_token"]
         else:
-            with pytest.raises(ValueError, match="验证方案 worktree"):
+            with pytest.raises(ValueError, match="禁止自动重建"):
                 await bind_work_target(manager, database, records, session, runtime, target)
 
         async with database.session() as db:
