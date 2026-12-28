@@ -32,15 +32,40 @@ class PlanWorktree:
     def branch(self) -> str:
         return f"harness/task-{self.task_id}-repo-{self.repository_id}"
 
+    def unclaimed_command(self) -> str:
+        """Before recording a first baseline, reject files or refs without provenance."""
+        return f"""set -eu
+repo={shlex.quote(self.repository.as_posix())}
+checkout={shlex.quote(self.checkout.as_posix())}
+[ ! -e "$checkout" ]
+[ ! -L "$checkout" ]
+if [ -d "$repo/.git" ]; then
+  if git -C "$repo" show-ref --verify --quiet refs/heads/{self.branch}; then exit 1; else [ "$?" = 1 ]; fi
+fi
+"""
+
     def ensure_command(self, base_commit: str, *, require_existing: bool = False) -> str:
         """Create once, or verify the existing checkout without changing its HEAD."""
         if not _SHA.fullmatch(base_commit):
             raise ValueError("base_commit must be a full Git object ID")
-        create = "" if require_existing else """
+        create = "" if require_existing else r"""
 if [ ! -e "$checkout" ]; then
   git -C "$repo" cat-file -e "$base^{commit}"
-  mkdir -p "$(dirname "$checkout")"
-  git -C "$repo" worktree add -b "$branch" "$checkout" "$base"
+  registered=$(git -C "$repo" -c core.quotePath=false worktree list --porcelain)
+  top=$(git -C "$repo" rev-parse --show-toplevel)
+  path="${top%/repos/*}/tasks/${checkout##*/tasks/}"
+  if printf '%s\n' "$registered" | grep -Fx -e "branch refs/heads/$branch" -e "worktree $path" >/dev/null; then
+    exit 1
+  fi
+  if git -C "$repo" show-ref --verify --quiet "refs/heads/$branch"; then
+    [ "$(git -C "$repo" rev-parse --verify "refs/heads/$branch")" = "$base" ]
+    mkdir -p "$(dirname "$checkout")"
+    git -C "$repo" worktree add "$checkout" "$branch"
+  else
+    [ "$?" = 1 ]
+    mkdir -p "$(dirname "$checkout")"
+    git -C "$repo" worktree add -b "$branch" "$checkout" "$base"
+  fi
 fi"""
         return f"""set -eu
 repo={shlex.quote(self.repository.as_posix())}
@@ -59,6 +84,10 @@ common=$(git -C "$repo" rev-parse --path-format=absolute --git-common-dir)
 [ -f "$checkout/.git" ]
 [ ! -L "$checkout/.git" ]
 [ "$(git -C "$checkout" rev-parse --path-format=absolute --git-common-dir)" = "$common" ]
+gitdir=$(git -C "$checkout" rev-parse --absolute-git-dir)
+case "$gitdir" in "$common"/worktrees/*) ;; *) exit 1 ;; esac
+[ "$(cat "$gitdir/gitdir")" -ef "$checkout/.git" ]
+[ "$(git -C "$checkout" rev-parse --show-toplevel)" -ef "$checkout" ]
 [ "$(git -C "$checkout" symbolic-ref --quiet HEAD)" = "refs/heads/$branch" ]
 git -C "$checkout" merge-base --is-ancestor "$base" HEAD
 """

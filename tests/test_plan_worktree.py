@@ -39,6 +39,7 @@ def test_worktrees_preserve_each_plans_uncommitted_changes(tmp_path):
                                 capture_output=True, check=False)
         assert result.returncode == 0, result.stderr
 
+    subprocess.run([shell, "-s"], input=first.unclaimed_command(), text=True, check=True)
     ensure(first)
     left = tmp_path / "tasks" / "1" / "1" / "sample.txt"
     left.write_text("draft from plan 1", encoding="utf-8")
@@ -94,3 +95,61 @@ async def test_plan_paths_survive_rebinding_but_task_uses_current_binding(monkey
         assert workspace.task.repo_dir.endswith("/tasks/57/6")
         assert workspace.task.branch == "harness/task-57-repo-6"
         assert workspace.task.session_repo_id == binding_id
+
+
+@pytest.mark.parametrize("state", ["branch", "wrong-tip", "occupied", "stale", "wrong-root", "wrong-repo", "stale-path"])
+def test_interrupted_checkout_preserves_git_state(tmp_path, state):
+    from tests.git_repo import GIT, git
+
+    if not GIT:
+        pytest.skip("git unavailable")
+    git_sh = Path(GIT).resolve().parent.parent / "bin" / "sh.exe"
+    shell = str(git_sh) if git_sh.is_file() else shutil.which("sh")
+    if not shell:
+        pytest.skip("POSIX shell unavailable")
+    root = PurePosixPath(tmp_path.as_posix() if not tmp_path.drive else (
+        "/" + tmp_path.drive[0].lower() + tmp_path.as_posix()[2:]
+    ))
+    target = PlanWorktree(root, 11, 9)
+    repo = tmp_path / "repos" / "repo-9"
+    repo.mkdir(parents=True)
+    git(repo, "init", "-q", "-b", "main")
+    git(repo, "commit", "--allow-empty", "-qm", "A")
+    base = git(repo, "rev-parse", "HEAD").strip()
+    git(repo, "branch", target.branch)
+    git(repo, "commit", "--allow-empty", "-qm", "B")
+    checkout = tmp_path / "tasks" / "11" / "9"
+    other = tmp_path / "registered elsewhere"
+    if state == "wrong-tip":
+        git(repo, "branch", "-f", target.branch, "HEAD")
+    if state in {"occupied", "stale", "wrong-root"}:
+        git(repo, "worktree", "add", str(other), target.branch)
+        if state == "stale":
+            other.rename(tmp_path / "saved")
+        if state == "wrong-root":
+            checkout.mkdir(parents=True)
+            shutil.copyfile(other / ".git", checkout / ".git")
+    if state == "stale-path":
+        git(repo, "worktree", "add", "--detach", str(checkout), base)
+        checkout.rename(tmp_path / "saved")
+    if state == "wrong-repo":
+        git(tmp_path, "clone", str(repo), str(checkout))
+        git(checkout, "switch", "-c", target.branch, base)
+    before = git(repo, "worktree", "list", "--porcelain")
+    tip = git(repo, "rev-parse", target.branch)
+
+    def run(command):
+        return subprocess.run([shell, "-s"], input=command, text=True, capture_output=True, check=False)
+
+    assert run(target.unclaimed_command()).returncode != 0
+    result = run(target.ensure_command(base))
+    if state == "branch":
+        assert result.returncode == 0, result.stderr
+        assert git(checkout, "rev-parse", "HEAD").strip() == base
+        assert run(target.ensure_command(base, require_existing=True)).returncode == 0
+    else:
+        assert result.returncode != 0
+        assert git(repo, "worktree", "list", "--porcelain") == before
+        assert checkout.exists() == (state in {"wrong-root", "wrong-repo"})
+    assert git(repo, "rev-parse", target.branch) == tip
+    assert git(repo, "branch", "--show-current").strip() == "main"
