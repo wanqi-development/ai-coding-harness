@@ -1,8 +1,8 @@
 """Logical-turn work target constraints. Identifiers restrict selection, never grant access."""
 
-import json
-
 from pydantic import BaseModel, ConfigDict, PositiveInt
+
+from ai_coding_harness.core.tool_errors import tool_error
 
 
 class BindingError(ValueError):
@@ -33,7 +33,7 @@ class TargetScope(BaseModel):
     ) -> None:
         ids = {"task_id": task_id, "plan_id": plan_id, "pr_number": pr_number}
         if self.failure == "UNKNOWN_TARGET":
-            raise BindingError("TARGET_MISMATCH", "旧中断缺少失败目标，请在新一轮明确指定任务。")
+            raise BindingError("TARGET_MISMATCH", "旧中断缺少失败目标。")
         if self.review_id is not None and review_id not in (None, self.review_id):
             raise BindingError("TARGET_MISMATCH", "不能切换本轮审查目标。")
         # The main agent selects structured identifiers after interpreting the conversation.
@@ -54,11 +54,7 @@ class TargetScope(BaseModel):
 
     def error(self, code: str, reason: str) -> str:
         self.failure = code
-        return json.dumps({
-            "ok": False, "code": code, "reason": reason,
-            "target": self.model_dump(exclude_none=True, exclude={"failure"}),
-            "next": "核对原目标并更正操作后单独重试 openWorkTask；无法确认时请用户明确目标。"
-        }, ensure_ascii=False)
+        return tool_error(code, reason)
 
 
 async def select_target(database, session, scope: TargetScope, **selection) -> None:
@@ -87,7 +83,7 @@ async def select_target(database, session, scope: TargetScope, **selection) -> N
                 )
             rows = (await db.execute(query.limit(2))).all()
             if len(rows) != 1:
-                raise BindingError("TARGET_MISMATCH", "无法将目标编号关联到唯一任务，请沿用原任务编号。")
+                raise BindingError("TARGET_MISMATCH", "无法将目标编号关联到唯一任务。")
             return tuple(rows[0])
 
         async with database.session() as db:

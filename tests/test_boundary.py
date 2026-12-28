@@ -580,7 +580,20 @@ async def test_workspace_binding_blocks_parallel_execution(args):
 
     outcome = await BoundaryMiddleware(policy_for("coder")).awrap_tool_call(request, handler)
     assert outcome.status == "error"
-    assert "openWorkTask" in outcome.content
+    assert "INVALID_TOOL_BATCH" in outcome.content and "openWorkTask" not in outcome.content
+
+
+async def test_structured_business_failure_preserves_framework_error_status():
+    from ai_coding_harness.core.tool_errors import tool_error
+
+    call = {"name": "updatePlanStatus", "args": {"plan_id": 1, "action": "start"}, "id": "status"}
+    request = ToolCallRequest(tool_call=call, tool=None, state={}, runtime=None)
+
+    async def handler(_request):
+        return ToolMessage(content=tool_error("TASK_REQUIRED", "缺少任务。"), name=call["name"], tool_call_id=call["id"])
+
+    outcome = await BoundaryMiddleware(policy_for("coding")).awrap_tool_call(request, handler)
+    assert outcome.status == "error" and "TASK_REQUIRED" in outcome.content
 
 
 class TestBlockCalls:

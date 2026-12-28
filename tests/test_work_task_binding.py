@@ -1,4 +1,4 @@
-"""Missing binding guides the model without executing repository operations."""
+"""Missing bindings return structured facts without executing repository operations."""
 
 import json
 from types import SimpleNamespace
@@ -36,15 +36,15 @@ def context(task=None):
     ("get_pr_info", {"source": "o/r"}),
     ("list_pr_comments", {"number": 1}),
 ])
-async def test_unbound_pr_tools_have_matching_schema_and_only_return_guidance(name, args):
+async def test_unbound_pr_tools_have_matching_schema_and_only_return_facts(name, args):
     settings = Settings(_env_file=None)
     stub = next(t for t in build_pr_tools(settings, None) if t.name == name)
     from ai_coding_harness.core.codeplatform import RepoSpec
     real = next(t for t in build_pr_tools(settings, RepoSpec(owner="o", repo="r")) if t.name == name)
     assert stub.args_schema.model_json_schema() == real.args_schema.model_json_schema()
     result = json.loads(await stub.ainvoke(args))
-    assert result["error"] == "WORKSPACE_REQUIRED"
-    assert result["next_tool"] == "openWorkTask"
+    assert result["code"] == "WORKSPACE_REQUIRED"
+    assert result["ok"] is False and set(result) == {"ok", "code", "message"}
 
 
 @pytest.mark.asyncio
@@ -64,7 +64,7 @@ async def test_business_gate_checks_actual_task_before_handler(task, failed, all
     assert handler.await_count == int(allowed)
     if not allowed:
         assert result.status == "error"
-        assert json.loads(result.content)["next_tool"] == "openWorkTask"
+        assert json.loads(result.content)["code"] == "WORKSPACE_REQUIRED"
 
 
 @pytest.mark.asyncio
@@ -157,3 +157,18 @@ def test_boundary_exposes_business_tools_only_to_coding_main():
         assert ("create_pr" not in policy.hidden_tools) == visible
         assert "execute" in policy.hidden_tools
         assert WorkTaskBindingMiddleware.should_load(ctx) == visible
+
+
+async def test_invalid_target_returns_only_validation_facts():
+    from ai_coding_harness.tools.work_task import WorkTaskContext, build_work_task_tools
+
+    tools = build_work_task_tools(WorkTaskContext(None, SimpleNamespace()))
+    opened = next(t for t in tools if t.name == "openWorkTask")
+    reply = await opened.ainvoke({
+        "type": "tool_call", "id": "bad-input", "name": opened.name,
+        "args": {"target": {"task_id": "private-value", "private-key": "private-content"}},
+    })
+    assert reply.status == "error" and "private" not in reply.content
+    payload = json.loads(reply.content)
+    assert payload["code"] == "INVALID_ARGUMENTS" and payload["ok"] is False
+    assert "int_type" in {item["type"] for item in payload["details"]["errors"]}

@@ -123,7 +123,7 @@ class WorkspaceBindingService:
             except Exception:
                 logger.exception("绑定任务工作区失败")
                 context.binding_failed = True
-                result = context.target_scope.error("BINDING_FAILED", "无法安全准备目标工作区，请核对原目标。")
+                result = context.target_scope.error("BINDING_FAILED", "无法安全准备目标工作区。")
             if call_id:
                 context.binding_receipts[call_id] = signature, result
             return result
@@ -156,7 +156,7 @@ class WorkspaceBindingService:
         if target.task_id is None:
             scope.check_repository_fallback()
         elif target.task_id != scope.task_id:
-            raise BindingError("TARGET_MISMATCH", "请先用 openWorkTask 打开原任务。")
+            raise BindingError("TARGET_MISMATCH", "本轮未打开该任务。")
         if scope.review_id and target.review_id != scope.review_id:
             raise BindingError("TARGET_MISMATCH", "本轮不能切换审查修复目标。")
         if target.operation == "repair" and not target.review_id:

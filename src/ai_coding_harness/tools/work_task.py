@@ -12,6 +12,7 @@ from langgraph.prebuilt import ToolRuntime
 from pydantic import BaseModel, ConfigDict, Field, PositiveInt, model_validator
 
 from ai_coding_harness.agent.turn_context import TurnContext, current_task, current_turn
+from ai_coding_harness.core.tool_errors import invalid_arguments, tool_error
 from ai_coding_harness.db import Database, dao
 from ai_coding_harness.db.models import WorkTask
 from ai_coding_harness.infra.temporary_credentials import TemporaryCredentials
@@ -243,9 +244,9 @@ def build_work_task_tools(ctx: WorkTaskContext) -> list[BaseTool]:
         turn = current_turn()
         if (turn is None or turn.binding_service is None or turn.session.db_id != ctx.session.db_id
                 or not turn.session.user_id or turn.session.user_id != ctx.session.user_id):
-            return "缺少当前用户的工作区服务，未执行操作。"
+            return tool_error("WORKSPACE_UNAVAILABLE", "缺少当前用户的工作区服务，未执行操作。")
         if ctx.repository_only and ("target" in values or values.get("task_id")):
-            return "当前形态只能查询任务和只读分析仓库。"
+            return tool_error("READ_ONLY", "当前形态只能查询任务和只读分析仓库。")
         return await turn.binding_service.bind_tool(
             turn, values, call_id=getattr(runtime, "tool_call_id", None), terms=get_redact_terms(),
         )
@@ -257,9 +258,9 @@ def build_work_task_tools(ctx: WorkTaskContext) -> list[BaseTool]:
         turn = current_turn()
         if ctx.database is None or not ctx.session.user_id or (turn and (
                 turn.session.db_id != ctx.session.db_id or turn.session.user_id != ctx.session.user_id)):
-            return "无法核对当前用户或会话。"
+            return tool_error("SESSION_MISMATCH", "无法核对当前用户或会话。")
         if pr_number and not session_repo_id:
-            return "查询 PR 必须指定会话仓库。"
+            return tool_error("INVALID_ARGUMENTS", "查询 PR 必须指定会话仓库。")
         async with ctx.database.session() as db:
             tasks = await dao.list_work_tasks(
                 db, session=ctx.session, task_id=task_id, plan_id=plan_id,
@@ -290,7 +291,7 @@ def build_work_task_tools(ctx: WorkTaskContext) -> list[BaseTool]:
     @tool(args_schema=StartWorkArgs)
     async def startTaskWork(task_id: int, session_repo_id: int | None = None,
                             review_id: int | None = None, runtime: ToolRuntime = None) -> str:
-        """仅当用户明确授权时启动或重试实施、处理 PR 或修改文档。审查修复传 review_id。"""
+        """为执行中的方案、PR 或文档任务准备工作区，不改变方案状态。审查修复传 review_id。"""
         return await dispatch(runtime, task_id=task_id, session_repo_id=session_repo_id, review_id=review_id,
                               operation="repair" if review_id else "execute")
 
@@ -303,13 +304,13 @@ def build_work_task_tools(ctx: WorkTaskContext) -> list[BaseTool]:
         """Update the main-owned task summary or title only."""
         active = snapshot()
         if active is None:
-            return "任务未更新：当前轮次未绑定目标仓库。"
+            return tool_error("WORKSPACE_REQUIRED", "任务未更新：当前轮次未绑定目标仓库。")
         ctx = active
         turn = current_turn()
         opened = (turn and not turn.binding_failed and not turn.target_scope.failure
                   and turn.target_scope.task_id == task_id and not ctx.repository_only)
         if not ctx.matches(task_id) and not opened:
-            return "任务未更新：任务与本轮绑定不一致。"
+            return tool_error("TASK_MISMATCH", "任务未更新：任务与本轮绑定不一致。")
         try:
             async with ctx.database.session() as db:
                 task = await dao.update_work_task(
@@ -319,10 +320,10 @@ def build_work_task_tools(ctx: WorkTaskContext) -> list[BaseTool]:
                     title=title,
                 )
                 if task is None:
-                    return f"任务未更新：当前仓库没有任务 #{task_id}。"
+                    return tool_error("TASK_NOT_FOUND", f"任务未更新：当前仓库没有任务 #{task_id}。")
                 payload = dao.work_task_payload(task, await dao.submissions_for(db, task.id))
         except ValueError as exc:
-            return _json({"ok": False, "code": "TASK_STATE_BLOCKED", "reason": str(exc), "task_id": task_id})
+            return tool_error("TASK_STATE_BLOCKED", str(exc), task_id=task_id)
         _set_task(ctx, payload)
         return _json(payload)
 
@@ -336,12 +337,12 @@ def build_work_task_tools(ctx: WorkTaskContext) -> list[BaseTool]:
         """
         active = snapshot()
         if active is None:
-            return _json({"ok": False, "code": "TASK_STATE_BLOCKED", "reason": "当前轮次会话不匹配。"})
+            return tool_error("TASK_STATE_BLOCKED", "当前轮次会话不匹配。")
         ctx = active
         if ctx.repository_only:
-            return _json({"ok": False, "code": "TASK_STATE_BLOCKED", "reason": "当前形态不能关闭工作任务。"})
+            return tool_error("TASK_STATE_BLOCKED", "当前形态不能关闭工作任务。")
         if not reason.strip():
-            return _json({"ok": False, "code": "INVALID_CLOSE_REQUEST", "reason": "关闭原因不能为空。"})
+            return tool_error("INVALID_CLOSE_REQUEST", "关闭原因不能为空。")
         try:
             links = await refresh_task_pulls(ctx.database, ctx.session, task_id=task_id, settings=ctx.settings)
             async with ctx.database.session() as db:
@@ -355,10 +356,10 @@ def build_work_task_tools(ctx: WorkTaskContext) -> list[BaseTool]:
             async with ctx.database.session() as db:
                 task = await dao.get_task_by_id(db, session=ctx.session, task_id=task_id)
                 if task is None or task.status in dao.ACTIVE_TASK_STATUSES or task.finished_at is None:
-                    raise ValueError("未能确认任务终态，请重新查询。")
+                    raise ValueError("未能确认任务终态。")
                 payload = dao.work_task_payload(task, await dao.submissions_for(db, task.id))
         except ValueError as exc:
-            return _json({"ok": False, "code": "TASK_STATE_BLOCKED", "reason": str(exc), "task_id": task_id})
+            return tool_error("TASK_STATE_BLOCKED", str(exc), task_id=task_id)
         cleanup = await _settle_closed_task(ctx, task, payload)
         return _json({
             "ok": True, **payload, "reason": reason.strip(),
@@ -366,7 +367,13 @@ def build_work_task_tools(ctx: WorkTaskContext) -> list[BaseTool]:
             "credentials_cleanup_requested": cleanup,
         })
 
-    return [getWorkTask, openWorkTask, inspectRepository, prepareTaskRepository, startTaskGit, startTaskWork, updateWorkTask, closeWorkTask]
+    tools = [
+        getWorkTask, openWorkTask, inspectRepository, prepareTaskRepository,
+        startTaskGit, startTaskWork, updateWorkTask, closeWorkTask,
+    ]
+    for item in tools:
+        item.handle_validation_error = invalid_arguments
+    return tools
 
 
 __all__ = ["WorkTaskContext", "build_work_task_tools"]

@@ -37,6 +37,7 @@ from ai_coding_harness.agent.coder_target import coder_target_changed
 from ai_coding_harness.agent.middleware.base import MiddlewareContext, MiddlewareProvider
 from ai_coding_harness.agent.turn_context import TurnContext, current_turn
 from ai_coding_harness.constants.paths import draft_root, import_root
+from ai_coding_harness.core.tool_errors import is_tool_error, tool_error
 from ai_coding_harness.safety.git_approval import (
     GitApprovalContext,
     create_git_approval,
@@ -193,7 +194,7 @@ class BoundaryMiddleware(AgentMiddleware, MiddlewareProvider):
                 model.result.extend(
                     ToolMessage(
                         name=call["name"], tool_call_id=call["id"] or "", status="error",
-                        content="本批工具均未执行，请单独调用 openWorkTask 后再继续。",
+                        content=tool_error("INVALID_TOOL_BATCH", "绑定操作不能与其他工具并行，本批工具均未执行。"),
                     ) for call in calls
                 )
         return response
@@ -213,20 +214,20 @@ class BoundaryMiddleware(AgentMiddleware, MiddlewareProvider):
                       and any(item.get("id") == call.get("id") for item in message.tool_calls)), ())
         bindings = [item for item in batch if item["name"] in {"openWorkTask", "startTaskGit", "startTaskWork", "prepareTaskRepository", "inspectRepository"}]
         if any(item["name"] == "closeWorkTask" for item in batch) and len(batch) != 1:
-            return self._tool_error(request, "请单独调用 closeWorkTask，关闭完成后再执行其他工具。")
+            return self._tool_error(request, tool_error("INVALID_TOOL_BATCH", "关闭任务不能与其他工具并行。"))
         turn = getattr(request.runtime, "context", None)
         if not isinstance(turn, TurnContext):
             turn = current_turn()
         if coder_target_changed(turn):
-            return self._tool_error(request, "Coder 委派目标或沙箱版本已变化，请停止执行并重新核对原任务。")
+            return self._tool_error(request, tool_error("TARGET_MISMATCH", "Coder 委派目标或沙箱版本已变化。"))
         policy, approval = self._resolve_turn(turn)
         if bindings and len(batch) != 1:
-            return self._tool_error(request, "请先单独调用 openWorkTask 绑定工作区，再执行其他工具。")
+            return self._tool_error(request, tool_error("INVALID_TOOL_BATCH", "绑定操作不能与其他工具并行。"))
         if turn and turn.binding_failed and policy.name != "qa" and name in {
             "task", "execute", "write_file", "edit_file", "create_pr", "comment_pr",
             "close_pr", "updateWorkTask", "invalidateTaskEnv",
         }:
-            return self._tool_error(request, "目标工作区绑定失败，请先用 openWorkTask 重新绑定。")
+            return self._tool_error(request, tool_error("BINDING_FAILED", "目标工作区绑定失败。"))
         if (policy.name == "coder" and turn and turn.task and turn.task.operation == "deliver"
                 and name in {"write_file", "edit_file"}):
             return self._tool_error(request, "本次仅授权 Git 操作，不能修改仓库文件。")
@@ -265,7 +266,10 @@ class BoundaryMiddleware(AgentMiddleware, MiddlewareProvider):
                             reason=git.reason,
                         )
             if reason is None:
-                return await handler(request)
+                result = await handler(request)
+                if isinstance(result, ToolMessage) and is_tool_error(result.content):
+                    return result.model_copy(update={"status": "error"})
+                return result
         return ToolMessage(
             content=f"{reason}。本轮未执行，请换一种做法。",
             name=name or "unknown",

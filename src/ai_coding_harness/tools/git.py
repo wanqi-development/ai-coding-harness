@@ -136,7 +136,7 @@ def build_pr_tools(
         from ai_coding_harness.agent.middleware.work_task_binding import binding_required
 
         async def require_binding(**arguments: Any) -> str:
-            return binding_required(arguments)
+            return binding_required()
 
         return [
             StructuredTool.from_function(

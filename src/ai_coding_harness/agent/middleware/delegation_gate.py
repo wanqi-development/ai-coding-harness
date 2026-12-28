@@ -44,6 +44,7 @@ from ai_coding_harness.agent.coder_target import CoderTarget, active_coder_targe
 from ai_coding_harness.agent.middleware.base import MiddlewareContext, MiddlewareProvider
 from ai_coding_harness.agent.turn_context import current_plan, current_task, current_turn
 from ai_coding_harness.core.stream import TASK_TOOL, TODO_TOOL, subagent_name
+from ai_coding_harness.core.tool_errors import tool_error
 from ai_coding_harness.db import Database
 from ai_coding_harness.observability.logging import MAIN_AGENT
 from ai_coding_harness.server.pull_tracking import refresh_task_pulls
@@ -89,11 +90,7 @@ class DelegationGateMiddleware(AgentMiddleware, MiddlewareProvider):
                 extra={"agent": MAIN_AGENT},
             )
             return ToolMessage(
-                content=(
-                    "派子智能体之前要先更新 `write_todos`：第一次派发前写一份本轮清单；"
-                    "之后每次子智能体返回、再派下一个之前，先把刚完成的那一步标成 "
-                    "completed、把下一步标成 in_progress。本次 `task` 未执行。"
-                ),
+                content=tool_error("TODO_REQUIRED", "当前委派缺少本阶段最新的待办清单。"),
                 name=name,
                 tool_call_id=call.get("id") or "",
                 status="error",
@@ -111,7 +108,7 @@ class DelegationGateMiddleware(AgentMiddleware, MiddlewareProvider):
                 for message in messages
             ):
                 return ToolMessage(
-                    content="规划与实施不能在同一次委派中开始，请先等待 planner 返回并核对方案是否已确认。",
+                    content=tool_error("INVALID_TOOL_BATCH", "规划与实施不能在同一次委派中开始。"),
                     name=name,
                     tool_call_id=current_call_id,
                     status="error",
@@ -125,10 +122,10 @@ class DelegationGateMiddleware(AgentMiddleware, MiddlewareProvider):
                                                  settings=self._settings)
                     await target.verify(self._database, turn.session)
                     if target != CoderTarget.capture(turn):
-                        raise ValueError("核验期间委派目标已变化，请重新绑定。")
+                        raise ValueError("核验期间委派目标已变化。")
             except ValueError as exc:
                 return ToolMessage(
-                    content=f"{exc}本轮未派发 coder。", name=name, tool_call_id=current_call_id, status="error",
+                    content=tool_error("TARGET_MISMATCH", str(exc)), name=name, tool_call_id=current_call_id, status="error",
                 )
             token = active_coder_target.set(target)
             try:
@@ -141,15 +138,15 @@ class DelegationGateMiddleware(AgentMiddleware, MiddlewareProvider):
 def _coder_binding_error() -> str | None:
     turn = current_turn()
     if turn and (turn.binding_failed or turn.target_scope.failure):
-        return "目标工作区绑定失败，请先用 openWorkTask 核对原目标并重新绑定，本轮未派发 coder。"
+        return tool_error("BINDING_FAILED", "目标工作区绑定失败，本轮未派发 coder。")
     state = current_plan()
     if state is not None and state.awaiting_confirmation_id is not None:
-        return f"方案 #{state.awaiting_confirmation_id} 等待用户确认，本轮未派发 coder。"
+        return tool_error("PLAN_CONFIRMATION_REQUIRED", f"方案 #{state.awaiting_confirmation_id} 等待用户确认，本轮未派发 coder。")
     task = current_task()
     if task is None or task.task_id is None:
-        return "派 coder 前必须先调用 `openWorkTask` 绑定当前代码任务，绑定成功后再派发。"
+        return tool_error("TASK_REQUIRED", "当前操作需要绑定代码任务。")
     if task.operation == "verify":
-        return "当前仅授权 verify 验证，由主控分析和验证，本轮未派发 coder。实施须获用户授权并重新绑定。"
+        return tool_error("PLAN_READ_ONLY", "当前仅授权 verify 验证，本轮未派发 coder。")
     return None
 
 

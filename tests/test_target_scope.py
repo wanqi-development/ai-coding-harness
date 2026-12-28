@@ -40,7 +40,7 @@ def test_retry_can_correct_operation_without_changing_identity():
     scope = TargetScope()
     scope.select(task_id=21, operation="resume")
     failure = json.loads(scope.error("PLAN_DONE", "completed plan"))
-    assert failure["target"] == {"task_id": 21, "operation": "resume"}
+    assert failure == {"ok": False, "code": "PLAN_DONE", "message": "completed plan"}
     scope.select(task_id=21, review_id=19, operation="repair")
     assert scope.operation == "repair" and scope.review_id == 19
 

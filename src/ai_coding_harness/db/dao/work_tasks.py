@@ -191,7 +191,7 @@ async def close_locked_task(db: AsyncSession, task: WorkTask, execution_id: str 
         PullRequest, PullRequest.id == WorkTaskRepository.pull_request_id,
     ).where(WorkTaskRepository.task_id == task.id)))
     if any(state not in (None, "merged", "closed") for state in states):
-        raise ValueError("关联 PR 尚未关闭或合并，请先处理该 PR。")
+        raise ValueError("关联 PR 尚未关闭或合并。")
     executions = select(ExecutionRun.id).where(
         ExecutionRun.session_id == task.session_id,
         ExecutionRun.status.in_(("queuing", "queued", "running")),
@@ -199,7 +199,7 @@ async def close_locked_task(db: AsyncSession, task: WorkTask, execution_id: str 
     if execution_id:
         executions = executions.where(ExecutionRun.id != execution_id)
     if await db.scalar(executions.limit(1)):
-        raise ValueError("会话还有待执行或执行中的请求，请结束后再关闭任务。")
+        raise ValueError("会话还有待执行或执行中的请求。")
     approvals = select(TurnInterrupt.id).where(
         TurnInterrupt.session_id == task.session_id,
         TurnInterrupt.status.in_(("pending", "submitted", "resuming")),
@@ -210,7 +210,7 @@ async def close_locked_task(db: AsyncSession, task: WorkTask, execution_id: str 
             TurnInterrupt.resume_execution_id.is_(None), TurnInterrupt.resume_execution_id != execution_id,
         ))
     if await db.scalar(approvals.limit(1)):
-        raise ValueError("会话有挂起或待恢复的审批，请先处理审批。")
+        raise ValueError("会话有挂起或待恢复的审批。")
     task.status = "closed"
     task.finished_at = datetime.now(UTC)
     if plan is not None and plan.status not in {"done", "closed"}:
@@ -227,7 +227,7 @@ async def close_work_task(
     task = await get_task_by_id(db, session=session, task_id=task_id, lock=True)
     if task is not None:
         if expected_links is not None and {r.session_repo_id: r.pull_request_id for r in task.repositories} != expected_links:
-            raise ValueError("核验期间任务 PR 关联已变化，请重新确认。")
+            raise ValueError("核验期间任务 PR 关联已变化。")
         await close_locked_task(db, task, execution_id)
     return task
 

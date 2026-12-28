@@ -201,7 +201,7 @@ class TestFirstDelegation:
 
         assert handler.calls == 0, "没写清单就不能真的派子智能体"
         assert isinstance(out, ToolMessage) and out.status == "error"
-        assert "write_todos" in out.content and "task" in out.content
+        assert "TODO_REQUIRED" in out.content and "write_todos" not in out.content
 
     async def test_a_todo_after_the_human_message_opens_the_gate(self):
         messages = [_human(), _todo(), _task_call("current")]

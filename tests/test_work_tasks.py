@@ -149,7 +149,7 @@ async def test_pr_ownership_and_reuse(tmp_path, source):
         tracker.lookup.assert_not_called()
         opened = await _invoke(db, turn, "openWorkTask", target=target)
         if source == "agent":
-            assert "原任务" in opened["reason"]
+            assert "原任务" in opened["message"]
             async with db.session() as sql:
                 original = await dao.create_work_task(sql, session=db.owner, session_repo_id=db.binding_id,
                                                       requirement_summary="original", title="original")
@@ -185,7 +185,7 @@ async def test_multi_document_prepares_only_requested_repository_and_restores(tm
         assert updated["title"] == "API 文档" and len(updated["repositories"]) == 2
         assert turn.task is None
         missing = await _invoke(db, turn, "startTaskWork", task_id=task_id)
-        assert "session_repo_id" in missing["reason"]
+        assert "session_repo_id" in missing["message"]
         sandbox.run.assert_not_called()
         for n, key in enumerate(keys):
             payload = await _invoke(db, turn, "startTaskWork", task_id=task_id, session_repo_id=key)

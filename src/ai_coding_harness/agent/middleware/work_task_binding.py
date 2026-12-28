@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Awaitable, Callable
 from typing import Any
 
 from langchain.agents.middleware import (
@@ -17,6 +17,7 @@ from langgraph.types import Command
 
 from ai_coding_harness.agent.middleware.base import MiddlewareContext, MiddlewareProvider
 from ai_coding_harness.agent.turn_context import TurnContext, current_turn
+from ai_coding_harness.core.tool_errors import tool_error
 from ai_coding_harness.db import Database
 from ai_coding_harness.db.dao.work_tasks import list_session_task_candidates
 
@@ -27,19 +28,8 @@ REPOSITORY_BUSINESS_TOOLS = frozenset({
 TASK_BUSINESS_TOOLS = frozenset({"create_pr", "updateWorkTask"})
 
 
-def binding_required(arguments: Mapping[str, Any], turn: TurnContext | None = None) -> str:
-    """Return hints only. The binding flow independently verifies all identifiers."""
-    turn = turn if turn is not None else current_turn()
-    target = turn.target_scope.model_dump(exclude_none=True, exclude={"failure"}) if turn else {}
-    if not target and isinstance(arguments.get("task_id"), int) and arguments["task_id"] > 0:
-        target = {"task_id": arguments["task_id"]}
-    return json.dumps({
-        "error": "WORKSPACE_REQUIRED", "message": "当前操作需要先绑定工作任务及目标仓库。",
-        "next_tool": "openWorkTask", "target": target,
-        "guidance": "核对用户授权和目标后单独调用 openWorkTask，成功后重试原操作。"
-        "已打开任务请用 prepareTaskRepository 核验，明确获准实施时用 startTaskWork。只读查询可用 inspectRepository。"
-        "目标不明确时先查询方案或仓库并向用户澄清，禁止猜测编号或默认新建任务。",
-    }, ensure_ascii=False)
+def binding_required() -> str:
+    return tool_error("WORKSPACE_REQUIRED", "当前操作需要已绑定的工作任务及目标仓库。")
 
 
 class WorkTaskBindingMiddleware(AgentMiddleware, MiddlewareProvider):
@@ -113,9 +103,8 @@ class WorkTaskBindingMiddleware(AgentMiddleware, MiddlewareProvider):
         if (task is None or task.session_repo_id is None
                 or (turn is not None and turn.binding_failed)
                 or (name in TASK_BUSINESS_TOOLS and task.task_id is None)):
-            arguments = request.tool_call.get("args")
             return ToolMessage(
-                content=binding_required(arguments if isinstance(arguments, Mapping) else {}, turn),
+                content=binding_required(),
                 name=name, tool_call_id=request.tool_call.get("id") or "", status="error",
             )
         return await handler(request)
