@@ -12,9 +12,9 @@
 
 ```mermaid
 flowchart TD
-    A1["① 前端：填仓库地址 + 授权（POST /sessions）"] --> A2{"该仓库已有活跃会话？"}
-    A2 -->|"有：复用"| A3["不新开沙箱，直接用它"]
-    A2 -->|"没有：新建"| A4["库里记 sessions + repo<br/>(token 落库，版本库里只有代码)"]
+    A1["① 前端选择会话"] --> A2{"使用已有会话？"}
+    A2 -->|"是"| A3["加载已授权的会话"]
+    A2 -->|"否"| A4["创建会话并登记授权仓库"]
     A4 --> A5["后台建工作区（沙箱容器 ~10s）<br/>前端按 workspace_status 显示进度"]
 
     A3 --> B0
@@ -38,9 +38,9 @@ flowchart TD
     C1 -->|"不可用"| C2["error 帧：代码工作区不可用<br/>(前端可点重试)"]
     C1 -->|"可用"| C3["本轮意图已判定<br/>(PR 状态不改写意图)"]
     C2 --> Z2["结束：done"]
-    C3 --> E0["⑤ profile_for(intent) → 形态<br/>QA / Plan / Coding 同步 PR<br/>刷新待处理记忆，按需初始化并注入"]
+    C3 --> E0["⑤ profile_for(intent) → 形态<br/>QA / Plan / Coding 同步已登记 PR<br/>并行比较目标提交，按需注入记忆"]
     E0 --> E4
-    E4["边界中间件按形态裁工具<br/>越界调用直接拒"]
+    E4["按角色固定工具，调用时核验边界<br/>越界调用直接拒"]
     E4 --> E5["astream_events：模型 ↔ 工具 循环<br/>(循环守卫 / 错误兜底 / 脱敏)"]
     E5 -->|"发生业务中断"| P0["保存中断与 checkpoint，本次执行以 paused 收尾"]
     P0 --> P1["用户提交决定或 Gateway 处理到期"]
@@ -48,7 +48,7 @@ flowchart TD
     P2 -->|"同事务写入决定和 queuing 记录"| BD
     B7 -->|"恢复任务：从原 checkpoint 继续"| E5
     E5 -->|"继续执行"| F1{"本轮形态挂子智能体？<br/>(coding)"}
-    F1 -->|"挂：派子智能体"| F2["planner → coder → reviewer（见 §四）"]
+    F1 -->|"挂：派子智能体"| F2["按需委派 planner、coder 或 reviewer"]
     F1 -->|"不挂"| F3["主控自己干：<br/>qa 问答 / 解释 / 排查，或 plan 出方案"]
 
     F2 --> G0
@@ -60,7 +60,7 @@ flowchart TD
     H1 -->|"点「终止」"| H2["POST /sessions/{id}/cancel<br/>取消 task + 中断标记（不产 error 帧）"]
     H1 -->|"刷新 / 断线重连"| H3["GET /chat/{id}/stream?execution_id=E&after=N<br/>从同一次执行的事件游标继续"]
     H1 -->|"删会话"| H4["DELETE /sessions/{id}<br/>取消运行 + 销毁沙箱 + 库里标 destroyed"]
-    H1 -->|"在 Gitee 上合并 PR"| H5["下一轮刷新时状态改成「已合并」<br/>(合并永远由人工做)"]
+    H1 -->|"在 Gitee 上合并 PR"| H5["下一轮按仓库核验 PR，全仓合并后任务进入 merged<br/>(合并永远由人工做)"]
 ```
 
 SSE 订阅可在任务排队时建立，第一条输出事件创建 Redis Stream。浏览器断线后，Worker 继续执行。Redis 事件过期或已被裁剪时，前端重新读取数据库中的聊天记录。同一逻辑轮次内的恢复执行继续更新原助手记录。
@@ -78,7 +78,7 @@ Watchdog 负责续期。丢失执行租约时，Worker 中止正在执行的任�
 | 组件 | 执行职责 |
 | --- | --- |
 | `TurnExecutionScope` | 打开和结束本次审计，在退出时报告执行结果并按需清理 PR 审查快照。Worker 根据结果写入物理执行终态。 |
-| `TurnGraphRunner` | 消费 LangGraph 流，并发送工具、计划、审查和实时用量事件。工作区绑定完成后自动续跑。需要用户决定时先绑定中断及恢复上下文，再发送审批事件。 |
+| `TurnGraphRunner` | 消费 LangGraph 流，并发送工具、计划、审查和实时用量事件。工具调用按目标解析资源，不产生内部绑定中断。需要用户决定时先绑定中断及恢复上下文，再发送审批事件。 |
 | `TurnOutputCheckpoint` | 按逻辑轮次 ID 定时保存输出，只在内容有变化时写入。审批暂停时先等待定时任务退出，再强制保存暂停快照，随后发送暂停的 `done`。 |
 | `TurnFinalizer` | 完成时保存助手记录、澄清、用量和变更信息，再依序发送正文或澄清、变更及最终用量事件。取消、异常和执行限制触发的中断按各自路径保存已生成的内容。 |
 
@@ -88,15 +88,7 @@ Watchdog 负责续期。丢失执行租约时，Worker 中止正在执行的任�
 
 ## 二、分叉：意图怎么定
 
-先识别真实意图；PR 状态只作为上下文，写操作冲突由 work task 判断（`server/intent.py`）：
-
-| 关 | 判据 | 说明 |
-| --- | --- | --- |
-| 1. 强口令 | 强关键字命中，**不调任何模型** | 「出方案」「实施」「按评审意见修改」等 |
-| 2. 分类模型 | 根据上一轮意图、对话和本轮输入判定 | 上下文默认包含最近六个完整轮次、窗口内的中断消息和本轮消息，可通过 `INTENT_HISTORY_TURNS` 调整 |
-| 失败 | 未配置 / 超时 / 报错 / 非法标签 / 低置信度 | 直接进入 `qa` 意图澄清，不使用弱关键字兜底，没有默认意图 |
-
-意图分类使用消息和会话历史。PR 事实在操作指定 PR 时按需获取。
+分类器结合当前消息与最近对话判断真实意图，PR 状态不改变候选形态。目标不明确时由 QA 核对上下文，必要时澄清。正式审查与修复归 Coding，单独查询评论归 QA。交接沿用本轮授权与失败次数，详见[角色职责](intent-routing.md)。
 
 ### 多步澄清
 
@@ -139,38 +131,29 @@ Gateway 将 `ResumeJob` 发往与普通聊天共用的 Redis 队列。Worker 据
 
 ---
 
-## 四、coding 的编排环路
+## 四、Coding 的编排环路
 
 ```mermaid
-flowchart LR
-    U["用户：要方案 / 问怎么做"] --> P["planner：读现状 + 出方案<br/>publishPlan 发布方案"]
-    P --> W{"用户确认实施？"}
-    W -->|"先看看 / 还没定"| X["停下等用户<br/>(不派 coder)"]
-    W -->|"确认实施"| C
-    V["用户：直接做<br/>(实施 / 直接做 / 确认实施)"] --> Q{"主控先查<br/>get_unexecuted_plan"}
-    Q -->|"有未执行的方案"| C
-    Q -->|"没有"| P
-    C["coder：按方案改 → 自测<br/>commit → push → 回报 submission"]
-    C --> M["系统核验并登记 Git 提交"]
-    M --> R["reviewer：读 diff → 分级 findings<br/>save_review(stage=local)"]
-    R --> S["主控：展示改动、验证与 findings"]
-    S --> T{"用户决定"}
-    T -->|"继续改"| K["coder 修改 → reviewer 重新 save_review<br/>旧代码版本的审查自动失效"]
-    K --> S
-    T -->|"明确创建 PR"| D["主控：从 work task 读取 branch/base<br/>create_pr"]
-    D --> P["reviewer：审最终 PR Diff<br/>save_review(stage=pr) → comment_pr"]
-    P --> S2["主控：展示最终审查<br/>提醒用户合并"]
-    S2 --> E["用户手工合并 PR<br/>本阶段任务完成"]
+flowchart TD
+    U[用户请求] --> R{处理范围}
+    R -->|新功能或独立问题| P[Plan 发布方案并等待确认]
+    P -->|后续轮次确认| C[confirm 进入 pending]
+    C -->|授权实施| O[打开方案任务并 start]
+    R -->|重试| T[打开原任务并 retry 后 start]
+    R -->|已有任务或独立文档| D[打开对应任务]
+    O --> K[维护待办并委派 Coder]
+    T --> K
+    D --> K
+    K --> A[按需准备仓库并实施和验证]
+    A -->|请求审查| V[委派只读 Reviewer]
+    R -->|只审查 PR| V
+    A -->|用户授权交付| G[按仓库提交和推送]
+    G --> B[主控按授权创建或复用 PR]
+    V --> H[保存报告并按授权回评]
+    B --> M[外部合并后由后续轮次同步]
 ```
 
-两条入口的差别只有一处：**用户明确说要动手时，planner 落库后不等确认** —— 一路 coder → reviewer 跑完；
-只是描述需求时，方案出来先停下等他点头。
-
-Review 结论只供用户判断，不是 PR 门禁。主控结合当前 work task、最近三个完整轮次、中断消息
-和本轮目标决定是继续修改还是交付 PR。`create_pr` 只校验 `task_id`、最新 commit/head 与
-branch/base，本身幂等：同分支已有未关闭 PR 就复用。平台记录 PR 业务状态，目标分支合并后的记忆刷新见 §六。
-
----
+系统核验权限与仓库边界。用户授权范围由模型判断。审查不自动授权修复、评论或推送。`updatePlanStatus` 独立管理方案状态，任务合并条件见[任务工作区设计](task-workspace-design.md)。
 
 ## 五、coding 模式时序图（从用户访问到结束）
 
@@ -195,10 +178,10 @@ sequenceDiagram
     participant GIT as Gitee
 
     rect rgb(245, 245, 245)
-    Note over U,GIT: ① 建会话（每个仓库一份活跃会话）
+    Note over U,GIT: ① 建会话（关联一个或多个授权仓库）
     U->>FE: 打开页面，填仓库地址 + 授权
     FE->>API: POST /sessions
-    API->>DB: 写 sessions + repo（token 落库）
+    API->>DB: 创建会话并登记授权仓库绑定
     API->>SBX: 后台建工作区（容器，约 10s）
     API-->>FE: session_id + workspace_status=pending
     FE->>API: 轮询 GET /sessions/{id}
@@ -225,11 +208,11 @@ sequenceDiagram
     SVC->>SVC: 意图分类（口令 → LLM → 回落）→ coding
     SVC->>DB: 写 user 记录（extra.intent=coding）
     SVC->>SBX: ensure_runtime
-    SVC->>GIT: 同步已登记 PR，分页发现外部合并
-    SVC->>DB: 登记待刷新项，按仓库处理并确认发布
+    SVC->>GIT: 并行核验已登记 PR 与目标分支 SHA
+    SVC->>DB: 分仓保存 PR 状态，独立发布变更的仓库记忆
     SVC->>MW: 按需初始化并读取可信主索引
-    SVC->>DB: 读取当前 active work task
-    SVC->>MW: 注入当前代码任务；按形态裁工具（越界调用当场拒）
+    SVC->>DB: 读取会话仓库与本轮上下文
+    SVC->>MW: 按角色加载工具，调用时核验目标
     end
 
     rect rgb(245, 245, 245)
@@ -239,18 +222,18 @@ sequenceDiagram
         LLM-->>SVC: 正文 / 工具调用
         SVC->>TOOL: 执行工具（脱敏、错误兜底）
     end
-    SVC->>TOOL: openWorkTask(target)
-    TOOL->>DB: 创建或复用任务并返回仓库清单
-    SVC->>TOOL: startTaskWork(task_id, session_repo_id)
-    SVC->>TOOL: get_unexecuted_plan（主控先查有没有可执行的方案）
-    alt 有未执行的方案
-        SVC->>SUB: task → coder
-    else 没有
-        SVC->>SUB: task → planner
-        SUB->>DB: publishPlan 发布（awaiting_confirmation）
-        Note over SVC,SUB: 用户确认实施后进入执行轮
-        SVC->>SUB: task → coder
+    opt 用户已确认并授权首次实施
+        SVC->>TOOL: updatePlanStatus(confirm)
+        TOOL->>DB: 方案进入 pending
+        TOOL-->>U: plan_changed 携带方案编号
     end
+    SVC->>TOOL: openWorkTask(target)
+    TOOL->>DB: 创建或复用任务，登记目标仓库
+    opt 待执行方案
+        SVC->>TOOL: updatePlanStatus(start)
+    end
+    SVC->>SUB: 维护待办后委派 Coder
+    SUB->>SBX: 按需准备该任务的目标仓库
     SUB->>SBX: 改文件 / 跑测试 / commit / push
     SUB-->>SVC: 回报 task_id、commit/head、changed_files、验证与本次摘要
     SVC->>DB: 自动登记已核验的 Git 提交
@@ -265,9 +248,9 @@ sequenceDiagram
     GIT-->>TOOL: PR 链接 + 编号
     SVC->>SUB: task → reviewer（最终 PR Diff）
     SUB->>DB: save_review(stage=pr)
-    SUB->>GIT: comment_pr（同一份审查结论）
+    SVC->>GIT: 按授权 comment_pr，核对目标及审查编号
     SUB-->>SVC: 回报最终审查
-    SVC-->>U: 展示审查结论并提醒合并；合并后本阶段完成
+    SVC-->>U: 展示审查结论，各仓 PR 全部合并后任务完成
     end
 
     rect rgb(245, 245, 245)
@@ -290,7 +273,7 @@ sequenceDiagram
     U->>FE: 点「终止」/ 刷新 / 删会话
     FE->>API: POST /cancel · GET /stream?execution_id=E&after=N · DELETE
     U->>GIT: 人工在 Gitee 上合并 PR
-    Note over DB,GIT: 下一轮刷新时状态改成「已合并」
+    Note over DB,GIT: 下一轮按仓库核验 PR，全仓合并后任务进入 merged
     U->>FE: 按评审意见继续改（coding）
     FE->>API: 新的一轮（同一套时序，形态同为 orchestrate）
     end
@@ -314,10 +297,11 @@ sequenceDiagram
 | 时机 | 谁做 | 动什么 |
 | --- | --- | --- |
 | 首次需要仓库上下文 | 平台 | 从配置的 PR 目标分支固定提交生成索引与详情 |
-| 新用户轮次 | QA、Plan、Coding 的轮首服务 | 同步 PR，按仓库处理待刷新的目标分支合并，失败可再试 |
-| 创建、关闭或定点读取 PR | 平台 | 同步业务状态，确认合并时登记待处理项 |
-| 用户明确要求刷新 | Coding 主控 | 调用 `refreshRepositoryMemory(session_repo_id)` 全量核验 |
-| 审批恢复、普通收尾 | 平台 | 不重复执行轮首扫描，不自动写入任务中的改动 |
+| 新用户轮次 | QA、Plan、Coding | 已初始化的仓库逐个比较目标分支 SHA，变更时刷新 |
+| 查询、创建或关闭 PR | 平台 | 只同步 PR 事实 |
+| 用户明确要求刷新 | Coding 主控 | 按会话仓库编号全量核验，无需任务 |
+| 记忆面板 | 只读接口 | 读取最新发布内容，未初始化时显示空态 |
+| 审批恢复、普通收尾 | 平台 | 不重复轮首检查，不发布工作树中的修改 |
 
 详见[仓库记忆刷新设计](repository-memory-design.md)与[验收清单](repository-memory-acceptance.md)。
 
@@ -335,7 +319,7 @@ sequenceDiagram
 | 模型全败 | error 帧；原始异常只进日志（脱敏） | `_run_agent` |
 | 同一工具同参数反复调用 | 先警告一次；再重复即本轮收尾 | `LoopGuardMiddleware` |
 | 主控这一段没更新清单就要派子智能体 | 拦下本次 `task`，回一条可读理由；补一次 `write_todos` 后放行（每次派发都要有一段新的更新） | `DelegationGateMiddleware` |
-| 工具越界（不该它用的工具 / 不该写的目录） | 调用被拒，回一条可读理由让模型换做法 | `BoundaryMiddleware` |
+| 工具越界（不该它用的工具 / 不该写的目录） | 调用被拒，返回结构化失败事实 | `BoundaryMiddleware` |
 | Redis 暂不可用 | Gateway 退避补投仍为 `queuing` 的任务。输出暂时无法回放时，可在恢复后重连或读取已经落库的记录 | `server/job_delivery.py` / `server/stream_run_buffer.py` |
 | Worker 失去执行者且执行仍为 `running` | 收尾为 `interrupted`，同步处理关联的待恢复中断，避免重放工具 | `server/execution_lifecycle.py` |
 | 平台侧 DB 不可用 | 请求 500（不重试）；**注意**：连接超时目前是操作系统默认值，隧道断掉时一次请求可能挂 130 秒 | `db/engine.py` |

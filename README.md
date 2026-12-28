@@ -42,7 +42,7 @@
 - **Git 中断审批**：`execute` 中的 Git 命令先规范化再分为 allow / approval / deny。普通开发命令直接执行；`reset --hard`、指定文件 restore/checkout、clean、history rewrite、force-with-lease 等暂停当前 run，前端弹出单项选择器；用户选择后同一 thread、同一 run 原地继续，不创建新的用户轮次。`filter-repo`、reflog expire、`gc --prune=now`、mirror push、受保护分支强推/删除等直接拒绝。审批前的 staged/unstaged patch、status、HEAD 和 clean dry-run 保存到 `.git/harness-recovery/`。
 - **可观测**：日志记录会话、沙箱和智能体生命周期。模型调用记录供应商输入与输出 Token。用 `CONTEXT_COMPACTION` 查阅上下文压缩的轮次、决策、执行结果和实际节省量。
 - **思考展示**：模型思考以 `reasoning` 帧单独下发，主控与子智能体按角色分段显示；它用于当轮前端与 RunHub 帧缓冲，**不进入后续模型请求，也不落业务表**。流式期间正文按纯文本显示，任务结束后一次性 Markdown 化。
-- **文件后端**：CompositeBackend 将普通文件、`/memories/`、`/conversation_history/`、`/large_tool_results/` 路由到沙箱或持久 StoreBackend。
+- **文件后端**：CompositeBackend 将普通文件交给沙箱，将 `/conversation_history/` 和 `/large_tool_results/` 交给 StoreBackend。共享记忆由专用服务核对会话权限和发布状态后读取。
 - **持久化**：PostgreSQL 保存业务数据与 LangGraph checkpoint/store；归档和产物保存在私有 MinIO 桶内。
 - **Redis**：用于任务队列、运行帧回放、会话运行权和共享状态。
 
@@ -60,22 +60,10 @@
 约束：
 
 - 分类阶段始终看全部真实意图，不按 PR 状态收窄候选。`qa` 在任何 PR 状态下都能执行。
-- 先用 `getWorkTask` 只读核对已有任务。`openWorkTask` 按任务、方案、PR 或独立文档需求打开任务。
-  纯 Git 操作复用原任务。业务写入只能在 `tasks/{task_id}/{repository_id}` 下进行。
-  同一任务可覆盖多个仓库，每个仓库按需准备。全部仓库的 PR 都合并后，任务才记为已合并。
-- 基础仓库使用 `inspectRepository` 同步与只读分析。用户授权实施后由 `startTaskWork` 核对方案和任务。
-  详细契约与验收条件见[任务工作区方案](docs/task-workspace-design.md)。
-- 非本 Harness 登记的 open PR 不自动阻塞编码；它们只作为仓库快照提示。真正是否冲突看当前
-  work task 与用户这轮需求。
-- `qa` 可写经过代码验证的分析文档；`plan`、planner、coder、reviewer 只读。
-  coding 主控还可写当前缺口和长期约束。
-- **方案执行状态自动恢复**：coding 主控、planner、coder 进入时会把上一轮遗留的
-  `executing` 方案按 PR 状态收口；coder 正常结束也会兜底。存在 PR 时方案记为 `done`，
-  没有 PR 时恢复 `pending`。用户终止或异常未执行 `after_agent` 时，由下一轮
-  `before_agent` 修复。
-- **当前进度只保留一份**：`write_todos` 是当前清单快照，父任务被主控删除后其子清单
-  同步消失；新方案落库会替代最新的 `pending/failed` 方案，旧方案标记为 `superseded`，
-  不再出现在当前方案和聊天回放中。
+- 目标明确时直接用 `openWorkTask(target=...)` 创建或复用任务。目标不明确时先用 `getWorkTask` 查询。单独提交或推送只能复用已有任务。
+- 一轮只能打开一个任务，同任务的多个仓库可以同时访问。基础副本仅同步和只读分析。业务工作区按需准备在 `tasks/{task_id}/{repository_id}`。详见[任务工作区方案](docs/task-workspace-design.md)。
+- 方案发布后等待用户确认。后续轮次授权实施时依次确认方案、打开方案任务、启动方案、委派 Coder。`updatePlanStatus` 管理方案状态。失败保留任务和已完成步骤，新消息重新计算失败额度。
+- 首次发布保留一条方案链接。`plan_changed` 按方案编号通知，已打开的可见页面重新查询。替代或删除后原链接仍指向原方案。`write_todos` 独立维护本轮待办。
 - **本轮改动与耗时**：新交付按 `create_pr` 的 base/head、已有 PR 按目标 PR 的 base/head
   在本地代码缓存里计算文件清单；执行耗时写入 assistant 记录，实时与刷新回放都显示同一份。
 - **Coder 与主控分工**：coder 负责修改、验证、commit、push，并回报 `task_id`、commit/head、
@@ -86,13 +74,9 @@
   再做一次 `stage=pr` 审查。合并仍由用户手工完成。
 - **纯文档直做**：任务只新增 / 修改 `AGENTS.md`、README、`docs/` 或其他 `.md` / `.mdx` /
   `.rst` / `.adoc`，且不涉及源码、测试、配置、依赖或构建文件时，coding 主控只维护任务清单并
-  以 `document` 目标打开任务，调用 `startTaskWork` 后派 coder；不查询或创建
-  方案，不派 planner，但仍派 reviewer 保存本地审查。
-- coder 从 `docs/<主题>` 分支修改文档，校验链接、路径、命令与仓库事实；主控按当前交付目标
-  决定是否创建 PR。
-  若文档必须依赖代码改动才能成立，则停止直做并回到普通 coding 流程。
+  以 `document` 目标打开任务，直接委派 Coder，按用户要求安排审查。
 
-QA 和 Coding 主控可通过 `handoffTask` 指定职责匹配的目标意图，传递原始请求、最近对话和证据及授权说明。接手方仍须核对真实任务状态。独立 Plan 保留规划边界，不提供交接工具。
+QA、Plan 和 Coding 可通过 `handoffTask` 转交本轮请求，传递最近对话、证据和授权范围。接手方核对实际状态，转交不增加权限。
 
 需求澄清 Skill 默认分配给 `planner`，独立 Plan 和子 Planner 共用。已有平台绑定通过迁移
 `74c13bd92a60` 从 QA 转到 Planner，支持记录迁移前状态后回退，保留其他角色及已发布版本。
@@ -178,17 +162,10 @@ QA 和 Coding 主控可通过 `handoffTask` 指定职责匹配的目标意图，
 
 ## PR、仓库记忆与文件变更
 
-- QA、Plan、Coding 的新用户轮次按授权仓库同步 PR，发现合并到目标分支的外部 PR 时登记为
-  `external`，无需创建任务。审批恢复沿用原轮。
-- `pull_requests` 保存 PR 编号、状态、作者、head/base 分支、远端 `head_sha`、已同步
-  `synced_head_sha`、来源（`agent / legacy_agent / external / unknown`）和产出它的 `plan_id`。
-- `create_pr` 在平台成功后立即写 PR 表；一个方案可以关联一个或多个替代 PR。
-- 当前 work task 已关联 PR，或用户明确写出 `#N` 时，平台先把工作区安全快进到 PR 最新 `head_sha`。
-  工作区脏、远端 force-push 造成分叉或 fetch 失败时直接停止，绝不覆盖用户提交。
-- 共享记忆以用户配置的 PR 目标分支为基准，留空时读取远端默认分支。首次使用按固定提交初始化，
-  合并后按仓库合并处理待刷新项。直接推送、普通对话收尾和未合并的任务改动均不触发自动发布。
-- 用户明确要求时，Coding 主控调用 `refreshRepositoryMemory(session_repo_id)` 全量核验。
-  允许无任务执行，已有任务保持原样。各角色按主索引通过 `read_repo_memory(path)` 读取详情。
+- 每个新用户轮次，QA、Plan、Coding 并行同步已登记的 PR 和检查已初始化仓库的目标分支。审批恢复和同轮交接沿用已有结果。外部 PR 通过用户指定的查询、审查或处理进入登记范围。
+- PR 状态与仓库记忆分别更新。每个仓库独立记录提交、推送和 PR，全仓 PR 合并才将任务置为 `merged`。详见[PR 归属和同步](docs/pull-request-registry.md)。
+- 对话首次使用时初始化共享记忆。以配置的 PR 目标分支为基准，留空时读取远端默认分支。提交 SHA 变化时刷新，直接推送也生效。
+- 用户明确要求时，Coding 主控调用 `refreshRepositoryMemory(session_repo_id)` 全量核验，无需任务。`read_repo_memory` 和面板读取最新发布内容。`memory_changed` 携带仓库实体编号，面板的“重新读取”只查询。
 - coding 若创建或更新 PR，本轮文件清单保存到本地代码缓存；刷新或沙箱销毁后仍可查看文件列表和按需 diff。
 
 ## Handoff 内嵌 Run 树

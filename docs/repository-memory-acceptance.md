@@ -15,49 +15,44 @@
 ```powershell
 python -m pytest -q -rs tests/test_repository_memory_migration.py tests/test_repository_memory_state.py tests/test_repository_base.py
 python -m pytest -q -rs tests/test_memory_initialization.py tests/test_turn_pull_sync.py tests/test_memory_refresh.py tests/test_manual_memory.py
-python -m pytest -q -rs tests/test_memory_tool.py tests/test_tool_registry.py tests/test_profiles.py tests/test_prompts.py tests/test_work_task_binding.py tests/test_target_scope.py tests/test_work_task_lifecycle.py
+python -m pytest -q -rs tests/test_repository_memory_read.py tests/test_memory_tool.py tests/test_tool_registry.py tests/test_profiles.py tests/test_prompts.py tests/test_work_task_binding.py tests/test_target_scope.py tests/test_work_task_lifecycle.py
 python -m pytest -q -rs tests/test_pull_requests.py tests/test_pr_workspace.py tests/test_interrupts.py tests/test_git_approvals.py tests/test_memory_route.py tests/test_resources.py
 python scripts/check_prompts.py
 npm --prefix frontend test
 ```
 
-`tests/test_memory_refresh.py` 使用本地真实 Git 对象和数据库，模拟 GitHub、Gitee HTTP 响应及模型输出。远端认证、平台实际分页和线上模型质量需要在获准的集成环境另验。
+`tests/test_memory_refresh.py` 使用本地真实 Git 对象和数据库，模拟 GitHub、Gitee HTTP 响应及模型输出。远端认证、实际平台的目标分支与 PR 查询和线上模型质量需要在获准的集成环境另验。
 
 ## 升级与回滚
 
-1. 在空白隔离实例执行 `alembic upgrade head`，用 `alembic current` 确认包含 `da7b4e028c36`。本阶段该版本为 head。检查 `repository_memory_states` 和 PR 新字段可用。
-2. 存量测试从 `c8e4a1f97b62` 开始，准备已合并的平台 PR、已合并外部 PR、open 和 closed PR，以及关联任务、仓库和提交回执。升级后两个已合并 PR 为 `pending`，其余处理状态为空。旧 `synced_head_sha` 和任务关系原样保留。迁移不调用远端，也不假定已有记忆已发布。
-3. 验证空白分支、负版本、无效仓库、错误 SHA、缺少提交的 ready 状态、未合并 PR 的处理状态及与完成时间矛盾的回执均被拒绝。
-4. 在该隔离实例执行 `alembic downgrade c8e4a1f97b62`，对比原表与升级前快照。**降级会删除记忆状态表及四个新增 PR 字段，失去扫描水位、合并证据和处理进度。** 再次升级后重新登记已合并 PR 为待处理，不能据此恢复原发布进度。降级不负责回退独立 Store 内容。
+1. 在空白隔离实例运行 `alembic upgrade head` 并以 `alembic current` 核对当前版本。提交驱动刷新迁移为 `ea1f57bd6924`，前一版为 `da7b4e028c36`。
+2. 在前一版准备已发布记忆、已登记 PR、仓库、任务和提交。升级后核对原发布分支、SHA、版本、PR 归属、合并事实和任务关联保留，扫描水位与逐 PR 记忆字段已移除。
+3. 在可丢弃副本降级到前一版并重新升级。降级只恢复已删除列的结构，无法还原原水位或逐 PR 回执。完整数据恢复依赖升级前备份。
 
 ## 功能验收
 
-| 编号 | 操作 | 通过条件 |
-| --- | --- | --- |
-| 01 | 绑定 A、B，仅询问 A 的代码，再重复询问 | 仅 A 初始化一次，详情可读，B 不批量生成，无新增任务 |
-| 02 | 配置留空、指定不存在的分支、切换有效基准，再以另一用户使用冲突配置 | 留空探测远端默认分支。错误配置不污染旧版。原配置用户可重建，其他用户冲突时不会覆盖或注入错分支内容 |
-| 03 | 在任务分支留下未提交修改，直接推送目标分支，再发送普通消息 | 未合并内容不写入共享记忆，直接推送单独发生时生成次数为零，任务和工作区不变 |
-| 04 | 分别在 GitHub、Gitee 模拟外部 PR 合并至目标分支，发送新消息，重复一次 | 每个平台只登记一条 `external`，无新 WorkTask。首次发布后为 `completed` 且有时间，复扫不重复生成 |
-| 05 | 已登记平台 PR 先关闭、重开再合并，另一个 PR 合并到非基准分支 | 平台归属保留。业务状态按实际变化，非基准分支不触发共享发布。多仓任务按原生命周期收口 |
-| 06 | 模拟多页、乱序编号、部分页面失败及单仓超时 | 失败仓库不推进水位，其他仓库继续。已登记的待处理合并可补偿，重扫不重复写入 |
-| 07 | 用普通合并、压缩合并及变基合并更新目标分支 | 对比已发布提交与目标提交。已覆盖只确认回执，历史改写或缺失合并 SHA 可重建，远端尚未包含已知合并时等待重试 |
-| 08 | 同仓并发、注入模型超时或非法证据，随后恢复 | 仅有效执行能发布。失败保留旧版和未完成项，合并业务状态保持，下一轮可恢复，迟到结果不能覆盖新版 |
-| 09 | 模拟同库发布失败、独立 Store 发布后业务事务中断 | 同库全部回滚。独立 Store 核验已发布内容后补记匹配的 PR，模型不重复生成 |
-| 10 | 分别在无任务、有任务、多仓目标不明和授权撤销时要求“刷新仓库记忆” | 仅 Coding 主控可调用。明确目标直接全量核验，歧义先澄清，撤权拒绝。返回分支、提交和文档变化，无变化如实报告，原任务不变 |
-| 11 | 在 QA、Plan、Coding 新轮次、审批恢复和技能管理中检查调用 | 前三类按新轮次同步一次，恢复与技能管理跳过。普通收尾不发布，角色工具与审批边界不变 |
-| 12 | 打开记忆树、索引、详情与资源预览，再删除一个已有功能并刷新 | 索引与详情同步，删除项不再可读，索引外路径返回 404。历史、人工决策与其他仓库内容保留，预览受会话权限约束 |
-| 13 | 查找 `repository_memory repository_id=` 对应的初始化、手动、增量与失败日志 | 基准/目标 SHA、触发、耗时、失败阶段可查。失败不计为已处理，编号展示各限 20 个，日志不包含原始异常、标题、源码或凭据 |
+| 场景 | 操作与预期 |
+| --- | --- |
+| 首次打开 | 打开空仓记忆面板并重新读取，保持未初始化，无 Git 拉取和模型调用。对话首次实际需要时初始化 |
+| 同一提交 | 连续发送新消息，远端 SHA 未变且就绪时不生成。审批恢复和同轮转交不重查 |
+| 直接推送 | 直接推进目标分支，不创建 PR。下一轮刷新并记录新 SHA，未提交的任务改动不进入记忆 |
+| 外部 PR | 合并未登记的外部 PR，下一轮因 SHA 变化刷新，无外部列表扫描。用户指定查询或审查时可以登记，不创建任务 |
+| 多仓失败 | 仓库 A 的 PR 查询超时，B 的同步和两仓的记忆检查独立继续。仅相关操作补查 A |
+| 历史改写 | 将测试分支改到非祖先提交，从目标快照重建。禁止将任意 PR 的源 SHA 写入发布指针 |
+| 发布中断 | 模型失败或发布中断，不提前推进指针。后续能从上次发布追赶或核对完整回执后恢复 |
+| 基准冲突 | 使用不同基准的另一用户访问，模型与面板均不展示冲突正文。撤销权限后不泄露仓库内容 |
+| 手动核验 | Coding 明确指定授权仓库，无任务也可执行。相同 SHA 校验内容未变时不重复通知，文档变化时发布 |
+| 面板交互 | 切仓与隐藏时不接受过期结果。跨会话更新后重新激活可见。刷新失败有时效提示，选中文档删除后回到索引 |
 
 ## 数据核对
 
-在测试实例用以下只读查询核对发布指针及回执。按平台和仓库筛选本次测试记录，合并与记忆完成时间允许不同。
+在测试实例用以下只读查询核对发布指针及 PR 事实。按平台和仓库筛选本次测试记录，合并与记忆完成时间允许不同。
 
 ```sql
-SELECT repository_id, base_ref, commit_sha, status, version, refreshed_at, pr_scanned_until
+SELECT repository_id, base_ref, commit_sha, status, version, refreshed_at
 FROM repository_memory_states ORDER BY repository_id;
 
-SELECT platform, repo_owner, repo_name, number, source, state, base_ref, merge_commit_sha,
-       memory_status, memory_synced_at
+SELECT platform, repo_owner, repo_name, number, source, state, base_ref, merge_commit_sha, merged_at
 FROM pull_requests ORDER BY platform, repo_owner, repo_name, number;
 ```
 
