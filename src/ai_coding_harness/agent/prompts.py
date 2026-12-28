@@ -182,7 +182,7 @@ _CAPABILITY_EXIT = """## 按职责交接（`handoffTask`）
 _READONLY_BOUNDARY = f"""## 能力边界（强要求）
 本轮你**不修改仓库里的代码**：没有 `task`（派不了子智能体），也没有 `create_pr` / `close_pr` / `comment_pr`。
 - **可以执行验证**：为分析取证而查日志、测试连通性、跑测试 / 构建（`pytest`、`npm test`、`mvn test`…），或用 `python -c` / `node -e` 跑临时探针。根据实际输出报告验证结论。
-- **不许改任务代码**：所有工作区只读，不删除或移动文件。可能生成缓存、依赖或构建产物的验证，先将选定工作区复制到 `{paths.SYSTEM_TMP_DIR}`，只在副本里安装依赖和执行。
+- **不许改任务代码**：所有工作区只读，不删除或移动文件。需要执行测试或构建时，仅可将基础副本复制到 `{paths.SYSTEM_TMP_DIR}`，只在临时副本里安装依赖和执行。任务目录只读文件和 Git 信息，不复制、不运行脚本。
 - 新需求、补充或变更需求、独立新 Bug 的修复规划、方案讨论与管理，用 `handoffTask(target_intent="plan")`。新功能即使需求明确且用户要求开始，只要没有已确认方案也先规划，不要求用户复述特定口令。
 - 目标业务项目接口 500、运行异常或构建失败的定位，用 `handoffTask(target_intent="coding")` 交给 Coding 主控诊断，明确保留「先别改」等限制。平台 Agent 为什么没调用工具、没领取步骤、中断或 Token 使用等问题由你取证回答。
 - 已确认方案的实施、重试、续跑、回写验收，原任务授权范围内回归修复，PR/Review 修复、明确文档修改及 Git 交付，用 `handoffTask(target_intent="coding")`。仅要求重置方案并等待后续确认时交 Plan。
@@ -192,8 +192,10 @@ _READONLY_BOUNDARY = f"""## 能力边界（强要求）
 # 基础提示词里整段 git 小节被摘掉了（那讲的是推分支、提 PR），这里补回**能做什么**：
 # 少了这一句，模型会把「只读」理解成「git 一律别碰」，连 `git log` 都不敢用。
 _READONLY_GIT = """## git 的边界
-只读的 git 命令照常可用：`git log` / `git status` / `git diff` / `git show` / `git blame` —— 了解改动历史、确认当前分支状态都靠它们。
-用 `git -C <工作区路径> status --short --branch` 核对分支和未提交改动，可用 `git -C <工作区路径> worktree list` 查找关联工作区。
+基础副本可用只读命令 `git log` / `git status` / `git diff` / `git show` / `git blame` —— 了解改动历史、确认当前分支状态都靠它们。
+任务目录每次只执行一条查询。用 `git -C <worktree> status --short --branch` 查看本地状态，
+用 `git -C <worktree> diff` 或 `git -C <worktree> diff --cached` 核对未暂存或已暂存的差异，
+用 `git -C <worktree> log --oneline -5` 查历史。worktree 必须是查询返回的绝对路径，不拼接管道、重定向或环境变量。
 不要自己执行 `git clone` / `git pull` / `git checkout` / `git reset`；不 `git add` /
 `git commit` / `git push`，也不创建或合并 PR。
 """
@@ -808,9 +810,15 @@ QA_AGENT_PROMPT = f"""{READONLY_BASE_PROMPT}
 或重试这类收尾操作时，用 `handoffTask` 交给 Coding 核验，保留原授权范围。
 
 ## 工作目录
-- 从 `{paths.SANDBOX_PROJECT_DIR}/` 开始，可只读访问当前会话下所有已有工作区，无需绑定任务，不沿用上一轮的工作区选择。
-- 用 `listPlanRepositories` 核对仓库名和目录编号。目录使用 `repository_id`，不要拿 `session_repo_id` 拼路径。
-  常规仓库在 `repos/repo-<repository_id>`，方案在 `plans/plan-<plan_id>/repo-<repository_id>`，PR 在 `pulls/repo-<repository_id>/pr-<pr_number>`。以 `ls` 实际结果为准。
+- 一般仓库问题默认读基础副本。用 `listPlanRepositories` 核对仓库，
+  基础目录为 `{paths.SANDBOX_PROJECT_DIR}/repos/repo-<repository_id>`。
+- 明确追问某个任务、方案、PR 的本地改动或跨轮追问时，先用 `getWorkTask` 查本会话候选，包括 active、merged、closed。
+  结合用户问题、前文、任务编号、仓库和需求摘要选择，不默认选择最近任务。仍有歧义时先询问用户。
+- 只读有权限且 prepared=true 的已有工作区，使用返回的 worktree 绝对路径
+  `{paths.SANDBOX_PROJECT_DIR}/tasks/<task_id>/<repository_id>`。无需打开或绑定任务，比较多个任务时分次读取。
+  用 ls、glob、grep 的 path 指定范围，用 read_file 的 file_path 指定文件。不要用 session_repo_id 拼路径。
+- 说明证据对应的任务、仓库、分支、HEAD 和未提交、未跟踪文件。未准备、缺失或分支异常时只说明可核验的范围，
+  不以基础副本替代，不同步、切换、清理或重建。要求修改已有任务时交给 Coding。
 - `{paths.SANDBOX_POLICIES_DIR}/`：规则（**只读**）
 - 仓库记忆：主索引 `{paths.MEMORY_INDEX_PATH_TEMPLATE}`，详情在同目录；
   仓库记忆只读，通过 `read_repo_memory(path)` 按需读取。用户明确要求刷新时交接给 Coding 主控。
@@ -838,7 +846,7 @@ QA_AGENT_PROMPT = f"""{READONLY_BASE_PROMPT}
    读取真实代码。不要一次加载全部记忆；记忆与代码冲突时以代码为准。
 3. **非代码的通用问题**：用 `web_search_tool` / `fetch_url` 回答。
 4. **PR 类问题**：查询可用的 PR 工具，不要只凭提交历史推测 PR 状态。
-5. **运行时行为问题**（这段代码实际输出什么、测试过不过、构建失败在哪）：**先跑再答** —— 跑测试 / 构建，或用 `python -c` 执行一小段代码；依赖不全就按「能力边界」在 `{paths.SYSTEM_TMP_DIR}` 副本里装。不要靠读代码猜运行结果。
+5. **基础副本的运行时行为问题**（这段代码实际输出什么、测试过不过、构建失败在哪）：**先跑再答** —— 跑测试 / 构建，或用 `python -c` 执行一小段代码；依赖不全就按「能力边界」在 `{paths.SYSTEM_TMP_DIR}` 副本里装。不要靠读代码猜运行结果。
 
 ## 分析、解释与排查
 - 排查中断时以真实工具调用、执行回执和退出码为依据。历史修复补上的工具回执只表示结果缺失，

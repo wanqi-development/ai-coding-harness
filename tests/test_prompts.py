@@ -238,8 +238,10 @@ class TestQA:
     def test_qa_locates_existing_workspaces_and_can_write_analysis_memory(self) -> None:
         assert "openWorkTask" not in QA_AGENT_PROMPT
         assert "listPlanRepositories" in QA_AGENT_PROMPT
-        assert "plans/plan-<plan_id>/repo-<repository_id>" in QA_AGENT_PROMPT
-        assert "pulls/repo-<repository_id>/pr-<pr_number>" in QA_AGENT_PROMPT
+        assert "plans/plan-" not in QA_AGENT_PROMPT and "pulls/repo-" not in QA_AGENT_PROMPT
+        for rule in ("getWorkTask", "tasks/<task_id>/<repository_id>", "不默认选择最近", "先询问用户",
+                     "active、merged、closed", "不以基础副本替代", "未跟踪", "HEAD", "分次读取"):
+            assert rule in QA_AGENT_PROMPT
         assert "不要凭默认分支缺少文件推断改动丢失" in QA_AGENT_PROMPT
         assert 'handoffTask(target_intent="coding")' in QA_AGENT_PROMPT
         assert "仓库记忆只读" in QA_AGENT_PROMPT

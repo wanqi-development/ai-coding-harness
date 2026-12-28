@@ -111,12 +111,17 @@ def build_execute_tool(
 ) -> BaseTool:
     default_binding = session_repo_id
 
-    @tool("execute", args_schema=ExecuteInput)
+    description = (
+        "基础仓库可执行只读分析。任务查询使用 getWorkTask 返回的绝对路径，每次仅一条 "
+        "git -C <worktree> status、diff 或 log，或以 ls、cat 读取单一路径，不注入环境变量。"
+        if qa_read_only else "在本次指定的仓库目录中执行命令。需要测试凭证时，通过 required_env 声明变量名。"
+    )
+
+    @tool("execute", args_schema=ExecuteInput, description=description)
     async def execute(
         command: str, runtime: ToolRuntime, timeout: int | None = None, required_env: list[str] | None = None,
         env_hints: dict[str, EnvironmentHint] | None = None, session_repo_id: int | None = None,
     ) -> ToolMessage:
-        """在本次指定的仓库目录中执行命令。需要测试凭证时，通过 required_env 声明变量名。"""
 
         def error(message: str) -> ToolMessage:
             return ToolMessage(

@@ -296,13 +296,15 @@ class TestMiddlewareAssembly:
         assert [(r["session_repo_id"], r["repository_id"], r["checkout_subdir"]) for r in listing] == [
             (17, 2, "repos/repo-2"), (18, 3, "repos/repo-3"),
         ]
+        assert "merged" in tools["getWorkTask"].description
+        assert "git -C" in tools["execute"].description
         prompt = qa["system_prompt"]
         assert "/session/project/" in prompt and "openWorkTask" not in prompt
         assert "唯一可写" not in prompt and "sync_repo_code" not in prompt
         boundary = next(item for item in qa["middleware"] if isinstance(item, BoundaryMiddleware))
         policy = boundary._policy
         assert policy.execution_cwd == policy.project_root == boundary._approval.repo_dir == "/session/project"
-        for directory in ("repos/repo-2", "repos/repo-3", "plans/plan-84/repo-2", "pulls/repo-2/pr-39"):
+        for directory in ("repos/repo-2", "repos/repo-3", "tasks/84/2", "tasks/39/2"):
             path = f"/session/project/{directory}"
             for name in ("ls", "grep", "glob", "read_file"):
                 assert policy.check_tool(name, {"path": path, "file_path": f"{path}/file"}) is None
