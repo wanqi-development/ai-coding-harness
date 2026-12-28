@@ -10,7 +10,9 @@
 from __future__ import annotations
 
 from dataclasses import replace
+from types import SimpleNamespace
 from typing import Any
+from unittest.mock import AsyncMock
 
 import pytest
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
@@ -341,8 +343,17 @@ class TestOrdering:
 
 @pytest.mark.parametrize("description", ["仅提交已有改动", "实施方案并提交推送", "按报告 #8 修复现有版本"])
 async def test_coder_dispatch_uses_description_and_does_not_mutate_plan(use_state, description):
-    task = TaskContext(1, 1, "/repo", task_id=16, plan_id=4, operation="deliver")
+    task = TaskContext(1, 1, "/repo/tasks/16/7", task_id=16, plan_id=4,
+                       branch="harness/task-16-repo-7", operation="deliver")
     turn = bound_context(task)
+    session = turn.session
+    session.target_binding.repository_id = 7
+    session.repo = SimpleNamespace(web_url="https://gitee.com/owner/repo")
+    session.get_repository = {1: session.target_binding}.__getitem__
+    session.for_repository = {1: session}.__getitem__
+    run = AsyncMock(return_value=SimpleNamespace(exit_code=0))
+    turn.workspace.sandbox.run = run
+    turn.bind_workspace(session, turn.workspace.with_task(task, {"base_commit": "a" * 40}))
     turn.plan.bind(4, delivery_only=True)
     var_child_runnable_config.set(tool_config(turn))
     request = _request("task", None)
@@ -353,9 +364,10 @@ async def test_coder_dispatch_uses_description_and_does_not_mutate_plan(use_stat
     async def delegate(call):
         assert call.tool_call["args"] == {"subagent_type": "coder", "description": description}
         write = _request("edit_file", None)
-        write.tool_call["args"] = {"file_path": "/repo/README.md"}
+        write.tool_call["args"] = {"file_path": task.repo_dir + "/README.md"}
         return await BoundaryMiddleware(policy_for("coder", project_root_override="/repo")).awrap_tool_call(write, handler)
 
     result = await DelegationGateMiddleware().awrap_tool_call(request, delegate)
     assert result.status != "error" and handler.calls == 1
+    run.assert_awaited_once()
     assert turn.plan.checkpoint() == before
