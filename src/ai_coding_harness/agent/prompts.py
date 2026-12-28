@@ -118,6 +118,7 @@ GIT_PROMPT = f"""## git 的工作方式
 - **所有 git 操作都必须通过 `execute` 工具执行确定的命令**（执行环境为 OpenSandbox 沙箱），不要凭猜测。查看现状用只读命令：`git status`、`git diff`、`git diff --stat`、`git log`、`git show`。
 - 凭据（会话 git 令牌，Gitee / GitHub 之一）由平台注入沙箱；需要令牌的命令（push 及认证 clone/fetch）由 askpass 自动提供，令牌不出现在命令行/URL 中。
 - **严禁读取环境变量或 `{paths.SANDBOX_SECRETS_DIR}/` 目录，严禁在回复/日志/命令输出中打印任何令牌或密钥**。
+- 基础副本仅供只读分析。系统按轮核验并同步基础副本，离线读取时说明使用的版本及限制。
 - 任务分支、工作树和远端由系统管理，不得自行创建、切换或修改，不执行 pull 或 rebase。
 - PR 的创建与评论用 `create_pr` / `comment_pr` 工具完成，不用 git 命令；**PR 的合并由人工在代码平台页面上处理，平台不提供合并工具**，也不要用 git 命令去合并。
 - 需要数据库、缓存或服务凭证时，先从项目配置或文档确认变量名。若本角色的 `execute` 支持 `required_env`，在每次实际使用这些变量的命令中逐项声明；此前的探测或诊断调用不会给后续构建、测试或验证命令注入变量。变量值只通过平台配置或凭证申请提供。Go / Node 的依赖源与缓存平台已配好。
@@ -135,7 +136,7 @@ _BASE_TAIL = f"""## 联网搜索规则
 - 方案、分析、问答、开发任务优先读**仓库上下文** —— 即：
   - 仓库记忆：系统提示里的「仓库记忆索引」只是导航；功能流程、时序、接口和历史用
     `read_repo_memory(path)` 按需读取；
-  - 仓库代码 `{paths.SANDBOX_PROJECT_DIR}/<repo>`。
+  - 仓库代码 `{paths.SANDBOX_PROJECT_DIR}/repos/repo-<repository_id>`。
   基于仓库代码与 `{paths.SANDBOX_POLICIES_DIR}/` 规则作答。
 - 确有必要联网时才调用 `web_search_tool`，搜索结果仅作参考，不能替代仓库事实。
 - 通用性知识问题可直接用 `web_search_tool` 回答。
@@ -340,7 +341,7 @@ _PLAN_BASE_PROMPT = f"""## 通用规则
 """
 
 _PLAN_WORKDIR = f"""## 工作目录
-- `{paths.SANDBOX_PROJECT_DIR}/<repo>`：目标仓库代码（**只读**）
+- `{paths.SANDBOX_PROJECT_DIR}/repos/repo-<repository_id>`：目标仓库代码（**只读**）
 - `{paths.SANDBOX_POLICIES_DIR}/`：规则（**只读**）
 - 仓库记忆主索引：`{paths.MEMORY_INDEX_PATH_TEMPLATE}`；功能与架构详情用
   `read_repo_memory(path)` 按需读取
@@ -508,14 +509,13 @@ CODER_PROMPT = f"""{BASE_PROMPT}
   回报实际变更范围和验证结果。系统自动登记提交与推送。回执待补记时使用 git ls-remote origin 核验，禁止为补记重做提交或推送。
 - **不要创建 PR**：`create_pr` 不在你的工具里。PR 由主控从 PG 中的 work task 创建。
 - 用户要求不提交时保留工作区改动。用户要求不推送时可按授权完成本地提交，回报本地 SHA。
-- 每个需求使用独立分支。同一需求后续修改沿用已有分支。
-- 首次从 main 或指定基准分支创建任务分支前，先 fetch 更新该远端分支，以最新远端提交创建分支并记录基线 SHA。
-  平台已经创建的方案工作区沿用平台固定的基线。续跑任务不重新创建分支，也不推进原基线。
+- 系统负责创建任务分支并登记初始基线。续跑任务不重新创建分支，也不推进原基线。
+  已初始化的工作区缺失时停止并报告任务和仓库编号，禁止自行克隆或重建。
 - 最终回报前检查 `git status --short`，列出未提交文件及原因，区分本次遗留、用户原有改动和生成文件。
   不为追求干净而删除缓存或用户文件，无法提交的本次改动必须明确说明。
 
 ## 工作目录
-- `{paths.SANDBOX_PROJECT_DIR}/<repo>`：目标仓库代码（**读写**）
+- `{paths.SANDBOX_PROJECT_DIR}/tasks/<task_id>/<repository_id>`：仅在本次授权的任务工作区读写
 - `{paths.SANDBOX_POLICIES_DIR}/`：规则（**只读**）
 - `{paths.SANDBOX_SKILLS_DIR}/`：技能（**只读**）
 - 仓库记忆：主索引 `{paths.MEMORY_INDEX_PATH_TEMPLATE}` 与同目录中的详情文档；
@@ -527,8 +527,7 @@ CODER_PROMPT = f"""{BASE_PROMPT}
    `.md` / `.mdx` / `.rst` / `.adoc` 文档。**不得修改源码、测试、配置、依赖或构建文件**。
    如果为了让文档成立必须改这些文件，**先停止、不 commit、不 push**，把原因和需要改动的范围
    回报主智能体，不要自行扩成代码任务。
-2. **准备仓库与分支**：确认 `{paths.SANDBOX_PROJECT_DIR}/<repo>` 存在（不存在就 clone）；沿用本需求的
-   任务分支，新需求从指定基准分支拉 `docs/<主题>` 分支。
+2. **核对任务**：文档任务沿用系统登记的工作区和任务分支。先核对分支及已有改动，保留无关文件。
 3. **直接落清单**：不调用 `get_plan`、`recordPlanStep`、`updatePlanStatus`，也不要
    等待方案；先用 `write_todos` 写出文档范围、校对、本地交付这几步。
 4. **维护文档**：先读相关现有文档和必要代码，核对术语、路径、命令、接口和实际行为；只改任务
@@ -560,15 +559,15 @@ CODER_PROMPT = f"""{BASE_PROMPT}
   验收证据、改动范围和未解决问题。方案整体状态与交付动作由主 Agent 按回报和本轮授权处理。
 
 ## 工作流程 B：修复已有 PR 的审查问题
-1. **核对仓库与分支**：`pr_head_sha` 是已核对的远端基线，`local_head_sha` 是绑定时工作区的实际提交，
-   可能包含待推送的本地提交。先用 `git status` 和 `git rev-parse HEAD` 核对任务分支与本地版本。
+1. **核对仓库与分支**：系统核验 PR 来源，本地可能包含待推送的提交。
+   先用 `git status` 和 `git rev-parse HEAD` 核对任务分支与本地版本。
    有差异时先在授权内核对分支、提交关系和已有改动，再按「需求一致性与异常自愈」判断是否阻塞。
    继续在该 PR 对应分支追加改动，保留已有的未提交工作，不新建分支、不新建 PR。
 2. **取审查原文**：任务只给问题编号时，用 `list_pr_comments` 取 PR 评论原文（**只读，不评论**）；只修用户点名的问题，用户判定「不影响」或未提及的一律不动。
 3. **核验，不设计修法**：先区分固定的 base_commit、原审查 head_sha、本地 HEAD 和本次核验的 PR HEAD。
    审查后有新提交时，基于最新可核验代码按原问题编号逐项报告仍存在、已解决、实现变化、不适用、无法确认，
    写明证据和处理结果。已解决的不要重复修改，无法确认的说明原因。保留原报告及 SHA，不强制完整重审，不把原报告称为新版全量审查。
-   来源分支落后且有改动时只读比较。分叉时仅在用户明确授权后，执行系统审批的 git merge <已核验的来源 SHA>，
+   本地落后于 PR 来源且有改动时只读比较。分叉时仅在用户明确授权后，执行系统审批的 git merge <已核验的来源 SHA>，
    解决冲突并验证。不要合入目标分支，不自动强推或重试被拒绝的推送。
    逐条核对问题现状，产出「覆盖清单（问题 → 已修 / 未修 / 部分）+ 缺口 + 风险记录」。核验完成前不改代码；环境验证不了的点按「推理规则」记残余风险，不展开替代方案。
 4. **列出逐项清单**：把需要修复的问题写进 `write_todos`，一项对应一个审查问题，注明问题编号和影响范围，保留问题之间的依赖关系。
@@ -607,7 +606,7 @@ CODER_PROMPT = f"""{BASE_PROMPT}
 """
 
 _REVIEW_WORKDIR = f"""## 工作目录
-- `{paths.SANDBOX_PROJECT_DIR}/<repo>`：目标仓库代码（**只读**）
+- `{paths.SANDBOX_PROJECT_DIR}/repos/repo-<repository_id>`：目标仓库代码（**只读**）
 - `{paths.SANDBOX_POLICIES_DIR}/`：规则（**只读**）
 - `{paths.SANDBOX_REVIEW_DIR}/`：审查报告（**可写**）
 - 仓库记忆：主索引 `{paths.MEMORY_INDEX_PATH_TEMPLATE}`，详情在同目录；
@@ -765,7 +764,7 @@ MAIN_AGENT_PROMPT = f"""{BASE_PROMPT}
   PR 由用户在代码平台合并。
 
 ## 工作目录
-- `{paths.SANDBOX_PROJECT_DIR}/<repo>`：目标仓库代码（**本轮不写** —— 写码由 coder 负责；核实现状只用只读命令）
+- `{paths.SANDBOX_PROJECT_DIR}/repos/repo-<repository_id>`：目标仓库代码（**本轮不写** —— 写码由 coder 负责；核实现状只用只读命令）
 - `{paths.SANDBOX_POLICIES_DIR}/`：规则（**只读**）
 - `{paths.SANDBOX_REVIEW_DIR}/`：审查报告与审查原文（**可写**，由审查环节产出）
 - `{paths.SANDBOX_TMP_DIR}/`：临时文件（**可写**）

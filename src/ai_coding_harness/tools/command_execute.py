@@ -114,7 +114,8 @@ def build_execute_tool(
     description = (
         "基础仓库可执行只读分析。任务查询使用 getWorkTask 返回的绝对路径，每次仅一条 "
         "git -C <worktree> status、diff 或 log，或以 ls、cat 读取单一路径，不注入环境变量。"
-        if qa_read_only else "在本次指定的仓库目录中执行命令。需要测试凭证时，通过 required_env 声明变量名。"
+        if qa_read_only else "在本次指定的仓库目录中执行命令。基础副本只读，任务分支由系统管理，禁止自行切换、重建或 rebase。"
+        "需要测试凭证时，通过 required_env 声明变量名。"
     )
 
     @tool("execute", args_schema=ExecuteInput, description=description)

@@ -22,7 +22,7 @@ CODING_PROMPT = build_main_prompt("https://gitee.com/o/r.git")
 def test_coder_commits_each_step_and_review_fix_and_checks_remaining_changes():
     for text in ("方案每完成一个步骤", "Review 每完成一项实际修复", "再回写 done、commit_sha",
                  "问题编号与 commit SHA", "git status --short", "不使用 `git add .`",
-                 "先 fetch 更新该远端分支", "续跑任务不重新创建分支"):
+                 "系统负责创建任务分支并登记初始基线", "续跑任务不重新创建分支"):
         assert text in CODER_PROMPT
     assert "禁止为补记重复提交或推送" in CODING_PROMPT
     assert "同一模块的几条问题一起改完" not in CODER_PROMPT
@@ -273,7 +273,10 @@ class TestCoder:
         assert "工作流程 C：纯文档直做" in CODER_PROMPT
         assert "不调用 `get_plan`" in CODER_PROMPT
         assert "不得修改源码、测试、配置、依赖或构建文件" in CODER_PROMPT
-        assert "`docs/<主题>` 分支" in CODER_PROMPT
+        assert "文档任务沿用系统登记的工作区和任务分支" in CODER_PROMPT
+        assert "/tasks/<task_id>/<repository_id>" in CODER_PROMPT
+        for obsolete in ("docs/<主题>", "不存在就 clone", "先 fetch 更新该远端分支"):
+            assert obsolete not in CODER_PROMPT
 
     def test_git_only_operations_have_an_authorized_direct_path(self) -> None:
         assert "其它仓库操作" in CODER_PROMPT
