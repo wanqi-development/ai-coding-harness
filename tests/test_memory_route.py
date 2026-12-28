@@ -96,6 +96,7 @@ def _patch_session(monkeypatch: pytest.MonkeyPatch, repo: Any) -> None:
         row = SimpleNamespace(
             id=1,
             public_id=public_id,
+            title=None,
             status="active",
             user_id=None,
         )
