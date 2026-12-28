@@ -45,8 +45,8 @@ bubblewrap。因此项目代码在会话销毁后仍保留；同一会话重建�
 
 > **这张表只管沙箱目录。** 仓库记忆在 StoreBackend 上，不在沙箱里、也不受上表约束：
 > 主索引是 `/memories/<platform>/<owner>/<repo>/index.md`，功能、接口、架构和历史详情在同名目录
-> 目录下。模型正文由 `orchestrate`（coding）写；
-> PR 新增记录与状态由轮首 / 轮末平台同步写。`qa` 与 `plan` 没有写正文的工具。
+> 下。平台从目标分支的固定提交生成共享记忆，角色按需读取。
+> 详见[仓库记忆刷新设计](repository-memory-design.md)。
 > 工具子集见 `tools/register.py` 的 `_FORM_TOOLS`。
 
 > 已有 PR 的审查、回评和继续修改也归 `coding`，因此工具与目录边界不变；差异只来自
@@ -65,8 +65,8 @@ bubblewrap。因此项目代码在会话销毁后仍保留；同一会话重建�
    QA 不调用 `openWorkTask`，不克隆、同步或切换分支。用 `listPlanRepositories` 返回的
    `repository_id` 定位目录，并核对分支及未提交修改。明确的修改请求交给 Coding 绑定工作区。
 4. **出方案不落文件**：方案通过草稿和步骤工具落库，再由 `publishPlan` 发布，不另存一份文件 —— 主控 `plan` 与子智能体
-   `planner` 同形，写工具都已撤掉。仓库记忆另走 `save_repo_memory` /
-   文档级 `save_repo_memory`（StoreBackend），与沙箱文件不是一回事。
+   `planner` 同形，写工具都已撤掉。Coding 主控可按用户明确要求调用 `refreshRepositoryMemory`。
+   平台在共享 Store 发布记忆，任务目录和本地改动保持原样。
 5. **`/ai_coding/output/` 谁也不写**：它**没有回传通路** —— API / 前端一处都不读它，卷也只挂 `project`，写进去的文件随沙箱销毁、用户取不到，落成文件等于把答案藏起来。结论、报告一律进回复；`/ai_coding/tmp/` 是中间过程文件（按角色给，见上表），`/ai_coding/review/` 是审查报告。
 ## 已知缺口
 
@@ -79,7 +79,7 @@ bubblewrap。因此项目代码在会话销毁后仍保留；同一会话重建�
 ## 与 skill 的对应
 
 - `ai-coding-implementation`（coding）：写 `/ai_coding/project`，其余只读 —— 由主控编码形态与 `coder` 执行。
-- `repo-bootstrap-analysis`：project 只读，中间文件写 `/ai_coding/tmp`，**报告进回复、不落文件** —— 执行者（编码形态 / qa / `planner`）口径一致；`planner` 只跑其中的只读部分，产物并入方案。结论最终由 coding 收尾写回仓库记忆。
+- `repo-bootstrap-analysis`：project 只读，中间文件写 `/ai_coding/tmp`，**报告进回复、不落文件** —— 执行者（编码形态 / qa / `planner`）口径一致；`planner` 只跑其中的只读部分，产物并入方案。分析结果留在本轮，共享记忆由平台独立生成。
 - `code-review`：project 只读，写 `/ai_coding/review` + `/ai_coding/tmp` —— 由 `reviewer` 执行。
 
 

@@ -38,7 +38,7 @@ flowchart TD
     C1 -->|"不可用"| C2["error 帧：代码工作区不可用<br/>(前端可点重试)"]
     C1 -->|"可用"| C3["本轮意图已判定<br/>(PR 状态不改写意图)"]
     C2 --> Z2["结束：done"]
-    C3 --> E0["⑤ profile_for(intent) → 形态<br/>加载仓库记忆并注入"]
+    C3 --> E0["⑤ profile_for(intent) → 形态<br/>QA / Plan / Coding 同步 PR<br/>刷新待处理记忆，按需初始化并注入"]
     E0 --> E4
     E4["边界中间件按形态裁工具<br/>越界调用直接拒"]
     E4 --> E5["astream_events：模型 ↔ 工具 循环<br/>(循环守卫 / 错误兜底 / 脱敏)"]
@@ -53,11 +53,7 @@ flowchart TD
 
     F2 --> G0
     F3 --> G0
-    G0["⑥ 把正文与待办落库（assistant 记录）"] --> G1{"本轮形态要沉淀记忆？<br/>(coding)"}
-    G1 -->|"要"| G2["轮末打底：按 Gitee 实况刷新记忆<br/>(文件头 / PR 状态 / 摘老表)"]
-    G1 -->|"不要"| G3["不动记忆"]
-    G2 --> Z5["Worker 写数据库终态，发送 done，释放租约并确认队列任务"]
-    G3 --> Z5
+    G0["⑥ 把正文与待办落库（assistant 记录）"] --> Z5["Worker 写数据库终态，发送 done，释放租约并确认队列任务"]
 
     Z5 -.-> H1{"⑦ 用户接下来做什么"}
     H1 -->|"继续问"| B0
@@ -109,16 +105,15 @@ Watchdog 负责续期。丢失执行租约时，Worker 中止正在执行的任�
 3. Gateway 在写入 `queuing` 记录前静默脱敏 `message` 和 `answers[].other`。正常受理响应不携带匹配提示，聊天输入区和自填区域始终显示固定凭据提示。任务重试只使用脱敏后的载荷。
 4. Worker 核对步骤、消费待澄清记录，并按步骤顺序把回答合并进原始消息。首步选预设时沿用绑定意图，首步自填时用合并后的消息重新识别意图。普通聊天和业务中断恢复仍沿用各自的入口。
 
-`qa` 对仓库工作区只读、不改变 PR，但可把经过代码验证的分析结论、缺口和风险写入仓库记忆，
-其中缺口与风险必须带代码路径或验证提交。
+`qa` 对仓库工作区只读、不改变 PR，按需读取平台发布的共享记忆。
 
 形状与工具子集（`agent/profiles.py` + `tools/register.py`）：
 
 | 意图 | 形态 | 子智能体 | 主控特有的工具 |
 | --- | --- | --- | --- |
-| `qa` | `qa` | —— | 无需绑定任务，使用 `listPlanRepositories` 及只读工具查看当前会话所有已有工作区。可用时查询 PR、读写分析记忆，可写 tmp 取证台账 |
+| `qa` | `qa` | —— | 无需绑定任务，使用 `listPlanRepositories` 及只读工具查看当前会话所有已有工作区。可用时查询 PR、读取仓库记忆，可写 tmp 取证台账 |
 | `plan` | `plan` | —— | PR 只读、`read_repo_memory`、方案 CRUD；不写仓库记忆 |
-| `coding` | `orchestrate` | planner / coder / reviewer | PR 工具、work task 工具、仓库记忆索引/详情写入；`create_pr` 只在主控 |
+| `coding` | `orchestrate` | planner / coder / reviewer | PR 工具、work task 工具、明确要求时调用仓库记忆全量核验；`create_pr` 只在主控 |
 
 ---
 
@@ -173,8 +168,7 @@ flowchart LR
 
 Review 结论只供用户判断，不是 PR 门禁。主控结合当前 work task、最近三个完整轮次、中断消息
 和本轮目标决定是继续修改还是交付 PR。`create_pr` 只校验 `task_id`、最新 commit/head 与
-branch/base，本身幂等：同分支已有未关闭 PR 就复用。每轮真正建成 PR 后，主控才把编号与
-链接写进仓库记忆的「变更记录」（§六）。
+branch/base，本身幂等：同分支已有未关闭 PR 就复用。平台记录 PR 业务状态，目标分支合并后的记忆刷新见 §六。
 
 ---
 
@@ -231,7 +225,9 @@ sequenceDiagram
     SVC->>SVC: 意图分类（口令 → LLM → 回落）→ coding
     SVC->>DB: 写 user 记录（extra.intent=coding）
     SVC->>SBX: ensure_runtime
-    SVC->>MW: 读已有的仓库记忆
+    SVC->>GIT: 同步已登记 PR，分页发现外部合并
+    SVC->>DB: 登记待刷新项，按仓库处理并确认发布
+    SVC->>MW: 按需初始化并读取可信主索引
     SVC->>DB: 读取当前 active work task
     SVC->>MW: 注入当前代码任务；按形态裁工具（越界调用当场拒）
     end
@@ -275,14 +271,11 @@ sequenceDiagram
     end
 
     rect rgb(245, 245, 245)
-    Note over U,GIT: ⑤ 收尾（先呈结论，再写记忆，最后平台打底与落库）
+    Note over U,GIT: ⑤ 收尾（输出结论并落库）
     SVC-->>W: ai 帧（审查结论）
     W->>R: 写入输出事件
     R-->>API: 读取输出事件
     API-->>FE: SSE 转发输出
-    SVC->>DB: 平台按 PR 实况增量写 history/changes.md
-    Note over SVC,DB: 主索引只更新平台维护的 PR 头行
-    SVC->>MW: 轮末打底（按 Gitee 实况再刷一遍）
     SVC->>DB: 写 assistant 记录（正文 + 待办）
     SVC-->>W: 执行结束
     W->>DB: 持久化终态
@@ -308,9 +301,7 @@ sequenceDiagram
 1. **只有 ① 是「用户访问」**（建会话 + 沙箱），②～⑤ 是每一轮的重复动作；⑥ 里的三种操作各自是**独立请求**，
    不是这一轮的一部分。
 2. `POST /chat` 建立 SSE 订阅。浏览器刷新会断开订阅，Worker 继续执行到 ⑤ 收尾。重连时用原 `execution_id` 和 `after` 续读。
-3. **平台与模型各写哪部分**：③ 与 ⑤ 的「轮末打底」是平台在写（文件头 / PR 状态），④ 里主控的
-   `create_pr` 与 ⑤ 里 `save_repo_memory` 是模型在写；coder 只负责 commit + push 与 submission
-   数据 —— 分工见 §六。
+3. **共享记忆由平台发布**。主控负责交付和响应明确的手动刷新请求，Coder 的任务提交只影响工作区与提交回执。普通收尾不写共享记忆。
 
 > 同一张图另有一份 **draw.io 原生文件**：`docs/coding-sequence.drawio`（用 draw.io 直接打开即可编辑，
 > 也可以另存为 `.drawio.svg` 嵌进文档）。它由 `scripts/make_drawio.py` 从同一份数据生成 —— 改图时
@@ -322,14 +313,13 @@ sequenceDiagram
 
 | 时机 | 谁做 | 动什么 |
 | --- | --- | --- |
-| 创建、关闭或定点读取 PR | 平台（`pull_tracking` / `repo_memory_sync`） | 增量更新这一条 PR 的本地状态和记忆 |
-| coding **收尾** | 模型（文档级 `save_repo_memory`） | 主索引的基本信息/目录/架构摘要；缺口、约束、功能流程和时序 |
+| 首次需要仓库上下文 | 平台 | 从配置的 PR 目标分支固定提交生成索引与详情 |
+| 新用户轮次 | QA、Plan、Coding 的轮首服务 | 同步 PR，按仓库处理待刷新的目标分支合并，失败可再试 |
+| 创建、关闭或定点读取 PR | 平台 | 同步业务状态，确认合并时登记待处理项 |
+| 用户明确要求刷新 | Coding 主控 | 调用 `refreshRepositoryMemory(session_repo_id)` 全量核验 |
+| 审批恢复、普通收尾 | 平台 | 不重复执行轮首扫描，不自动写入任务中的改动 |
 
-`plan` 回合入口不刷新 PR 记忆。显式读取 PR 时，按需记录该条 PR。
-
-主索引只保留基本信息、语义目录、压缩架构和记忆目录；功能流程图、时序图、接口与历史在
-子文档中按需加载。「当前缺口」用于判断下一轮该做什么；「变更记录」以 PR 为角度，
-PR 没建成就不写这条。
+详见[仓库记忆刷新设计](repository-memory-design.md)与[验收清单](repository-memory-acceptance.md)。
 
 ---
 
@@ -365,5 +355,5 @@ PR 没建成就不写这条。
 | 中间件（记忆 / 边界 / 委派闸门 / 循环守卫 / 兜底 / 脱敏） | `agent/middleware/*.py`、`infra/circuit.py` |
 | 形态 → 提示词 / 工具 / 子智能体 | `agent/profiles.py`、`agent/prompts.py`、`tools/register.py` |
 | 沙箱与工作区卷 | `sandbox/*.py` |
-| 仓库记忆的写入口径 | `agent/middleware/memory.py`、`agent/middleware/memory_reconcile.py`、`tools/memory.py`、`docs/repo-memory-template.md` |
+| 仓库记忆的写入口径 | `server/turn/pull_sync.py`、`server/repository_memory.py`、`tools/memory.py`、`docs/repository-memory-design.md` |
 | 右侧栏「代码」面板（与沙箱解耦） | `infra/repo_cache.py`、`api/routes/repo.py` |

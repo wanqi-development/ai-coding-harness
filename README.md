@@ -31,7 +31,7 @@
 - **模型路由**：按当前用户和智能体角色选择设置页里的模型行。主智能体不缓存，每轮现建，因此模型配置下一轮生效。
 - **意图判定**：分类模型综合本轮请求和最近对话返回意图。无法确定时由 QA 核对上下文，目标明确就交接，仍有歧义才提问。
 - **仓库记忆**：主索引只保留基本信息、语义目录、压缩架构图和记忆目录；功能流程图、时序图、
-  接口/数据契约和历史放在按需加载的子文档中。主索引每轮注入，详情由智能体按路径读取。
+  接口/数据契约和历史放在按需加载的子文档中。按需初始化并注入可信主索引，详情按路径读取。
   主索引路径统一为 `/memories/<platform>/<owner>/<repo>/index.md`。
 - **装配轴**：`agent/profiles.py` 决定主形态挂哪些工具、子智能体和提示词，避免多套分支漂移。
 - **执行进程**：Gateway 接收 HTTP 请求、提交 Redis Stream 任务并转发 SSE。独立 Agent Worker 执行 LangGraph、模型与工具。Multi Worker 不再提供 inline 入口。详见 [Gateway 与 Worker](docs/asgi-worker-split.md)。
@@ -50,7 +50,7 @@
 
 | 意图 | 形态 | 主要职责 |
 |---|---|---|
-| `qa` | `qa` | 现有代码和功能分析、平台执行诊断、技术问答、普通问答，可保存经过验证的分析记忆 |
+| `qa` | `qa` | 现有代码和功能分析、平台执行诊断、技术问答、普通问答，按需读取共享仓库记忆 |
 | `plan` | `plan` | 新需求澄清、补充或变更需求、独立新 Bug 的修复规划和方案管理，仓库保持只读 |
 | `coding` | `orchestrate` | 主控直接诊断目标项目问题，编排已确认方案执行、原任务回归、PR/Review 修复、明确文档修改和 Git 交付，仓库及 Git 写操作交 Coder |
 | `skill-manager` | `skill-creator` | 技能设计、依赖准备、创建、更新、测试、发布和角色分配 |
@@ -178,18 +178,17 @@ QA 和 Coding 主控可通过 `handoffTask` 指定职责匹配的目标意图，
 
 ## PR、仓库记忆与文件变更
 
-- 每轮查询最近 10 条全部状态 PR，并分页查询完整 open PR；不做跨轮接口缓存。
+- QA、Plan、Coding 的新用户轮次按授权仓库同步 PR，发现合并到目标分支的外部 PR 时登记为
+  `external`，无需创建任务。审批恢复沿用原轮。
 - `pull_requests` 保存 PR 编号、状态、作者、head/base 分支、远端 `head_sha`、已同步
   `synced_head_sha`、来源（`agent / legacy_agent / external / unknown`）和产出它的 `plan_id`。
 - `create_pr` 在平台成功后立即写 PR 表；一个方案可以关联一个或多个替代 PR。
 - 当前 work task 已关联 PR，或用户明确写出 `#N` 时，平台先把工作区安全快进到 PR 最新 `head_sha`。
   工作区脏、远端 force-push 造成分叉或 fetch 失败时直接停止，绝不覆盖用户提交。
-- 新 PR 批量生成摘要后增量写入 `history/changes.md`；已有 PR 只同步变化的状态，并更新主索引头。
-- PR 同步入口只有两个：轮首记忆拦截点、coding 轮末。
-- `save_repo_memory(kind, slug, content, ...)` 按一份语义文档写入；支持 profile、目录、
-  架构、领域、功能、契约、运维、缺口、风险和 ADR。`gaps` / `risks` 必须带代码路径或
-  验证提交作为证据，平台自动更新主索引和领域功能索引。
-- `read_repo_memory(path)` 按主索引路径加载一份文档。主索引已常驻上下文，不提供重复的搜索工具。
+- 共享记忆以用户配置的 PR 目标分支为基准，留空时读取远端默认分支。首次使用按固定提交初始化，
+  合并后按仓库合并处理待刷新项。直接推送、普通对话收尾和未合并的任务改动均不触发自动发布。
+- 用户明确要求时，Coding 主控调用 `refreshRepositoryMemory(session_repo_id)` 全量核验。
+  允许无任务执行，已有任务保持原样。各角色按主索引通过 `read_repo_memory(path)` 读取详情。
 - coding 若创建或更新 PR，本轮文件清单保存到本地代码缓存；刷新或沙箱销毁后仍可查看文件列表和按需 diff。
 
 ## Handoff 内嵌 Run 树
@@ -519,4 +518,5 @@ npm --prefix frontend run build
 - `docs/context-trim-event.md` 记录旧会话裁剪事件的格式。
 - `docs/workspace-directories.md`：工作区目录与权限。
 - `docs/code-platform-pr-api.md`：Gitee/GitHub PR API 差异。
+- [仓库记忆刷新设计](docs/repository-memory-design.md)与[验收清单](docs/repository-memory-acceptance.md)。
 - `docs/repo-memory-template.md`：仓库记忆模板。
