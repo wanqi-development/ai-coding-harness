@@ -79,7 +79,7 @@ async def env(tmp_path):
             return SimpleNamespace(stdout=out, exit_code=0)
 
         sandbox.run = AsyncMock(side_effect=run)
-        runtime = Workspace(sandbox, build_composite_backend(Mock(), store, settings.memories_prefix),
+        runtime = Workspace(sandbox, build_composite_backend(Mock(), store),
                             TaskContext(session.db_id, db.binding_id, "/test", operation="verify"))
         workspaces = Mock(resolve_repository_base=AsyncMock(return_value=("main", COMMIT)))
         model = Mock(ainvoke=AsyncMock(return_value=reply(response())))

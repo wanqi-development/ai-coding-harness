@@ -218,7 +218,7 @@ async def test_real_graph_routes_parallel_commands_and_restores_base(tmp_path):
 
         sandbox = SimpleNamespace(id="s", generation=0, run=run)
         backend = OpenSandboxBackend(sandbox, cwd=settings.sandbox_project_dir)
-        runtime = SandboxRuntime(sandbox, build_composite_backend(backend, store, settings.memories_prefix))
+        runtime = SandboxRuntime(sandbox, build_composite_backend(backend, store))
         manager = SimpleNamespace(workspaces=WorkspaceManager(settings=settings, database=db, store=store, safety=None))
         turn = _context(db, manager)
         turn.runtime = runtime

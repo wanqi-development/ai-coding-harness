@@ -313,7 +313,7 @@ class SessionManager:
             if isinstance(getattr(backend, "default", None), OpenSandboxBackend):
                 backend = build_composite_backend(
                     OpenSandboxBackend(runtime.sandbox, safety=self._safety, cwd=settings.sandbox_project_dir),
-                    self._store, settings.memories_prefix,
+                    self._store,
                 )
             runtime = SandboxRuntime(runtime.sandbox, backend, getattr(runtime, "credential_version", 0))
         main_context = MiddlewareContext(
@@ -554,7 +554,6 @@ class SessionManager:
             backend = build_composite_backend(
                 OpenSandboxBackend(sandbox, safety=self._safety),
                 self._store,
-                self._settings.memories_prefix,
             )
 
             # 回填 sandbox_id / 卷名：既是「下次优先重连」的依据，也是删会话时的回收线索

@@ -90,7 +90,7 @@ class WorkspaceManager:
     def _workspace(self, runtime: SandboxRuntime, task: TaskContext) -> Workspace:
         backend = build_composite_backend(
             OpenSandboxBackend(runtime.sandbox, safety=self._safety, cwd=task.repo_dir),
-            self._store, self._settings.memories_prefix,
+            self._store,
         )
         return Workspace(runtime.sandbox, backend, task)
 
