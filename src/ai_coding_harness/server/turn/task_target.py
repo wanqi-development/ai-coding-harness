@@ -95,7 +95,10 @@ async def bind_work_target(manager, database, records, session, runtime, target:
             current.base_commit = current.pull.head_sha
         if not all(value.strip() for value in (current.branch, current.base_ref, current.base_commit)):
             raise ValueError("任务工作区缺少分支或基准提交，不能标记为已准备。")
-        current.prepared = True
+        if number:
+            current.prepared = True
+        elif not current.prepared:
+            raise ValueError("任务工作树尚未完成准备，不能绑定。")
         await db.flush()
         await db.refresh(current)
         payload = dao.task_repository_payload(current, await dao.submissions_for(db, current.task_id, key))
