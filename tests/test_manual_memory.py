@@ -6,8 +6,6 @@ from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
-import pytest
-from pydantic import ValidationError
 from sqlalchemy import select
 
 from ai_coding_harness.agent.middleware.memory import build_memory_middleware
@@ -95,8 +93,9 @@ async def test_multiple_repositories_requires_binding_and_preserves_active_task(
     tool = tools(env, session, runtime)["refreshRepositoryMemory"]
     assert tool.args["session_repo_id"]["description"]
     for args in ({}, {"session_repo_id": 0}, {"session_repo_id": True}, {"session_repo_id": other, "branch": "work"}):
-        with pytest.raises(ValidationError):
-            await tool.ainvoke(args, config=tool_config(turn))
+        error = json.loads(await tool.ainvoke(args, config=tool_config(turn)))
+        assert error["ok"] is False and error["code"] == "INVALID_ARGUMENTS"
+        assert "work" not in str(error)
     assert "未绑定" in await tool.ainvoke({"session_repo_id": 9999}, config=tool_config(turn))
     env.model.ainvoke.assert_not_awaited()
     assert (await refresh(env, turn))["updated"]
@@ -117,11 +116,11 @@ async def test_no_write_with_wrong_actor_role_or_revoked_binding(env):  # noqa: 
     assert denied["status"] == "unavailable"
     async with env.db.session() as db:
         (await db.get(User, env.user_id)).is_active = False
-    assert (await refresh(env, turn))["status"] == "unavailable"
+    assert (await refresh(env, turn))["details"]["status"] == "unavailable"
     async with env.db.session() as db:
         (await db.get(User, env.user_id)).is_active = True
         await db.delete(await db.get(SessionRepository, env.db.binding_id))
-    assert (await refresh(env, turn))["status"] == "unavailable"
+    assert (await refresh(env, turn))["details"]["status"] == "unavailable"
     env.service.workspaces.resolve_repository_base.assert_not_awaited()
     env.model.ainvoke.assert_not_awaited()
 
@@ -146,14 +145,14 @@ async def test_failure_uses_only_a_trusted_same_branch_version(env):  # noqa: F8
     assert (await refresh(env, turn))["updated"]
     env.model.ainvoke.side_effect = RuntimeError("raw private error")
     failed = await refresh(env, turn)
-    assert not failed["updated"] and "生成" in failed["reason"] and "raw private" not in str(failed)
+    assert not failed["details"]["updated"] and "生成" in failed["message"] and "raw private" not in str(failed)
     body = await inject(env, turn)
     assert "旧版" in body and "Python" in body
     assert "旧版" in await inject(env, TurnContext(env.session, env.runtime, TurnRequest()))
     env.settings.gitee_base_branch = "release"
     env.service.workspaces.resolve_repository_base.side_effect = ValueError("raw private error")
     failed = await refresh(env, turn)
-    assert "目标分支" in failed["reason"] and failed["base_ref"] == "release"
+    assert "目标分支" in failed["message"] and failed["details"]["base_ref"] == "release"
     body = await inject(env, turn)
     assert "Python" not in body and "直接核验代码" in body
     assert await env.store.aget(MEMORIES_NAMESPACE, env.key)
@@ -167,7 +166,7 @@ async def test_refresh_timeout_does_not_retry_generation_on_next_model_call(env)
     env.model.ainvoke.side_effect = slow
     turn = TurnContext(env.session, env.runtime, TurnRequest())
     failed = await refresh(env, turn)
-    assert "超时" in failed["reason"] and not failed["updated"]
+    assert "超时" in failed["message"] and not failed["details"]["updated"]
     assert "直接核验代码" in await inject(env, turn)
     env.model.ainvoke.assert_awaited_once()
 
@@ -198,7 +197,7 @@ async def test_concurrent_auto_and_manual_share_generation_claim(env, monkeypatc
     try:
         await asyncio.wait_for(started.wait(), timeout=5)
         report = await refresh(env, unbound(env))
-        assert report["status"] == "busy" and not report["updated"]
+        assert report["details"]["status"] == "busy" and not report["details"]["updated"]
     finally:
         finish.set()
     assert await worker == {env.rid: "ready"}

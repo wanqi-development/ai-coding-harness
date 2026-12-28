@@ -82,7 +82,7 @@ class WorkspaceBindingService:
                 raise ValueError("审批工作区身份已变化")
             return scoped, workspace
         except ValueError as exc:
-            raise ValueError(f"无法核对审批对应的{kind}工作区，未执行 Git 操作。请核对原任务与分支后重新发起请求。") from exc
+            raise ValueError(f"无法核对审批对应的{kind}工作区，未执行 Git 操作。") from exc
 
     async def bind_tool(
         self, context: TurnContext, values: dict[str, Any], *, call_id: str | None, terms: tuple[str, ...],

@@ -17,6 +17,7 @@ from ai_coding_harness.agent.profiles import (
     SKILL_CREATOR_FORM,
 )
 from ai_coding_harness.config import Settings
+from ai_coding_harness.core.tool_errors import invalid_arguments, tool_error
 from ai_coding_harness.db import Database
 from ai_coding_harness.infra.temporary_credentials import TemporaryCredentials
 from ai_coding_harness.server.pull_tracking import PullTracker
@@ -99,10 +100,11 @@ def _require(tools: list[BaseTool], available: bool, message: str) -> list[BaseT
         return tools
 
     async def unavailable(**kwargs: Any) -> str:
-        return message
+        return tool_error("SERVICE_UNAVAILABLE", message)
 
     return [StructuredTool.from_function(
         name=item.name, description=item.description, args_schema=item.args_schema, coroutine=unavailable,
+        handle_validation_error=invalid_arguments,
     ) for item in tools]
 
 

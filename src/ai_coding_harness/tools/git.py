@@ -26,7 +26,7 @@ from ai_coding_harness.core.codeplatform import (
     parse_pr_url,
     parse_repo_url,
 )
-from ai_coding_harness.core.tool_errors import tool_error
+from ai_coding_harness.core.tool_errors import invalid_arguments, tool_error
 from ai_coding_harness.db import Database, dao
 from ai_coding_harness.server.git_receipts import reconcile_git
 from ai_coding_harness.server.plan_delivery import list_repository_stages
@@ -202,7 +202,7 @@ def build_pr_tools(
             pull = await active_tracker.record(data, source=source, plan_id=plan_id, mark_synced=mark_synced)
         except Exception:
             logger.exception("PR 已创建但登记失败：%s/%s#%s", active_repo.owner, active_repo.repo, number)
-            return f"PR 已创建，但登记到归属表失败（#{number}）。请检查数据库。", None
+            return f"PR 已创建，但登记到归属表失败（#{number}）。", None
         return None, pull.id
 
     @tool(args_schema=CreatePullRequestArgs)
@@ -229,21 +229,18 @@ def build_pr_tools(
         context = current_turn()
         active_repo, active_client, _active_tracker = active_target()
         if active_repo is None or active_client is None:
-            return "当前轮次没有匹配的仓库工作区，PR 工具未执行。"
+            return tool_error("REPOSITORY_MISMATCH", "当前轮次没有匹配的仓库工作区，PR 工具未执行。")
         state = context.pr if context else None
         bound = context.task if context else None
         work_task_id: int | None = None
         if work_task_ctx is not None:
             if context is None or context.session.db_id != session_id:
-                return "当前轮次没有匹配的会话，PR 创建未执行。"
+                return tool_error("SESSION_MISMATCH", "当前轮次没有匹配的会话，PR 创建未执行。")
             if task_id is None:
-                return (
-                    "创建 PR 被拒绝：主控必须传入 task_id；"
-                    "分支和目标分支从 PG 任务记录读取。"
-                )
+                return tool_error("TASK_REQUIRED", "创建 PR 被拒绝：主控必须传入 task_id。")
             active_task = context.task
             if active_task is None or active_task.task_id != task_id:
-                return "创建 PR 被拒绝：任务与本轮绑定不一致。"
+                return tool_error("PR_CREATE_BLOCKED", "创建 PR 被拒绝：任务与本轮绑定不一致。")
             try:
                 links = await refresh_task_pulls(work_task_ctx.database, context.session,
                                                  task_id=task_id, settings=settings, binding_id=active_task.session_repo_id)
@@ -253,28 +250,28 @@ def build_pr_tools(
                             db, session=context.session, session_repo_id=active_task.session_repo_id, task_id=task_id,
                         )
                         if row is None or not row.pull or row.pull.id != links[active_task.session_repo_id]:
-                            return "创建 PR 被拒绝：关联 PR 已变化。"
+                            return tool_error("PR_CREATE_BLOCKED", "创建 PR 被拒绝：关联 PR 已变化。")
                         if row.pull.state != "open":
-                            return f"关联 PR #{row.pull.number} 已结束，不自动创建替代 PR。"
+                            return tool_error("PR_CREATE_BLOCKED", f"关联 PR #{row.pull.number} 已结束，不自动创建替代 PR。")
                         return f"PR 已存在，直接复用：{row.pull.url}（编号 {row.pull.number}，未新建）"
                 await reconcile_git(work_task_ctx.database, context, remote=True)
             except ValueError as exc:
-                return f"创建 PR 被拒绝：{exc}"
+                return tool_error("PR_CREATE_BLOCKED", f"创建 PR 被拒绝：{exc}")
             except Exception:  # noqa: BLE001 - fail closed without exposing credentials
-                return "创建 PR 被拒绝：无法核验工作区和远端提交，请先补记 Git 回执。"
+                return tool_error("PR_CREATE_BLOCKED", "创建 PR 被拒绝：无法核验工作区和远端提交。")
             async with work_task_ctx.database.session() as db:
                 row = await dao.get_task_repository(
                     db, session=context.session, session_repo_id=active_task.session_repo_id, task_id=task_id,
                 )
                 if row is None or row.task.plan_id != active_task.plan_id:
-                    return f"创建 PR 被拒绝：当前仓库没有任务 #{task_id}。"
+                    return tool_error("PR_CREATE_BLOCKED", f"创建 PR 被拒绝：当前仓库没有任务 #{task_id}。")
                 submissions = await dao.submissions_for(db, row.task_id, row.session_repo_id)
                 if active_task.plan_id is not None:
                     if state is None or (
                         bound is None or bound.plan_id != active_task.plan_id
                         or session_id is None
                     ):
-                        return "创建 PR 被拒绝：本轮没有匹配的方案执行上下文。"
+                        return tool_error("PR_CREATE_BLOCKED", "创建 PR 被拒绝：本轮没有匹配的方案执行上下文。")
                     stages = await list_repository_stages(
                         db, session_id=session_id, plan_id=bound.plan_id,
                     )
@@ -282,52 +279,45 @@ def build_pr_tools(
                         stage.binding.id == bound.session_repo_id and stage.verified
                         for stage in stages
                     ):
-                        return "创建 PR 被拒绝：当前仓库仍有步骤未验收。"
+                        return tool_error("PR_CREATE_BLOCKED", "创建 PR 被拒绝：当前仓库仍有步骤未验收。")
             if active_task.branch is not None and (
                 row.branch, row.base_ref
             ) != (active_task.branch, active_task.base_ref):
-                return "创建 PR 被拒绝：任务分支与当前方案工作区不一致。"
+                return tool_error("PR_CREATE_BLOCKED", "创建 PR 被拒绝：任务分支与当前方案工作区不一致。")
             if not submissions:
-                return "创建 PR 被拒绝：任务还没有 coder 提交记录。"
+                return tool_error("PR_CREATE_BLOCKED", "创建 PR 被拒绝：任务还没有 coder 提交记录。")
             if not row.latest_head_sha or not row.latest_commit_sha:
-                return "创建 PR 被拒绝：任务缺少已验证的 commit/head。"
+                return tool_error("PR_CREATE_BLOCKED", "创建 PR 被拒绝：任务缺少已验证的 commit/head。")
             if row.latest_head_sha != row.latest_commit_sha:
-                return "创建 PR 被拒绝：最新提交还没有成功 push。"
+                return tool_error("PR_CREATE_BLOCKED", "创建 PR 被拒绝：最新提交还没有成功 push。")
             if not row.branch or not row.base_ref:
-                return "创建 PR 被拒绝：任务缺少 branch/base_ref。"
+                return tool_error("PR_CREATE_BLOCKED", "创建 PR 被拒绝：任务缺少 branch/base_ref。")
             latest = next((s for s in submissions if s.commit_sha == row.latest_commit_sha), None)
             if latest is None or latest.head_sha != latest.commit_sha:
-                return "创建 PR 被拒绝：最新提交缺少推送证据。"
+                return tool_error("PR_CREATE_BLOCKED", "创建 PR 被拒绝：最新提交缺少推送证据。")
             head = latest.branch.strip()
             base = latest.base_ref.strip()
             if not head or not base:
-                return "创建 PR 被拒绝：最新 submission 缺少 branch/base_ref。"
+                return tool_error("PR_CREATE_BLOCKED", "创建 PR 被拒绝：最新 submission 缺少 branch/base_ref。")
             if row.branch != head or row.base_ref != base:
-                return (
-                    "创建 PR 被拒绝：任务记录与最新 submission 的 branch/base 不一致"
-                    f"（row={row.branch!r}->{row.base_ref!r}，"
-                    f"submission={head!r}->{base!r}）。"
-                )
+                return tool_error("PR_CREATE_BLOCKED", "创建 PR 被拒绝：任务记录与最新 submission 的 branch/base 不一致。")
             work_task_id = row.task_id
         if not head.strip() or not base.strip():
-            return "创建 PR 被拒绝：缺少 head/base。"
+            return tool_error("PR_CREATE_BLOCKED", "创建 PR 被拒绝：缺少 head/base。")
         if head.strip() == base.strip():
-            return (
-                f"创建 PR 被拒绝：head 与 base 不能相同（{head!r}）。"
-                "请修正任务的 branch/base_ref 后重试。"
-            )
+            return tool_error("PR_CREATE_BLOCKED", "创建 PR 被拒绝：head 与 base 不能相同。")
         try:
             existing = await active_client.find_open_pull(head=head, base=base)
         except (httpx.HTTPError, PrLookupError):
-            return "查询已有 PR 失败，未创建新 PR。"
+            return tool_error("PR_CREATE_BLOCKED", "查询已有 PR 失败，未创建新 PR。")
         data = existing
         if data is None:
             try:
                 data = await active_client.create_pr(title=title, head=head, base=base, body=body)
             except httpx.HTTPStatusError as exc:
-                return f"创建 PR 失败：HTTP {exc.response.status_code} {exc.response.text[:500]}"
+                return tool_error("PR_CREATE_BLOCKED", f"创建 PR 失败：HTTP {exc.response.status_code}")
         if "error" in data:
-            return f"创建 PR 失败：{data['error']}"
+            return tool_error("PR_CREATE_BLOCKED", "创建 PR 失败，平台返回异常。")
         number = int(data.get("number") or 0)
         warning, pull_id = await register_pull(data, mark_synced=True)
         if number > 0 and state is not None:
@@ -381,10 +371,10 @@ def build_pr_tools(
         """
         _active_repo, active_client, _active_tracker = active_target()
         if active_client is None:
-            return "当前轮次没有匹配的仓库工作区，PR 工具未执行。"
+            return tool_error("REPOSITORY_MISMATCH", "当前轮次没有匹配的仓库工作区，PR 工具未执行。")
         state = current_pr()
         if state is None:
-            return "评论未发布：本轮没有已保存的 PR 审查。"
+            return tool_error("PR_COMMENT_FAILED", "评论未发布：本轮没有已保存的 PR 审查。")
         turn = current_turn()
         binding = turn.session.target_binding
         if not binding or session_repo_id not in (None, binding.id):
@@ -411,9 +401,9 @@ def build_pr_tools(
         try:
             data = await active_client.comment_pr(number=number, body=body)
         except httpx.HTTPStatusError as exc:
-            return f"评论失败：HTTP {exc.response.status_code} {exc.response.text[:500]}"
+            return tool_error("PR_COMMENT_FAILED", f"评论失败：HTTP {exc.response.status_code}")
         if "error" in data:
-            return f"评论失败：{data['error']}"
+            return tool_error("PR_COMMENT_FAILED", "评论失败，平台返回异常。")
         return f"评论已发布：{data.get('html_url')}"
 
     @tool(args_schema=PullRequestNumberArgs)
@@ -428,13 +418,13 @@ def build_pr_tools(
         """
         _active_repo, active_client, _active_tracker = active_target()
         if active_client is None:
-            return "当前轮次没有匹配的仓库工作区，PR 工具未执行。"
+            return tool_error("REPOSITORY_MISMATCH", "当前轮次没有匹配的仓库工作区，PR 工具未执行。")
         try:
             data = await active_client.list_pull_comments(number=number)
         except httpx.HTTPStatusError as exc:
-            return f"获取 PR 评论失败：HTTP {exc.response.status_code} {exc.response.text[:300]}"
+            return tool_error("PR_QUERY_FAILED", f"获取 PR 评论失败：HTTP {exc.response.status_code}")
         if isinstance(data, dict):
-            return f"获取 PR 评论失败：{data.get('error', '接口返回了非列表结果')}"
+            return tool_error("PR_QUERY_FAILED", "获取 PR 评论失败，平台返回异常。")
         return _format_pr_comments(data)
 
     @tool(args_schema=GetPullRequestArgs)
@@ -451,7 +441,7 @@ def build_pr_tools(
         """
         active_repo, _active_client, active_tracker = active_target()
         if active_repo is None:
-            return "当前轮次没有匹配的仓库工作区，PR 工具未执行。"
+            return tool_error("REPOSITORY_MISMATCH", "当前轮次没有匹配的仓库工作区，PR 工具未执行。")
         normalized = _normalize_source(source, active_repo.platform)
 
         # 1) PR 链接 → 单个 PR 详情
@@ -469,27 +459,27 @@ def build_pr_tools(
                     target = build_git_client(settings, _spec_for(settings, active_repo, platform, owner, name))
                     data = await target.get_pull(owner=owner, repo=name, number=number)
             except PrLookupError as exc:
-                return f"获取 PR 失败：{exc}"
+                return tool_error("PR_QUERY_FAILED", f"获取 PR 失败：{exc}")
             except httpx.HTTPError:
-                return "获取 PR 失败，请检查平台连接和权限。"
+                return tool_error("PR_QUERY_FAILED", "获取 PR 失败。")
             if not isinstance(data, dict) or data.get("error") or str(data.get("number")) != str(number):
-                return "获取 PR 失败：平台未返回指定 PR。"
+                return tool_error("PR_QUERY_FAILED", "获取 PR 失败：平台未返回指定 PR。")
             return _format_pr(data)
 
         # 2) 仓库 → PR 列表
         try:
             platform, owner, name = parse_repo_url(normalized)
         except ValueError:
-            return f"无法解析：{source}（应为仓库地址或 PR 链接）"
+            return tool_error("PR_QUERY_FAILED", "无法解析仓库地址或 PR 链接。")
         target = build_git_client(
             settings, _spec_for(settings, active_repo, platform, owner, name)
         )
         try:
             pulls = await target.list_pulls(owner=owner, repo=name, state=state)
         except httpx.HTTPStatusError as exc:
-            return f"获取 PR 列表失败：HTTP {exc.response.status_code} {exc.response.text[:300]}"
+            return tool_error("PR_QUERY_FAILED", f"获取 PR 列表失败：HTTP {exc.response.status_code}")
         if isinstance(pulls, dict) and "error" in pulls:
-            return f"获取 PR 列表失败：{pulls['error']}"
+            return tool_error("PR_QUERY_FAILED", "获取 PR 列表失败，平台返回异常。")
         if not pulls:
             return f"{owner}/{name} 没有符合条件的 PR。"
         return _format_pr_list(owner, name, pulls)
@@ -506,30 +496,27 @@ def build_pr_tools(
         """
         _active_repo, active_client, active_tracker = active_target()
         if active_client is None:
-            return "当前轮次没有匹配的仓库工作区，PR 工具未执行。"
+            return tool_error("REPOSITORY_MISMATCH", "当前轮次没有匹配的仓库工作区，PR 工具未执行。")
         if active_tracker is not None:
             try:
                 _, current = await active_tracker.lookup(number)
             except PrLookupError as exc:
-                return f"关闭 PR 失败：{exc}"
+                return tool_error("PR_CLOSE_FAILED", f"关闭 PR 失败：{exc}")
             if current.state != "open":
                 return f"PR #{number} 已结束（{current.state}），未重复关闭。"
         if comment.strip():
             try:
                 posted = await active_client.comment_pr(number=number, body=comment)
             except httpx.HTTPStatusError as exc:
-                return (
-                    f"关闭 PR 失败：发布评论出错 "
-                    f"HTTP {exc.response.status_code} {exc.response.text[:300]}"
-                )
+                return tool_error("PR_CLOSE_FAILED", f"关闭 PR 失败：发布评论出错 HTTP {exc.response.status_code}")
             if isinstance(posted, dict) and "error" in posted:
-                return f"关闭 PR 失败：发布评论出错 {posted['error']}"
+                return tool_error("PR_CLOSE_FAILED", "关闭 PR 失败：发布评论出错，平台返回异常。")
         try:
             data = await active_client.close_pull(number=number)
         except httpx.HTTPStatusError as exc:
-            return f"关闭 PR 失败：HTTP {exc.response.status_code} {exc.response.text[:500]}"
+            return tool_error("PR_CLOSE_FAILED", f"关闭 PR 失败：HTTP {exc.response.status_code}")
         if isinstance(data, dict) and "error" in data:
-            return f"关闭 PR 失败：{data['error']}"
+            return tool_error("PR_CLOSE_FAILED", "关闭 PR 失败，平台返回异常。")
         if active_tracker is not None:
             try:
                 _, current = await active_tracker.lookup(number)
@@ -539,4 +526,7 @@ def build_pr_tools(
                 return f"已发送关闭请求，PR #{number} 当前状态为 {current.state}。"
         return f"PR #{number} 已关闭"
 
-    return [create_pr, comment_pr, list_pr_comments, get_pr_info, close_pr]
+    tools = [create_pr, comment_pr, list_pr_comments, get_pr_info, close_pr]
+    for item in tools:
+        item.handle_validation_error = invalid_arguments
+    return tools

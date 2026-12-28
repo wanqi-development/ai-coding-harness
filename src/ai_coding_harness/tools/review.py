@@ -29,7 +29,7 @@ from ai_coding_harness.agent.turn_context import (
 )
 from ai_coding_harness.config import Settings
 from ai_coding_harness.core.codeplatform import Platform, RepoSpec
-from ai_coding_harness.core.tool_errors import tool_error
+from ai_coding_harness.core.tool_errors import invalid_arguments, tool_error
 from ai_coding_harness.db import Database, dao
 from ai_coding_harness.db.models import TaskSubmission
 from ai_coding_harness.server.pull_tracking import PullTracker
@@ -141,9 +141,9 @@ async def _prepare_review_target(
         )
         pull, tracked = await tracker.lookup(number)
     except (httpx.HTTPError, PrLookupError):
-        raise ReviewTargetError(f"无法读取 PR #{number}，请检查仓库权限和代码平台连接。") from None
+        raise ReviewTargetError(f"无法读取 PR #{number}。") from None
     if "error" in pull:
-        raise ReviewTargetError(f"无法读取 PR #{number}，请检查仓库权限和代码平台连接。")
+        raise ReviewTargetError(f"无法读取 PR #{number}。")
     base, head = pull.get("base"), pull.get("head")
     if not isinstance(base, dict) or not isinstance(head, dict):
         raise ReviewTargetError(f"PR #{number} 的平台快照缺少 base/head，无法开始审查。")
@@ -331,7 +331,7 @@ def build_review_tools(ctx: ReviewContext) -> list[BaseTool]:
         active = active_context()
         state = current_pr()
         if active is None or number <= 0 or active.pr_client is None or state is None:
-            return "无法准备 PR 审查：请在审查轮传入有效的 PR 编号。"
+            return tool_error("REVIEW_TARGET_REQUIRED", "无法准备 PR 审查：缺少有效的审查上下文或 PR 编号。")
         binding = current_turn().session.target_binding
         if binding is None or session_repo_id not in (None, binding.id):
             return tool_error("REPOSITORY_MISMATCH", "审查与目标仓库不一致。")
@@ -342,7 +342,7 @@ def build_review_tools(ctx: ReviewContext) -> list[BaseTool]:
                 try:
                     target = await _prepare_review_target(active, state, number, active.pr_client)
                 except ReviewTargetError as exc:
-                    return str(exc)
+                    return tool_error("REVIEW_TARGET_REQUIRED", str(exc))
                 state.review_targets[key] = target
         git = f"git -C {target.snapshot_dir}"
         return (
@@ -371,10 +371,10 @@ def build_review_tools(ctx: ReviewContext) -> list[BaseTool]:
         Do not report a review as complete until the report and findings are ready.
         """
         if stage not in {"local", "pr"}:
-            return "审查未保存：stage 必须是 local 或 pr。"
+            return tool_error("REVIEW_SAVE_FAILED", "审查未保存：stage 必须是 local 或 pr。")
         active = active_context()
         if active is None:
-            return "审查未保存：当前轮次没有匹配的工作区。"
+            return tool_error("REVIEW_SAVE_FAILED", "审查未保存：当前轮次没有匹配的工作区。")
         state = current_pr()
         target = None
         turn = current_turn()
@@ -396,7 +396,7 @@ def build_review_tools(ctx: ReviewContext) -> list[BaseTool]:
                 if target is None:
                     return tool_error("REVIEW_TARGET_REQUIRED", "审查未保存，目标仓库的 PR 缺少快照。")
         if not report_markdown.strip():
-            return "审查未保存：report_markdown 不能为空。"
+            return tool_error("REVIEW_SAVE_FAILED", "审查未保存：report_markdown 不能为空。")
         plan_id = active.plan_id
         if state is not None:
             if bound := current_task():
@@ -473,7 +473,7 @@ def build_review_tools(ctx: ReviewContext) -> list[BaseTool]:
                 )
                 payload = {**dao.review_payload(review, items), **origin}
         except (TypeError, ValueError) as exc:
-            return f"审查未保存：{exc}"
+            return tool_error("REVIEW_SAVE_FAILED", f"审查未保存：{exc}")
         if state is not None:
             if target:
                 state.reports[key] = review.id
@@ -516,6 +516,8 @@ def build_review_tools(ctx: ReviewContext) -> list[BaseTool]:
     tools = [save_review, getReview]
     if ctx.pr_client is not None or ctx.dynamic:
         tools.append(prepare_pr_review)
+    for item in tools:
+        item.handle_validation_error = invalid_arguments
     return tools
 
 

@@ -12,6 +12,7 @@ from langchain_core.tools import BaseTool, tool
 from pydantic import Field
 
 from ai_coding_harness.agent.turn_context import TurnContext, current_turn
+from ai_coding_harness.core.tool_errors import invalid_arguments, tool_error
 from ai_coding_harness.tools.repository_args import RepositoryArgs
 
 _COMMANDS = (
@@ -95,7 +96,7 @@ def build_environment_tools(
         if len(additional) > 20 or any(
             not _SAFE_COMMAND_NAME.fullmatch(name) for name in additional
         ):
-            return "命令列表无效。最多查询 20 个额外命令名，且只能包含字母、数字、点、下划线、加号或连字符。"
+            return tool_error("INVALID_ARGUMENTS", "命令列表无效。最多查询 20 个额外命令名，且只能包含字母、数字、点、下划线、加号或连字符。")
         requested = list(dict.fromkeys([*_COMMANDS, *additional]))
 
         active_backend = backend
@@ -105,33 +106,25 @@ def build_environment_tools(
             if (not isinstance(turn, TurnContext) or turn.session.db_id <= 0
                     or (session_id is not None and turn.session.db_id != session_id)
                     or (user_id is not None and turn.session.user_id != user_id)):
-                return "未定位目标仓库，无法查询项目环境。"
+                return tool_error("REPOSITORY_MISMATCH", "未定位目标仓库，无法查询项目环境。")
             if qa_read_only:
                 default_backend = getattr(turn.runtime.backend, "default", None)
                 if default_backend is None:
-                    return "QA 当前会话只读工作区不可用。"
+                    return tool_error("WORKSPACE_UNAVAILABLE", "QA 当前会话只读工作区不可用。")
                 active_backend = default_backend
                 active_dir = turn.task.repo_dir if turn.task else repo_dir
             elif turn.task is not None:
                 active_backend = turn.runtime.backend
                 active_dir = turn.task.repo_dir
             else:
-                return "未定位目标仓库，无法查询项目环境。"
+                return tool_error("REPOSITORY_MISMATCH", "未定位目标仓库，无法查询项目环境。")
 
         try:
             result = await active_backend.aexecute(_probe_command(active_dir, requested), timeout=20)
-        except Exception as exc:  # noqa: BLE001 - probe failure is returned as diagnostic data
-            return json.dumps({
-                "checked_at": datetime.now(UTC).isoformat(),
-                "scope": "target project execution sandbox",
-                "probe_error": type(exc).__name__,
-            }, ensure_ascii=False)
+        except Exception as exc:  # noqa: BLE001 - raw sandbox exceptions can contain credentials
+            return tool_error("PROBE_FAILED", "项目环境探测失败。", error_type=type(exc).__name__)
         if result.exit_code != 0:
-            return json.dumps({
-                "checked_at": datetime.now(UTC).isoformat(),
-                "scope": "target project execution sandbox",
-                "probe_error": result.output[:1000],
-            }, ensure_ascii=False)
+            return tool_error("PROBE_FAILED", "项目环境探测失败。", exit_code=result.exit_code)
 
         commands: list[dict[str, str | bool]] = []
         wrappers: list[dict[str, str | bool]] = []
@@ -167,4 +160,5 @@ def build_environment_tools(
             "service_probe_scope": "TCP 127.0.0.1:3306 only",
         }, ensure_ascii=False)
 
+    getExecutionEnvironment.handle_validation_error = invalid_arguments
     return [getExecutionEnvironment]

@@ -161,8 +161,8 @@ class RepositoryMemoryService:
             result["status"] = status
             if status != "ready":
                 result["reason"] = {
-                    "conflict": "目标分支与共享仓库记忆基准不一致，请先统一配置。",
-                    "busy": "仓库记忆正在更新或已有更新完成，请稍后再核验。",
+                    "conflict": "目标分支与共享仓库记忆基准不一致。",
+                    "busy": "仓库记忆正在更新或已有更新完成。",
                 }.get(status, "会话、账号或目标仓库未获授权。")
             else:
                 result.pop("reason", None)
@@ -236,7 +236,7 @@ class RepositoryMemoryService:
             if incremental and (not state or not state.commit_sha):
                 return "idle"
         if manual is not None:
-            manual.update(base_ref=base or None, reason="无法获取目标分支快照，请核对目标分支和仓库读取权限。")
+            manual.update(base_ref=base or None, reason="无法获取目标分支快照。")
         trace.stage = "resolve_base"
         commit = None
         if incremental:
@@ -271,7 +271,7 @@ class RepositoryMemoryService:
         if not base or (configured and configured != base) or not _SHA.fullmatch(commit or "") or not commit.strip("0"):
             raise ValueError("未核验目标分支。")
         if manual is not None:
-            manual.update(base_ref=base, commit_sha=commit, reason="无法领取发布权限，请检查仓库绑定或稍后重试。")
+            manual.update(base_ref=base, commit_sha=commit, reason="无法领取发布权限。")
         if not configured:
             self._remember_default(session, base)
         trace.target = commit
@@ -350,7 +350,7 @@ class RepositoryMemoryService:
                     draft=Draft(documents=docs), digests={},
                 )
                 if manual is not None:
-                    manual["reason"] = "发布未确认，请检查权限或存储服务后重试。"
+                    manual["reason"] = "发布未确认。"
                     if (receipt and old == commit == receipt.commit and receipt.base_ref == base
                             and receipt.draft == publication.draft and await intact(self.store, receipt)):
                         trace.mode = "unchanged"

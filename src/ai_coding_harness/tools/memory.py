@@ -45,6 +45,7 @@ from ai_coding_harness.backends.composite import (
     memory_path,
     memory_root,
 )
+from ai_coding_harness.core.tool_errors import invalid_arguments, tool_error
 from ai_coding_harness.tools.repository_args import RepositoryArgs
 
 MAX_INDEX = 6_000
@@ -144,16 +145,16 @@ def build_refresh_memory_tool(session, service, *, role: str) -> BaseTool:
         """
         turn = current_turn()
         if not isinstance(turn, TurnContext) or not user_id:
-            return "无法刷新仓库记忆，缺少已授权的会话。"
+            return tool_error("SESSION_MISMATCH", "无法刷新仓库记忆，缺少已授权的会话。")
         if ((turn.session.db_id, turn.session.user_id) != (session_id, user_id)
                 or turn.session.request_actor_id not in (None, user_id)):
-            return "无法刷新仓库记忆，当前会话或用户不匹配。"
+            return tool_error("SESSION_MISMATCH", "无法刷新仓库记忆，当前会话或用户不匹配。")
         if service is None:
-            return "仓库记忆服务尚未就绪。"
+            return tool_error("MEMORY_UNAVAILABLE", "仓库记忆服务尚未就绪。")
         try:
             scoped = turn.session.for_repository(session_repo_id)
         except ValueError:
-            return "目标仓库未绑定到本会话。请用 listPlanRepositories 核对，目标不明确时先询问用户。"
+            return tool_error("REPOSITORY_MISMATCH", "目标仓库未绑定到本会话。")
         rid = scoped.target_binding.repository_id
         async with turn.memory_lock:
             result = await service.refresh_manual(
@@ -164,8 +165,13 @@ def build_refresh_memory_tool(session, service, *, role: str) -> BaseTool:
                 turn.memory_warnings.discard(rid)
             else:
                 turn.memory_warnings.add(rid)
+                return tool_error(
+                    "MEMORY_REFRESH_FAILED", result["reason"], session_repo_id=session_repo_id,
+                    status=result["status"], base_ref=result["base_ref"], updated=False,
+                )
         return json.dumps({"session_repo_id": session_repo_id, **result}, ensure_ascii=False)
 
+    refresh.handle_validation_error = invalid_arguments
     return refresh
 
 
@@ -176,16 +182,16 @@ def build_memory_tools(ctx: MemoryContext, *, service=None, model_role="orchestr
     async def read_published(raw, key):
         turn = current_turn()
         if not isinstance(turn, TurnContext) or service is None:
-            return "仓库记忆不可用，请直接核验代码。"
+            return tool_error("MEMORY_UNAVAILABLE", "仓库记忆不可用。")
         session = turn.base_workspace[0]
         if (session.db_id, session.user_id) != (ctx.session_id, ctx.user_id):
-            return "仓库记忆不可用，当前会话或用户不匹配。"
+            return tool_error("SESSION_MISMATCH", "仓库记忆不可用，当前会话或用户不匹配。")
         if key is None:
             if len(session.repositories) != 1:
-                return "无法唯一确定目标仓库，请指定 session_repo_id。"
+                return tool_error("REPOSITORY_MISMATCH", "无法唯一确定目标仓库，缺少 session_repo_id。")
             key = next(iter(session.repositories))
         if key not in session.repositories:
-            return "目标仓库未绑定到本会话。"
+            return tool_error("REPOSITORY_MISMATCH", "目标仓库未绑定到本会话。")
         binding = session.get_repository(key)
         repo = session.for_repository(key).repo
         logical = memory_path(repo.platform.value, repo.owner, repo.repo, ctx.prefix)
@@ -193,6 +199,9 @@ def build_memory_tools(ctx: MemoryContext, *, service=None, model_role="orchestr
             result = await service.conversation_index(turn, key, model_role)
         else:
             result = await service.read_document(session, key, raw)
+        if result.content is None:
+            code = "MEMORY_DOCUMENT_MISSING" if result.missing else "MEMORY_UNAVAILABLE"
+            return tool_error(code, result.notice, status=result.status)
         return result.model_text(warning=binding.repository_id in turn.memory_warnings)
 
     def paths(active: MemoryContext) -> tuple[str, str]:
@@ -250,7 +259,7 @@ def build_memory_tools(ctx: MemoryContext, *, service=None, model_role="orchestr
         """
         raw = str(path or "").strip()
         if not raw:
-            return "path 不能为空。"
+            return tool_error("INVALID_ARGUMENTS", "path 不能为空。")
         if ctx.dynamic:
             return await read_published(raw, session_repo_id)
         active = ctx
@@ -265,6 +274,7 @@ def build_memory_tools(ctx: MemoryContext, *, service=None, model_role="orchestr
             return "读取仓库记忆失败，请直接核验代码。"
         return text if text is not None else f"仓库记忆文档不存在：`{raw}`"
 
+    read_repo_memory.handle_validation_error = invalid_arguments
     if ctx.dynamic or not allowed:
         return [read_repo_memory]
 

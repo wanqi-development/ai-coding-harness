@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from types import SimpleNamespace
 
 import pytest
@@ -272,8 +273,11 @@ async def test_dynamic_memory_tool_never_falls_back_to_raw_backend_without_servi
     output = await tool.ainvoke({"path": "index"}, config=tool_config(turn))
     no_context = await tool.ainvoke({"path": "index"})
 
-    assert output.startswith("仓库记忆不可用")
-    assert no_context.startswith("仓库记忆不可用")
+    for response in (output, no_context):
+        assert json.loads(response) == {
+            "ok": False, "code": "MEMORY_UNAVAILABLE", "message": "仓库记忆不可用。",
+        }
+        assert "repository memory" not in response
 
 
 async def test_staging_creates_gaps_and_risks_skeletons(clock):

@@ -137,7 +137,7 @@ async def test_delete_plan_requires_confirmed_interrupt(plans, status, admitted,
     snapshot = await graph.aget_state(config)
     if choice is None:
         assert not snapshot.interrupts
-        assert "请先结束执行" in result["messages"][-1].text
+        assert json.loads(result["messages"][-1].text)["code"] == "PLAN_CLOSE_BLOCKED"
     else:
         [pending] = snapshot.interrupts
         assert pending.value["kind"] == "plan_delete"
@@ -1273,7 +1273,7 @@ async def test_record_step_failure_and_retry_control_plan_status_in_parallel_bat
         result = json.loads(await step("A", "failed", execution_token=old, failure_reason="测试失败"))
         assert result["plan_status"] == "executing"
         assert result["retry_available"] == (attempt < 2)
-    assert not json.loads(await step("A", "running"))["retry_available"]
+    assert json.loads(await step("A", "running"))["code"] == "STEP_BLOCKED"
     from ai_coding_harness.server.output_run_context import current_logical_run
 
     token = current_logical_run.set("next-user-message")
@@ -1539,7 +1539,7 @@ async def test_replan_after_dependency_edit_and_bound_operation_guards(plans):
         **args, "status": "failed", "execution_token": token, "failure_reason": "接口已废弃", "requires_replan": True,
     }, config=run))
     assert failed["plan_status"] == "executing" and not failed["retry_available"]
-    assert not json.loads(await record.ainvoke(args, config=run))["retry_available"]
+    assert json.loads(await record.ainvoke(args, config=run))["code"] == "STEP_BLOCKED"
     manifest = json.loads(await coder["get_plan"].ainvoke({"key": "steps"}, config=run))
     assert manifest["ready"] == ["B"] and not manifest["retryable"]
     changed = json.loads(await coder["update_step_definition"].ainvoke({

@@ -13,6 +13,7 @@ from pydantic import BaseModel, Field, StringConstraints
 from ai_coding_harness.agent.turn_context import current_task
 from ai_coding_harness.backends.opensandbox_backend import OpenSandboxBackend
 from ai_coding_harness.config import Settings
+from ai_coding_harness.core.tool_errors import invalid_arguments, tool_error
 from ai_coding_harness.db import Database
 from ai_coding_harness.db.dao.command_environment import (
     EnvironmentKeyUnavailable,
@@ -68,29 +69,30 @@ def build_invalidate_task_env_tool(
         task = current_task()
         task_id = task.task_id if task else None
         if type(task_id) is not int or task.session_id != session_id:
-            return "当前轮次没有已绑定的任务，无法清除任务级临时变量。"
+            return tool_error("TASK_REQUIRED", "当前轮次没有已绑定的任务，无法清除任务级临时变量。")
         async with database.session() as db:
             target = await command_variables(
                 db, user_id=user_id, session_id=session_id, session_repo_id=task.session_repo_id, names=(),
             )
             if target is None:
-                return "无法核验本轮命令的仓库工作区或会话权限。"
+                return tool_error("REPOSITORY_MISMATCH", "无法核验本轮命令的仓库工作区或会话权限。")
             repository_id, _ = target
             if not await active_credential_task(
                 db, user_id=user_id, session_id=session_id, repository_id=repository_id, task_id=task_id,
             ):
-                return "当前任务不属于此会话和仓库，或任务已结束。"
+                return tool_error("TASK_MISMATCH", "当前任务不属于此会话和仓库，或任务已结束。")
 
         key = temporary_credentials.task_key(user_id, session_id, repository_id, task_id)
         try:
             removed = await temporary_credentials.invalidate_task_variable(key, name)
         except Exception:  # noqa: BLE001 - storage failures must not expose credential data
             logger.warning("清除任务级临时变量失败 session_id=%s task_id=%s", session_id, task_id)
-            return "暂时无法清除任务级临时变量，请稍后重试。"
+            return tool_error("CREDENTIALS_UNAVAILABLE", "暂时无法清除任务级临时变量。")
         if not removed:
             return f"当前任务没有可清除的任务级临时值：{name}。"
         return f"已清除当前任务的临时变量 {name}。后续命令将按原优先级重新解析。"
 
+    invalidate_task_env.handle_validation_error = invalid_arguments
     return invalidate_task_env
 
 
@@ -117,7 +119,10 @@ def build_execute_tool(
         """在本次指定的仓库目录中执行命令。需要测试凭证时，通过 required_env 声明变量名。"""
 
         def error(message: str) -> ToolMessage:
-            return ToolMessage(content=message, name="execute", tool_call_id=runtime.tool_call_id, status="error")
+            return ToolMessage(
+                content=tool_error("COMMAND_BLOCKED", message), name="execute",
+                tool_call_id=runtime.tool_call_id, status="error",
+            )
 
         turn = getattr(runtime, "context", None)
         active_task = getattr(turn, "task", None) if turn is not None and not qa_read_only else None
@@ -183,7 +188,7 @@ def build_execute_tool(
                 name for name in names if name not in optional_names and name not in stored and name not in temporary
             ]
             if missing:
-                return error(f"缺少环境变量：{'、'.join(missing)}。请先在仓库或会话设置中配置，命令未执行。")
+                return error(f"缺少环境变量：{'、'.join(missing)}，命令未执行。")
             return await run_with_variables(
                 command, timeout, runtime.tool_call_id, repository_id, stored, temporary,
                 active_backend=active_backend, active_cwd=active_cwd,
@@ -205,7 +210,7 @@ def build_execute_tool(
         except (EnvironmentKeyUnavailable, InvalidTag, ValueError):
             logger.error("无法解密命令环境配置 session_id=%s repository_id=%s", session_id, repository_id)
             return ToolMessage(
-                content="无法解密命令环境变量，请检查加密密钥或重新保存配置。命令未执行。",
+                content=tool_error("CREDENTIALS_UNAVAILABLE", "无法解密命令环境变量。命令未执行。"),
                 name="execute", tool_call_id=tool_call_id, status="error",
             )
 
@@ -217,12 +222,13 @@ def build_execute_tool(
         active_sandbox_backend = getattr(active_backend, "default", None) or sandbox_backend
         if not isinstance(active_sandbox_backend, OpenSandboxBackend):
             return ToolMessage(
-                content="目标工作区不支持安全的凭证注入，命令未执行。",
+                content=tool_error("CREDENTIALS_UNAVAILABLE", "目标工作区不支持安全的凭证注入，命令未执行。"),
                 name="execute", tool_call_id=tool_call_id, status="error",
             )
         result = await active_sandbox_backend.aexecute(command, timeout=timeout, envs=envs, cwd=active_cwd)
         return _reply(result, tool_call_id)
 
+    execute.handle_validation_error = invalid_arguments
     return execute
 
 

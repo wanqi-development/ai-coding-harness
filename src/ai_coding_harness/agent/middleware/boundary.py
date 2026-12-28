@@ -278,7 +278,7 @@ class BoundaryMiddleware(AgentMiddleware, MiddlewareProvider):
                     return result.model_copy(update={"status": "error"})
                 return result
         return ToolMessage(
-            content=f"{reason}。本轮未执行，请换一种做法。",
+            content=tool_error("POLICY_DENIED", f"{reason}。本轮未执行。"),
             name=name or "unknown",
             tool_call_id=call.get("id") or "",
             status="error",
@@ -290,19 +290,19 @@ class BoundaryMiddleware(AgentMiddleware, MiddlewareProvider):
         try:
             before = await reconcile_git(self._database, turn, remote=remote)
         except Exception:  # noqa: BLE001 - avoid exposing sandbox or DB credentials
-            return self._tool_error(request, "任务工作区或 Git 回执无法核验，命令未执行。请检查绑定和远端。")
+            return self._tool_error(request, "任务工作区或 Git 回执无法核验，命令未执行。")
         result = await handler(request)
         try:
             after = await reconcile_git(self._database, turn, remote=remote)
         except Exception:  # noqa: BLE001 - preserve the original result on receipt failure
-            note = "命令已调用，Git 回执待补记。请用 git ls-remote origin 重新核验，禁止为补记重复 commit 或 push。"
+            note = "命令已调用，Git 回执待补记，操作结果尚未核实。"
         else:
             note = f"任务提交 {after['latest_commit_sha'] or '无'}"
             if remote:
                 note += f"，远端分支 HEAD {after['latest_head_sha'] or '不存在'}"
             elif before["latest_commit_sha"] == after["latest_commit_sha"]:
                 note += "（未变化）"
-        if isinstance(result, ToolMessage):
+        if isinstance(result, ToolMessage) and result.status != "error" and not is_tool_error(result.content):
             return result.model_copy(update={"content": result.text + "\n" + note})
         return result
 
@@ -335,10 +335,10 @@ class BoundaryMiddleware(AgentMiddleware, MiddlewareProvider):
                 thread_id=thread_id,
                 decision=decision,
             )
-        except Exception as exc:  # noqa: BLE001 - snapshot failure must fail closed
+        except Exception:  # noqa: BLE001 - snapshot failure must fail closed
             return self._tool_error(
                 request,
-                f"需要审批，但无法创建恢复快照，命令未执行：{exc}",
+                "需要审批，但无法创建恢复快照，命令未执行。",
             )
         response = interrupt(interrupts.graph_payload(row))
         if not isinstance(response, dict) or response.get("approval_id") != row.id:
@@ -348,20 +348,20 @@ class BoundaryMiddleware(AgentMiddleware, MiddlewareProvider):
         if choice != "allow":
             return self._tool_error(
                 request,
-                f"{reason}。用户拒绝执行，请换一种安全做法。",
+                f"{reason}。用户拒绝执行。",
             )
         try:
             fingerprint = await workspace_fingerprint(approval, decision.risk)
         except Exception:  # noqa: BLE001 - fingerprint failure must fail closed
             return self._tool_error(request, "无法复核 Git 工作区，命令未执行。")
         if fingerprint != interrupts.details_for(row).get("fingerprint"):
-            return self._tool_error(request, "Git 工作区已变化，命令未执行，请重新发起审批。")
+            return self._tool_error(request, "Git 工作区已变化，命令未执行。")
         async with approval.database.session() as db:
             consumed = await interrupts.consume_decision(db, row=row, decision="allow")
         if not consumed:
             return self._tool_error(
                 request,
-                "审批已失效或已被使用，命令没有执行；请重新发起审批。",
+                "审批已失效或已被使用，命令没有执行。",
             )
         return await handler(request)
 
@@ -369,7 +369,7 @@ class BoundaryMiddleware(AgentMiddleware, MiddlewareProvider):
     def _tool_error(request: ToolCallRequest, text: str) -> ToolMessage:
         call = request.tool_call
         return ToolMessage(
-            content=text,
+            content=text if is_tool_error(text) else tool_error("GIT_OPERATION_BLOCKED", text),
             name=str(call.get("name") or "unknown"),
             tool_call_id=call.get("id") or "",
             status="error",
