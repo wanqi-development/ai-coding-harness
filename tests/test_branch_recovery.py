@@ -21,12 +21,15 @@ from tests.interrupt_helpers import submit_choice
 workspace = test_task_git.linked
 
 @requires_git
-@pytest.mark.parametrize("case", ["allow", "deny", "changed", "dirty"])
+@pytest.mark.parametrize("case", ["allow", "deny", "changed", "dirty", "moved", "attached"])
 async def test_recovery_rechecks_on_resume(workspace, case):
     turn, guard, checkout, runtime, middleware = workspace
     db = middleware._database
     key = db.binding_id
-    git(checkout, "switch", "--detach")
+    if case == "attached":
+        git(checkout, "switch", "-c", "other")
+    else:
+        git(checkout, "switch", "--detach")
     tools = build_work_task_tools(WorkTaskContext(db, db.owner))
     graph = StateGraph(MessagesState)
     graph.add_node("recover", ToolNode(tools, handle_tool_errors=False))
@@ -38,7 +41,7 @@ async def test_recovery_rechecks_on_resume(workspace, case):
     initial = await runner.ainvoke({"messages": [AIMessage(content="", tool_calls=[call])]}, config, context=turn)
     assert "__interrupt__" in initial, initial["messages"][-1].content
     pending, = initial["__interrupt__"]
-    assert not git(checkout, "branch", "--show-current").strip()
+    assert git(checkout, "branch", "--show-current").strip() == ("other" if case == "attached" else "")
     async with db.session() as sql:
         row = await interrupts.get_request(sql, session_id=db.owner.db_id,
                                            interrupt_id=pending.value["approval_id"], lock=True)
@@ -51,16 +54,21 @@ async def test_recovery_rechecks_on_resume(workspace, case):
         response = await interrupts.begin_resume(sql, row=row, choice=choice)
     if case == "changed":
         git(checkout, "switch", "-c", "unexpected")
+    elif case == "moved":
+        git(checkout, "switch", guard.branch)
+        git(checkout, "commit", "--allow-empty", "-qm", "moved")
+        git(checkout, "switch", "--detach", guard.base)
     elif case == "dirty":
         (checkout / "draft").write_text("keep")
     result = await runner.ainvoke(Command(resume={pending.id: response}), config, context=turn)
     reply = json.loads(result["messages"][-1].content)
-    assert reply["ok"] == (case == "allow"), reply
+    accepted = case in {"attached", "allow"}
+    assert reply["ok"] == accepted, reply
     actual = git(checkout, "branch", "--show-current").strip()
-    assert actual == {"allow": guard.branch, "changed": "unexpected"}.get(case, "")
+    assert actual == (guard.branch if accepted else "unexpected" if case == "changed" else "")
     if case == "dirty":
         assert (checkout / "draft").read_text() == "keep"
-    if case == "allow":
+    if accepted:
         assert not turn.resources
         await turn.binding_service.prepare(turn, key, existing=True)
         await guard.check(runtime.sandbox)

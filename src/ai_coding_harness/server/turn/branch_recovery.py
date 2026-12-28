@@ -22,6 +22,7 @@ _PREFLIGHT = """
 ref="refs/heads/$expected"
 [ "$actual" != "$ref" ] || fail current
 git check-ref-format "$ref" || fail target
+if git symbolic-ref -q "$ref" >/dev/null; then fail target; fi
 target=$(git rev-parse --verify "$ref^{commit}") || fail target
 git merge-base --is-ancestor "$base" "$target" || fail baseline
 git merge-base --is-ancestor "$head" "$target" || fail unique
@@ -66,7 +67,9 @@ async def recover_branch(database, manager, turn, task_id, key, call_id):
         raise WorkspaceMismatch("请先打开对应的活跃任务，再单独申请切回。")
     thread = str(get_configurable("thread_id") or "")
     digest = hashlib.sha256(repr(("recover", session.db_id, task_id, key, thread, call_id)).encode()).hexdigest()
-    request = dict(session_id=session.db_id, kind=InterruptKind.GIT_APPROVAL, request_hash=digest, thread_id=thread)
+    request = {
+        "session_id": session.db_id, "kind": InterruptKind.GIT_APPROVAL, "request_hash": digest, "thread_id": thread,
+    }
     async with database.session() as db:
         row = await interrupts.find_request(db, **request)
         if row is None:
