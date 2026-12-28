@@ -68,7 +68,10 @@ async def test_unbound_refresh_reports_changes_and_reverifies_same_commit(env, c
     result = await refresh(env, turn)
     assert (result["status"], result["base_ref"], result["commit_sha"]) == ("ready", "main", COMMIT)
     assert result["updated"] and "features/login.md" in result["changes"]["added"]
+    [notification] = turn.events.drain()
+    assert notification["type"] == "memory_changed" and notification["repository_id"] == env.rid
     again = await refresh(env, turn)
+    assert not turn.events.drain()
     assert again["status"] == "ready" and not again["updated"]
     assert "trigger=manual mode=full status=ready" in caplog.text
     assert "trigger=manual mode=unchanged status=ready" in caplog.text

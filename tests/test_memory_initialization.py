@@ -113,6 +113,7 @@ async def test_bound_first_use_injects_memory_without_work_task(env):
     for _ in range(2):
         result = await middleware.awrap_model_call(request, AsyncMock(side_effect=lambda m: m.content))
         assert "Python" in result and "features/login.md" in result
+    assert [e["repository_id"] for e in turn.events.drain() if e["type"] == "memory_changed"] == [env.rid]
     assert turn.runtime is env.runtime and turn.task.task_id is None
     assert await env.service.ensure_initialized(env.session, env.runtime, "plan") == "ready"
     env.service.model_for.assert_called_once_with("qa", env.user_id)

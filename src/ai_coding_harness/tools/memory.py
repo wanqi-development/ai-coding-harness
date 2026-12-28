@@ -156,7 +156,9 @@ def build_refresh_memory_tool(session, service, *, role: str) -> BaseTool:
             return "目标仓库未绑定到本会话。请用 listPlanRepositories 核对，目标不明确时先询问用户。"
         rid = scoped.target_binding.repository_id
         async with turn.memory_lock:
-            result = await service.refresh_manual(scoped, turn.base_workspace[1], role=role)
+            result = await service.refresh_manual(
+                scoped, turn.base_workspace[1], role=role, on_publish=turn.events.memory_changed,
+            )
             turn.memory_attempted.add(rid)
             if result["status"] == "ready":
                 turn.memory_warnings.discard(rid)

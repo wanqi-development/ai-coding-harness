@@ -138,13 +138,17 @@ async def test_direct_push_without_any_pr_and_equal_tip_skips_fetch(repo, caplog
         "https://example.test", replace(repo.session.repo, token="mock-platform-only"),
         transport=httpx.MockTransport(handle),
     )
-    assert await repo.refresh() == {repo.rid: "ready"}
+    published = []
+    refresh = repo.service.refresh_changed
+    assert await refresh(repo.session, repo.runtime, "qa", on_publish=published.append) == {repo.rid: "ready"}
+    assert published == [repo.rid]
     assert (await state(repo)).commit_sha == sha
     async with repo.db.session() as db:
         assert await db.scalar(select(PullRequest)) is None and await db.scalar(select(WorkTask)) is None
     repo.service.workspaces.resolve_repository_base.reset_mock()
     repo.runtime.sandbox.run.reset_mock()
-    assert await repo.refresh() == {repo.rid: "idle"}
+    assert await refresh(repo.session, repo.runtime, "qa", on_publish=published.append) == {repo.rid: "idle"}
+    assert published == [repo.rid]
     repo.service.workspaces.resolve_repository_base.assert_not_awaited()
     repo.runtime.sandbox.run.assert_not_awaited()
     repo.model.ainvoke.assert_awaited_once()

@@ -223,7 +223,7 @@ async def test_before_main_agent_only_for_new_conversation_turns(tmp_path, monke
                 raise RuntimeError("sync unavailable")
             return {}
 
-        async def refresh(_session, _runtime, role):
+        async def refresh(_session, _runtime, role, *, on_publish):
             started.set()
             events.append(("refresh", role))
             if failure == "memory":

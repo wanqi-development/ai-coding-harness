@@ -37,6 +37,7 @@ class _RefreshLog:
     """Only emit internal identifiers, validated commits and fixed labels."""
 
     trigger: str
+    published: bool = False
     started: float = field(default_factory=perf_counter)
     repository_id: int | None = None
     stage: str = "access"
@@ -96,10 +97,10 @@ class RepositoryMemoryService:
         self.settings_for = settings_for
         self._defaults = OrderedDict()
 
-    async def ensure_initialized(self, session, runtime, role: str) -> str:
+    async def ensure_initialized(self, session, runtime, role: str, *, on_publish=None) -> str:
         """Run outside the parent LangGraph callback, conversation and tool contexts."""
         try:
-            return await self._initialize(session, runtime, role)
+            return await self._initialize(session, runtime, role, on_publish=on_publish)
         except Exception:  # noqa: BLE001 - optional enrichment must not abort the turn
             return "unavailable"
 
@@ -142,11 +143,11 @@ class RepositoryMemoryService:
             async with turn.memory_lock:
                 if rid not in turn.memory_attempted:
                     turn.memory_attempted.add(rid)
-                    await self.ensure_initialized(scoped, runtime, role)
+                    await self.ensure_initialized(scoped, runtime, role, on_publish=turn.events.memory_changed)
             result = await self.read_index(session, session_repo_id)
         return result
 
-    async def refresh_manual(self, session, runtime, *, role):
+    async def refresh_manual(self, session, runtime, *, role, on_publish=None):
         """A Coding request always verifies a fresh target snapshot, even without a PR."""
         result = {
             "status": "unavailable", "updated": False, "base_ref": None, "commit_sha": None,
@@ -156,7 +157,7 @@ class RepositoryMemoryService:
                 or session.request_actor_id not in (None, session.user_id)):
             return {**result, "reason": "仅 Coding 主控可以刷新当前会话已授权仓库的共享记忆。"}
         try:
-            status = await self._run(session, runtime, role, manual=result)
+            status = await self._run(session, runtime, role, manual=result, on_publish=on_publish)
             result["status"] = status
             if status != "ready":
                 result["reason"] = {
@@ -171,24 +172,26 @@ class RepositoryMemoryService:
             result.setdefault("reason", "无法核验当前用户的仓库配置和权限。")
         return result
 
-    async def refresh_changed(self, session, runtime, role):
+    async def refresh_changed(self, session, runtime, role, *, on_publish=None):
         """Compare initialized repositories to their remote target tips, independently of PRs."""
         slots = asyncio.Semaphore(3)
 
         async def refresh(binding):
             try:
                 scoped = session.for_repository(binding.id)
-                return await self._run(scoped, runtime, role, incremental=True, slots=slots)
+                return await self._run(
+                    scoped, runtime, role, incremental=True, slots=slots, on_publish=on_publish,
+                )
             except Exception:  # noqa: BLE001 - isolate repositories
                 return "unavailable"
 
         bindings = {b.repository_id: b for b in session.repositories.values()}
         return dict(zip(bindings, await asyncio.gather(*(refresh(b) for b in bindings.values())), strict=True))
 
-    async def _initialize(self, session, runtime, role):
-        return await self._run(session, runtime, role)
+    async def _initialize(self, session, runtime, role, *, on_publish=None):
+        return await self._run(session, runtime, role, on_publish=on_publish)
 
-    async def _run(self, session, runtime, role, *, incremental=False, manual=None, slots=None):
+    async def _run(self, session, runtime, role, *, incremental=False, manual=None, slots=None, on_publish=None):
         trace = _RefreshLog("manual" if manual is not None else "branch" if incremental else "initial")
         status = "failed"
         try:
@@ -200,6 +203,8 @@ class RepositoryMemoryService:
                     self._update(session, runtime, role, trace, incremental=incremental, manual=manual),
                     context=contextvars.Context(),
                 )
+            if trace.published and on_publish is not None:
+                on_publish(trace.repository_id)
             return status
         except TimeoutError:
             status = "timeout"
@@ -377,4 +382,6 @@ class RepositoryMemoryService:
             if files is not None:
                 async with publication_store(self.store, self.settings_for(session), db) as store:
                     changes = await publish_documents(store, files, index, publication)
+        # A cached result, a concurrent initializer or an unchanged manual check can also return ready.
+        trace.published = files is not None or trace.mode == "recovery"
         return changes
