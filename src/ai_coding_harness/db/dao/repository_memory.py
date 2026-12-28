@@ -63,7 +63,8 @@ async def advance_memory_scan(
             state.repository_id == repository_id, state.base_ref == base_ref,
             state.version == version,
             state.pr_scanned_until.is_(None) | (state.pr_scanned_until < until),
-        ).values(pr_scanned_until=until)
+        )  # Scanning must not extend a crashed generation's lease.
+        .values(pr_scanned_until=until, updated_at=state.updated_at)
     )
     return result.rowcount == 1
 
@@ -108,6 +109,7 @@ async def pending_memory_pulls(db: AsyncSession, *, repository_id: int) -> list[
 async def finish_memory_update(
     db: AsyncSession, *, repository_id: int, version: int,
     commit_sha: str | None = None, covered_pull_ids: tuple[int, ...] = (),
+    expected_merges: dict[int, str | None] | None = None,
 ) -> None:
     """Acknowledge only verified merges after publication. No SHA means failure."""
     row = await get_memory_state(db, repository_id=repository_id, lock=True)
@@ -128,6 +130,8 @@ async def finish_memory_update(
             if len(pulls) != len(set(covered_pull_ids)):
                 raise ValueError("刷新结果包含不属于该仓库基准的 PR。")
             for pull in pulls:
+                if expected_merges is not None and expected_merges[pull.id] != pull.merge_commit_sha:
+                    raise ValueError("生成期间 PR 合并结果已变化。")
                 pull.memory_status = "completed"
                 pull.memory_synced_at = now
         row.commit_sha = commit_sha

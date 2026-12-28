@@ -76,19 +76,7 @@ def _sources(tree: str, terms: tuple[str, ...]) -> dict[str, str]:
 
 
 async def read_snapshot(sandbox, directory, commit: str, model, terms: tuple[str, ...]) -> MemorySnapshot:
-    if not _SHA.fullmatch(commit):
-        raise ValueError("仓库快照提交无效。")
-
-    async def run(script):
-        result = await sandbox.run(
-            "set -eu\ncd " + shlex.quote(str(directory)) + "\n" + script,
-            timeout=timedelta(seconds=60),
-        )
-        if result.exit_code:
-            raise ValueError("无法读取仓库提交快照。")
-        return result.stdout or ""
-
-    files = _sources(await run(f"git -c core.quotePath=false ls-tree -r {commit}"), terms)
+    files = await source_tree(sandbox, directory, commit, terms)
     if not files:
         raise ValueError("没有可用于初始化的仓库资料。")
     ordered = sorted(files, key=lambda x: (
@@ -109,7 +97,7 @@ async def read_snapshot(sandbox, directory, commit: str, model, terms: tuple[str
 
     # Only validated Git object IDs enter the command. No checkout, filters or symlinks.
     objects = " ".join(files[path] for path in selected)
-    output = await run(
+    output = await run_git(sandbox, directory,
         f"for oid in {objects}; do\n"
         "  printf '%s:' \"$oid\"\n"
         "  git cat-file blob \"$oid\" | head -c 4096 | base64 | tr -d '\\n\\r'\n"
@@ -130,3 +118,19 @@ async def read_snapshot(sandbox, directory, commit: str, model, terms: tuple[str
     if not excerpts:
         raise ValueError("未取得有效代码证据。")
     return MemorySnapshot(commit, tuple(paths), excerpts)
+
+
+async def run_git(sandbox, directory, script):
+    result = await sandbox.run(
+        "set -eu\ncd " + shlex.quote(str(directory)) + "\n" + script,
+        timeout=timedelta(seconds=60),
+    )
+    if result.exit_code:
+        raise ValueError("无法读取仓库提交快照。")
+    return result.stdout or ""
+
+
+async def source_tree(sandbox, directory, commit, terms):
+    if not _SHA.fullmatch(commit):
+        raise ValueError("仓库快照提交无效。")
+    return _sources(await run_git(sandbox, directory, f"git -c core.quotePath=false ls-tree -r {commit}"), terms)

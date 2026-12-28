@@ -1,0 +1,91 @@
+"""Publish an owned document set and its recovery receipt atomically."""
+
+from __future__ import annotations
+
+from contextlib import asynccontextmanager
+from hashlib import sha256
+
+from langgraph.store.base import GetOp, PutOp
+from langgraph.store.postgres.aio import AsyncPostgresStore
+from psycopg_pool import AsyncConnectionPool
+from pydantic import BaseModel
+
+from ai_coding_harness.backends.composite import MEMORIES_NAMESPACE
+
+from .memory_draft import Draft
+
+_RECEIPTS = ("repository_memory_publications",)
+_INDEPENDENT = ("/history/changes.md", "/working/decisions.md")
+
+
+class Publication(BaseModel):
+    repository_id: int
+    version: int
+    base_ref: str
+    previous: str | None
+    commit: str
+    covered: dict[int, str | None]
+    draft: Draft
+    digests: dict[str, str]
+
+
+def _digest(value):
+    return sha256(value["content"].encode()).hexdigest()
+
+
+async def read_publication(store, index, rid):
+    item = await store.aget(_RECEIPTS, index)
+    if not item:
+        return None
+    result = Publication.model_validate(item.value)
+    root = index.removesuffix("index.md")
+    if (result.repository_id != rid or index not in result.digests
+            or any(not key.startswith(root) or ".." in key or key.endswith(_INDEPENDENT)
+                   for key in result.digests)):
+        raise ValueError("发布记录不属于目标仓库。")
+    return result
+
+
+async def intact(store, publication):
+    files = await store.abatch([GetOp(MEMORIES_NAMESPACE, key) for key in publication.digests])
+    return all(item and _digest(item.value) == digest
+               for item, digest in zip(files, publication.digests.values(), strict=True))
+
+
+@asynccontextmanager
+async def publication_store(store, settings, db):
+    if not isinstance(store, AsyncPostgresStore):
+        yield store
+    elif settings.resolved_database_url == settings.postgres_async_url:
+        connection = await db.connection()
+        raw = await connection.get_raw_connection()
+        yield AsyncPostgresStore(raw.driver_connection)
+    elif isinstance(store.conn, AsyncConnectionPool):
+        async with store.conn.connection() as conn, conn.transaction():
+            yield AsyncPostgresStore(conn)
+    else:
+        async with store.lock, store.conn.transaction():
+            yield AsyncPostgresStore(store.conn)
+
+
+async def publish_documents(store, files, index, publication):
+    prior = await read_publication(store, index, publication.repository_id)
+    if prior and prior.version >= publication.version:
+        raise ValueError("拒绝覆盖更高版本的仓库记忆。")
+    owned = prior.digests if prior else {}
+    keys = sorted(set(files) | owned.keys())
+    previous = await store.abatch([GetOp(MEMORIES_NAMESPACE, key) for key in keys])
+    writes = []
+    for key, old in zip(keys, previous, strict=True):
+        if old is not None:
+            if key.endswith(_INDEPENDENT):
+                continue
+            if key not in files and _digest(old.value) != owned[key]:
+                raise ValueError("待删除文档已被独立修改。")
+            writes.append(PutOp(("memory_backups", str(publication.version)), key, old.value))
+        if key in files and not key.endswith(_INDEPENDENT):
+            publication.digests[key] = _digest(files[key])
+        # A missing file is a deletion only if this repository previously published it.
+        writes.append(PutOp(MEMORIES_NAMESPACE, key, files.get(key)))
+    writes.append(PutOp(_RECEIPTS, index, publication.model_dump(mode="json")))
+    await store.abatch(writes)

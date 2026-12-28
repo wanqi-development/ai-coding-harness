@@ -1,4 +1,4 @@
-"""First-use repository memory. The caller's workspace and task stay untouched."""
+"""First-use initialization and merge-driven repository memory updates. The caller's workspace and task stay untouched."""
 
 from __future__ import annotations
 
@@ -9,14 +9,20 @@ import shlex
 from datetime import UTC, datetime, timedelta
 from pathlib import PurePosixPath
 
-from langgraph.store.postgres.aio import AsyncPostgresStore
-
 from ai_coding_harness.backends.composite import MEMORIES_NAMESPACE, memory_store_key
 from ai_coding_harness.db import dao
 from ai_coding_harness.db.dao.session_repositories import has_repository_access
 from ai_coding_harness.safety.credential_pii import credential_terms
 
-from .memory_draft import generate_documents, publish_documents, render_documents
+from .memory_draft import Draft, generate_documents, render_documents
+from .memory_increment import is_ancestor, revise_documents
+from .memory_publication import (
+    Publication,
+    intact,
+    publication_store,
+    publish_documents,
+    read_publication,
+)
 from .memory_snapshot import _SHA, read_snapshot
 
 logger = logging.getLogger(__name__)
@@ -40,6 +46,24 @@ async def _covered_pulls(sandbox, directory, commit, pulls):
     return tuple(covered)
 
 
+async def _refresh_mode(sandbox, directory, old, commit, pending, covered):
+    if len(covered) != len(pending):
+        # A known future merge means the remote tracking branch is behind. A new
+        # snapshot cannot yet cover it. Missing IDs and rebases require a rebuild.
+        for pull in pending:
+            sha = pull.merge_commit_sha or ""
+            if (pull.id not in covered and _SHA.fullmatch(sha)
+                    and await is_ancestor(sandbox, directory, commit, sha)):
+                raise ValueError("远端目标分支尚未包含合并提交。")
+        return "rebuild"
+    if old == commit:
+        return "covered"
+    if not await is_ancestor(sandbox, directory, old, commit):
+        return "rebuild"
+    previous = await _covered_pulls(sandbox, directory, old, pending)
+    return "covered" if len(previous) == len(pending) else "incremental"
+
+
 class RepositoryMemoryService:
     def __init__(self, *, database, store, workspaces, model_for, settings_for):
         self.database = database
@@ -60,70 +84,125 @@ class RepositoryMemoryService:
             logger.warning("memory_init unavailable: %s", type(exc).__name__)
             return "unavailable"
 
+    async def refresh_pending(self, session, runtime, role):
+        """Process independent outstanding merges even if today's remote listing failed."""
+        slots = asyncio.Semaphore(3)
+
+        async def refresh(binding):
+            try:
+                scoped = session.for_repository(binding.id)
+                async with asyncio.timeout(self.settings_for(scoped).model_primary_timeout_seconds), slots:
+                    return await asyncio.create_task(
+                        self._update(scoped, runtime, role, incremental=True),
+                        context=contextvars.Context(),
+                    )
+            except Exception as exc:  # noqa: BLE001 - optional, do not log sensitive remote content
+                logger.warning("memory_refresh repository_id=%s error=%s", binding.repository_id, type(exc).__name__)
+                return "unavailable"
+
+        bindings = {b.repository_id: b for b in session.repositories.values()}
+        return dict(zip(bindings, await asyncio.gather(*(refresh(b) for b in bindings.values())), strict=True))
+
     async def _initialize(self, session, runtime, role):
+        return await self._update(session, runtime, role, incremental=False)
+
+    async def _update(self, session, runtime, role, *, incremental):
         binding = session.target_binding
         if not binding or not session.user_id or not session.repo:
+            return "unavailable"
+        if session.runtime_settings and session.runtime_settings.user_id != session.user_id:
             return "unavailable"
         rid = binding.repository_id
         settings = self.settings_for(session)
         repo = session.repo
-        configured = settings.default_branch_for(repo.platform).strip()
-        if session.runtime_settings and session.runtime_settings.user_id != session.user_id:
-            return "unavailable"
+        index = memory_store_key(repo.platform.value, repo.owner, repo.repo)
+        base = settings.default_branch_for(repo.platform).strip()
         async with self.database.session() as db:
             if not await has_repository_access(db, session, binding):
                 return "unavailable"
             state = await dao.get_memory_state(db, repository_id=rid)
-        base, commit = configured, None
+            if incremental:
+                # Never initialize every attached repository just because a turn started.
+                if not state or not state.commit_sha or not await dao.pending_memory_pulls(db, repository_id=rid):
+                    return "idle"
+                base = base or state.base_ref
+        commit = None
         if not base:
             base, commit = await self.workspaces.resolve_repository_base(session, runtime)
-        if state and state.base_ref != base and state.config_user_id != session.user_id:
+        if state and state.base_ref != base and (incremental or state.config_user_id != session.user_id):
             return "conflict"
-        index = memory_store_key(repo.platform.value, repo.owner, repo.repo)
-        if state and state.base_ref == base and state.commit_sha:
+        if not incremental and state and state.base_ref == base and state.commit_sha:
             item = await self.store.aget(MEMORIES_NAMESPACE, index)
             if item and item.value.get("content"):
                 return "ready"
-        if commit is None:
+        if not incremental and commit is None:
             base, commit = await self.workspaces.resolve_repository_base(session, runtime)
 
         timeout = settings.model_primary_timeout_seconds
         async with self.database.session() as db:
-            row = await dao.ensure_memory_base(db, repository_id=rid, user_id=session.user_id, base_ref=base)
-            if row.status in ("initializing", "refreshing"):
+            row = await dao.get_memory_state(db, repository_id=rid, lock=True)
+            if incremental and (not row or row.base_ref != base or row.version != state.version):
+                return "busy"
+            if row and row.status in ("initializing", "refreshing"):
                 if row.updated_at > datetime.now(UTC) - timedelta(seconds=timeout + 60):
                     return "busy"
-                # Reclaim a worker lost during initialization. Prior results are fenced by version.
-                if row.status != "initializing":
-                    return "busy"
                 await dao.finish_memory_update(db, repository_id=rid, version=row.version)
-            if row.commit_sha and (not state or not state.commit_sha or state.version != row.version):
-                return "ready"
-            version = await dao.begin_memory_update(db, repository_id=rid, base_ref=base, version=row.version)
+            if not incremental:
+                row = await dao.ensure_memory_base(db, repository_id=rid, user_id=session.user_id, base_ref=base)
+                if row.commit_sha and (not state or not state.commit_sha or state.version != row.version):
+                    return "ready"
+            recovering = row.status == "failed"
             pending = await dao.pending_memory_pulls(db, repository_id=rid)
+            if incremental and not pending:
+                return "idle"
+            old = row.commit_sha
+            version = await dao.begin_memory_update(db, repository_id=rid, base_ref=base, version=row.version)
         try:
             async with asyncio.timeout(timeout):
+                receipt = await read_publication(self.store, index, rid)
+                if (recovering and receipt and receipt.base_ref == base and receipt.previous == old
+                        and (receipt.commit != old or set(receipt.covered).intersection(p.id for p in pending))):
+                    # The independent Store transaction succeeded before the business DB was interrupted.
+                    if receipt.version >= version or not await intact(self.store, receipt):
+                        raise ValueError("无法核对上次发布结果。")
+                    matched = {
+                        p.id: p.merge_commit_sha for p in pending
+                        if p.id in receipt.covered and receipt.covered[p.id] == p.merge_commit_sha
+                    }
+                    await self._finish(session, version, receipt.commit, matched)
+                    return "ready"
+
+                if incremental:
+                    actual, commit = await self.workspaces.resolve_repository_base(session, runtime)
+                    if actual != base or not _SHA.fullmatch(commit):
+                        raise ValueError("仓库目标分支已变化。")
                 directory = PurePosixPath(settings.sandbox_project_dir) / binding.checkout_subdir
-                model = self.model_for(role, session.user_id)
-                terms = credential_terms(settings, repo)
-                snapshot = await read_snapshot(runtime.sandbox, directory, commit, model, terms)
-                docs = await generate_documents(model, snapshot, terms)
+                sandbox = runtime.sandbox
+                verified = set(await _covered_pulls(sandbox, directory, commit, pending))
+                covered = {p.id: p.merge_commit_sha for p in pending if incremental or p.id in verified}
+                docs = None
+                if incremental:
+                    mode = await _refresh_mode(sandbox, directory, old, commit, pending, verified)
+                    if mode == "covered":
+                        await self._finish(session, version, old, covered)
+                        return "ready"
+                    if (mode == "incremental" and receipt and receipt.commit == old
+                            and receipt.base_ref == base and await intact(self.store, receipt)):
+                        docs = await revise_documents(
+                            sandbox, directory, old, commit, receipt.draft.documents,
+                            self.model_for(role, session.user_id), credential_terms(settings, repo),
+                        )
+                if docs is None:
+                    model = self.model_for(role, session.user_id)
+                    terms = credential_terms(settings, repo)
+                    snapshot = await read_snapshot(sandbox, directory, commit, model, terms)
+                    docs = await generate_documents(model, snapshot, terms)
                 files = await render_documents(repo, docs, commit)
-                covered = await _covered_pulls(runtime.sandbox, directory, commit, pending)
-                async with self.database.session() as db:
-                    if not await has_repository_access(db, session, binding, lock=True):
-                        raise ValueError("仓库授权已变化。")
-                    await dao.finish_memory_update(
-                        db, repository_id=rid, version=version, commit_sha=commit, covered_pull_ids=covered,
-                    )
-                    # Join the ORM transaction when Store and business data share Postgres.
-                    store = self.store
-                    if (isinstance(store, AsyncPostgresStore)
-                            and settings.resolved_database_url == settings.postgres_async_url):
-                        connection = await db.connection()
-                        raw = await connection.get_raw_connection()
-                        store = AsyncPostgresStore(raw.driver_connection)
-                    await publish_documents(store, files, version)
+                publication = Publication(
+                    repository_id=rid, version=version, base_ref=base, previous=old, commit=commit,
+                    covered=covered, draft=Draft(documents=docs), digests={},
+                )
+                await self._finish(session, version, commit, covered, files, index, publication)
                 return "ready"
         except (Exception, asyncio.CancelledError):
             async with self.database.session() as db:
@@ -131,3 +210,17 @@ class RepositoryMemoryService:
                 if row and row.version == version and row.status in ("initializing", "refreshing"):
                     await dao.finish_memory_update(db, repository_id=rid, version=version)
             raise
+
+    async def _finish(self, session, version, commit, covered, files=None, index=None, publication=None):
+        binding = session.target_binding
+        async with self.database.session() as db:
+            if not await has_repository_access(db, session, binding, lock=True):
+                raise ValueError("仓库授权已变化。")
+            # The row lock and generation fence remain held until the Store batch is durable.
+            await dao.finish_memory_update(
+                db, repository_id=binding.repository_id, version=version, commit_sha=commit,
+                covered_pull_ids=tuple(covered), expected_merges=covered,
+            )
+            if files is not None:
+                async with publication_store(self.store, self.settings_for(session), db) as store:
+                    await publish_documents(store, files, index, publication)

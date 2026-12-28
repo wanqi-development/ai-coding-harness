@@ -3,7 +3,6 @@
 from typing import Literal
 
 from deepagents.backends import StoreBackend
-from langgraph.store.base import GetOp, PutOp
 from langgraph.store.memory import InMemoryStore
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -55,11 +54,15 @@ async def generate_documents(model, snapshot: MemorySnapshot, terms: tuple[str, 
         "commit": snapshot.commit, "paths": snapshot.paths, "excerpts": snapshot.excerpts,
     })
     docs = Draft.model_validate_json(response).documents
+    return validate_documents(docs, snapshot.excerpts, terms)
+
+
+def validate_documents(docs, paths, terms) -> list[Document]:
     seen = set()
     for doc in docs:
         if any(redact(text, terms) != text for text in (doc.content, doc.summary, doc.title, doc.slug, doc.domain)):
             raise ValueError("仓库记忆包含敏感内容。")
-        if not set(doc.source_paths).issubset(snapshot.excerpts):
+        if not set(doc.source_paths).issubset(paths):
             raise ValueError("记忆缺少当前快照的代码证据。")
         single = doc.kind in ("profile", "directory", "gaps", "risks")
         if single == bool(doc.slug) or (doc.kind, doc.slug) in seen:
@@ -94,17 +97,3 @@ async def render_documents(repo, docs: list[Document], commit: str) -> dict[str,
             or any(root + entry.path not in files for entry in document_entries(text))):
         raise ValueError("仓库记忆索引引用无效。")
     return files
-
-
-async def publish_documents(store, files: dict[str, dict], version: int) -> None:
-    # The Postgres store groups all non-deleting PutOps into one upsert statement.
-    # Preserve previous manual content before replacing unversioned or old-branch files.
-    previous = await store.abatch([GetOp(MEMORIES_NAMESPACE, key) for key in files])
-    writes = []
-    for (key, value), old in zip(files.items(), previous, strict=True):
-        if old is not None:
-            if key.endswith(("/history/changes.md", "/working/decisions.md")):
-                continue
-            writes.append(PutOp(("memory_backups", str(version)), key, old.value))
-        writes.append(PutOp(MEMORIES_NAMESPACE, key, value))
-    await store.abatch(writes)
