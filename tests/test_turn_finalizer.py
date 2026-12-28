@@ -102,3 +102,27 @@ async def test_delivery_diff_uses_its_own_repository_after_tool_returns():
     saved = records.record.await_args.kwargs
     assert "PR #8" in saved["content"]
     assert saved["extra"]["changes"] == {"files": []}
+
+
+async def test_multiple_deliveries_keep_own_diff_and_identity_in_stream_and_history():
+    from ai_coding_harness.agent.pr_state import PrState
+
+    execution, graph, records, finalizer = _setup()
+    session = execution.context.session
+    session.get_repository = lambda k: SimpleNamespace(repository_id=k + 10, full_name=f"owner/repo{k}")
+    session.for_repository = lambda k: SimpleNamespace(key=k)
+    for k, n in [(1, 42), (2, 42), (2, 43)]:
+        state = execution.context.repository_pr.setdefault(k, PrState())
+        state.deliveries[k + 10, n] = {"refs": {"base": "main", "head": f"feature/{n}"}, "task_id": 1}
+
+    async def compare(scoped, refs):
+        return {"files": [{"path": str(scoped.key)}], **refs}
+
+    finalizer._changes = SimpleNamespace(for_round=compare)
+    frames = await _finish(finalizer, execution, graph, " ")
+    extra = records.record.await_args.kwargs["extra"]
+    assert len(extra["deliveries"]) == 3
+    changes = next(frame["changes"] for frame in frames if frame["type"] == "changes")
+    assert changes == extra["changes"]
+    assert [(d["repository_id"], d["pr_number"], d["files"][0]["path"])
+            for d in [changes, *changes["additional"]]] == [(11, 42, "1"), (12, 42, "2"), (12, 43, "2")]

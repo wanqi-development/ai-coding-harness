@@ -27,13 +27,17 @@ def _elapsed_ms(started_at: float) -> int:
     return max(0, round((time.perf_counter() - started_at) * 1000))
 
 
-def _round_delivery(context):
-    """The existing changes card can represent just one repository."""
-    deliveries = [(key, pr) for key, pr in context.repository_pr.items() if pr.refs]
-    if len(deliveries) == 1:
-        key, pr = deliveries[0]
-        return context.session.for_repository(key), pr
-    return context.session, context.pr if not deliveries else None
+def _round_deliveries(context):
+    for binding_id, state in context.repository_pr.items():
+        for (repo_id, number), delivery in state.deliveries.items():
+            binding = context.session.get_repository(binding_id)
+            if binding.repository_id == repo_id:
+                yield binding_id, {**delivery, "session_repo_id": binding_id, "repository_id": repo_id,
+                                   "repository": binding.full_name, "pr_number": number}
+        if state.refs and not state.deliveries:
+            yield binding_id, {"refs": state.refs, "pr_number": state.number}
+    if context.pr.refs:
+        yield None, {"refs": context.pr.refs, "pr_number": context.pr.number}
 
 
 class TurnFinalizer:
@@ -51,6 +55,23 @@ class TurnFinalizer:
         self._clarifications = clarifications
         self._records = records
         self._usage = usage
+
+    async def _delivery_records(self, context, *, compare=True):
+        deliveries, diffs = [], []
+        for key, delivery in _round_deliveries(context):
+            deliveries.append(delivery)
+            if not compare:
+                continue
+            scoped = context.session.for_repository(key) if key is not None else context.session
+            changes = await self._changes.for_round(scoped, delivery["refs"])
+            if changes is not None:
+                if "repository_id" in delivery:
+                    changes = {**changes, **{k: v for k, v in delivery.items() if k != "refs"}}
+                diffs.append(changes)
+        # Preserve the single-diff shape for existing history and resource viewers.
+        if len(diffs) > 1:
+            return deliveries, {**diffs[0], "additional": diffs[1:]}
+        return deliveries, diffs[0] if diffs else None
 
     async def record_interrupted(
         self,
@@ -72,10 +93,7 @@ class TurnFinalizer:
             session, intent, graph.collector.run_log, accounting=context.accounting,
             interrupted=True, model_role=graph.profile.form,
         )
-        target, pr = _round_delivery(context)
-        changes = None
-        if pr and pr.refs and (exc is not None or stop is not None):
-            changes = await self._changes.for_round(target, pr.refs)
+        deliveries, changes = await self._delivery_records(context, compare=exc is not None or stop is not None)
         self._usage.log_cost(session, intent, usage, chars=len(result.text))
         await self._records.record_interrupted(
             session,
@@ -89,6 +107,7 @@ class TurnFinalizer:
             extra=stop.extra if stop is not None else None,
             usage=usage,
             changes=changes,
+            deliveries=deliveries,
             elapsed_ms=_elapsed_ms(started_at),
         )
         return changes
@@ -134,8 +153,9 @@ class TurnFinalizer:
             extra["parts"] = parts
         # 「这一轮改了什么」：只有本轮**建过 PR** 才算数（用户口径：这就是「写完 + 提了 PR」的场景）。
         # 算不出来（本地没缓存过这个仓库 / 缺分支）就整块不出现 —— 宁可不显示，也不显示半份。
-        target, pr = _round_delivery(context)
-        changes = await self._changes.for_round(target, pr.refs) if pr and pr.refs else None
+        deliveries, changes = await self._delivery_records(context)
+        if deliveries:
+            extra["deliveries"] = deliveries
         if changes is not None:
             extra["changes"] = changes
         if (checkpoint_id := await self._completed_checkpoint_id(graph)) is not None:
@@ -192,9 +212,12 @@ class TurnFinalizer:
             if running := sum(step.get("status") == "running" for step in steps):
                 result += f" 仍有 {running} 个步骤处于执行中。"
             return result
-        _, pr = _round_delivery(context)
-        if pr and pr.refs and pr.number is not None:
-            return f"本轮关联 PR #{pr.number}，可查看交付记录。"
+        labels = [
+            f"{item.get('repository', '')} PR #{item['pr_number']}".strip()
+            for _, item in _round_deliveries(context) if item["pr_number"] is not None
+        ]
+        if labels:
+            return f"本轮关联 {'、'.join(labels)}，可查看交付记录。"
         if latest := next((part.strip() for part in reversed(progress) if part.strip()), ""):
             return "本轮已结束，最后一条可见进展如下。\n\n" + redact(latest, execution.terms)[:800]
         return "本轮已结束，未取得可确认的执行结论。请查看本轮执行记录。"

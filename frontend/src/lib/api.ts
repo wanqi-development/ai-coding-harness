@@ -340,6 +340,9 @@ export interface FileChange {
  * 与沙箱是否还在无关，所以沙箱被回收之后这些 diff 照样点得开。
  */
 export interface ChangesInfo {
+  repository?: string
+  pr_number?: number
+  additional?: ChangesInfo[]
   session_repo_id?: number
   base: string
   head: string

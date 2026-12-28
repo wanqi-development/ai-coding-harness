@@ -210,8 +210,10 @@ async def _settle_closed_task(ctx: WorkTaskContext, task: WorkTask, payload: dic
         turn.opened_task["status"] = task.status
         turn.plan.confirmed_plan_id = None
         turn.pr.refs = None
+        turn.pr.deliveries.clear()
         for state in turn.repository_pr.values():
             state.refs = None
+            state.deliveries.clear()
     if ctx.temporary_credentials is None:
         return True
     try:

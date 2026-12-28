@@ -242,6 +242,10 @@ function usageRows(u: UsageDetail): { actor: string; label: string; summary: str
  * 折叠状态与「看过的 diff」都按**消息下标**记（与 token 明细同一个口径：窗口往前滑时
  * 下标不能跟着变，所以用绝对下标）。
  */
+function changesKey(info: ChangesInfo): string {
+  return [info.session_repo_id, info.pr_number, info.head, info.base].join('/')
+}
+
 function changesSummary(info: ChangesInfo): string {
   const files = info.total ?? info.files.length
   const added = info.files.reduce((sum, f) => sum + f.added, 0)
@@ -2568,17 +2572,19 @@ onUnmounted(() => {
           <!-- 本轮消耗：贴在时间那一行上面。默认显示（藏起来等于没做），可在右栏关掉。
                展开态用**绝对**下标（hiddenCount + i）—— 窗口往前滑时下标不能跟着变 -->
           <div
-            v-if="m.changes && !readOnlyChat"
+            v-for="change in (!readOnlyChat && m.changes ? [m.changes, ...(m.changes.additional ?? [])] : [])"
+            :key="changesKey(change)"
             class="msg-changes"
-            :class="{ open: changesPage === m.changes }"
+            :class="{ open: changesPage === change }"
           >
             <button
               class="msg-changes-badge"
-              :title="changesPage === m.changes ? '收起改动' : '在右侧查看本轮改动'"
-              @click="openChanges(m.changes)"
+              :title="changesPage === change ? '收起改动' : '在右侧查看本轮改动'"
+              @click="openChanges(change)"
             >
               <span class="msg-changes-dot"></span>
-              {{ changesSummary(m.changes) }}
+              <span v-if="change.repository">{{ change.repository }} #{{ change.pr_number }}</span>
+              {{ changesSummary(change) }}
             </button>
           </div>
           <div
