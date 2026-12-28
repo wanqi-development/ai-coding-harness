@@ -612,7 +612,10 @@ class SessionManager:
         Maven 本地仓库另挂一个缓存卷（``/ai_coding/.m2``）：默认跨会话共享，让「每次构建
         都重新下依赖」变成最多只下一次（见 ``sandbox/volumes.py``）。
         """
-        from ai_coding_harness.sandbox.volumes import build_maven_cache_volume, build_workspace_volume
+        from ai_coding_harness.sandbox.volumes import (
+            build_maven_cache_volume,
+            build_workspace_volume,
+        )
 
         volumes = [build_workspace_volume(self._settings, workspace_id)]
         cache = build_maven_cache_volume(self._settings, workspace_id)

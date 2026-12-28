@@ -18,7 +18,11 @@ from opensandbox.models.sandboxes import NetworkPolicy, Volume
 from ai_coding_harness.config import Settings
 from ai_coding_harness.constants import paths
 from ai_coding_harness.sandbox.client import SandboxClient, build_connection_config
-from ai_coding_harness.sandbox.volumes import WorkspaceMountError, build_workspace_volume, verify_workspace_mount
+from ai_coding_harness.sandbox.volumes import (
+    WorkspaceMountError,
+    build_workspace_volume,
+    verify_workspace_mount,
+)
 
 logger = logging.getLogger(__name__)
 

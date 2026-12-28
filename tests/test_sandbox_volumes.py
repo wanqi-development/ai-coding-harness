@@ -15,8 +15,8 @@ from ai_coding_harness.config import Settings
 from ai_coding_harness.sandbox.volumes import (
     build_maven_cache_volume,
     build_workspace_volume,
-    verify_workspace_mount,
     maven_cache_volume_name,
+    verify_workspace_mount,
     workspace_volume_name,
 )
 
@@ -130,6 +130,7 @@ async def test_wrong_reconnect_is_not_treated_as_missing_sandbox(monkeypatch):
 
 
 async def test_marker_survives_rebuild_and_cannot_be_reassigned(tmp_path):
+    import asyncio
     import shutil
     import subprocess
     from pathlib import Path
@@ -144,7 +145,9 @@ async def test_marker_survives_rebuild_and_cannot_be_reassigned(tmp_path):
     async def run(script, **kwargs):
         if script == "cat /proc/self/mountinfo":
             return SimpleNamespace(ok=True, stdout="1 0 8:1 / /ai_coding/project rw - ext4 /dev/sda rw")
-        result = subprocess.run([shell, "-c", script.replace("/ai_coding/project", ".")], cwd=tmp_path)
+        result = await asyncio.to_thread(
+            subprocess.run, [shell, "-c", script.replace("/ai_coding/project", ".")], cwd=tmp_path, check=False,
+        )
         return SimpleNamespace(ok=result.returncode == 0)
 
     settings = Settings(_env_file=None)
