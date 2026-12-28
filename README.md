@@ -469,6 +469,18 @@ uv run python -m ai_coding_harness.manage generate-session-cache-key
 
 Worker 写各自的 `LOG_DIR/workers/<host>-<pid>.log`，Gateway 写 `api.log` / `agent.log`。请在对应进程所在主机按会话 ID 查看日志；Gateway 不读取 Worker 的日志文件，无需共享挂载。也可为每个 Worker 配置互不重复的 `HARNESS_WORKER_LOG_ID` 复用日志文件名；不再使用的 Worker 日志可由部署侧按需归档。
 
+### 业务工作区持久化与升级
+
+业务沙箱必须将独立、可写的持久卷挂载到 `/ai_coding/project`。配置 `SANDBOX_VOLUME_ENABLED=true`、`SANDBOX_VOLUME_DELETE_ON_TERMINATION=false`，后端可选 `pvc`、`host` 或 `ossfs`。所有 Worker 须使用相同的卷配置，并能通过同一 `workspace_id` 访问原存储。
+
+创建时系统核对卷请求和 Linux 挂载信息，在挂载根目录写入或核验 `.harness-workspace-id`。重连只核验已有标识。升级前已运行的沙箱若没有标识，重连将被拒绝。请先核实原卷及保留策略，再使用原卷创建沙箱。不要复制标识或用空目录替代挂载。进程退出不再保存 Git 快照，危险 Git 命令的审批快照独立保留。
+
+切换版本前备份数据库并暂停旧 Worker 写入。迁移 `b76de94ac102` 为任务仓库增加 `workspace_version`，不移动或删除卷内文件。
+
+- 新记录使用版本 1。升级时已准备的记录也标为 1，仍须通过新路径、仓库和分支核验。
+- 升级时尚未准备的记录标为 0，禁止自动初始化。历史任务保留记录，继续开发需使用新任务。
+- 已准备的 `tasks/{task_id}/{repository_id}` 或其依赖的共享 Git 仓库缺失时，系统阻断使用。先排查挂载和原目录，避免用重新克隆掩盖本地进度缺失。
+
 ## 验证
 
 根目录的回归测试可独立执行，无需同级 Standalone 目录。数据库、迁移和 LangGraph 持久化测试使用独立的 PostgreSQL 数据库。先创建一个以 `_test` 结尾的测试库，授予测试账号建 schema 权限。测试仅读取进程环境中的 `TEST_DATABASE_URL`，不回退到业务库；每次分配独立 schema，测试结束后清理。未配置时会跳过数据库测试，不能视为完整验收。
