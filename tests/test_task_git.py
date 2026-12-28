@@ -16,6 +16,7 @@ from langchain_core.messages import ToolMessage
 from ai_coding_harness.agent.middleware.boundary import BoundaryMiddleware
 from ai_coding_harness.config import Settings
 from ai_coding_harness.safety.policy import policy_for
+from ai_coding_harness.server.pr_workspace import check_source
 from ai_coding_harness.server.task_git import TaskGit, WorkspaceMismatch
 from ai_coding_harness.session.sandbox_runtime import SandboxRuntime
 from ai_coding_harness.session.workspace import WorkspaceManager
@@ -131,9 +132,14 @@ async def test_controlled_merge_allows_edits_but_blocks_delivery(linked):
     (checkout / "conflict").write_text("mine")
     git(checkout, "add", "conflict")
     git(checkout, "commit", "-qm", "mine")
+    tip = git(checkout, "rev-parse", "other").strip()
+    git(checkout, "push", "origin", f"other:refs/heads/{guard.branch}")
     git(checkout, "merge", "other", check=False)
     assert git(checkout, "ls-files", "-u")
     await guard.check(runtime.sandbox, {"add"})
+    assert (await check_source(runtime.sandbox, guard, tip, guard.base)).relation == "resolving"
+    with pytest.raises(WorkspaceMismatch, match="未完成"):
+        await guard.check(runtime.sandbox, {"fetch"})
     with pytest.raises(WorkspaceMismatch, match="未完成"):
         await guard.check(runtime.sandbox, {"push"})
     git(checkout, "merge", "--abort")

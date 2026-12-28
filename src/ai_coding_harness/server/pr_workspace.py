@@ -228,7 +228,7 @@ async def check_source(sandbox, guard, tip: str, previous: str, *, advance_from:
     if not all(re.fullmatch(r"[0-9a-f]{40}(?:[0-9a-f]{24})?", sha or "")
                for sha in (tip, previous, advance_from or tip)):
         raise ValueError("缺少可信的 PR 来源提交，无法判断远端历史。")
-    command = guard.command({"fetch"}) + f"""
+    command = guard.command(inspect_source=True) + f"""
 tip={tip}
 prior={previous}
 advance={shlex.quote(advance_from)}

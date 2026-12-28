@@ -87,14 +87,16 @@ if [ "$pending" = no ]; then
 fi
 """
 
-    def command(self, actions=(), *, lease=False):
+    def command(self, actions=(), *, lease=False, inspect_source=False):
         command = self.identity() + """
 [ "$actual" = "refs/heads/$expected" ] || fail branch
 git merge-base --is-ancestor "$base" "$head" || fail baseline
 """
-        if "push" in actions or "fetch" in actions:
+        remote = "push" in actions or "fetch" in actions
+        if remote:
+            command += '\n[ "$pending" = no ] || fail operation\n'
+        if remote or inspect_source:
             command += """
-[ "$pending" = no ] || fail operation
 fetch=$(git config --get-all remote.origin.fetch || :)
 case "$fetch" in ''|'+refs/heads/*:refs/remotes/origin/*') ;; *) fail config ;; esac
 for key in remote.origin.mirror push.followTags push.autoSetupRemote; do
