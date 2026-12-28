@@ -16,13 +16,11 @@ from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 
-from ai_coding_harness.agent.middleware.repo_memory_pack import document_entries
 from ai_coding_harness.api.routes.repository_catalog import registered_urls
 from ai_coding_harness.api.schemas import (
     BindRepositoryRequest,
     ClarificationInfo,
     CreateSessionRequest,
-    MemoryDocumentRef,
     MemoryDocumentSnapshot,
     MemorySnapshot,
     PlanInfo,
@@ -44,11 +42,6 @@ from ai_coding_harness.api.session_lookup import (
     current_user_id,
     is_session_admin,
     resolve_session,
-)
-from ai_coding_harness.backends.composite import (
-    memory_path,
-    read_memory,
-    read_memory_document,
 )
 from ai_coding_harness.db import dao
 from ai_coding_harness.db.dao.execution_runs import ACTIVE
@@ -827,71 +820,32 @@ async def get_usage(session_id: str, request: Request) -> UsageSnapshot:
     return _aggregate_usage(rows)
 
 
+def _memory_binding_id(session, session_repo_id):
+    if session_repo_id is None and len(session.repositories) == 1:
+        return next(iter(session.repositories))
+    return _target_binding(session, session_repo_id).id
+
+
 @router.get("/{session_id}/memory", response_model=MemorySnapshot)
 async def get_memory(session_id: str, request: Request, session_repo_id: int | None = None) -> MemorySnapshot:
-    """仓库记忆主索引和按需文档目录（**只读**）。
-
-    记忆原先只活在系统提示词里 —— 模型看得到、用户看不到。这里把它显示出来（右栏「记忆」
-    标签）：读的是 StoreBackend 上那一份，与中间件读写的是**同一个 key**。
-
-    面板只读。系统负责首次初始化及合并后的刷新，用户可以在对话中明确要求全量核验。
-    """
+    """只读最新发布的主索引。面板访问不触发初始化或刷新。"""
     session = await resolve_session(request, session_id)
-    repo = _target_repo(session, session_repo_id)
-    prefix = request.app.state.settings.memories_prefix
-    content = await read_memory(
-        request.app.state.store,
-        repo.platform.value,
-        repo.owner,
-        repo.repo,
-        prefix,
-    )
-    return MemorySnapshot(
-        path=memory_path(repo.platform.value, repo.owner, repo.repo, prefix),
-        content=content,
-        documents=[
-            MemoryDocumentRef(
-                path=entry.path,
-                summary=entry.summary,
-                keywords=list(entry.keywords),
-            )
-            for entry in document_entries(content)
-        ],
-    )
+    key = _memory_binding_id(session, session_repo_id)
+    result = await request.app.state.manager.repository_memory.read_index(session, key)
+    return MemorySnapshot.model_validate(result, from_attributes=True)
 
 
-@router.get(
-    "/{session_id}/memory/document",
-    response_model=MemoryDocumentSnapshot,
-)
+@router.get("/{session_id}/memory/document", response_model=MemoryDocumentSnapshot)
 async def get_memory_document(
     session_id: str, path: str, request: Request, session_repo_id: int | None = None,
 ) -> MemoryDocumentSnapshot:
-    """读取主索引「记忆目录」中的一份详情文档。"""
+    """详情只允许读取当前主索引列出的文档。"""
     session = await resolve_session(request, session_id)
-    repo = _target_repo(session, session_repo_id)
-    prefix = request.app.state.settings.memories_prefix
-    index = await read_memory(
-        request.app.state.store,
-        repo.platform.value,
-        repo.owner,
-        repo.repo,
-        prefix,
-    )
-    allowed = {entry.path for entry in document_entries(index)}
-    if path not in allowed:
-        raise HTTPException(status_code=404, detail="记忆文档不在主索引目录中。")
-    content = await read_memory_document(
-        request.app.state.store,
-        repo.platform.value,
-        repo.owner,
-        repo.repo,
-        path,
-        prefix,
-    )
-    if content is None:
-        raise HTTPException(status_code=404, detail="记忆文档尚未生成。")
-    return MemoryDocumentSnapshot(path=path, content=content)
+    key = _memory_binding_id(session, session_repo_id)
+    result = await request.app.state.manager.repository_memory.read_document(session, key, path)
+    if result.missing:
+        raise HTTPException(status_code=404, detail=result.notice)
+    return MemoryDocumentSnapshot.model_validate(result, from_attributes=True)
 
 
 @router.post("/{session_id}/cancel")

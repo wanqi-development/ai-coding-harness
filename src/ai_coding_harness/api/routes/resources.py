@@ -354,10 +354,13 @@ async def read_resource(
             return ResourcePreview(title=f"评审 #{review.id}", format="markdown", content=body)
         if kind == "memory":
             if name in {"", "index.md"}:
-                index = await get_memory(session_id, request, session_repo_id)
-                return ResourcePreview(title="仓库记忆", format="markdown", content=index.content or "")
-            document = await get_memory_document(session_id, relative_path(name), request, session_repo_id)
-            return ResourcePreview(title=name, format="markdown", content=document.content)
+                snapshot = await get_memory(session_id, request, session_repo_id)
+                title = "仓库记忆"
+            else:
+                snapshot = await get_memory_document(session_id, relative_path(name), request, session_repo_id)
+                title = snapshot.path or "仓库记忆"
+            content = "\n\n".join(part for part in (snapshot.notice, snapshot.content) if part)
+            return ResourcePreview(title=title, format="markdown", content=content)
         if kind == "pr":
             number = _number(name)
             client = build_git_client(settings, session.repo)
