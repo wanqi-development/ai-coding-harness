@@ -2,32 +2,39 @@
 
 import asyncio
 import json
+import logging
 import shutil
 import subprocess
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 
+import httpx
 import psycopg
 import pytest
 from langgraph.store.postgres.aio import AsyncPostgresStore
+from sqlalchemy import select
 
-from ai_coding_harness.backends.composite import MEMORIES_NAMESPACE
+from ai_coding_harness.backends.composite import MEMORIES_NAMESPACE, memory_store_key
 from ai_coding_harness.db import dao
-from ai_coding_harness.db.models import PullRequest
+from ai_coding_harness.db.models import PullRequest, WorkTask
 from ai_coding_harness.server import repository_memory
+from ai_coding_harness.tools.gitee_client import GiteeClient
+from ai_coding_harness.tools.github_client import GitHubClient
 from tests.postgres_database import postgres_dsn
 from tests.test_memory_initialization import (
     env,  # noqa: F401 - shared PostgreSQL fixture
     reply,
     response,
 )
+from tests.test_turn_pull_sync import github, pull, service
 
 EMPTY = {"upsert": [], "delete": []}
 
 
 @pytest.fixture
-async def repo(env, tmp_path):  # noqa: F811 - pytest fixture
+async def repo(env, tmp_path, request):  # noqa: F811 - pytest fixture
     git = shutil.which("git")
     if not git:
         pytest.skip("Git unavailable")
@@ -35,6 +42,13 @@ async def repo(env, tmp_path):  # noqa: F811 - pytest fixture
     shell = shutil.which("sh") or (str(git_sh) if git_sh.is_file() else None)
     if not shell:
         pytest.skip("POSIX shell unavailable")
+    if getattr(request, "param", None) == "github":
+        binding = await github(env.db)
+        env.session = env.db.owner.for_repository(binding.id)
+        env.session.repositories = {binding.id: binding}
+        env.rid = binding.repository_id
+        env.settings.github_base_branch = "main"
+        env.key = memory_store_key("github", "owner", "repo")
     env.settings.sandbox_project_dir = "."
     root = tmp_path / env.session.target_binding.checkout_subdir
     root.mkdir(parents=True)
@@ -91,6 +105,58 @@ async def state(repo):
 async def text(repo, path="index.md"):
     item = await repo.service.store.aget(MEMORIES_NAMESPACE, repo.key.replace("index.md", path))
     return item.value["content"] if item else None
+
+
+def test_refresh_log_bounds_identifiers_and_rejects_untrusted_commits(caplog):
+    trace = repository_memory._RefreshLog("merge", base="private path", target="invalid\nmessage")
+    trace.pulls = {i: 100 + i for i in range(25)}
+    trace.processed = tuple(trace.pulls)
+    caplog.set_level(logging.INFO, logger=repository_memory.__name__)
+    trace.emit("ready")
+    message = caplog.records[-1].message
+    assert "base_commit=- target_commit=-" in message
+    assert "pending_count=25" in message and "processed_count=25" in message
+    assert message.count("119]") == 2 and "120" not in message.split(" duration_ms=")[0]
+
+
+@pytest.mark.parametrize("repo", ["github", "gitee"], indirect=True)
+async def test_external_pull_scan_to_publication_and_replay(repo, caplog):
+    caplog.set_level(logging.INFO, logger=repository_memory.__name__)
+    await initialize(repo)
+    assert "trigger=initial mode=full status=ready" in caplog.text
+    platform = repo.session.target_binding.platform
+    sha = repo.commit("private_function()")
+    raw = dict(pull(42), title="private title", merge_commit_sha=sha)
+    if platform == "github":
+        raw["state"] = "closed"  # merged_at carries the merge result on GitHub.
+
+    def handle(request):
+        assert request.url.path.lower() == "/repos/owner/repo/pulls"
+        assert request.url.params["state"] == "all"
+        return httpx.Response(200, json=[raw])
+
+    client = GitHubClient if platform == "github" else GiteeClient
+    remote = client(
+        "https://example.test", replace(repo.session.repo, token="mock-platform-only"),
+        transport=httpx.MockTransport(handle),
+    )
+    sync = service(repo.db, remote)
+    assert await sync.run(repo.session)
+    assert await repo.refresh() == {repo.rid: "ready"}
+    assert (await state(repo)).commit_sha == sha
+    async with repo.db.session() as db:
+        row = (await db.scalars(select(PullRequest))).one()
+        assert (row.number, row.source, row.state, row.memory_status) == (42, "external", "merged", "completed")
+        assert row.memory_synced_at and await db.scalar(select(WorkTask)) is None
+    assert await sync.run(repo.session)
+    assert await repo.refresh() == {repo.rid: "idle"}
+    repo.model.ainvoke.assert_awaited_once()
+    logs = [r.message for r in caplog.records if r.name == repository_memory.__name__]
+    assert len(logs) == 2
+    assert f"repository_id={repo.rid} trigger=merge mode=incremental status=ready" in logs[-1]
+    assert f"base_commit={repo.old} target_commit={sha}" in logs[-1]
+    assert "processed_count=1 processed_prs=[42] duration_ms=" in logs[-1]
+    assert "private" not in logs[-1] and "mock-platform-only" not in logs[-1]
 
 
 async def test_no_eager_initialization_direct_push_or_unrelated_branch(repo):
@@ -202,7 +268,8 @@ async def test_concurrent_refresh_reclaim_and_late_result_fenced(repo):
     assert (await state(repo)).commit_sha == sha
 
 
-async def test_separate_store_receipt_recovers_without_second_generation(repo, monkeypatch):
+async def test_separate_store_receipt_recovers_without_second_generation(repo, monkeypatch, caplog):
+    caplog.set_level(logging.INFO, logger=repository_memory.__name__)
     await initialize(repo)
     sha = repo.commit("new()")
     await merge(repo, 3, sha)
@@ -216,7 +283,11 @@ async def test_separate_store_receipt_recovers_without_second_generation(repo, m
         patch.setattr(repository_memory, "publish_documents", interrupted)
         assert await repo.refresh() == {repo.rid: "unavailable"}
     assert (await state(repo)).commit_sha == repo.old
+    assert "failure_stage=publish" in caplog.text
+    assert "pending_prs=[3] processed_count=0" in caplog.text
+    assert "business transaction interrupted" not in caplog.text
     assert await repo.refresh() == {repo.rid: "ready"}
+    assert "mode=recovery status=ready" in caplog.text and "processed_prs=[3]" in caplog.text
     assert (await state(repo)).commit_sha == sha
     assert await repo.refresh() == {repo.rid: "idle"}
     repo.model.ainvoke.assert_awaited_once()
@@ -250,7 +321,7 @@ async def test_postgres_deletion_and_receipts_rollback_together(repo, monkeypatc
         assert await text(repo, "features/login.md") is None
 
 
-async def test_refresh_timeout_releases_claim_without_acknowledging(repo):
+async def test_refresh_timeout_releases_claim_without_acknowledging(repo, caplog):
     await initialize(repo)
     pid = await merge(repo, 7, repo.commit("changed()"))
     wait = asyncio.Event()
@@ -264,6 +335,7 @@ async def test_refresh_timeout_releases_claim_without_acknowledging(repo):
     repo.settings.model_primary_timeout_seconds = 1
     assert await repo.refresh() == {repo.rid: "unavailable"}
     assert entered.is_set()
+    assert "status=timeout" in caplog.text and "failure_stage=resolve_base" in caplog.text
     current = await state(repo)
     assert (current.status, current.commit_sha) == ("failed", repo.old)
     async with repo.db.session() as db:

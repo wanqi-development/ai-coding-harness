@@ -63,13 +63,16 @@ async def inject(fixture, turn):
     return await middleware.awrap_model_call(request, AsyncMock(side_effect=lambda message: message.content))
 
 
-async def test_unbound_refresh_reports_changes_and_reverifies_same_commit(env):  # noqa: F811
+async def test_unbound_refresh_reports_changes_and_reverifies_same_commit(env, caplog):  # noqa: F811
+    caplog.set_level("INFO", logger="ai_coding_harness.server.repository_memory")
     turn = unbound(env)
     result = await refresh(env, turn)
     assert (result["status"], result["base_ref"], result["commit_sha"]) == ("ready", "main", COMMIT)
     assert result["updated"] and "features/login.md" in result["changes"]["added"]
     again = await refresh(env, turn)
     assert again["status"] == "ready" and not again["updated"]
+    assert "trigger=manual mode=full status=ready" in caplog.text
+    assert "trigger=manual mode=unchanged status=ready" in caplog.text
     assert not any(again["changes"].values())
     assert env.model.ainvoke.await_count == 2
     assert turn.workspace is None and turn.session.target_binding is None
