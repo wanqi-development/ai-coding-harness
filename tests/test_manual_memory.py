@@ -18,6 +18,7 @@ from ai_coding_harness.db.dao.session_repositories import (
     repository_index,
 )
 from ai_coding_harness.db.models import SessionRepository, User, WorkTask
+from ai_coding_harness.server.turn.continuation import TurnContinuation
 from ai_coding_harness.session.sandbox_runtime import SandboxRuntime
 from ai_coding_harness.session.task_context import TaskContext
 from ai_coding_harness.session.workspace import Workspace
@@ -308,6 +309,51 @@ async def test_owner_branch_switch_keeps_first_use_available(env, monkeypatch): 
     assert not turn.memory_refresh.attempts
     result = await refresh(env, turn)
     assert result["updated"] and result["base_ref"] == "release"
+
+
+def approval_payload(turn):
+    collector = SimpleNamespace(
+        snapshot=lambda: SimpleNamespace(text="", parts=[], run_events=[]),
+        run_log=SimpleNamespace(usage_snapshot=dict),
+    )
+    return json.loads(json.dumps(TurnContinuation.capture(turn, collector, ()).to_details()))
+
+
+async def test_approval_keeps_failure_but_next_message_can_refresh(env):  # noqa: F811
+    turn = unbound(env)
+    env.model.ainvoke.side_effect = RuntimeError("private provider error")
+    failed = await refresh(env, turn, force_rebuild=True)
+    saved = approval_payload(turn)
+    assert "private provider error" not in str(saved)
+    restored = TurnContinuation.from_details(saved).restore_context(*turn.base_workspace, message="继续")
+    assert restored.memory_refresh.lock(env.rid) is not turn.memory_refresh.lock(env.rid)
+    env.model.ainvoke.side_effect = None
+    assert not (await env.service.conversation_index(restored, env.db.binding_id, "qa")).content
+    repeated = await refresh(env, restored)
+    assert repeated["message"] == failed["message"] and repeated["details"]["reused"]
+    assert repeated["details"]["stage"] == "generate" and repeated["details"]["mode"] == "forced"
+    env.model.ainvoke.assert_awaited_once()
+    assert (await refresh(env, unbound(env)))["mode"] == "initial"
+
+
+async def test_approval_keeps_full_result_without_content_or_events(env):  # noqa: F811
+    turn = unbound(env)
+    assert (await refresh(env, turn))["updated"]
+    saved = approval_payload(turn)
+    state = saved["state"]["runtime_state"]
+    assert "Python" not in str(state["memory_refresh"])
+    state["memory_refresh"]["99999"] = state["memory_refresh"][str(env.rid)]
+    restored = TurnContinuation.from_details(saved).restore_context(*turn.base_workspace, message="继续")
+    assert set(restored.memory_refresh.attempts) == {env.rid}
+    assert (await refresh(env, restored, force_rebuild=True))["completed_mode"] == "initial"
+    assert not restored.events.drain()
+    env.model.ainvoke.assert_awaited_once()
+    state["memory_refresh"][str(env.rid)] = {"stage": "unexpected"}
+    invalid = TurnContinuation.from_details(saved).restore_context(*turn.base_workspace, message="继续")
+    assert invalid.memory_refresh.warning(env.rid)
+    del state["memory_refresh"]
+    legacy = TurnContinuation.from_details(saved).restore_context(*turn.base_workspace, message="继续")
+    assert not legacy.memory_refresh.attempts
 
 
 async def test_concurrent_auto_and_manual_share_generation_claim(env, monkeypatch):  # noqa: F811

@@ -4,18 +4,26 @@ import asyncio
 from dataclasses import dataclass, field
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 
 class RefreshAttempt(BaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid")
 
     trigger: Literal["initial", "branch", "manual"]
-    status: str
-    mode: str = "none"
-    stage: str = "access"
+    status: Literal[
+        "ready", "idle", "busy", "unavailable", "conflict", "cancelled",
+        "empty", "initializing", "refreshing", "stale",
+    ]
+    mode: Literal[
+        "none", "initial", "forced", "rebuild", "incremental", "unchanged", "recovery", "cached",
+    ] = "none"
+    stage: Literal[
+        "access", "queue", "resolve_base", "read_index", "receipt", "claim", "fetch", "ancestry",
+        "revise", "snapshot", "generate", "render", "publish", "acknowledge",
+    ] = "access"
     base_ref: str | None = None
-    target_sha: str | None = None
+    target_sha: str | None = Field(default=None, pattern=r"^(?:[0-9a-f]{40}|[0-9a-f]{64})$")
     version: int | None = None
     timed_out: bool = False
     updated: bool = False
@@ -43,3 +51,18 @@ class TurnMemory:
 
     def unavailable(self, rid: int) -> None:
         self.attempts.setdefault(rid, RefreshAttempt(trigger="branch", status="unavailable"))
+
+    def checkpoint(self) -> dict[str, dict]:
+        return {str(rid): attempt.model_dump(mode="json") for rid, attempt in self.attempts.items()}
+
+    def restore(self, saved, repository_ids: set[int]) -> None:
+        if not isinstance(saved, dict):
+            return
+        for rid in repository_ids:
+            if str(rid) not in saved:
+                continue
+            try:
+                self.attempts[rid] = RefreshAttempt.model_validate(saved[str(rid)], strict=True)
+            except ValidationError:
+                # An unreadable attempt must not enable another generation in this turn.
+                self.unavailable(rid)
