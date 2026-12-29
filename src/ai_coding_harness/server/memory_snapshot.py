@@ -72,10 +72,15 @@ async def _select(model, ordered):
         return ordered
     # Adjacent paths belong to the same directory. Every eligible path reaches a selection request.
     groups = list(_path_groups(model, ordered))
+    quota = (_MAX_FILES + len(groups) - 1) // len(groups)
 
     async def rank(paths):
-        response = await ask(model, _SELECT, {"limit": _MAX_FILES, "paths": paths})
+        # Allow a few extra candidates to fill slots left by sparse directories.
+        limit = min(len(paths), _MAX_FILES, 2 * quota)
+        response = await ask(model, _SELECT, {"limit": limit, "paths": paths})
         choices = Selection.model_validate_json(response).paths
+        if len(choices) > limit:
+            raise ValueError("所选文件超过分组上限。")
         if not set(choices).issubset(paths) or len(set(choices)) != len(choices):
             raise ValueError("所选文件重复或不在仓库快照中。")
         return choices

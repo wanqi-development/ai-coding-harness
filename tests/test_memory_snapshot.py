@@ -18,9 +18,11 @@ async def test_selection_visits_entire_tree_and_balances_directories():
 
     async def choose(messages, config):
         assert config == {"callbacks": []}
-        group = json.loads(messages[1].content)["paths"]
+        payload = json.loads(messages[1].content)
+        group = payload["paths"]
+        assert payload["limit"] < 80
         seen.extend(group)
-        return reply({"paths": group[:80]})
+        return reply({"paths": group[:payload["limit"]]})
 
     model = SimpleNamespace(ainvoke=choose)
     selected = await _select(model, paths)
