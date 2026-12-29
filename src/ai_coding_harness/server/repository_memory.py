@@ -19,6 +19,7 @@ from ai_coding_harness.db import dao
 from ai_coding_harness.db.dao.session_repositories import has_repository_access
 from ai_coding_harness.safety.credential_pii import credential_terms
 
+from .memory_diagnostics import failure_detail
 from .memory_draft import Draft, generate_documents, render_documents
 from .memory_increment import is_ancestor, revise_documents
 from .memory_publication import (
@@ -72,6 +73,7 @@ class _RefreshLog:
     version: int | None = None
     previous_available: bool | None = None
     reused: RefreshAttempt | None = None
+    diagnostic: str = ""
 
     def progress(self, stage):
         self.stage = stage
@@ -96,9 +98,9 @@ class _RefreshLog:
         logger.log(
             level,
             "repository_memory repository_id=%s trigger=%s mode=%s status=%s base_commit=%s target_commit=%s "
-            "duration_ms=%d failure_stage=%s",
+            "duration_ms=%d failure_stage=%s%s",
             self.repository_id, self.trigger, self.mode, status, sha(self.base), sha(self.target),
-            int((perf_counter() - self.started) * 1000), self.stage if failed else "-",
+            int((perf_counter() - self.started) * 1000), self.stage if failed else "-", self.diagnostic,
         )
 
 
@@ -301,6 +303,9 @@ class RepositoryMemoryService:
             raise
         except Exception as exc:
             status = "timeout" if is_timeout(exc) else "failed"
+            # Diagnostics must never replace the original refresh failure.
+            with suppress(Exception):
+                trace.diagnostic = failure_detail(exc)
             raise
         finally:
             attempt = trace.outcome(status)

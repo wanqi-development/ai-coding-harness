@@ -127,6 +127,8 @@ flowchart TD
 - `trigger` 区分 `initial`、`branch`、`manual`。`mode` 标记全量、增量、重建、已覆盖、回执恢复或无变化等路径。
 - `base_commit` 是上次发布提交，`target_commit` 是本次目标或补记的提交。缺失或格式无效时记为 `-`。
 - `duration_ms` 包含排队耗时。排查时用 `status` 和 `failure_stage` 区分远端核验 `resolve_base`、拉取 `fetch`、增量 `revise`、取材 `snapshot`、总览 `overview`、分组 `groups`、小仓出稿 `generate`、渲染 `render`、发布 `publish` 和确认 `acknowledge`。刷新日志不记录地址、分支名、标题、凭据、原始异常、代码或模型正文。
+- 刷新抛出异常时，同一行追加 `error_type`、`field`、`reason` 和 `error_count`。校验失败只展示首个问题的字段路径和原因码。数组下标从 0 开始，`$` 表示根节点，未知字段名显示为 `<unknown>`。
+- 在 `failure_stage=overview` 时，`failure_step=summarize` 表示分批提炼，`failure_step=outline` 表示总览生成。优先检查 `reason`，如 `json_invalid`、`unknown_source` 或 `duplicate_slug`。模型提供的结束原因仅记录已知值，`finish_reason=length` 或 `max_tokens` 可辅助判断输出截断，`-` 表示无可用信息。
 - 手动失败查看 `details.stage`、`timed_out`、`base_ref`、`target_sha`、`previous_available` 和 `reused`。旧版可用性为空表示尚未核实。发布或确认中断时只报告未确认，下一轮先核对回执。
 
 参见[记忆模板](repo-memory-template.md)、[验收清单](repository-memory-acceptance.md)与[工作区设计](task-workspace-design.md)。

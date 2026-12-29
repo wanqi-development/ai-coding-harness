@@ -1,0 +1,109 @@
+"""Only fixed, non-content failure details may reach the refresh log."""
+
+import json
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+
+import pytest
+from langchain_core.messages import AIMessage
+from pydantic import ValidationError
+
+from ai_coding_harness.server.memory_diagnostics import failure_detail
+from ai_coding_harness.server.memory_overview import build_overview
+from ai_coding_harness.server.memory_requests import ask
+from tests.test_manual_memory import refresh, unbound
+from tests.test_memory_groups import outline, prepare, snapshot
+from tests.test_memory_initialization import env, reply  # noqa: F401
+from tests.test_memory_refresh import repo, state  # noqa: F401
+
+
+async def test_failed_overview_logs_first_field_without_leaking_response_or_changing_tool(repo, caplog):  # noqa: F811
+    prepare(repo)
+    plan = outline()
+    plan["modules"][0]["slug"] = "PRIVATE-MODEL-TEXT"
+    plan["domains"][0]["summary"] = "x" * 481
+    repo.model.ainvoke.return_value = AIMessage(
+        content=json.dumps(plan), response_metadata={"finish_reason": "stop", "other": "PRIVATE-METADATA"},
+    )
+    turn = unbound(repo)
+    result = await refresh(repo, turn)
+    assert result["code"] == "MEMORY_REFRESH_FAILED" and result["details"]["stage"] == "overview"
+    assert not result["details"]["timed_out"] and not turn.events.drain()
+    assert (await state(repo)).commit_sha is None
+    assert "string_pattern_mismatch" not in str(result)
+    [record] = [r for r in caplog.records if "failure_stage=overview" in r.getMessage()]
+    message = record.getMessage()
+    assert "error_type=ValidationError failure_step=outline" in message
+    assert "field=modules[0].slug reason=string_pattern_mismatch error_count=2 finish_reason=stop" in message
+    assert not record.exc_info and "PRIVATE" not in message and "app.py" not in message
+    assert (await refresh(repo, turn))["details"]["reused"]
+    repo.model.ainvoke.assert_awaited_once()
+
+
+@pytest.mark.parametrize(("case", "expected"), [
+    ("source", "field=modules[0].source_paths reason=unknown_source"),
+    ("summary", "field=modules[0].summary reason=sensitive_summary"),
+    ("slug", "field=domains[0].slug reason=sensitive_slug"),
+    ("duplicate", "field=domains[1].slug reason=duplicate_slug"),
+    ("extra", "field=modules[0].<unknown> reason=extra_forbidden"),
+    ("empty", "field=engineering[0].source_paths reason=too_short"),
+])
+async def test_semantic_and_schema_failures_have_bounded_locations(case, expected):
+    plan = outline()
+    if case == "source":
+        plan["modules"][0]["source_paths"] = ["private/file.py"]
+    elif case == "summary":
+        plan["modules"][0]["summary"] = "private"
+    elif case == "slug":
+        plan["domains"][0]["slug"] = "private"
+    elif case == "duplicate":
+        plan["domains"] *= 2
+    elif case == "extra":
+        plan["modules"][0]["private\nfake=log"] = "private"
+    else:
+        plan["engineering"][0]["source_paths"] = []
+    model = SimpleNamespace(ainvoke=AsyncMock(return_value=reply(plan)))
+    with pytest.raises(ValueError) as caught:
+        await build_overview(model, snapshot(), ("private",))
+    detail = failure_detail(caught.value)
+    assert expected in detail and "private" not in detail and "\n" not in detail
+    assert "failure_step=outline" in detail
+
+
+async def test_parallel_summary_with_invalid_json_records_only_safe_finish_reason():
+    model = SimpleNamespace(
+        profile={"max_input_tokens": 6000},
+        ainvoke=AsyncMock(return_value=AIMessage(
+            content='{"evidence":[{"summary":"private', response_metadata={"finish_reason": "length"},
+        )),
+    )
+    with pytest.raises(ValidationError) as caught:
+        await build_overview(model, snapshot(5000), ())
+    detail = failure_detail(caught.value)
+    assert "failure_step=summarize field=$ reason=json_invalid" in detail
+    assert "finish_reason=length" in detail and "private" not in detail
+
+
+async def test_untrusted_finish_reason_and_provider_exception_do_not_appear():
+    model = SimpleNamespace(ainvoke=AsyncMock(return_value=AIMessage(
+        content="private", response_metadata={"finish_reason": "private\ninjected"},
+    )))
+    with pytest.raises(ValidationError) as caught:
+        await build_overview(model, snapshot(), ())
+    detail = failure_detail(caught.value)
+    assert "finish_reason=-" in detail and "private" not in detail
+    error = ConnectionError("private")
+    model.ainvoke.side_effect = error
+    with pytest.raises(ConnectionError) as provider:
+        await build_overview(model, snapshot(), ())
+    assert provider.value is error
+    detail = failure_detail(error)
+    assert "error_type=ConnectionError failure_step=outline" in detail and "private" not in detail
+
+
+async def test_over_budget_request_keeps_existing_rejection_before_model_call():
+    model = SimpleNamespace(profile={"max_input_tokens": 80}, ainvoke=AsyncMock())
+    with pytest.raises(ValueError, match="仓库记忆请求超出模型输入预算") as caught:
+        await ask(model, "private", {"private": "x" * 1024})
+    assert "reason=input_budget_exceeded" in failure_detail(caught.value)
+    model.ainvoke.assert_not_awaited()

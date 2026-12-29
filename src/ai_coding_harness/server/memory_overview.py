@@ -4,6 +4,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from ai_coding_harness.safety.redact import redact
 
+from .memory_diagnostics import MemoryRuleError, response_step
 from .memory_requests import ask, fits, input_limit, parallel, request_tokens
 
 _SUMMARIZE = """提炼本组证据中可核验的入口、模块依赖、业务规则、接口和测试。合并同类项，不得推断缺失内容。
@@ -40,16 +41,17 @@ class Overview(BaseModel):
     engineering: list[Evidence] = Field(max_length=12)
 
 
-def _validate(items, sources, terms):
+def _validate(items, sources, terms, section):
     seen = set()
-    for item in items:
+    for index, item in enumerate(items):
         if not set(item.source_paths).issubset(sources):
-            raise ValueError("总览引用了组外证据。")
+            raise MemoryRuleError("总览引用了组外证据。", "unknown_source", section, index, "source_paths")
         if redact(item.summary, terms) != item.summary:
-            raise ValueError("总览包含敏感内容。")
+            raise MemoryRuleError("总览包含敏感内容。", "sensitive_summary", section, index, "summary")
         if isinstance(item, Topic):
             if item.slug in seen or redact(item.slug, terms) != item.slug:
-                raise ValueError("总览标识重复或无效。")
+                reason = "duplicate_slug" if item.slug in seen else "sensitive_slug"
+                raise MemoryRuleError("总览标识重复或无效。", reason, section, index, "slug")
             seen.add(item.slug)
 
 
@@ -67,7 +69,7 @@ def _batches(model, commit, items):
         item = items[0]
         text = item.get("excerpt", "")
         if len(text) < 2:
-            raise ValueError("模型窗口无法容纳单项证据。")
+            raise MemoryRuleError("模型窗口无法容纳单项证据。", "evidence_too_large")
         mid = len(text) // 2
         for offset, part in ((0, text[:mid]), (mid, text[mid:])):
             chunk = {**item, "offset": item.get("offset", 0) + offset, "excerpt": part}
@@ -80,8 +82,9 @@ def _batches(model, commit, items):
 
 async def build_overview(model, snapshot, terms):
     async def summarize(payload):
-        notes = Notes.model_validate_json(await ask(model, _SUMMARIZE, payload))
-        _validate(notes.evidence, _sources(payload["materials"]), terms)
+        with response_step("summarize") as info:
+            notes = Notes.model_validate_json(await ask(model, _SUMMARIZE, payload, info=info))
+            _validate(notes.evidence, _sources(payload["materials"]), terms, "evidence")
         return [item.model_dump() for item in notes.evidence]
 
     materials = [{"path": path, "excerpt": text} for path, text in snapshot.excerpts.items()]
@@ -94,11 +97,12 @@ async def build_overview(model, snapshot, terms):
         reduced = request_tokens(_OVERVIEW, payload)
         # A non-shrinking summary is a failure, never a reason to re-ask the model.
         if reduced >= size:
-            raise ValueError("分组提炼未能缩小证据范围。")
+            raise MemoryRuleError("分组提炼未能缩小证据范围。", "summary_not_reduced")
         size = reduced
 
-    outline = Overview.model_validate_json(await ask(model, _OVERVIEW, payload))
-    sources = _sources(payload["materials"])
-    for items in (outline.modules, outline.domains, outline.engineering):
-        _validate(items, sources, terms)
+    with response_step("outline") as info:
+        outline = Overview.model_validate_json(await ask(model, _OVERVIEW, payload, info=info))
+        sources = _sources(payload["materials"])
+        for section in ("modules", "domains", "engineering"):
+            _validate(getattr(outline, section), sources, terms, section)
     return outline

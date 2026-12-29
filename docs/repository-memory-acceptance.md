@@ -17,7 +17,7 @@
 python -m pytest -q -rs tests/test_memory_refresh.py tests/test_memory_reconcile.py tests/test_repo_memory_sync.py tests/test_repository_base.py tests/test_work_task_binding.py tests/test_target_scope.py tests/test_work_task_lifecycle.py
 python -m pytest -q -rs tests/test_memory_deadline_regression.py tests/test_memory_groups.py tests/test_memory_snapshot.py tests/test_manual_memory.py tests/test_direct_workspace_binding.py tests/test_turn_collector.py tests/test_interrupted_record.py tests/test_turn_pull_sync.py tests/test_repository_memory_read.py tests/test_memory_initialization.py tests/test_memory_timeout.py tests/test_memory_route.py tests/test_repository_memory_migration.py tests/test_repository_memory_state.py tests/test_memory_tool.py tests/test_model_adapters.py tests/test_llm_config.py
 python -m pytest -q -rs tests/test_memory_lifecycle.py tests/test_tool_registry.py tests/test_profiles.py tests/test_prompts.py tests/test_pull_requests.py tests/test_pr_workspace.py tests/test_interrupts.py tests/test_git_approvals.py tests/test_resources.py tests/test_workspace_runtime.py tests/test_model_fallback.py
-python -m pytest -q -rs tests/test_memory_fallback.py tests/test_circuit.py
+python -m pytest -q -rs tests/test_memory_fallback.py tests/test_circuit.py tests/test_memory_diagnostics.py
 python scripts/check_prompts.py
 npm.cmd --prefix frontend test
 ```

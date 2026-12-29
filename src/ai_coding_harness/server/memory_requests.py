@@ -10,6 +10,7 @@ from langchain_core.messages import HumanMessage, SystemMessage
 
 from ai_coding_harness.agent.middleware.context_tokens import context_token_counter
 
+from .memory_diagnostics import MemoryRuleError, ResponseInfo
 from .memory_timeout import MemoryModel
 
 _MAX_INPUT = 48_000
@@ -58,11 +59,13 @@ def fits(model, instruction, data):
     return request_tokens(instruction, data) <= input_limit(model)
 
 
-async def ask(model, instruction: str, data: dict) -> str:
+async def ask(model, instruction: str, data: dict, *, info: ResponseInfo | None = None) -> str:
     messages = _messages(instruction, data)
     if _tokens(messages) > input_limit(model):
-        raise ValueError("仓库记忆请求超出模型输入预算。")
+        raise MemoryRuleError("仓库记忆请求超出模型输入预算。", "input_budget_exceeded")
     reply = await model.ainvoke(messages, config={"callbacks": []})
+    if info is not None:
+        info.observe(reply)
     return reply.text.strip().removeprefix("```json").removeprefix("```").removesuffix("```").strip()
 
 
