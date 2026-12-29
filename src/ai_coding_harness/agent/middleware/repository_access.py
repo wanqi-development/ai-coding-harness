@@ -99,7 +99,7 @@ def snapshot_directory(command: str) -> str | None:
     return next(iter(paths), None)
 
 
-async def resolve_resource(turn, settings, role, name, args):
+async def resolve_resource(turn, settings, role, name, args, *, check_under_lock=False):
     session, _ = turn.base_workspace
     service = turn.binding_service
     if role == "qa" and name in FILES | {"execute"}:
@@ -182,4 +182,6 @@ async def resolve_resource(turn, settings, role, name, args):
         key = next(iter(choices))
     if key not in choices:
         raise BindingError("REPOSITORY_MISMATCH", "指定仓库不属于授权范围。")
+    if check_under_lock and not base:
+        return await service.prepare(turn, key, existing=existing, check_under_lock=True)
     return await service.prepare(turn, key, base=base, existing=existing)

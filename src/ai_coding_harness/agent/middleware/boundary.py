@@ -20,6 +20,7 @@
 from __future__ import annotations
 
 from collections.abc import Awaitable, Callable, Mapping
+from contextlib import AsyncExitStack
 from dataclasses import replace
 from typing import Any
 
@@ -59,6 +60,7 @@ from ai_coding_harness.safety.git_policy import (
 from ai_coding_harness.safety.permissions import CommandSafety
 from ai_coding_harness.safety.policy import AgentPolicy, policy_for
 from ai_coding_harness.safety.redact import redact
+from ai_coding_harness.sandbox.proxy import CommandOutcomeUnknown
 from ai_coding_harness.server.git_receipts import reconcile_git
 from ai_coding_harness.server.interrupts import service as interrupts
 from ai_coding_harness.server.task_git import TaskGit, WorkspaceMismatch
@@ -211,22 +213,31 @@ class BoundaryMiddleware(AgentMiddleware, MiddlewareProvider):
         if bindings and len(batch) != 1:
             return self._tool_error(request, tool_error("INVALID_TOOL_BATCH", "打开任务不能与其他工具并行。"))
         if isinstance(turn, TurnContext) and self._settings and not self._is_skill_creator:
-            try:
-                key = await resolve_resource(turn, self._settings, self._policy_role, name, args)
-                if isinstance(key, TaskRead):
-                    if self._safety and name == "execute" and self._safety.check(args["command"]):
-                        raise BindingError("POLICY_DENIED", "只读查询未通过命令安全检查。")
-                    content = await turn.binding_service.inspect_task(turn, key)
-                    return ToolMessage(content=redact(content, turn.redact_terms(self._settings)), name=name,
-                                       tool_call_id=call["id"])
-            except BindingError as exc:
-                return self._tool_error(request, tool_error(exc.code, str(exc), **exc.details))
-            except ValueError as exc:
-                return self._tool_error(request, tool_error("WORKSPACE_UNAVAILABLE", redact(str(exc), turn.redact_terms(self._settings))))
-            except (OSError, TimeoutError, RuntimeError):
-                return self._tool_error(request, tool_error("WORKSPACE_UNAVAILABLE", "目标仓库暂时不可用。"))
-            if key:
-                with turn.use_resource(key):
+            shared = name in {"ls", "glob", "grep", "read_file", "save_review"}
+            lock_task = not self._is_main and (shared or name in {"write_file", "edit_file", "execute"})
+            async with AsyncExitStack() as stack:
+                try:
+                    key = await resolve_resource(
+                        turn, self._settings, self._policy_role, name, args, check_under_lock=lock_task,
+                    )
+                    if isinstance(key, TaskRead):
+                        if self._safety and name == "execute" and self._safety.check(args["command"]):
+                            raise BindingError("POLICY_DENIED", "只读查询未通过命令安全检查。")
+                        content = await turn.binding_service.inspect_task(turn, key)
+                        return ToolMessage(content=redact(content, turn.redact_terms(self._settings)), name=name,
+                                           tool_call_id=call["id"])
+                    if key:
+                        if key[0] and lock_task:
+                            await stack.enter_async_context(turn.binding_service.execution(turn, key, shared=shared))
+                        else:
+                            stack.enter_context(turn.use_resource(key))
+                except BindingError as exc:
+                    return self._tool_error(request, tool_error(exc.code, str(exc), **exc.details))
+                except ValueError as exc:
+                    return self._tool_error(request, tool_error("WORKSPACE_UNAVAILABLE", redact(str(exc), turn.redact_terms(self._settings))))
+                except (OSError, TimeoutError, RuntimeError):
+                    return self._tool_error(request, tool_error("WORKSPACE_UNAVAILABLE", "目标仓库暂时不可用。"))
+                if key:
                     try:
                         workspace = turn.workspace
                         result = await self._checked(request, handler, turn, name, args)
@@ -255,6 +266,12 @@ class BoundaryMiddleware(AgentMiddleware, MiddlewareProvider):
                     except GraphInterrupt:
                         turn.approval_task = turn.task
                         raise
+                    except (TimeoutError, CommandOutcomeUnknown):
+                        if name not in {"execute", "write_file", "edit_file"}:
+                            raise
+                        return self._tool_error(request, tool_error(
+                            "COMMAND_OUTCOME_UNKNOWN", "操作结果未知，请先核验工作区，禁止自动重试。",
+                        ))
         return await self._checked(request, handler, turn, name, args)
 
     async def _checked(self, request, handler, turn, name, args):

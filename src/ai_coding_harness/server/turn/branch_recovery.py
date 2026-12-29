@@ -75,7 +75,8 @@ async def recover_branch(database, manager, turn, task_id, key, call_id):
         if row is None:
             guard, identity = await _target(db, manager, session, task_id, key)
     if row is None:
-        fingerprint, actual, head, target = await _inspect(guard, runtime.sandbox)
+        async with database.workspace_execution(guard.directory, shared=True):
+            fingerprint, actual, head, target = await _inspect(guard, runtime.sandbox)
         branch = actual.removeprefix("refs/heads/")
         async with database.session() as db:
             row = await interrupts.create_request(
@@ -93,7 +94,11 @@ async def recover_branch(database, manager, turn, task_id, key, call_id):
             or response.get("choice") != "allow" or interrupts.decision_for(row) != "allow"):
         raise WorkspaceMismatch("未确认切回，已保留现场。")
     details = interrupts.details_for(row)
-    async with database.checkout_session(task_id, key) as db:
+    directory = f"{manager.workspaces.task_root(task_id)}/{session.get_repository(key).repository_id}"
+    async with (
+        database.workspace_execution(directory, shared=False),
+        database.checkout_session(task_id, key) as db,
+    ):
         async with db.begin():
             guard, identity = await _target(db, manager, session, task_id, key)
             if identity != details["_identity"] or not await interrupts.consume_decision(db, row=row, decision="allow"):
@@ -105,7 +110,7 @@ async def recover_branch(database, manager, turn, task_id, key, call_id):
 [ "$(git rev-parse HEAD)" = "$target" ] || fail changed
 """
         turn.resources.pop((task_id, key), None)
-        result = await runtime.sandbox.run(script, timeout=timedelta(seconds=30))
+        result = await runtime.sandbox.run(script, timeout=timedelta(seconds=30), allow_replay=False)
         guard.verify(result)
         await guard.check(runtime.sandbox)
     return guard.branch

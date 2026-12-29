@@ -77,15 +77,16 @@ async def inspect_task(database, turn, query):
     session, runtime = turn.base_workspace
     if (turn.session.user_id, turn.session.db_id) != (session.user_id, session.db_id):
         raise BindingError("SESSION_MISMATCH", "当前用户或会话已变化。")
-    guard = await _authorize(database, session, query)
-    result = await runtime.sandbox.run(
-        _command(guard, query), timeout=timedelta(seconds=30), allow_replay=False,
-    )
-    if result.exit_code == 48:
-        raise ValueError("文件不存在、包含链接或无法作为普通文本读取，未返回内容。")
-    guard.verify(result)
-    if not result.stdout.startswith("HEAD "):
-        raise ValueError("未取得任务工作区版本，已丢弃结果。")
-    if guard != await _authorize(database, session, query):
-        raise ValueError("读取期间任务登记已变化，已丢弃结果。")
-    return f"任务 {query.task_id} | {guard.branch} | {guard.directory}\n{result.stdout}"
+    async with database.workspace_execution(str(query.directory), shared=True):
+        guard = await _authorize(database, session, query)
+        result = await runtime.sandbox.run(
+            _command(guard, query), timeout=timedelta(seconds=30), allow_replay=False,
+        )
+        if result.exit_code == 48:
+            raise ValueError("文件不存在、包含链接或无法作为普通文本读取，未返回内容。")
+        guard.verify(result)
+        if not result.stdout.startswith("HEAD "):
+            raise ValueError("未取得任务工作区版本，已丢弃结果。")
+        if guard != await _authorize(database, session, query):
+            raise ValueError("读取期间任务登记已变化，已丢弃结果。")
+        return f"任务 {query.task_id} | {guard.branch} | {guard.directory}\n{result.stdout}"

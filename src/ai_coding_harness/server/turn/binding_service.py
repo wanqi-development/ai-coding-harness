@@ -5,10 +5,11 @@ import hashlib
 import json
 import logging
 from collections.abc import Awaitable, Callable
+from contextlib import asynccontextmanager
 from dataclasses import replace
 from typing import Any
 
-from ai_coding_harness.agent.turn_context import TurnContext
+from ai_coding_harness.agent.turn_context import ResourceKey, TurnContext
 from ai_coding_harness.core.tool_errors import BindingError, tool_error
 from ai_coding_harness.db import Database, dao
 from ai_coding_harness.safety.redact import redact
@@ -148,7 +149,26 @@ class WorkspaceBindingService:
 
         return await inspect_task(self._database, turn, query)
 
-    async def prepare(self, turn: TurnContext, key: int, *, base=False, existing=False):
+    @asynccontextmanager
+    async def execution(self, turn: TurnContext, key: ResourceKey, *, shared: bool):
+        pair = turn.resources.get(key)
+        if not pair or not self._database:
+            raise BindingError("WORKSPACE_UNAVAILABLE", "无法锁定任务工作区。")
+        guard = TaskGit.bound(*pair)
+        async with self._database.workspace_execution(guard.directory, shared=shared):
+            current = turn.resources.get(key)
+            if (turn.task_closed or turn.task_id != key[0] or not current
+                    or current[1].sandbox is not pair[1].sandbox or current[0].user_id != pair[0].user_id
+                    or current[0].db_id != pair[0].db_id or current[0].target_binding != pair[0].target_binding
+                    or TaskGit.bound(*current) != guard):
+                raise BindingError("WORKSPACE_UNAVAILABLE", "等待期间任务工作区绑定已变化。")
+            with turn.use_resource(key):
+                # Mutating tools already check the worktree in BoundaryMiddleware._guarded.
+                if shared:
+                    await guard.check(turn.workspace.sandbox)
+                yield
+
+    async def prepare(self, turn: TurnContext, key: int, *, base=False, existing=False, check_under_lock=False):
         """Resolve one physical resource. A failed preparation never enters the cache."""
         session, runtime = turn.base_workspace
         task_id = None if base else turn.task_id
@@ -205,6 +225,9 @@ class WorkspaceBindingService:
                     and (not pull_id or (cached[1].source and cached[1].source.relation != "unverified"))
                     and task.pull_request_id == row["pull_request_id"] and row["pr_state"] not in {"closed", "merged"}
                 ):
+                    # Do not inspect Git while another tool is modifying this checkout.
+                    if check_under_lock:
+                        return resource
                     try:
                         await TaskGit.bound(*cached).check(runtime.sandbox)
                     except WorkspaceMismatch as exc:
