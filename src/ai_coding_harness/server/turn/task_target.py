@@ -1,5 +1,6 @@
 """Prepare a repository checkout for an already opened task."""
 
+from contextlib import nullcontext
 from dataclasses import replace
 
 from pydantic import BaseModel, ConfigDict, Field
@@ -85,10 +86,12 @@ async def bind_work_target(manager, database, records, session, runtime, target:
         )
     if row.pull_request_id:
         workspace = replace(workspace, task=replace(workspace.task, pull_request_id=row.pull_request_id))
-        workspace = await manager.workspaces.sync_source(
-            scoped, workspace, expected=saved.get("source_sha", "") if saved else None,
-            allow_advance=not saved,
-        )
+        lock = database.workspace_execution(workspace.task.repo_dir, shared=False) if row.prepared else nullcontext()
+        async with lock:
+            workspace = await manager.workspaces.sync_source(
+                scoped, workspace, expected=saved.get("source_sha", "") if saved else None,
+                allow_advance=not saved,
+            )
     prepared = workspace.task
     async with database.session() as db:
         current = await dao.get_task_repository(db, session=session, task_id=row.task_id, session_repo_id=key, lock=True)

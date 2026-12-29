@@ -179,10 +179,11 @@ async def bind_local_repair(manager, database, session, runtime, target, saved):
         submission_id=candidate.submission_id, reviewed_sha=candidate.reviewed_sha, progress_sha=candidate.progress_sha,
     )
     if task.pull_request_id:
-        workspace = await manager.workspaces.sync_source(
-            scoped, replace(workspace, task=task), expected=saved.get("source_sha", "") if saved else None,
-            allow_advance=not saved,
-        )
+        async with database.workspace_execution(task.repo_dir, shared=False):
+            workspace = await manager.workspaces.sync_source(
+                scoped, replace(workspace, task=task), expected=saved.get("source_sha", "") if saved else None,
+                allow_advance=not saved,
+            )
         task = workspace.task
     # Approval risk snapshots are verified separately by the safety middleware.
     # A repair binding pins identity, not the historical content of the worktree.

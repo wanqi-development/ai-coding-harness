@@ -154,15 +154,51 @@ async def test_binding_preserves_watermark_across_poll_and_resume(source, tmp_pa
         with pytest.raises(ValueError, match="审批失效"):
             await bind(saved)
         assert git(task, "rev-parse", "HEAD").strip() == guard.base
-        advanced = await bind()
+        from ai_coding_harness.agent.middleware.coder_source import CoderSourceMiddleware
+        from ai_coding_harness.agent.middleware.repository_access import resolve_resource
+        from tests.test_work_tasks import _context
+
+        turn = _context(db, manager)
+        turn.base_workspace = session, runtime
+        turn.task_id = task_id
+        service = turn.binding_service
+        turn.opened_task = await service.snapshot(session, task_id)
+        key = task_id, db.binding_id
+        turn.resources[key] = session, initial
+        settings = Settings(_env_file=None, sandbox_project_dir="/project")
+        middleware = CoderSourceMiddleware()
+        sync = manager.workspaces.sync_source = AsyncMock(wraps=manager.workspaces.sync_source)
+
+        async def read():
+            return await resolve_resource(turn, settings, "coder", "read_file", {
+                "session_repo_id": db.binding_id, "file_path": "README",
+            }, check_under_lock=True)
+
+        # An approval resume may skip the agent entry hook.
+        turn.resumed_source = key, saved["source_sha"]
+        with pytest.raises(ValueError, match="审批失效"):
+            await read()
+        assert git(task, "rev-parse", "HEAD").strip() == guard.base
+        turn.resumed_source = None
+        sync.reset_mock()
+        await middleware.abefore_agent({}, SimpleNamespace(context=turn))
+        sync.assert_not_awaited()
+        assert await asyncio.gather(read(), read()) == [key, key]
+        await read()
+        sync.assert_awaited_once()
+        advanced = turn.resources[key][1]
         assert advanced.source.relation == "advanced" and advanced.task.source_sha == tip
         assert advanced.details["base_commit"] == guard.base
         assert (await tracker.record(raw)).synced_head_sha == tip
         assert advanced.task.source_sha != initial.task.source_sha
+        await middleware.abefore_agent({}, SimpleNamespace(context=turn))
         raw["head"]["repo"]["full_name"] = "fork/repo"
         with pytest.raises(ValueError, match="来源仓库"):
-            await bind()
+            await read()
         raw["head"]["repo"]["full_name"] = "owner/repo"
+        await read()
+        assert sync.await_count == 3
+        assert turn.resources[key][1].source.relation == "equal"
         git(remote, "switch", "main")
         git(remote, "branch", "-f", raw["head"]["ref"], guard.base)
         raw["head"]["sha"] = guard.base
@@ -222,7 +258,71 @@ async def test_write_gate_and_push_recheck(monkeypatch):
     handler.assert_awaited_once()
 
 
-async def test_coding_rechecks_old_review_without_replacing_it(tmp_path):
+async def test_coder_only_checks_accessed_repositories_and_scopes_records_to_grant(tmp_path):
+    from ai_coding_harness.agent.coder_target import TaskGrant, active_coder_target
+    from ai_coding_harness.agent.middleware.coder_source import CoderSourceMiddleware
+    from ai_coding_harness.agent.middleware.repository_access import resolve_resource
+    from ai_coding_harness.config import Settings
+    from ai_coding_harness.db.dao.session_repositories import add_binding, list_bindings
+    from ai_coding_harness.server.pr_workspace import SourceState
+    from ai_coding_harness.session.task_context import TaskContext
+    from ai_coding_harness.session.workspace import Workspace
+    from tests.test_work_tasks import _context, _database
+
+    async with _database(tmp_path) as (db, _):
+        async with db.session() as sql:
+            await add_binding(sql, session_id=db.owner.db_id, platform="gitee", owner="owner",
+                              name="frontend", url="https://gitee.com/owner/frontend")
+            db.owner.set_repositories(await list_bindings(sql, db.owner.db_id))
+        settings = Settings(_env_file=None)
+        workspaces = SimpleNamespace(sync_source=AsyncMock(side_effect=lambda scoped, workspace, **kw: workspace))
+        turn = _context(db, SimpleNamespace(workspaces=workspaces))
+        turn.task_id = 10
+        turn.runtime.sandbox = SimpleNamespace(id="sandbox", generation=1)
+        turn.runtime.credential_version = 1
+        a, b = db.owner.repositories
+        rows = {}
+        for key, binding in db.owner.repositories.items():
+            rows[key] = {
+                "session_repo_id": key, "repository_id": binding.repository_id, "prepared": True, "branch": "topic",
+                "base_ref": "main", "worktree": f"{settings.sandbox_project_dir}/tasks/10/{binding.repository_id}",
+                "pull_request_id": key + 10, "pr_state": "open",
+            }
+        turn.opened_task = {"task_id": 10, "repositories": list(rows.values()), "plan_id": None}
+        turn.binding_service.snapshot = AsyncMock(return_value=turn.opened_task)
+
+        async def bind(manager, database, records, session, runtime, target):
+            key = target.session_repo_id
+            task = TaskContext(session.db_id, key, rows[key]["worktree"], task_id=10, branch="topic",
+                               base_ref="main", operation="execute", pull_request_id=key + 10, source_sha="a" * 40)
+            source = SourceState("equal", "a" * 40, "a" * 40)
+            return session.for_repository(key), Workspace(runtime.sandbox, object(), task, source=source)
+
+        turn.binding_service._bind_fn = AsyncMock(side_effect=bind)
+
+        async def read(key):
+            return await resolve_resource(turn, settings, "coder", "ls", {"session_repo_id": key}, check_under_lock=True)
+
+        middleware = CoderSourceMiddleware()
+        for index in range(2):
+            grant = TaskGrant.capture(turn)
+            token = active_coder_target.set(grant)
+            try:
+                await middleware.abefore_agent({}, SimpleNamespace(context=turn))
+                assert not grant.source_checks
+                await asyncio.gather(read(a), read(a))
+                assert grant.source_checks == {(10, a): a + 10}
+                assert workspaces.sync_source.await_count == index
+                assert (10, b) not in turn.resources
+                if index:
+                    await read(b)
+                    assert grant.source_checks[10, b] == b + 10
+            finally:
+                active_coder_target.reset(token)
+        assert turn.binding_service._bind_fn.await_count == 2
+
+
+async def test_get_review_preserves_history_without_invalidating_workspace(tmp_path):
     from ai_coding_harness.server.pr_workspace import SourceState
     from ai_coding_harness.tools.review import ReviewContext, build_review_tools
     from tests.test_work_tasks import _context, _database
@@ -245,10 +345,10 @@ async def test_coding_rechecks_old_review_without_replacing_it(tmp_path):
                 get = next(t for t in build_review_tools(ctx) if t.name == "getReview")
                 report = json.loads(await get.ainvoke({"review_id": 8}, config=tool_config(turn)))
                 if not coding:
-                    assert report == original and not turn.review_checks
+                    assert report == original
                     continue
                 assert report["head_sha"] == "c" * 40 and report["report_markdown"] == "C only"
                 assert report["findings"] == original["findings"] and "repair_basis" not in original
                 assert report["repair_basis"]["last_checked_pr_head"] == "d" * 40
                 assert report["repair_basis"]["reviewed_sha"] == "c" * 40
-                assert turn.review_checks[10, key] == (8, "c" * 40)
+                assert turn.resources[10, key][1].source is source

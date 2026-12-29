@@ -251,8 +251,7 @@ class BoundaryMiddleware(AgentMiddleware, MiddlewareProvider):
                         if (workspace and workspace.source and name in {"execute", "ls", "glob", "grep", "read_file"}
                                 and isinstance(result, ToolMessage) and result.status != "error"
                                 and isinstance(result.content, str) and turn.workspace is workspace):
-                            details = workspace.details or {}
-                            reviewed = details.get("repair_review_sha") or workspace.task.reviewed_sha
+                            reviewed = workspace.task.reviewed_sha
                             if reviewed:
                                 prefix = f"原审查提交 {reviewed}，按当前代码逐项核实。"
                                 if workspace.source.blocked:

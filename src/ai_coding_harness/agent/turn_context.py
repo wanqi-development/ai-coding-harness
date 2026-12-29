@@ -114,6 +114,7 @@ class TurnContext:
         "binding_receipts",
         "binding_service",
         "binding_version",
+        "coder_sources",
         "events",
         "execution_audit",
         "expired_credential_names",
@@ -131,8 +132,8 @@ class TurnContext:
         "request",
         "resource_locks",
         "resources",
+        "resumed_source",
         "retry_scope",
-        "review_checks",
         "skills",
         "task_closed",
         "task_id",
@@ -160,7 +161,8 @@ class TurnContext:
         self.accounting = accounting if accounting is not None else TurnAccounting()
         self.execution_audit: ExecutionRecorder | None = None
         self.expired_credential_names: dict[str, list[str]] = {}
-        self.review_checks: dict[ResourceKey, tuple[int, str]] = {}
+        self.coder_sources: dict[ResourceKey, int] = {}
+        self.resumed_source: tuple[ResourceKey, str] | None = None
         self.resources: dict[ResourceKey, tuple[Session, Workspace]] = {}
         self.resource_locks: dict[ResourceKey, asyncio.Lock] = {}
         self.repository_pr: dict[int, PrState] = {}

@@ -514,9 +514,6 @@ def build_review_tools(ctx: ReviewContext) -> list[BaseTool]:
             return tool_error("REVIEW_NOT_FOUND", "指定范围内没有可读取的审查报告。")
         if ctx.coding and payload.get("task_id") and payload.get("session_repo_id"):
             key = payload["task_id"], payload["session_repo_id"]
-            # A lookup never touches Git. The next task access must not trust a
-            # cached checkout from before the repair request.
-            turn.review_checks[key] = payload["review_id"], payload["head_sha"]
             cached = turn.resources.get(key)
             source = cached[1].source if cached else None
             payload = {**payload, "repair_basis": {

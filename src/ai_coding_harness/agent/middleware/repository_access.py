@@ -8,6 +8,7 @@ from pathlib import PurePosixPath
 from deepagents.middleware.filesystem import GlobSchema, GrepSchema, LsSchema, ReadFileSchema
 from pydantic import ValidationError
 
+from ai_coding_harness.agent.coder_target import coder_sources
 from ai_coding_harness.core.tool_errors import BindingError
 from ai_coding_harness.safety.git_policy import git_actions
 from ai_coding_harness.safety.policy import qa_task_command
@@ -182,6 +183,9 @@ async def resolve_resource(turn, settings, role, name, args, *, check_under_lock
         key = next(iter(choices))
     if key not in choices:
         raise BindingError("REPOSITORY_MISMATCH", "指定仓库不属于授权范围。")
-    if check_under_lock and not base:
-        return await service.prepare(turn, key, existing=existing, check_under_lock=True)
+    if not base:
+        return await service.prepare(
+            turn, key, existing=existing, check_under_lock=check_under_lock,
+            source_checks=coder_sources(turn) if role == "coder" else None,
+        )
     return await service.prepare(turn, key, base=base, existing=existing)

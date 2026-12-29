@@ -168,7 +168,10 @@ class WorkspaceBindingService:
                     await guard.check(turn.workspace.sandbox)
                 yield
 
-    async def prepare(self, turn: TurnContext, key: int, *, base=False, existing=False, check_under_lock=False):
+    async def prepare(
+        self, turn: TurnContext, key: int, *, base=False, existing=False, check_under_lock=False,
+        source_checks: dict[ResourceKey, int] | None = None,
+    ):
         """Resolve one physical resource. A failed preparation never enters the cache."""
         session, runtime = turn.base_workspace
         task_id = None if base else turn.task_id
@@ -215,16 +218,29 @@ class WorkspaceBindingService:
                         and version and version.configured == configured):
                     await workspace.check_base(scoped.repo.web_url)
                     return resource
-            review = turn.review_checks.get(resource)
-            if cached and task_id and not (review and pull_id):
+            expected = turn.resumed_source[1] if turn.resumed_source and turn.resumed_source[0] == resource else None
+            if cached and task_id:
                 task = cached[1].task
                 if (
                     row["prepared"] and task.operation == operation and task.branch == row["branch"]
                     and task.base_ref == row["base_ref"] and task.repo_dir == row["worktree"]
                     and task.plan_id == snapshot["plan_id"] and cached[0].target_binding == binding
+                    and cached[1].sandbox is runtime.sandbox
                     and (not pull_id or (cached[1].source and cached[1].source.relation != "unverified"))
                     and task.pull_request_id == row["pull_request_id"] and row["pr_state"] not in {"closed", "merged"}
                 ):
+                    if pull_id and (expected or (source_checks is not None and source_checks.get(resource) != pull_id)):
+                        # The caller has not acquired its tool lock yet. A read can require a fast-forward.
+                        async with self._database.workspace_execution(task.repo_dir, shared=False):
+                            if turn.resources.get(resource) is not cached:
+                                raise BindingError("WORKSPACE_UNAVAILABLE", "等待同步期间任务工作区已变化。")
+                            workspace = await self._manager.workspaces.sync_source(
+                                *cached, expected=expected, allow_advance=expected is None,
+                            )
+                            cached = turn.resources[resource] = cached[0], workspace
+                            if expected:
+                                turn.resumed_source = None
+                        await self._record_source(turn, resource, binding, workspace, source_checks)
                     # Do not inspect Git while another tool is modifying this checkout.
                     if check_under_lock:
                         return resource
@@ -236,6 +252,8 @@ class WorkspaceBindingService:
                         raise BindingError("WORKSPACE_UNAVAILABLE", str(exc)) from exc
                     return resource
 
+            if expected:
+                raise BindingError("WORKSPACE_UNAVAILABLE", "审批对应的来源工作区已变化，不能重新绑定。")
             scoped, workspace = await self._bind_fn(
                 self._manager, self._database, self._records, session, runtime,
                 WorkTarget(task_id=task_id, session_repo_id=key, operation=operation),
@@ -252,18 +270,20 @@ class WorkspaceBindingService:
                 for item in turn.opened_task["repositories"]:
                     if item["session_repo_id"] == key:
                         item.update(prepared=True, branch=task.branch, base_ref=task.base_ref)
-            if task_id and workspace.source and workspace.source.relation == "advanced":
-                message = f"任务 {task_id} · {binding.full_name} {workspace.source.message}"
-                if turn.events.workspace_notice:
-                    await turn.events.workspace_notice(message)
-            if review and workspace.source:
-                if turn.review_checks.get(resource) == review:
-                    del turn.review_checks[resource]
-                workspace = replace(workspace, details={
-                    **(workspace.details or {}), "repair_review_id": review[0], "repair_review_sha": review[1],
-                })
             turn.resources[resource] = scoped, workspace
+            if task_id and pull_id:
+                await self._record_source(turn, resource, binding, workspace, source_checks)
             return resource
+
+    @staticmethod
+    async def _record_source(turn, resource, binding, workspace, source_checks):
+        source = workspace.source
+        if not source or source.relation == "unverified":
+            raise BindingError("PR_SYNC_FAILED", "未取得可信的 PR 来源版本。")
+        if source_checks is not None:
+            source_checks[resource] = workspace.task.pull_request_id
+        if source.relation == "advanced" and turn.events.workspace_notice:
+            await turn.events.workspace_notice(f"任务 {resource[0]} · {binding.full_name} {source.message}")
 
     async def step_repository(self, turn, plan_id, step_id):
         from ai_coding_harness.db.models import PlanStep

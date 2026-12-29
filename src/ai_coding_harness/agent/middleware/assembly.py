@@ -13,6 +13,7 @@ from ai_coding_harness.agent.middleware.adapters import (
 )
 from ai_coding_harness.agent.middleware.base import MiddlewareContext, MiddlewareProvider
 from ai_coding_harness.agent.middleware.boundary import BoundaryMiddleware
+from ai_coding_harness.agent.middleware.coder_source import CoderSourceMiddleware
 from ai_coding_harness.agent.middleware.context_inject import PromptContextMiddleware
 from ai_coding_harness.agent.middleware.delegation_gate import DelegationGateMiddleware
 from ai_coding_harness.agent.middleware.execution_audit import (
@@ -102,7 +103,7 @@ _REPOSITORY_GUARDS: MiddlewareStack = (*_BOUNDARY, MemoryAdapter, ReadGuardMiddl
 QA_STACK: MiddlewareStack = (*_REPOSITORY_GUARDS, *_CALLS)
 PLAN_STACK: MiddlewareStack = (*_REPOSITORY_GUARDS, *_CALLS)
 ORCHESTRATE_STACK: MiddlewareStack = (
-    *_REPOSITORY_GUARDS, WorkTaskBindingMiddleware, DelegationGateMiddleware, *_CALLS,
+    *_REPOSITORY_GUARDS, WorkTaskBindingMiddleware, DelegationGateMiddleware, CoderSourceMiddleware, *_CALLS,
 )
 SKILL_CREATOR_STACK: MiddlewareStack = (
     *_BOUNDARY, ReadGuardMiddleware, DelegationGateMiddleware, *_CALLS,

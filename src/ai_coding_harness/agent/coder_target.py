@@ -3,9 +3,9 @@
 from __future__ import annotations
 
 from contextvars import ContextVar
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 
-from ai_coding_harness.agent.turn_context import TurnContext
+from ai_coding_harness.agent.turn_context import ResourceKey, TurnContext
 from ai_coding_harness.db import Database, dao
 from ai_coding_harness.db.dao.structured_plans import STRUCTURED_FORMAT
 from ai_coding_harness.server.plan_delivery import list_repository_stages, next_repository_stage
@@ -82,6 +82,7 @@ class TaskGrant:
     sandbox_id: str
     generation: int
     credential_version: int
+    source_checks: dict[ResourceKey, int] = field(default_factory=dict, compare=False, repr=False)
 
     @classmethod
     def capture(cls, turn: TurnContext) -> TaskGrant:
@@ -112,6 +113,12 @@ class TaskGrant:
 
 
 active_coder_target: ContextVar[CoderTarget | TaskGrant | None] = ContextVar("active_coder_target", default=None)
+
+
+def coder_sources(turn: TurnContext) -> dict[ResourceKey, int]:
+    """Sibling tools share the grant. A resumed graph may have no live grant."""
+    grant = active_coder_target.get()
+    return grant.source_checks if isinstance(grant, TaskGrant) else turn.coder_sources
 
 
 def coder_target_changed(turn: TurnContext | None) -> bool:

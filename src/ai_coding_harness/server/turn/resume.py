@@ -191,6 +191,8 @@ class ResumeTurn:
         if execution and (opened or "repository_id" in execution):
             key = execution["task_id"], execution["session_repo_id"]
             context.resources[key] = restored
+            if execution.get("source_sha"):
+                context.resumed_source = key, execution["source_sha"]
         context.request.dialogue = [
             {**item, "content": redact_credentials(item["content"], detector)}
             for item in context.request.dialogue

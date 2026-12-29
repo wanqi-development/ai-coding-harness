@@ -140,6 +140,8 @@ class TestMiddlewareAssembly:
             expected.append("WorkTaskBindingMiddleware")
         if role == "main" and intent in ("coding", "review"):
             expected.append("DelegationGateMiddleware")
+        if role == "coder":
+            expected.append("CoderSourceMiddleware")
         expected.extend([
             "LoopGuardMiddleware", "ToolCallIdMiddleware", "PromptContextMiddleware",
             "PIIMiddleware", "RedactionMiddleware", "SkillToolValidationMiddleware", "ModelRedactionMiddleware",
