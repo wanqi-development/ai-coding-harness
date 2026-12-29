@@ -204,6 +204,7 @@ class ModelRouter:
         self._role = role
         self._agent = agent
         self._user_id = user_id
+        self.fallback = fallback
         self._fallback_name = model_name(fallback)
         self._threshold = circuit_threshold
         self._cooldown = circuit_cooldown

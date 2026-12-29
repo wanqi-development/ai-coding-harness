@@ -85,6 +85,9 @@ async def open_runtime(
             settings=settings,
             model_for=lambda role, user_id: build_model(settings, role=role, user_id=user_id),
             memory_model_for=lambda role, user_id: build_memory_model(settings, role=role, user_id=user_id),
+            memory_fallback_for=lambda role, user_id: build_fallback(
+                settings, role=role, user_id=user_id, for_memory=True,
+            ),
             fallback_for=lambda role, user_id: build_fallback(settings, role=role, user_id=user_id),
             skill_model_for=lambda role, user_id: build_model(
                 settings, role=role, user_id=user_id, use_sdk_retries=True

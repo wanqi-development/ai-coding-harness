@@ -12,6 +12,7 @@ from pathlib import PurePosixPath
 from time import perf_counter
 
 from ai_coding_harness.agent.memory_state import RefreshAttempt
+from ai_coding_harness.agent.middleware.fallback import ModelRouter
 from ai_coding_harness.agent.profiles import ORCHESTRATE_FORM
 from ai_coding_harness.backends.composite import memory_store_key
 from ai_coding_harness.db import dao
@@ -135,13 +136,27 @@ async def remote_target(client, repo, configured):
 
 
 class RepositoryMemoryService:
-    def __init__(self, *, database, store, workspaces, model_for, settings_for):
+    def __init__(self, *, database, store, workspaces, model_for, settings_for, fallback_for=None, circuit_store=None):
         self.database = database
         self.store = store
         self.workspaces = workspaces
         self.model_for = model_for
+        self.fallback_for = fallback_for
+        self.circuit_store = circuit_store
         self.settings_for = settings_for
         self._defaults = OrderedDict()
+
+    def _refresh_model(self, role, user_id, settings, slots):
+        primary = self.model_for(role, user_id)
+        fallback = self.fallback_for(role, user_id) if self.fallback_for else None
+        router = None
+        if fallback is not None:
+            router = ModelRouter(
+                role=role, agent="repository_memory", user_id=user_id, fallback=fallback,
+                circuit=self.circuit_store, circuit_threshold=settings.fallback_circuit_threshold,
+                circuit_cooldown=settings.fallback_circuit_cooldown_seconds, sticky=True,
+            )
+        return MemoryModel(primary, settings.memory_model_timeout_seconds, slots, router=router)
 
     async def ensure_initialized(self, session, runtime, role: str, *, on_publish=None) -> str:
         """Run outside the parent LangGraph callback, conversation and tool contexts."""
@@ -469,8 +484,7 @@ class RepositoryMemoryService:
                 trace.stage = "ancestry"
                 if await is_ancestor(sandbox, directory, old, commit):
                     trace.stage = "revise"
-                    model = MemoryModel(self.model_for(role, session.user_id), settings.memory_model_timeout_seconds,
-                                        model_slots)
+                    model = self._refresh_model(role, session.user_id, settings, model_slots)
                     docs = await revise_documents(sandbox, directory, old, commit, receipt.draft.documents, model, terms)
             if docs is None:
                 if old and not force_rebuild:
@@ -484,8 +498,7 @@ class RepositoryMemoryService:
                         )
                 trace.stage = "snapshot"
                 if model is None:
-                    model = MemoryModel(self.model_for(role, session.user_id), settings.memory_model_timeout_seconds,
-                                        model_slots)
+                    model = self._refresh_model(role, session.user_id, settings, model_slots)
                 snapshot = await read_snapshot(sandbox, directory, commit, model, terms)
                 trace.stage = "generate"
                 docs = await generate_documents(model, snapshot, terms, progress=trace.progress)

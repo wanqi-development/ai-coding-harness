@@ -9,6 +9,7 @@ import anthropic
 import httpx
 import openai
 
+from ai_coding_harness.agent.middleware.fallback import ModelRouter
 from ai_coding_harness.config import Settings
 
 
@@ -40,16 +41,32 @@ class RefreshBudget:
 class MemoryModel:
     """Bound each invocation, including streaming and adapters, inside the refresh deadline."""
 
-    def __init__(self, client, timeout: float, slots: asyncio.Semaphore):
+    def __init__(self, client, timeout: float, slots: asyncio.Semaphore, *, router: ModelRouter | None = None):
         self.client = client
         self.timeout = timeout
         self.slots = slots
-        self.profile = getattr(client, "profile", None)
-        self.max_tokens = getattr(client, "max_tokens", None)
+        self.router = router
+        self._failed = False
 
     async def ainvoke(self, *args, **kwargs):
-        async with self.slots, asyncio.timeout(self.timeout):
-            return await self.client.ainvoke(*args, **kwargs)
+        async def send(client):
+            # A sibling may already have failed while this call was waiting for a slot or ticket.
+            if self._failed:
+                raise RuntimeError("仓库记忆生成已终止。")
+            async with asyncio.timeout(self.timeout):
+                return await client.ainvoke(*args, **kwargs)
+
+        # Both attempts occupy one slot. RefreshBudget bounds the queue and both calls together.
+        async with self.slots:
+            if self.router is None:
+                return await send(self.client)
+            try:
+                return await self.router.invoke(
+                    self.client, lambda: send(self.client), lambda: send(self.router.fallback),
+                )
+            except Exception:
+                self._failed = True
+                raise
 
 
 def is_timeout(error: Exception) -> bool:

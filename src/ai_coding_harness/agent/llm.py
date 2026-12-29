@@ -307,7 +307,7 @@ def build_memory_model(settings: Settings, *, role: str, user_id: int | None = N
 
 
 def build_fallback(
-    settings: Settings, *, role: str, user_id: int | None = None
+    settings: Settings, *, role: str, user_id: int | None = None, for_memory: bool = False,
 ) -> BaseChatModel | None:
     """该角色的**兜底**模型；``None`` 表示这个角色没有兜底（``FallbackMiddleware`` 不挂）。
 
@@ -331,14 +331,17 @@ def build_fallback(
         primary.model,
     ):
         return None  # 与主模型同一套：再试一次等于没兜
-    if not (row.api_key or row.base_url):
+    if not _row_is_complete(row):
         logger.warning("「兜底模型」那一行缺 key/base_url，本角色无兜底：role=%s", role)
         return None
+    # Memory must size the input for both endpoints before sending the first request.
+    window = _row_window(settings, row)[0] if for_memory else row.context_window
     return _model_from(
-        _row_config(row, window=row.context_window),
+        _row_config(row, window=window),
         label="兜底模型（界面配置）",
         settings=settings,
-        timeout_seconds=settings.model_fallback_timeout_seconds,
+        timeout_seconds=settings.memory_model_timeout_seconds if for_memory else settings.model_fallback_timeout_seconds,
+        sdk_max_retries=0,
     )
 
 # 分类只看一个词 + 一句理由；给足余量是因为思考关不掉时（供应商强制思考）
