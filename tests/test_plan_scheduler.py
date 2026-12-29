@@ -38,7 +38,11 @@ def test_transitive_blocking_and_stalled_stage():
     }
     assert not result.stalled
     rows[4]["status"] = rows[5]["status"] = "done"
-    assert schedule(rows, limit=1, max_retries=1, binding=1).stalled
+    local = schedule(rows, limit=1, max_retries=1, binding=1)
+    assert not local.ready and not local.stalled
+    assert schedule(rows, limit=1, max_retries=1, binding=2).ready == ["UI"]
+    rows[3]["status"] = "done"
+    assert schedule(rows, limit=1, max_retries=1, binding=2).stalled
     retry = schedule(rows, limit=1, max_retries=2, binding=1)
     assert retry.retryable == ["A"] and not retry.stalled
 
