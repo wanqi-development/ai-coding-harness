@@ -105,7 +105,7 @@ Watchdog 负责续期。丢失执行租约时，Worker 中止正在执行的任�
 | --- | --- | --- | --- |
 | `qa` | `qa` | —— | 无需绑定任务。用 `listPlanRepositories` 定位基础副本，`getWorkTask` 定位本会话有权读取的已有任务。可用时查询 PR、读取仓库记忆，可写 tmp 取证台账 |
 | `plan` | `plan` | —— | PR 只读、`read_repo_memory`、方案 CRUD；不写仓库记忆 |
-| `coding` | `orchestrate` | planner / coder / reviewer | PR 工具、work task 工具、明确要求时调用仓库记忆全量核验；`create_pr` 只在主控 |
+| `coding` | `orchestrate` | planner / coder / reviewer | PR 工具、work task 工具、按用户明确要求刷新或重建仓库记忆。`create_pr` 只在主控 |
 
 ---
 
@@ -341,7 +341,7 @@ sequenceDiagram
 | 首次需要仓库上下文 | 平台 | 从配置的 PR 目标分支固定提交生成索引与详情 |
 | 新用户轮次 | QA、Plan、Coding | 已初始化的仓库逐个比较目标分支 SHA，变更时刷新 |
 | 查询、创建或关闭 PR | 平台 | 只同步 PR 事实 |
-| 用户明确要求刷新 | Coding 主控 | 按会话仓库编号全量核验，无需任务 |
+| 用户明确要求刷新 | Coding 主控 | 按会话仓库编号刷新，无需任务。默认优先增量，仅明确要求全量重建时传 `force_rebuild=true` |
 | 记忆面板 | 只读接口 | 读取最新发布内容，未初始化时显示空态 |
 | 审批恢复、普通收尾 | 平台 | 不重复轮首检查，不发布工作树中的修改 |
 

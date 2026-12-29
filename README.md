@@ -165,7 +165,7 @@ QA、Plan 和 Coding 可通过 `handoffTask` 转交本轮请求，传递最近�
 - 每个新用户轮次，QA、Plan、Coding 并行同步已登记的 PR 和检查已初始化仓库的目标分支。审批恢复和同轮交接沿用已有结果。外部 PR 通过用户指定的查询、审查或处理进入登记范围。
 - PR 状态与仓库记忆分别更新。每个仓库独立记录提交、推送和 PR，全仓 PR 合并才将任务置为 `merged`。详见[PR 归属和同步](docs/pull-request-registry.md)。
 - 对话首次使用时初始化共享记忆。以配置的 PR 目标分支为基准，留空时读取远端默认分支。提交 SHA 变化时刷新，直接推送也生效。
-- 用户明确要求时，Coding 主控调用 `refreshRepositoryMemory(session_repo_id)` 全量核验，无需任务。`read_repo_memory` 和面板读取最新发布内容。`memory_changed` 携带仓库实体编号，面板的“重新读取”只查询。
+- 用户明确要求刷新时，Coding 主控调用 `refreshRepositoryMemory(session_repo_id)`，无需任务。首次初始化，已有版本优先增量更新，仅在明确要求全量重建时传 `force_rebuild=true`。`read_repo_memory` 和面板读取最新发布内容。`memory_changed` 携带仓库实体编号，面板的“重新读取”只查询。
 - coding 若创建或更新 PR，本轮文件清单保存到本地代码缓存；刷新或沙箱销毁后仍可查看文件列表和按需 diff。
 
 ## Handoff 内嵌 Run 树
