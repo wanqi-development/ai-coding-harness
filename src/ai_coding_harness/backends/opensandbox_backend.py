@@ -22,9 +22,8 @@ from deepagents.backends.protocol import (
 from deepagents.backends.sandbox import BaseSandbox
 
 from ai_coding_harness.safety.command_redaction import redact_command_text, redact_command_values
-from ai_coding_harness.safety.git_policy import git_actions
 from ai_coding_harness.safety.permissions import CommandSafety
-from ai_coding_harness.sandbox.proxy import CommandOutcomeUnknown, OpenSandboxProxy
+from ai_coding_harness.sandbox.proxy import CommandOutcomeUnknown
 from ai_coding_harness.sandbox.types import CommandResult
 
 
@@ -64,23 +63,18 @@ class OpenSandboxBackend(BaseSandbox):
             reason = self._safety.check(command)
             if reason is not None:
                 return ExecuteResponse(output=reason, exit_code=1)
-        from ai_coding_harness.agent.turn_context import directory_for_sandbox
-
-        bound_dir = directory_for_sandbox(self._sandbox)
         if cwd is None:
-            cwd = bound_dir or self._cwd
+            from ai_coding_harness.agent.turn_context import directory_for_sandbox
+
+            cwd = directory_for_sandbox(self._sandbox) or self._cwd
         options: dict[str, Any] = {"timeout": timedelta(seconds=timeout) if timeout is not None else None}
         if cwd is not None:
             options["cwd"] = cwd
         if not envs:
-            if isinstance(self._sandbox, OpenSandboxProxy) and (bound_dir or git_actions(command) & {"commit", "push"}):
-                options["allow_replay"] = False
             result = await self._sandbox.run(command, **options)
             return ExecuteResponse(output=_combined_output(result), exit_code=result.exit_code)
 
         with redact_command_values(envs.values()):
-            if isinstance(self._sandbox, OpenSandboxProxy):
-                options["allow_replay"] = False
             try:
                 result = await self._sandbox.run(command, envs=envs, **options)
             except (TimeoutError, CommandOutcomeUnknown):

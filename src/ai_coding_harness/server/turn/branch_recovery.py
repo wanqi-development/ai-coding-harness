@@ -110,7 +110,7 @@ async def recover_branch(database, manager, turn, task_id, key, call_id):
 [ "$(git rev-parse HEAD)" = "$target" ] || fail changed
 """
         turn.resources.pop((task_id, key), None)
-        result = await runtime.sandbox.run(script, timeout=timedelta(seconds=30), allow_replay=False)
+        result = await runtime.sandbox.run(script, timeout=timedelta(seconds=30))
         guard.verify(result)
         await guard.check(runtime.sandbox)
     return guard.branch

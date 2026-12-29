@@ -19,7 +19,7 @@ from opensandbox.exceptions import (
 
 from ai_coding_harness.config import Settings
 from ai_coding_harness.sandbox import proxy as proxy_mod
-from ai_coding_harness.sandbox.proxy import OpenSandboxProxy
+from ai_coding_harness.sandbox.proxy import CommandOutcomeUnknown, OpenSandboxProxy
 from ai_coding_harness.sandbox.types import CommandResult
 
 
@@ -53,9 +53,9 @@ class FakeSandbox:
         return datetime(2026, 9, 25, 12, 0, tzinfo=UTC) + timeout
 
     async def run(self, command, *, cwd=None, timeout=None, envs=None) -> CommandResult:
+        self.run_calls.append(command)
         if self.raise_on_run is not None:
             raise self.raise_on_run
-        self.run_calls.append(command)
         self.run_envs.append(envs)
         if self.run_delay:
             await asyncio.sleep(self.run_delay)  # 模拟一次长调用
@@ -144,23 +144,21 @@ def make_proxy(
     )
 
 
-async def test_credential_command_does_not_replay_after_losing_sandbox_response(clock):
+@pytest.mark.parametrize("command", ["mvn test", "git restore .", "git commit -m test", "git push origin topic"])
+@pytest.mark.parametrize("envs", [None, {"TEST_TOKEN": "synthetic-credential"}])
+async def test_command_does_not_replay_after_losing_sandbox_response(clock, command, envs):
     from ai_coding_harness.backends.opensandbox_backend import OpenSandboxBackend
 
-    class AcceptedThenDisconnected(FakeSandbox):
-        async def run(self, command, *, cwd=None, timeout=None, envs=None):
-            self.run_calls.append(command)
-            raise SandboxConnectionException("response was lost")
-
-    client = AcceptedThenDisconnected("old")
+    client = FakeSandbox("old")
+    client.raise_on_run = SandboxConnectionException("response was lost")
     replacement = FakeSandbox("new")
     provider = FakeProvider(reconnect_result=replacement)
     backend = OpenSandboxBackend(make_proxy(client, provider))
 
-    with pytest.raises(RuntimeError, match="命令可能已执行"):
-        await backend.aexecute("pytest", envs={"TEST_TOKEN": "synthetic-credential"})
+    with pytest.raises(CommandOutcomeUnknown, match="命令可能已执行"):
+        await backend.aexecute(command, envs=envs)
 
-    assert client.run_calls == ["pytest"]
+    assert client.run_calls == [command]
     assert replacement.run_calls == []
     assert provider.reconnect_calls == []
 
@@ -249,21 +247,23 @@ async def test_reconnect_failure_rebuilds_and_notifies() -> None:
 
 @pytest.mark.parametrize(
     "exc",
-    [SandboxConnectionException("boom"), SandboxUnhealthyException("boom")],
-    ids=["connection", "unhealthy"],
+    [SandboxConnectionException("boom"), SandboxUnhealthyException("boom"), TimeoutError(), ConnectionError()],
+    ids=["connection", "unhealthy", "timeout", "disconnected"],
 )
-async def test_transport_error_recovers_then_retries(exc) -> None:
+async def test_transport_error_only_recovers_before_next_command(exc) -> None:
     old = FakeSandbox("sb-old")  # 探活通过，故障只在调用时暴露
     new = FakeSandbox("sb-new")
     provider = FakeProvider(reconnect_result=new)
     proxy = make_proxy(old, provider)
 
     old.raise_on_run = exc
-    result = await proxy.run("ls")
-
-    assert result.stdout == "ok:ls"  # 恢复后重试成功
+    with pytest.raises(CommandOutcomeUnknown, match="结果未知"):
+        await proxy.run("ls")
+    assert old.run_calls == ["ls"] and not new.run_calls
+    old.healthy = False
+    assert (await proxy.run("pwd")).stdout == "ok:pwd"
     assert provider.reconnect_calls == ["sb-old"]
-    assert new.run_calls == ["ls"]
+    assert new.run_calls == ["pwd"]
 
 
 async def test_business_error_is_not_recoverable() -> None:
@@ -281,19 +281,30 @@ async def test_business_error_is_not_recoverable() -> None:
 
 
 @pytest.mark.parametrize("status", [404, 410, 502, 503], ids=lambda s: f"http{s}")
-async def test_gone_or_transient_api_error_recovers(status) -> None:
-    """沙箱已被回收（404/410）或网关瞬时故障（502/503）：重建能解决，走恢复。"""
+async def test_gone_or_transient_api_error_does_not_replay_command(status) -> None:
     old = FakeSandbox("sb-old")
     new = FakeSandbox("sb-new")
     provider = FakeProvider(reconnect_result=new)
     proxy = make_proxy(old, provider)
 
     old.raise_on_run = SandboxApiException("boom", status_code=status)
-    result = await proxy.run("ls")
+    with pytest.raises(CommandOutcomeUnknown):
+        await proxy.run("ls")
+    assert old.run_calls == ["ls"] and not new.run_calls
+    assert not provider.reconnect_calls
 
-    assert result.stdout == "ok:ls"
-    assert provider.reconnect_calls == ["sb-old"]
-    assert new.run_calls == ["ls"]
+
+async def test_file_read_still_recovers_after_disconnect():
+    class Disconnected(FakeSandbox):
+        async def read_file(self, path):
+            raise SandboxConnectionException("response was lost")
+
+    new = FakeSandbox("new")
+    new.files["/file"] = "content"
+    provider = FakeProvider(reconnect_result=new)
+    proxy = make_proxy(Disconnected("old"), provider)
+    assert await proxy.read_file("/file") == "content"
+    assert provider.reconnect_calls == ["old"]
 
 
 @pytest.mark.parametrize(

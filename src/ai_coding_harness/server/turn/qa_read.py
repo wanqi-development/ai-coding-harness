@@ -80,7 +80,7 @@ async def inspect_task(database, turn, query):
     async with database.workspace_execution(str(query.directory), shared=True):
         guard = await _authorize(database, session, query)
         result = await runtime.sandbox.run(
-            _command(guard, query), timeout=timedelta(seconds=30), allow_replay=False,
+            _command(guard, query), timeout=timedelta(seconds=30),
         )
         if result.exit_code == 48:
             raise ValueError("文件不存在、包含链接或无法作为普通文本读取，未返回内容。")

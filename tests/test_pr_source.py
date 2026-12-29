@@ -37,7 +37,6 @@ def source(tmp_path, request):
     git(remote, "switch", "-q", branch)
 
     async def run(command, **kwargs):
-        assert kwargs["allow_replay"] is False
         root = tmp_path.as_posix()
         if tmp_path.drive:
             root = "/" + root[0].lower() + root[2:]
@@ -131,7 +130,7 @@ async def test_binding_preserves_watermark_across_poll_and_resume(source, tmp_pa
         async def run(command, **kwargs):
             script = command.replace(session.repo.web_url, guard.url)
             script = script.replace(f"/tasks/{task_id}/{rid}", "/tasks/1/7").replace(f"/repos/repo-{rid}", "/repos/repo-7")
-            return await sandbox.run(script, allow_replay=False)
+            return await sandbox.run(script)
 
         runtime = SimpleNamespace(sandbox=SimpleNamespace(run=run))
         manager = SimpleNamespace(workspaces=WorkspaceManager(

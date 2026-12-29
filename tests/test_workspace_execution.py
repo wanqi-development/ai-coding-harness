@@ -169,4 +169,4 @@ async def test_bound_command_disables_replay_on_timeout():
     turn.resources[1, 2] = turn.session, Workspace(sandbox, object(), task)
     with turn.use_resource((1, 2)), pytest.raises(TimeoutError):
         await OpenSandboxBackend(sandbox).aexecute("pytest")
-    sandbox.run.assert_awaited_once_with("pytest", cwd=task.repo_dir, timeout=None, allow_replay=False)
+    sandbox.run.assert_awaited_once_with("pytest", cwd=task.repo_dir, timeout=None)

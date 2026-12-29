@@ -31,8 +31,7 @@ def commit(remote, content):
 class Sandbox:
     offline = False
 
-    async def run(self, command, *, timeout, allow_replay):
-        assert not allow_replay
+    async def run(self, command, *, timeout):
         shell = shutil.which("sh") or str(Path(shutil.which("git")).resolve().parents[1] / "bin/sh.exe")
         command = command.replace("python3 -I", shlex.quote(Path(sys.executable).as_posix()) + " -I")
         if self.offline:

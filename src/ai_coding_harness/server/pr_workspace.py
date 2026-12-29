@@ -268,7 +268,7 @@ if [ -n "$advance" ]; then
 fi
 printf '%s %s\n' "$relation" "$head"
 """
-    result = await sandbox.run(command, timeout=timedelta(seconds=180), allow_replay=False)
+    result = await sandbox.run(command, timeout=timedelta(seconds=180))
     if result.exit_code == 51:
         raise SourceMoved("核验期间来源分支或工作区发生变化。")
     if result.exit_code == 52:

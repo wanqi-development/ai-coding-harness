@@ -55,7 +55,7 @@ def _warning(directory, branch, sha, changes):
 async def _run(sandbox, directory, url, configured, action, expected="", prefix=""):
     args = shlex.join([str(directory), url, configured, action, expected])
     command = f"{prefix}python3 -I - {args} <<'HARNESS_BASE'\n{_SCRIPT}\nHARNESS_BASE\n"
-    result = await sandbox.run(command, timeout=timedelta(seconds=180), allow_replay=False)
+    result = await sandbox.run(command, timeout=timedelta(seconds=180))
     if result.exit_code:
         if action == "apply":
             raise ValueError("基础工作区重建失败，目标或文件可能已变化，请重新检查。")

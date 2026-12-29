@@ -58,7 +58,7 @@ mkdir -p "$(dirname "$dir")"
 git -c credential.helper= clone --branch {shlex.quote(task.branch)} -- {shlex.quote(url)} "$dir"
 [ "$(git -C "$dir" rev-parse HEAD)" = {tip} ]
 """
-    result = await sandbox.run(command, timeout=timedelta(seconds=320), allow_replay=False)
+    result = await sandbox.run(command, timeout=timedelta(seconds=320))
     if result.exit_code:
         raise ValueError("外部 PR 初始提交无法核验，已保留现场。")
 
