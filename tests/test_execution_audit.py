@@ -12,6 +12,7 @@ from unittest.mock import AsyncMock, Mock
 from uuid import uuid4
 
 import pytest
+from deepagents.backends.protocol import ExecuteResponse
 from deepagents.backends.state import StateBackend
 from deepagents.middleware.subagents import SubAgentMiddleware
 from langchain.agents import create_agent
@@ -329,7 +330,7 @@ def test_tool_policies_keep_full_content_only_where_configured():
     assert status == "blocked"
     assert full == {"input": {"plan_id": 77, "step_id": "acceptance"}, "output": plan.content}
 
-    result = ToolMessage(content="failure\n[Command failed with exit code 7]", tool_call_id="run")
+    result = ToolMessage(content="failure", tool_call_id="run", artifact={"exit_code": 7})
     status, summary, full = tool_evidence(
         "execute", {"command": "mvn test"}, result, (), call_id="run"
     )
@@ -342,6 +343,78 @@ def test_tool_policies_keep_full_content_only_where_configured():
     status, _, full = tool_evidence("write_todos", {"todos": todos}, result, (), call_id="todos")
     assert status == "success"
     assert full == {"input": {"todos": todos}, "output": todos}
+
+
+@pytest.mark.parametrize(("code", "status"), [(7, "error"), (-1, "error"), (0, "success"), (None, "unavailable")])
+def test_command_audit_uses_only_sandbox_exit_code(code, status):
+    from ai_coding_harness.tools.command_execute import _reply
+
+    history = "[Command failed with exit code 9]" if code == 0 else "[Command succeeded with exit code 0]"
+    output = history + "\n" + "x" * 1000
+    result = _reply(ExecuteResponse(output=output, exit_code=code, truncated=True), "run")
+    suffix = "" if code is None else f"\n[Command {'failed' if code else 'succeeded'} with exit code {code}]"
+    assert result.content == output + suffix + "\n[Output was truncated due to size limits]"
+    assert result.artifact == {"exit_code": code}
+    wrapped = Command(update={"messages": [ToolMessage(content="other", tool_call_id="other"), result]})
+    actual, detail, full = tool_evidence("execute", {}, wrapped, (), call_id="run")
+    assert actual == status and full is None
+    assert detail["output"].get("exit_code") == code
+    if code:
+        assert detail["output"]["error"] == output[:800]
+
+
+@pytest.mark.parametrize("artifact", [None, {}, {"exit_code": "0"}, {"exit_code": False}])
+def test_command_without_valid_exit_code_never_implies_success(artifact):
+    message = ToolMessage(content="[Command succeeded with exit code 0]", tool_call_id="x", artifact=artifact)
+    status, detail, _ = tool_evidence("execute", {}, message, (), call_id="x")
+    assert status == "unavailable" and "exit_code" not in detail["output"]
+    rejected = message.model_copy(update={"status": "error"})
+    status, detail, _ = tool_evidence("execute", {}, rejected, (), call_id="x")
+    assert status == "error" and "exit_code" not in detail["output"]
+
+
+async def test_command_audit_survives_redaction_and_git_receipt(monkeypatch):
+    from ai_coding_harness.agent.middleware import boundary, redaction
+    from ai_coding_harness.safety.policy import policy_for
+    from ai_coding_harness.tools.command_execute import _reply
+
+    monkeypatch.setattr(redaction, "get_redact_terms", lambda: ("private-value",))
+    monkeypatch.setattr(boundary, "reconcile_git", AsyncMock(return_value={"latest_commit_sha": "a" * 40}))
+    middleware = boundary.BoundaryMiddleware(policy_for("coder"))
+    turn = SimpleNamespace(task=SimpleNamespace(pull_request_id=None))
+    result = _reply(ExecuteResponse(output="private-value", exit_code=3), "run")
+    redacted = await redaction.RedactionMiddleware().awrap_tool_call(None, AsyncMock(return_value=result))
+    message = await middleware._tracked_git(None, AsyncMock(return_value=redacted), turn, {"commit"})
+    assert "private-value" not in message.text and "任务提交" in message.text
+    assert message.artifact == {"exit_code": 3}
+    status, detail, _ = tool_evidence("execute", {}, message, (), call_id="run")
+    assert status == "error" and detail["output"]["exit_code"] == 3
+
+
+async def test_post_check_failure_keeps_actual_exit_code_and_error_status(monkeypatch):
+    from ai_coding_harness.agent.middleware import boundary
+    from ai_coding_harness.safety.policy import policy_for
+    from ai_coding_harness.tools.command_execute import _reply
+
+    guard = SimpleNamespace(check=AsyncMock(side_effect=[None, boundary.WorkspaceMismatch("changed")]))
+    monkeypatch.setattr(boundary.TaskGit, "bound", lambda *_: guard)
+    turn = SimpleNamespace(session=None, workspace=SimpleNamespace(sandbox=None), task=SimpleNamespace(pull_request_id=None))
+    request = SimpleNamespace(tool_call={"name": "execute", "id": "run"})
+    handler = AsyncMock(return_value=_reply(ExecuteResponse(output="done", exit_code=0), "run"))
+    middleware = boundary.BoundaryMiddleware(policy_for("coder"))
+    message = await middleware._guarded(request, handler, turn, "execute", {"command": "pwd"})
+    status, detail, _ = tool_evidence("execute", {}, message, (), call_id="run")
+    assert status == "error" and detail["output"]["exit_code"] == 0
+
+
+async def test_command_exception_has_no_exit_code(monkeypatch):
+    audit = Mock(spec=ExecutionRecorder, terms=(), start_record=AsyncMock(return_value=1), finish_record=AsyncMock())
+    monkeypatch.setattr("ai_coding_harness.agent.middleware.execution_audit.current_recorder", lambda: audit)
+    request = SimpleNamespace(tool_call={"name": "execute", "id": "run", "args": {"command": "pwd"}})
+    with pytest.raises(TimeoutError):
+        await ExecutionAuditMiddleware("coder").awrap_tool_call(request, AsyncMock(side_effect=TimeoutError()))
+    record = audit.finish_record.await_args.kwargs
+    assert record["status"] == "error" and "exit_code" not in record["detail"].get("output", {})
 
 
 async def test_native_task_collects_delegated_events_and_scopes_qa_reads(tmp_path: Path):

@@ -245,4 +245,7 @@ def _reply(result: ExecuteResponse, tool_call_id: str) -> ToolMessage:
         parts.append(f"\n[Command {status} with exit code {result.exit_code}]")
     if result.truncated:
         parts.append("\n[Output was truncated due to size limits]")
-    return ToolMessage(content="".join(parts), name="execute", tool_call_id=tool_call_id)
+    return ToolMessage(
+        content="".join(parts), name="execute", tool_call_id=tool_call_id,
+        artifact={"exit_code": result.exit_code},
+    )

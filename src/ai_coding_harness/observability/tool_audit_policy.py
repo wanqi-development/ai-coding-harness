@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-import re
 from dataclasses import dataclass
 from typing import Any, Protocol
 
@@ -15,7 +14,6 @@ from ai_coding_harness.backends.user_preferences import valid_preference_key
 from ai_coding_harness.observability.execution_audit import sanitize
 
 _PREVIEW_CHARS = 800
-_EXIT_CODE = re.compile(r"\[Command (?:succeeded|failed) with exit code (-?\d+)\]")
 
 
 def _text(value: Any) -> str:
@@ -42,17 +40,6 @@ def _read_metadata(value: Any) -> dict[str, Any]:
     return {"chars": len(s), "lines": len(s.splitlines())}
 
 
-def _command_result(value: Any) -> dict[str, Any]:
-    s = _text(value)
-    match = _EXIT_CODE.search(s)
-    result = _read_metadata(s)
-    if match is not None:
-        result["exit_code"] = int(match[1])
-        if result["exit_code"]:
-            result["error"] = s[:_PREVIEW_CHARS]
-    return result
-
-
 def _plan_step(value: Any) -> dict[str, Any]:
     if isinstance(value, str):
         try:
@@ -73,7 +60,7 @@ class ToolAuditPolicy(Protocol):
 
     def capture_input(self, args: Any) -> dict[str, Any]: ...
     def capture_output(self, result: ToolResult) -> Any: ...
-    def capture_metadata(self, output: Any) -> dict[str, Any]: ...
+    def capture_metadata(self, output: Any, *, artifact: Any = None) -> dict[str, Any]: ...
     def classify(self, output: Any, metadata: dict[str, Any]) -> str: ...
 
 
@@ -87,7 +74,7 @@ class DefaultAuditPolicy:
     def capture_output(self, result: ToolResult) -> Any:
         return result.content
 
-    def capture_metadata(self, output: Any) -> dict[str, Any]:
+    def capture_metadata(self, output: Any, *, artifact: Any = None) -> dict[str, Any]:
         return {}
 
     def classify(self, output: Any, metadata: dict[str, Any]) -> str:
@@ -123,7 +110,7 @@ class PreferenceAuditPolicy(DefaultAuditPolicy):
             "cached": status in ("read", "already_loaded", "directory"),
         }
 
-    def capture_metadata(self, output: Any) -> dict[str, Any]:
+    def capture_metadata(self, output: Any, *, artifact: Any = None) -> dict[str, Any]:
         return output
 
     def classify(self, output: Any, metadata: dict[str, Any]) -> str:
@@ -134,7 +121,7 @@ class TaskAuditPolicy(DefaultAuditPolicy):
     keep_full = True
     input_keys = ("subagent_type", "description")
 
-    def capture_metadata(self, output: Any) -> dict[str, Any]:
+    def capture_metadata(self, output: Any, *, artifact: Any = None) -> dict[str, Any]:
         return _preview(output)
 
 
@@ -142,7 +129,7 @@ class WorkTaskAuditPolicy(DefaultAuditPolicy):
     keep_full = True
     input_keys = ("target", "task_id", "plan_id", "review_id", "pr_number", "session_repo_id", "reason", "status")
 
-    def capture_metadata(self, output: Any) -> dict[str, Any]:
+    def capture_metadata(self, output: Any, *, artifact: Any = None) -> dict[str, Any]:
         try:
             payload = json.loads(output) if isinstance(output, str) else output
         except ValueError:
@@ -158,7 +145,7 @@ class WorkTaskAuditPolicy(DefaultAuditPolicy):
 class ReviewLookupAuditPolicy(DefaultAuditPolicy):
     input_keys = ("review_id", "session_repo_id")
 
-    def capture_metadata(self, output: Any) -> dict[str, Any]:
+    def capture_metadata(self, output: Any, *, artifact: Any = None) -> dict[str, Any]:
         try:
             payload = json.loads(output) if isinstance(output, str) else output
         except ValueError:
@@ -174,7 +161,7 @@ class PlanStepAuditPolicy(DefaultAuditPolicy):
     keep_full = True
     input_keys = ("plan_id", "step_id")
 
-    def capture_metadata(self, output: Any) -> dict[str, Any]:
+    def capture_metadata(self, output: Any, *, artifact: Any = None) -> dict[str, Any]:
         return {**_read_metadata(output), **_plan_step(output)}
 
     def classify(self, output: Any, metadata: dict[str, Any]) -> str:
@@ -191,14 +178,14 @@ class TodoAuditPolicy(DefaultAuditPolicy):
     def capture_output(self, result: ToolResult) -> Any:
         return result.update.get("todos", result.content)
 
-    def capture_metadata(self, output: Any) -> dict[str, Any]:
+    def capture_metadata(self, output: Any, *, artifact: Any = None) -> dict[str, Any]:
         return _read_metadata(output)
 
 
 class FileReadAuditPolicy(DefaultAuditPolicy):
     input_keys = ("file_path", "path", "offset", "limit")
 
-    def capture_metadata(self, output: Any) -> dict[str, Any]:
+    def capture_metadata(self, output: Any, *, artifact: Any = None) -> dict[str, Any]:
         text = _text(output)
         return {
             **_read_metadata(text),
@@ -213,17 +200,25 @@ class SearchAuditPolicy(FileReadAuditPolicy):
 class ExecuteAuditPolicy(DefaultAuditPolicy):
     input_keys = ("command", "cwd", "timeout")
 
-    def capture_metadata(self, output: Any) -> dict[str, Any]:
-        return _command_result(output)
+    def capture_metadata(self, output: Any, *, artifact: Any = None) -> dict[str, Any]:
+        metadata = _read_metadata(output)
+        code = artifact.get("exit_code") if isinstance(artifact, dict) else None
+        if type(code) is int:
+            metadata["exit_code"] = code
+            if code:
+                metadata["error"] = _text(output)[:_PREVIEW_CHARS]
+        return metadata
 
     def classify(self, output: Any, metadata: dict[str, Any]) -> str:
-        return "error" if metadata.get("exit_code", 0) != 0 else "success"
+        if "exit_code" not in metadata:
+            return "unavailable"
+        return "error" if metadata["exit_code"] else "success"
 
 
 class FileWriteAuditPolicy(DefaultAuditPolicy):
     input_keys = ("file_path", "replace_all")
 
-    def capture_metadata(self, output: Any) -> dict[str, Any]:
+    def capture_metadata(self, output: Any, *, artifact: Any = None) -> dict[str, Any]:
         return _read_metadata(output)
 
 
@@ -298,7 +293,7 @@ def tool_evidence(
         ),
         terms,
     )
-    metadata = policy.capture_metadata(output)
+    metadata = policy.capture_metadata(output, artifact=message.artifact if message is not None else None)
     safe_args = sanitize(args, terms)
     detail = {"input": policy.capture_input(safe_args), "output": metadata}
     status = policy.classify(output, metadata)

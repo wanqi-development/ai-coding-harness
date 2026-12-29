@@ -566,6 +566,7 @@ def _session_with_token(token: str) -> SimpleNamespace:
         public_id=uuid.uuid4(),
         db_id=1,
         title=None,
+        repositories={},
         repo=GiteeRepo(owner="o", repo="r", token=token),
         repo_url="https://gitee.com/o/r.git",
         sandbox=_FakeSandbox(stdout=""),

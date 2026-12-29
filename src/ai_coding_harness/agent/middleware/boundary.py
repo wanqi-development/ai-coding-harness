@@ -247,7 +247,7 @@ class BoundaryMiddleware(AgentMiddleware, MiddlewareProvider):
                             except (ValueError, OSError, TimeoutError, RuntimeError):
                                 return self._tool_error(request, tool_error(
                                     "WORKSPACE_UNAVAILABLE", "读取期间无法核验基础工作区版本，已丢弃本次结果。",
-                                ))
+                                ), result=result)
                         if (workspace and workspace.source and name in {"execute", "ls", "glob", "grep", "read_file"}
                                 and isinstance(result, ToolMessage) and result.status != "error"
                                 and isinstance(result.content, str) and turn.workspace is workspace):
@@ -402,9 +402,9 @@ class BoundaryMiddleware(AgentMiddleware, MiddlewareProvider):
             try:
                 await guard.check(turn.workspace.sandbox)
             except WorkspaceMismatch as exc:
-                return self._tool_error(request, f"命令已调用，{exc}")
+                return self._tool_error(request, f"命令已调用，{exc}", result=result)
             except (RuntimeError, OSError, ValueError):
-                return self._tool_error(request, "命令已调用，无法复核任务工作区，请先核实现场。")
+                return self._tool_error(request, "命令已调用，无法复核任务工作区，请先核实现场。", result=result)
         return result
 
     async def _tracked_git(self, request, handler, turn, actions):
@@ -433,7 +433,7 @@ class BoundaryMiddleware(AgentMiddleware, MiddlewareProvider):
             except (ValueError, OSError, RuntimeError, TimeoutError):
                 note += "。PR 来源复核失败，请重新核验，禁止自动重试或强推。"
             if isinstance(result, ToolMessage) and (result.status == "error" or is_tool_error(result.content)):
-                return self._tool_error(request, tool_error("PR_COMMAND_FAILED", note, result=result.text))
+                return self._tool_error(request, tool_error("PR_COMMAND_FAILED", note, result=result.text), result=result)
         if isinstance(result, ToolMessage) and result.status != "error" and not is_tool_error(result.content):
             return result.model_copy(update={"content": result.text + "\n" + note})
         return result
@@ -496,10 +496,13 @@ class BoundaryMiddleware(AgentMiddleware, MiddlewareProvider):
         return await handler(request)
 
     @staticmethod
-    def _tool_error(request: ToolCallRequest, text: str) -> ToolMessage:
+    def _tool_error(
+        request: ToolCallRequest, text: str, *, result: ToolMessage | Command[Any] | None = None,
+    ) -> ToolMessage:
         call = request.tool_call
         return ToolMessage(
             content=text if is_tool_error(text) else tool_error("GIT_OPERATION_BLOCKED", text),
+            artifact=result.artifact if call.get("name") == "execute" and isinstance(result, ToolMessage) else None,
             name=str(call.get("name") or "unknown"),
             tool_call_id=call.get("id") or "",
             status="error",

@@ -124,12 +124,14 @@ async def test_coder_execute_resolves_bound_repository_and_redacts_sdk_output(tm
         tools = node(web.id)
         response = await invoke(tools, "pytest", required_env=["TEST_TOKEN", "PIN", "TEST_TOKEN"])
         assert response.status == "success"
+        assert response.artifact == {"exit_code": 0}
         assert calls == [("pytest", "/worktree/web", {"TEST_TOKEN": web_secret, "PIN": short_secret})]
         assert response.content.count("[已脱敏]") == 2
         assert web_secret not in response.content and short_secret not in response.content
 
         missing = await invoke(tools, "pytest", required_env=["MISSING"])
         assert missing.status == "error" and "MISSING" in missing.content
+        assert missing.artifact is None
         invalid = await invoke(node(foreign.id), "pytest", required_env=["TEST_TOKEN"])
         assert invalid.status == "error"
         assert len(calls) == 1
