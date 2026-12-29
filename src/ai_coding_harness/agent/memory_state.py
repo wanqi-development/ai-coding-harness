@@ -40,7 +40,7 @@ class RefreshAttempt(BaseModel):
     ] = "none"
     stage: Literal[
         "access", "queue", "resolve_base", "read_index", "receipt", "claim", "fetch", "ancestry",
-        "revise", "snapshot", "generate", "render", "publish", "acknowledge",
+        "revise", "snapshot", "generate", "overview", "groups", "render", "publish", "acknowledge",
     ] = "access"
     base_ref: str | None = None
     target_sha: str | None = Field(default=None, pattern=r"^(?:[0-9a-f]{40}|[0-9a-f]{64})$")
@@ -62,6 +62,7 @@ class RefreshAttempt(BaseModel):
 class TurnMemory:
     attempts: dict[int, RefreshAttempt] = field(default_factory=dict)
     manual_target: int | None = None
+    model_slots: asyncio.Semaphore = field(default_factory=lambda: asyncio.Semaphore(3))
     _locks: dict[int, asyncio.Lock] = field(default_factory=dict)
 
     def lock(self, rid: int) -> asyncio.Lock:

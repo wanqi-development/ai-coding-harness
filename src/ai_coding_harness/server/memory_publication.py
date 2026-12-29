@@ -71,8 +71,11 @@ async def intact(store, publication, index):
     if not all(_matches(owned[key], digest) for key, digest in publication.digests.items()):
         return False
     root = index.removesuffix("index.md")
-    return all("/" + entry.path in _INDEPENDENT or root + entry.path in owned
-               for entry in document_entries(owned[index].value["content"]))
+    catalog = {
+        root + entry.path for entry in document_entries(owned[index].value["content"])
+        if "/" + entry.path not in _INDEPENDENT
+    }
+    return catalog == owned.keys() - {index}
 
 
 @asynccontextmanager

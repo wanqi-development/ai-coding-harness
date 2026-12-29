@@ -38,6 +38,7 @@ _STAGES = {
     "read_index": "读取索引", "receipt": "核验发布记录", "claim": "领取发布权限",
     "fetch": "拉取目标分支快照", "ancestry": "核验提交历史", "revise": "增量更新或校验代码证据",
     "snapshot": "读取目标提交或分析仓库资料", "generate": "生成记忆或校验代码证据",
+    "overview": "汇总仓库证据及模块领域", "groups": "分组生成或校验记忆文档",
     "render": "校验记忆文档和索引", "publish": "发布仓库记忆", "acknowledge": "确认发布结果",
 }
 
@@ -70,6 +71,9 @@ class _RefreshLog:
     version: int | None = None
     previous_available: bool | None = None
     reused: RefreshAttempt | None = None
+
+    def progress(self, stage):
+        self.stage = stage
 
     def outcome(self, status):
         if self.reused:
@@ -222,6 +226,7 @@ class RepositoryMemoryService:
     async def refresh_changed(self, session, runtime, role, *, on_publish=None, turn=None):
         """Compare initialized repositories to their remote target tips, independently of PRs."""
         slots = asyncio.Semaphore(3)
+        model_slots = turn.memory_refresh.model_slots if turn else asyncio.Semaphore(3)
 
         async def refresh(binding):
             rid = binding.repository_id
@@ -231,6 +236,7 @@ class RepositoryMemoryService:
                 scoped = session.for_repository(binding.id)
                 return await self._run(
                     scoped, runtime, role, automatic=True, slots=slots, on_publish=on_publish, turn=turn,
+                    model_slots=model_slots,
                 )
             except Exception:  # noqa: BLE001 - isolate repositories
                 if turn:
@@ -245,7 +251,7 @@ class RepositoryMemoryService:
 
     async def _run(
         self, session, runtime, role, *, automatic=False, manual=None, force_rebuild=False, slots=None, on_publish=None,
-        turn=None, started=None,
+        turn=None, started=None, model_slots=None,
     ):
         trace = _RefreshLog("manual" if manual is not None else "branch" if automatic else "initial")
         if started is None:
@@ -258,6 +264,8 @@ class RepositoryMemoryService:
             # First-use initialization already holds this lock while checking the index.
             lock = turn.memory_refresh.lock(rid) if turn and trace.trigger != "initial" else nullcontext()
             budget = RefreshBudget(self.settings_for(session), trace.trigger, force_rebuild, started)
+            if model_slots is None:
+                model_slots = turn.memory_refresh.model_slots if turn else asyncio.Semaphore(3)
             trace.stage = "queue"
             async with budget.timer, lock, slots or nullcontext():
                 prior = turn.memory_refresh.attempts.get(rid) if turn else None
@@ -267,7 +275,7 @@ class RepositoryMemoryService:
                     return status
                 status = await asyncio.create_task(
                     self._update(session, runtime, role, trace, manual=manual, force_rebuild=force_rebuild,
-                                 prior=prior, waiting=prior is not before, budget=budget),
+                                 prior=prior, waiting=prior is not before, budget=budget, model_slots=model_slots),
                     context=contextvars.Context(),
                 )
             if trace.published and on_publish is not None:
@@ -307,7 +315,7 @@ class RepositoryMemoryService:
                     manual["completed_mode"] = attempt.mode
             trace.emit(status)
 
-    async def _update(self, session, runtime, role, trace, *, manual, force_rebuild, prior, waiting, budget):
+    async def _update(self, session, runtime, role, trace, *, manual, force_rebuild, prior, waiting, budget, model_slots):
         automatic = trace.trigger == "branch"
         trace.stage = "access"
         binding = session.target_binding
@@ -461,7 +469,8 @@ class RepositoryMemoryService:
                 trace.stage = "ancestry"
                 if await is_ancestor(sandbox, directory, old, commit):
                     trace.stage = "revise"
-                    model = MemoryModel(self.model_for(role, session.user_id), settings.memory_model_timeout_seconds)
+                    model = MemoryModel(self.model_for(role, session.user_id), settings.memory_model_timeout_seconds,
+                                        model_slots)
                     docs = await revise_documents(sandbox, directory, old, commit, receipt.draft.documents, model, terms)
             if docs is None:
                 if old and not force_rebuild:
@@ -475,10 +484,11 @@ class RepositoryMemoryService:
                         )
                 trace.stage = "snapshot"
                 if model is None:
-                    model = MemoryModel(self.model_for(role, session.user_id), settings.memory_model_timeout_seconds)
+                    model = MemoryModel(self.model_for(role, session.user_id), settings.memory_model_timeout_seconds,
+                                        model_slots)
                 snapshot = await read_snapshot(sandbox, directory, commit, model, terms)
                 trace.stage = "generate"
-                docs = await generate_documents(model, snapshot, terms)
+                docs = await generate_documents(model, snapshot, terms, progress=trace.progress)
             trace.stage = "render"
             files = await render_documents(repo, docs, commit)
             publication = Publication(

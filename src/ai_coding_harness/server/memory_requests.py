@@ -39,8 +39,12 @@ def _tokens(messages):
     return max(context_token_counter(messages), (size + 1) // 2) + 64
 
 
+def request_tokens(instruction, data):
+    return _tokens(_messages(instruction, data))
+
+
 def fits(model, instruction, data):
-    return _tokens(_messages(instruction, data)) <= input_limit(model)
+    return request_tokens(instruction, data) <= input_limit(model)
 
 
 async def ask(model, instruction: str, data: dict) -> str:

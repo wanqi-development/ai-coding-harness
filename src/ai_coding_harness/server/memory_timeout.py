@@ -40,14 +40,15 @@ class RefreshBudget:
 class MemoryModel:
     """Bound each invocation, including streaming and adapters, inside the refresh deadline."""
 
-    def __init__(self, client, timeout: float):
+    def __init__(self, client, timeout: float, slots: asyncio.Semaphore):
         self.client = client
         self.timeout = timeout
+        self.slots = slots
         self.profile = getattr(client, "profile", None)
         self.max_tokens = getattr(client, "max_tokens", None)
 
     async def ainvoke(self, *args, **kwargs):
-        async with asyncio.timeout(self.timeout):
+        async with self.slots, asyncio.timeout(self.timeout):
             return await self.client.ainvoke(*args, **kwargs)
 
 
