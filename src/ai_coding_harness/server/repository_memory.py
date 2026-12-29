@@ -246,10 +246,6 @@ class RepositoryMemoryService:
             base, commit = await remote_target(client, repo, base)
             if not settings.default_branch_for(repo.platform).strip():
                 self._remember_default(session, base)
-            if state.base_ref == base and state.commit_sha == commit and state.status == "ready":
-                trace.mode = "cached"
-                trace.target = commit
-                return "idle"
         elif not base and manual is None and state and state.commit_sha:
             base = await self.read_base(session)
         elif not base:
@@ -275,6 +271,13 @@ class RepositoryMemoryService:
         if not configured:
             self._remember_default(session, base)
         trace.target = commit
+        if incremental and state.status == "ready" and state.commit_sha == commit:
+            trace.stage = "receipt"
+            receipt = await read_publication(self.store, index, rid)
+            if (receipt and receipt.base_ref == base and receipt.commit == commit
+                    and receipt.version <= state.version and await intact(self.store, receipt, index)):
+                trace.mode = "cached"
+                return "idle"
         trace.stage = "claim"
         timeout = settings.model_primary_timeout_seconds
         async with self.database.session() as db:
@@ -303,7 +306,7 @@ class RepositoryMemoryService:
                 receipt = await read_publication(self.store, index, rid)
                 if (manual is None and recovering and receipt and receipt.base_ref == base
                         and receipt.previous == old and receipt.commit == commit
-                        and receipt.version < version and await intact(self.store, receipt)):
+                        and receipt.version < version and await intact(self.store, receipt, index)):
                     # A separate Store transaction may have committed before the business DB.
                     trace.mode = "recovery"
                     await self._finish(session, trace, version, commit)
@@ -314,7 +317,7 @@ class RepositoryMemoryService:
                 docs = None
                 if incremental:
                     trusted = (receipt and receipt.base_ref == base and receipt.commit == old
-                               and await intact(self.store, receipt))
+                               and receipt.version < version and await intact(self.store, receipt, index))
                     if old == commit and trusted:
                         trace.mode = "cached"
                         await self._finish(session, trace, version, old)
@@ -352,7 +355,7 @@ class RepositoryMemoryService:
                 if manual is not None:
                     manual["reason"] = "发布未确认。"
                     if (receipt and old == commit == receipt.commit and receipt.base_ref == base
-                            and receipt.draft == publication.draft and await intact(self.store, receipt)):
+                            and receipt.draft == publication.draft and await intact(self.store, receipt, index)):
                         trace.mode = "unchanged"
                         trace.stage = "acknowledge"
                         await self._finish(session, trace, version, commit)

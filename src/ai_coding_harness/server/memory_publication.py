@@ -10,6 +10,7 @@ from langgraph.store.postgres.aio import AsyncPostgresStore
 from psycopg_pool import AsyncConnectionPool
 from pydantic import BaseModel
 
+from ai_coding_harness.agent.middleware.repo_memory_pack import document_entries
 from ai_coding_harness.backends.composite import MEMORIES_NAMESPACE
 
 from .memory_draft import Draft
@@ -30,6 +31,11 @@ class Publication(BaseModel):
 
 def _digest(value):
     return sha256(value["content"].encode()).hexdigest()
+
+
+def _matches(item, digest):
+    return (item is not None and isinstance(item.value, dict)
+            and isinstance(item.value.get("content"), str) and _digest(item.value) == digest)
 
 
 async def read_publication(store, index, rid):
@@ -59,10 +65,14 @@ async def published_text(store, publication, key):
     return text
 
 
-async def intact(store, publication):
+async def intact(store, publication, index):
     files = await store.abatch([GetOp(MEMORIES_NAMESPACE, key) for key in publication.digests])
-    return all(item and _digest(item.value) == digest
-               for item, digest in zip(files, publication.digests.values(), strict=True))
+    owned = dict(zip(publication.digests, files, strict=True))
+    if not all(_matches(owned[key], digest) for key, digest in publication.digests.items()):
+        return False
+    root = index.removesuffix("index.md")
+    return all("/" + entry.path in _INDEPENDENT or root + entry.path in owned
+               for entry in document_entries(owned[index].value["content"]))
 
 
 @asynccontextmanager
@@ -95,7 +105,7 @@ async def publish_documents(store, files, index, publication):
         if old is not None:
             if key.endswith(_INDEPENDENT):
                 continue
-            if key not in files and _digest(old.value) != owned[key]:
+            if key not in files and not _matches(old, owned[key]):
                 raise ValueError("待删除文档已被独立修改。")
             writes.append(PutOp(("memory_backups", str(publication.version)), key, old.value))
         if key in files and not key.endswith(_INDEPENDENT):
@@ -105,7 +115,7 @@ async def publish_documents(store, files, index, publication):
                 changes["added"].append(key.removeprefix(root))
             elif old is not None and key not in files:
                 changes["removed"].append(key.removeprefix(root))
-            elif old is not None and _digest(old.value) != publication.digests[key]:
+            elif old is not None and not _matches(old, publication.digests[key]):
                 changes["modified"].append(key.removeprefix(root))
         # A missing file is a deletion only if this repository previously published it.
         writes.append(PutOp(MEMORIES_NAMESPACE, key, files.get(key)))

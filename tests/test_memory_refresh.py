@@ -167,6 +167,42 @@ async def test_no_eager_initialization_or_refresh_due_to_pr_metadata(repo):
     repo.model.ainvoke.assert_not_awaited()
 
 
+@pytest.mark.parametrize("damage", ["missing", "malformed", "modified", "missing_digest"])
+async def test_same_tip_repairs_damaged_publication_before_reporting_current(repo, damage):
+    await initialize(repo)
+    path = repo.key.replace("index.md", "features/login.md")
+    original = await text(repo, "features/login.md")
+    if damage == "missing":
+        await repo.store.adelete(MEMORIES_NAMESPACE, path)
+    elif damage == "missing_digest":
+        namespace = ("repository_memory_publications",)
+        receipt = (await repo.store.aget(namespace, repo.key)).value
+        del receipt["digests"][path]
+        await repo.store.aput(namespace, repo.key, receipt)
+    else:
+        await repo.store.aput(MEMORIES_NAMESPACE, path, {"content": [] if damage == "malformed" else "edited"})
+
+    repo.model.ainvoke.return_value = reply(response())
+    assert await repo.refresh() == {repo.rid: "ready"}
+    assert await text(repo, "features/login.md") == original
+    assert await repo.refresh() == {repo.rid: "idle"}
+    repo.model.ainvoke.assert_awaited_once()
+
+
+async def test_store_error_during_same_tip_check_does_not_trigger_rebuild(repo, monkeypatch):
+    await initialize(repo)
+    prior = await state(repo)
+
+    async def unavailable(*args):
+        raise RuntimeError("store unavailable")
+
+    monkeypatch.setattr(repo.service, "store", SimpleNamespace(aget=repo.store.aget, abatch=unavailable))
+    assert await repo.refresh() == {repo.rid: "unavailable"}
+    current = await state(repo)
+    assert (current.version, current.status, current.commit_sha) == (prior.version, "ready", repo.old)
+    repo.model.ainvoke.assert_not_awaited()
+
+
 async def test_late_numbers_batched_new_updated_deleted_and_reindexed(repo):
     await initialize(repo)
     first = repo.commit("logout()")
