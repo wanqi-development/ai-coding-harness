@@ -111,7 +111,7 @@ Watchdog 负责续期。丢失执行租约时，Worker 中止正在执行的任�
 
 ## 三、PR 同步与任务冲突
 
-主控通过 `getWorkTask` 核对任务。`openWorkTask` 按方案或 PR 归属复用任务，独立文档变更新建任务。独立 Git 操作只复用已有任务。打开任务不修改方案执行状态。详见[任务工作区方案](task-workspace-design.md)。
+主控通过 `getWorkTask` 核对任务。`openWorkTask` 按方案或 PR 归属复用任务，独立文档变更新建任务。独立 Git 操作只复用已有任务。按方案编号打开时同步仓库范围并确认待确认方案，其他方式不推进方案状态。详见[任务工作区方案](task-workspace-design.md)。
 
 ### Git 中断审批
 
@@ -126,6 +126,8 @@ Watchdog 负责续期。丢失执行租约时，Worker 中止正在执行的任�
 只允许从 `origin` 抓取，不接受指定本地写入目标的 refspec。系统检查绑定目录、仓库身份及远端配置，并拒绝可识别的 Git 环境覆盖、路径重定向及直接改写 Git 元数据的命令。命令解析不能证明任意脚本、构建工具或 Git 钩子的内部行为，也不能消除核验与执行间的外部并发修改。沙箱负责进程和文件系统隔离。执行后发现异常时保留现场，已发生的副作用不会自动撤销。
 
 分支漂移时只能申请[系统安全切回](workspace-directories.md#任务分支核验与切回)。恢复工具复用 Git 审批界面，用户确认仅授权这次切回，不授权重放原操作。
+
+并行中断分别按审批编号绑定仓库。相同审批与图中断仍在等待时更新恢复快照，已消费的同一决定可幂等核验。补充环境变量后恢复原调用。沙箱执行时若断连，不自动重发命令，下一条命令才尝试恢复连接。审计使用沙箱返回的 `exit_code`，不从输出文本推断。
 
 Git 审批仅提供允许和拒绝，不提供关闭方案或终止本轮选项。关闭方案由 deletePlan 独立发起确认，使用普通中断恢复流程，不与 Git 审批联动。
 
@@ -167,14 +169,18 @@ flowchart TD
 flowchart TD
     U[用户请求] --> R{处理范围}
     R -->|新功能或独立问题| P[Plan 发布方案并等待确认]
-    P -->|后续轮次确认| C[confirm 进入 pending]
-    C -->|授权实施| O[打开方案任务并 start]
-    R -->|重试| T[打开原任务并 retry 后 start]
+    P -->|后续轮次授权实施| O[按方案编号打开任务，待确认转 pending]
+    R -->|授权重试| T[按方案编号打开原任务，保持 failed]
     R -->|已有任务或独立文档| D[打开对应任务]
     O --> K[维护待办并委派 Coder]
     T --> K
     D --> K
-    K --> A[按需核验任务工作区及 PR 来源，实施和验证]
+    K --> W[按需核验任务工作区及 PR 来源]
+    W -->|方案实施| S[领取步骤后进入 executing]
+    S --> A[实施、验证并回写步骤]
+    W -->|独立任务| A
+    A -->|方案步骤全部验收| Z[方案 done]
+    A -->|全仓无可继续的步骤且有失败| F[方案 failed]
     A -->|请求审查| V[委派只读 Reviewer]
     R -->|只审查 PR| V
     A -->|用户授权交付| G[分项提交，推送前复核来源和审批版本]
@@ -183,7 +189,7 @@ flowchart TD
     B --> M[外部合并后由后续轮次同步]
 ```
 
-系统核验权限与仓库边界。用户授权范围由模型判断。审查不自动授权修复、评论或推送。`updatePlanStatus` 独立管理方案状态，任务合并条件见[任务工作区设计](task-workspace-design.md)。
+系统核验权限与仓库边界。用户授权范围由模型判断。审查不自动授权修复、评论或推送。`updatePlanStatus` 仅供规划角色发布草稿。方案执行状态由[步骤调度](plan-scheduling.md)决定，任务合并条件见[任务工作区设计](task-workspace-design.md)。
 
 ## 五、coding 模式时序图（从用户访问到结束）
 
@@ -252,19 +258,24 @@ sequenceDiagram
         LLM-->>SVC: 正文 / 工具调用
         SVC->>TOOL: 执行工具（脱敏、错误兜底）
     end
-    opt 用户已确认并授权首次实施
-        SVC->>TOOL: updatePlanStatus(confirm)
-        TOOL->>DB: 方案进入 pending
-        TOOL-->>U: plan_changed 携带方案编号
-    end
     SVC->>TOOL: openWorkTask(target)
-    TOOL->>DB: 创建或复用任务，登记目标仓库
-    opt 待执行方案
-        SVC->>TOOL: updatePlanStatus(start)
+    TOOL->>DB: 创建或复用任务，按方案打开时同步仓库范围
+    opt 已授权且按方案编号打开待确认方案
+        TOOL->>DB: 同一事务进入 pending
+        TOOL-->>U: 提交后发送 plan_changed
     end
     SVC->>SUB: 维护待办后委派 Coder
-    SUB->>SBX: 按需准备该任务的目标仓库
-    SUB->>SBX: 改文件 / 跑测试 / commit / push
+    SUB->>SBX: 按需准备目标仓库并核验来源
+    loop 方案步骤
+        SUB->>TOOL: recordPlanStep(running) 或 resume
+        TOOL->>DB: 领取与启动原子提交，恢复沿用原尝试
+        SUB->>SBX: 修改、验证，按授权提交
+        SUB->>TOOL: 携令牌回写 done 或 failed
+        TOOL->>DB: 汇总全仓步骤，更新方案状态
+    end
+    opt 用户授权推送
+        SUB->>SBX: 核对来源和审批后推送
+    end
     SUB-->>SVC: 回报 task_id、commit/head、changed_files、验证与本次摘要
     SVC->>DB: 自动登记已核验的 Git 提交
     SVC->>SUB: task → reviewer
@@ -276,6 +287,7 @@ sequenceDiagram
     TOOL->>DB: 读取 branch/base/latest pushed head
     TOOL->>GIT: 创建或复用 PR
     GIT-->>TOOL: PR 链接 + 编号
+    TOOL->>SVC: 同步本轮任务对应仓库的 PR 信息
     SVC->>SUB: task → reviewer（最终 PR Diff）
     SUB->>DB: save_review(stage=pr)
     SVC->>GIT: 按授权 comment_pr，核对目标及审查编号

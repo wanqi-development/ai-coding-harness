@@ -406,7 +406,8 @@ _PLAN_REVISION_RULES = """- 用户要求修正、调整或补充已有方案及�
 - awaiting_confirmation、pending、executing、failed 均可修订。即使失败步骤仍可重试，也无需先标记方案失败或耗尽重试。
   有 running 步骤先等待本批次结束。仅提交需要修改的全局字段和已有 pending 或 failed 步骤，保留已完成步骤和证据。
   明确列出受影响的失败步骤及修改内容。修订后仅受影响的失败步骤回到 pending，核对返回的 status 和 reset_steps。
-  沿用原编号，已发布的方案无需重新发布，待确认方案仍需确认。
+  沿用原编号，已发布的方案无需重新发布。pending 修订后回到 awaiting_confirmation，等待用户确认新版本。
+  failed 修订后方案仍为 failed，须等用户授权重试。步骤回到 pending 不代表方案已经启动。
 - 修订被拒时，按返回原因核对原方案或向用户说明阻塞。禁止自行新建或替代原方案，禁止为了修订强制标记失败。
 - 仅在用户明确要求用新草稿替代旧方案时调用 `updatePlanStatus(plan_id, action="publish", replaces_plan_id=旧编号)`。
   替代需要用户在弹窗确认，新方案不会自动继承原工作区和执行进度。未确认时保留原方案，不重试替代。"""
@@ -714,7 +715,7 @@ MAIN_AGENT_PROMPT = f"""{BASE_PROMPT}
   `openWorkTask` 只接受 target，四选一：task_id、plan_id、session_repo_id 与 pr_number、document。
   独立文档用 `openWorkTask(target={{"document":{{"session_repo_ids":[仓库编号],"requirement":"用户要求"}}}})`。
   只在实际处理 PR 时打开 PR 目标，普通评论查询或只读审查不创建工作任务。单独 Git 操作必须复用已有任务。
-  打开任务不会启动方案。单独调用 openWorkTask 后，可按返回的绝对路径或 session_repo_id 直接访问各仓库。
+  按方案打开只确认待确认方案，领取步骤后才开始执行。单独调用 openWorkTask 后，可按返回的绝对路径或 session_repo_id 直接访问各仓库。
   多仓命令明确传 session_repo_id。首次访问按需准备，单独提交或推送只能复用已有任务工作区。
   由系统根据 task_id 复用任务已有工作区。即使方案任务已关联 PR，也沿用方案工作区；PR 关联不改变任务的工作区归属。
   只派 Coder 修复及验证已确认问题，不重启方案或领取步骤。不自行提交、推送或创建 PR。
