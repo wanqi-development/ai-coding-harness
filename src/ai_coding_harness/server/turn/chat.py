@@ -7,6 +7,7 @@ from collections import OrderedDict
 from collections.abc import AsyncIterator
 from typing import Any
 
+from ai_coding_harness.agent.memory_state import manual_memory_target
 from ai_coding_harness.agent.profiles import profile_for
 from ai_coding_harness.agent.turn_context import TurnAccounting, TurnContext
 from ai_coding_harness.config import Settings
@@ -175,6 +176,8 @@ class ChatTurn:
             yield {"type": "done"}
             return
         context = TurnContext(session, runtime, request, accounting)
+        if intent == "coding":
+            context.memory_refresh.manual_target = manual_memory_target(message, session.repositories.values())
         if intent in {"coding", "plan", "qa"} and self._claim_turn(session):
             async def refresh_memory():
                 return await self._manager.repository_memory.refresh_changed(
@@ -192,7 +195,8 @@ class ChatTurn:
                 yield notification
             if not isinstance(memory, dict):
                 for rid in repositories:
-                    context.memory_refresh.unavailable(rid)
+                    if rid != context.memory_refresh.manual_target:
+                        context.memory_refresh.unavailable(rid)
                 logger.warning("本轮仓库记忆检查不可用")
         paused = False
         try:

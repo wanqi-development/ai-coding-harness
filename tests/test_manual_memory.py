@@ -8,6 +8,7 @@ from unittest.mock import AsyncMock
 
 from sqlalchemy import select
 
+from ai_coding_harness.agent.memory_state import manual_memory_target
 from ai_coding_harness.agent.middleware.memory import build_memory_middleware
 from ai_coding_harness.agent.profiles import ORCHESTRATE_FORM
 from ai_coding_harness.agent.turn_context import TurnContext, TurnRequest
@@ -317,6 +318,40 @@ def approval_payload(turn):
         run_log=SimpleNamespace(usage_snapshot=dict),
     )
     return json.loads(json.dumps(TurnContinuation.capture(turn, collector, ()).to_details()))
+
+
+def test_manual_memory_target_requires_an_explicit_request_and_unique_repository():
+    first = SimpleNamespace(repository_id=1, full_name="team/project")
+    second = SimpleNamespace(repository_id=2, full_name="team/another")
+    assert manual_memory_target("PR已经合并了，我想刷新仓库记忆，", [first]) == 1
+    assert manual_memory_target("请帮我全量重建一下仓库记忆", [first]) == 1
+    assert manual_memory_target("强制重建仓库记忆", [first, second]) is None
+    assert manual_memory_target("刷新 TEAM/project 的仓库记忆", [first, second]) == 1
+    other = SimpleNamespace(repository_id=3, full_name=first.full_name)
+    assert manual_memory_target("刷新 team/project 的仓库记忆", [first, other]) is None
+    for message in ("不要刷新仓库记忆", "为什么要刷新仓库记忆？", "讨论下刷新仓库记忆", "刷新其他仓库记忆"):
+        assert manual_memory_target(message, [first]) is None
+
+
+async def test_reserved_manual_refresh_skips_implicit_generation_across_approval(env, monkeypatch):  # noqa: F811
+    turn = unbound(env)
+    turn.memory_refresh.manual_target = env.rid
+    restored = TurnContinuation.from_details(approval_payload(turn)).restore_context(*turn.base_workspace, message="继续")
+    result = await env.service.conversation_index(restored, env.db.binding_id, "qa")
+    assert not result.content and not restored.memory_refresh.attempts
+    env.model.ainvoke.assert_not_awaited()
+    assert (await refresh(env, restored))["mode"] == "initial"
+
+    next_turn = unbound(env)
+    next_turn.memory_refresh.manual_target = env.rid
+    remote = SimpleNamespace(get_branch=AsyncMock(return_value={"name": "main", "commit": {"sha": COMMIT}}))
+    monkeypatch.setattr("ai_coding_harness.server.repository_memory._platform_client", lambda *_: remote)
+    assert await env.service.refresh_changed(env.session, env.runtime, "orchestrate", turn=next_turn) == {env.rid: "idle"}
+    remote.get_branch.assert_not_called()
+    assert "Python" in (await env.service.conversation_index(next_turn, env.db.binding_id, "qa")).content
+    assert (await refresh(env, next_turn))["mode"] == "unchanged"
+    remote.get_branch.assert_awaited_once()
+    env.model.ainvoke.assert_awaited_once()
 
 
 async def test_approval_keeps_failure_but_next_message_can_refresh(env):  # noqa: F811

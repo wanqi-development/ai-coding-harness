@@ -225,6 +225,8 @@ async def test_before_main_agent_only_for_new_conversation_turns(tmp_path, monke
 
         async def refresh(_session, _runtime, role, *, turn, on_publish):
             assert turn.base_workspace == (_session, _runtime)
+            expected = session.target_binding.repository_id if intent == "coding" else None
+            assert turn.memory_refresh.manual_target == expected
             started.set()
             events.append(("refresh", role))
             if failure == "memory":
@@ -249,7 +251,8 @@ async def test_before_main_agent_only_for_new_conversation_turns(tmp_path, monke
         monkeypatch.setattr(chat, "inherited_checkpoint_messages", AsyncMock(return_value=[]))
         token = current_logical_run.set("logical")
         try:
-            assert [frame async for frame in harness.chat(session, "hello")] == [{"type": "ai"}, {"type": "done"}]
+            frames = [frame async for frame in harness.chat(session, "请刷新仓库记忆")]
+            assert frames == [{"type": "ai"}, {"type": "done"}]
             if intent != "skill-manager":
                 assert not harness._chat_turn._claim_turn(session)
                 assert started.is_set()

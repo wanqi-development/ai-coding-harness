@@ -187,7 +187,8 @@ class RepositoryMemoryService:
             async with asyncio.timeout_at(deadline) as queue, turn.memory_refresh.lock(rid):
                 stage = "read_index"
                 result = await self.read_index(session, session_repo_id)
-                if not result.can_initialize or rid in turn.memory_refresh.attempts:
+                if (not result.can_initialize or rid in turn.memory_refresh.attempts
+                        or turn.memory_refresh.manual_target == rid):
                     return result
                 queue.reschedule(None)  # _run takes over the same deadline for generation and cleanup.
                 # The attempt records any failure. Cancellation still propagates to the caller.
@@ -224,6 +225,8 @@ class RepositoryMemoryService:
 
         async def refresh(binding):
             rid = binding.repository_id
+            if turn and turn.memory_refresh.manual_target == rid:
+                return "idle"
             try:
                 scoped = session.for_repository(binding.id)
                 return await self._run(

@@ -101,6 +101,7 @@ class TurnContinuation:
                     "preference_reads": context.preferences.checkpoint(),
                     "todo_bindings": context.todo_bindings.checkpoint(),
                     "memory_refresh": context.memory_refresh.checkpoint(),
+                    "manual_memory_target": context.memory_refresh.manual_target,
                 },
             },
             pr_refs=pr.refs,
@@ -208,8 +209,10 @@ class TurnContinuation:
         context.skills = SkillSnapshot.restore(runtime_state.get("skill_snapshot"))
         context.preferences.restore(runtime_state.get("preference_reads"))
         context.todo_bindings = TodoBindings.restore(runtime_state.get("todo_bindings"))
-        if runtime_state.get("memory_refresh"):
-            context.memory_refresh.restore(
-                runtime_state["memory_refresh"], {binding.repository_id for binding in session.repositories.values()},
-            )
+        manual_target = runtime_state.get("manual_memory_target")
+        if runtime_state.get("memory_refresh") or manual_target is not None:
+            repositories = {binding.repository_id for binding in session.repositories.values()}
+            context.memory_refresh.restore(runtime_state.get("memory_refresh"), repositories)
+            if type(manual_target) is int and manual_target in repositories:
+                context.memory_refresh.manual_target = manual_target
         return context
