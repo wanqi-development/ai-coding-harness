@@ -112,7 +112,10 @@ async def bind_pause(
     db: AsyncSession, *, row: TurnInterrupt, graph_interrupt_id: str,
     thread_id: str, continuation: dict[str, Any],
 ) -> None:
-    row.thread_id = thread_id
+    if row.graph_interrupt_id is None:
+        row.thread_id = thread_id
+    elif row.thread_id != thread_id:
+        raise InterruptConflict("审批对应的图线程已变化")
     await dao.bind_checkpoint(
         db, session_id=row.session_id, interrupt_id=row.id, graph_interrupt_id=graph_interrupt_id,
         continuation=continuation,

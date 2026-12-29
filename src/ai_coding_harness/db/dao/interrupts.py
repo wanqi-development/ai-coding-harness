@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from datetime import UTC, datetime
 from typing import Any
 from uuid import uuid4
@@ -119,11 +120,26 @@ async def bind_checkpoint(
     row = await get_interrupt(db, session_id=session_id, interrupt_id=interrupt_id, lock=True)
     if row is None:
         return None
-    if row.graph_interrupt_id == graph_interrupt_id and row.continuation == continuation:
-        return row
-    if row.status != InterruptStatus.PENDING or row.graph_interrupt_id is not None:
+    if (not graph_interrupt_id or row.graph_interrupt_id not in (None, graph_interrupt_id)
+            or row.status != InterruptStatus.PENDING or row.resume_execution_id is not None
+            or row.consumed_at is not None or row.completed_at is not None):
         raise InterruptConflict("中断已绑定其他检查点或已处理")
-    row.graph_interrupt_id = graph_interrupt_id
+    if row.graph_interrupt_id is None:
+        row.graph_interrupt_id = graph_interrupt_id
+    else:
+        previous = (row.continuation or {}).get("state") or {}
+        state = continuation.get("state") or {}
+        # A sibling may still be paused without its tool being invoked again.
+        # Keep that approval's original checkout, including its pinned SHA.
+        target = previous.get("task_context")
+        if (previous.get("opened_task_id") != state.get("opened_task_id")
+                or (state.get("task_context") is not None and state["task_context"] != target)):
+            raise InterruptConflict("审批对应的任务或工作区已变化")
+        if target is not None:
+            continuation = {**continuation, "state": {**state, "task_context": target}}
+        # Match JSONB's string keys and array representation of Python tuples.
+        if row.continuation == json.loads(json.dumps(continuation)):
+            return row
     row.continuation = continuation
     await db.flush()
     return row

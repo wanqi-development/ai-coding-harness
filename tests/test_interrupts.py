@@ -49,6 +49,51 @@ async def _create(db, session_id, *, execution_id="execution-1", run_id="logical
     )
 
 
+async def test_rebind_pending_updates_progress_only(interrupt_db):
+    database, session_id = interrupt_db
+    target = {"session_id": session_id, "task_id": 5, "session_repo_id": 7, "source_sha": "a" * 40}
+    original = {"state": {"task_context": target, "opened_task_id": 5}, "text": "first"}
+    async with database.session() as db:
+        row = await _create(db, session_id)
+        key = {"session_id": session_id, "interrupt_id": row.id, "graph_interrupt_id": "graph"}
+        await interrupts.bind_checkpoint(db, **key, continuation=original)
+        identity = row.expires_at, row.payload, row.request_hash
+    async with database.session() as db:
+        assert await interrupts.bind_checkpoint(db, **{**key, "session_id": session_id + 1}, continuation={}) is None
+        assert await interrupts.bind_checkpoint(db, **{**key, "interrupt_id": "unknown"}, continuation={}) is None
+        with pytest.raises(InterruptConflict):
+            await interrupts.bind_checkpoint(db, **{**key, "graph_interrupt_id": "other"}, continuation=original)
+        for change in ({"session_repo_id": 8}, {"source_sha": "b" * 40}, {"task_id": 4}):
+            with pytest.raises(InterruptConflict):
+                await interrupts.bind_checkpoint(db, **key, continuation={
+                    "state": {**original["state"], "task_context": {**target, **change}},
+                })
+        updated = await interrupts.bind_checkpoint(
+            db, **key, continuation={"state": {"task_context": None, "opened_task_id": 5}, "text": "second"},
+        )
+        expected = {**original, "text": "second"}
+        assert updated.continuation == expected
+        assert (updated.expires_at, updated.payload, updated.request_hash) == identity
+        writes = []
+        sa.event.listen(db.sync_session, "before_flush", lambda *_: writes.append(True))
+        await interrupts.bind_checkpoint(db, **key, continuation=expected)
+        assert not writes and not db.dirty
+
+
+@pytest.mark.parametrize("status", [status for status in InterruptStatus if status != InterruptStatus.PENDING])
+async def test_rebind_rejects_processed_even_with_same_snapshot(interrupt_db, status):
+    database, session_id = interrupt_db
+    async with database.session() as db:
+        row = await _create(db, session_id)
+        key = {"session_id": session_id, "interrupt_id": row.id, "graph_interrupt_id": "graph"}
+        await interrupts.bind_checkpoint(db, **key, continuation={})
+        row.status = status
+        await db.flush()
+        for snapshot in ({}, {"text": "new"}):
+            with pytest.raises(InterruptConflict):
+                await interrupts.bind_checkpoint(db, **key, continuation=snapshot)
+
+
 async def test_interrupt_lifecycle_and_execution_ids(interrupt_db):
     database, session_id = interrupt_db
     async with database.session() as db:
