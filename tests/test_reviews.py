@@ -391,12 +391,14 @@ async def test_current_code_version_stays_stable_across_commit(
 
 
 @pytest.mark.parametrize("existing", [False, True])
+@pytest.mark.parametrize("failure", [None, "register", "link"])
 async def test_create_pr_uses_only_task_and_submission_from_current_session(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     existing: bool,
+    failure: str | None,
 ) -> None:
-    from unittest.mock import AsyncMock
+    from ai_coding_harness.agent.middleware.context_inject import PromptContextMiddleware
 
     monkeypatch.setattr("ai_coding_harness.tools.git.reconcile_git", AsyncMock())
     calls: list[str] = []
@@ -465,6 +467,13 @@ async def test_create_pr_uses_only_task_and_submission_from_current_session(
         create = next(item for item in tools if item.name == "create_pr")
 
         context = turn_context(session=db.owner, task=TaskContext(session_id, db.binding_id, "/test", task_id=task_id))
+        current = {"session_repo_id": db.binding_id}
+        other_row = {"session_repo_id": db.binding_id + 1}
+        context.opened_task = {"task_id": task_id, "repositories": [current, other_row]}
+        if failure == "register":
+            monkeypatch.setattr(git_mod.PullTracker, "record", AsyncMock(side_effect=ValueError()))
+        if failure == "link":
+            monkeypatch.setattr(dao, "link_work_task_pull", AsyncMock(side_effect=ValueError()))
         token = var_child_runnable_config.set(tool_config(context))
         try:
             allowed = await create.ainvoke(
@@ -472,6 +481,27 @@ async def test_create_pr_uses_only_task_and_submission_from_current_session(
             )
         finally:
             var_child_runnable_config.reset(token)
+
+        if failure:
+            assert "失败" in allowed
+            assert current == {"session_repo_id": db.binding_id} and not context.pr.number
+            assert context.task.pull_request_id is None
+            return
+        pull_id = context.task.pull_request_id
+        assert pull_id
+        expected = {"session_repo_id": db.binding_id, "pull_request_id": pull_id, "pr_number": 8, "pr_state": "open"}
+        assert current == expected
+        current.clear()
+        current["session_repo_id"] = db.binding_id
+        monkeypatch.setattr(git_mod, "refresh_task_pulls", AsyncMock(return_value={db.binding_id: pull_id}))
+        reused = await create.ainvoke({"title": "t", "task_id": task_id, "body": "b"}, config=tool_config(context))
+        assert "直接复用" in reused and current == expected
+        assert other_row == {"session_repo_id": db.binding_id + 1}
+        request = SimpleNamespace(runtime=SimpleNamespace(context=context, store=None), system_message=None,
+                                  override=lambda system_message: system_message.text)
+        handler = AsyncMock()
+        await PromptContextMiddleware(is_main=False).awrap_model_call(request, handler)
+        assert json.dumps(expected, ensure_ascii=False) in handler.await_args.args[0]
 
         async with db.session() as session:
             task, = await dao.list_repository_tasks(session, session=db.owner, session_repo_id=db.binding_id)

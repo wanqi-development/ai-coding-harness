@@ -25,6 +25,7 @@ from ai_coding_harness.core.codeplatform import Platform, RepoSpec
 from ai_coding_harness.core.tool_errors import BindingError, invalid_arguments, tool_error
 from ai_coding_harness.db import Database, dao
 from ai_coding_harness.db.dao.session_repositories import RepositoryBinding
+from ai_coding_harness.db.models import PullRequest
 from ai_coding_harness.server.git_receipts import reconcile_git
 from ai_coding_harness.server.plan_delivery import list_repository_stages
 from ai_coding_harness.server.pull_tracking import (
@@ -104,6 +105,22 @@ class GetPullRequestArgs(RepositoryArgs):
     state: str = Field(default="all", description="仓库 PR 状态筛选，open / closed / merged / all。")
 
 
+def _publish_task_pull(turn: TurnContext, task_id: int, key: int, pull: PullRequest) -> None:
+    """Publish only after the task association transaction commits."""
+    workspace = turn.workspace
+    if not workspace or (workspace.task.task_id, workspace.task.session_repo_id) != (task_id, key):
+        return
+    turn.bind_workspace(turn.session, workspace.with_task(
+        replace(workspace.task, pull_request_id=pull.id),
+        {**(workspace.details or {}), "status": "active"},
+    ))
+    if turn.opened_task.get("task_id") == task_id:
+        for item in turn.opened_task["repositories"]:
+            if item["session_repo_id"] == key:
+                item.update(pull_request_id=pull.id, pr_number=pull.number, pr_state=pull.state)
+                break
+
+
 def build_pr_tools(
     settings: Settings,
     repo: RepoSpec | None,
@@ -180,7 +197,7 @@ def build_pr_tools(
         *,
         source: str = dao.PR_SOURCE_AGENT,
         mark_synced: bool = False,
-    ) -> tuple[str | None, int | None]:
+    ) -> tuple[str | None, PullRequest | None]:
         """把平台事实写进 PR 表；返回给模型看的失败提示。"""
         active_repo, _active_client, active_tracker = delivery_target()
         if active_repo is None or active_tracker is None:
@@ -200,7 +217,7 @@ def build_pr_tools(
         except Exception:
             logger.exception("PR 已创建但登记失败：%s/%s#%s", active_repo.owner, active_repo.repo, number)
             return f"PR 已创建，但登记到归属表失败（#{number}）。", None
-        return None, pull.id
+        return None, pull
 
     @tool(args_schema=CreatePullRequestArgs)
     async def create_pr(
@@ -251,7 +268,9 @@ def build_pr_tools(
                             return tool_error("PR_CREATE_BLOCKED", "创建 PR 被拒绝：关联 PR 已变化。")
                         if row.pull.state != "open":
                             return tool_error("PR_CREATE_BLOCKED", f"关联 PR #{row.pull.number} 已结束，不自动创建替代 PR。")
-                        return f"PR 已存在，直接复用：{row.pull.url}（编号 {row.pull.number}，未新建）"
+                        pull = row.pull
+                    _publish_task_pull(context, task_id, active_task.session_repo_id, pull)
+                    return f"PR 已存在，直接复用：{pull.url}（编号 {pull.number}，未新建）"
                 await reconcile_git(work_task_ctx.database, context, remote=True)
             except ValueError as exc:
                 return tool_error("PR_CREATE_BLOCKED", f"创建 PR 被拒绝：{exc}")
@@ -318,7 +337,23 @@ def build_pr_tools(
         if "error" in data:
             return tool_error("PR_CREATE_BLOCKED", "创建 PR 失败，平台返回异常。")
         number = int(data.get("number") or 0)
-        warning, pull_id = await register_pull(data, mark_synced=work_task_ctx is None)
+        warning, pull = await register_pull(data, mark_synced=work_task_ctx is None)
+        pull_id = pull.id if pull else None
+        if work_task_id is not None:
+            if pull is None:
+                return tool_error("PR_LINK_FAILED", warning or "PR 已存在，但登记失败，请核对平台记录。")
+            try:
+                async with work_task_ctx.database.session() as db:
+                    linked = await dao.link_work_task_pull(
+                        db, session=context.session, session_repo_id=active_task.session_repo_id,
+                        plan_id=active_task.plan_id, task_id=work_task_id,
+                        pull_request_id=pull_id, pushed_sha=pushed_sha,
+                    )
+                    if linked is None:
+                        raise ValueError("任务关联已变化。")
+            except Exception:  # noqa: BLE001 - the remote operation already succeeded
+                return tool_error("PR_LINK_FAILED", f"平台已有 PR #{number}，任务关联登记失败，请先核对，勿重复创建。")
+            _publish_task_pull(context, work_task_id, active_task.session_repo_id, pull)
         if number > 0 and state is not None:
             refs = {"head": head, "base": base}
             binding = getattr(context.session, "target_binding", None)
@@ -328,25 +363,6 @@ def build_pr_tools(
                 }
             else:
                 state.number, state.refs = number, refs
-        if work_task_ctx is not None and work_task_id is not None and pull_id is not None:
-            async with work_task_ctx.database.session() as db:
-                active_task = context.task
-                if active_task is None or active_task.task_id != work_task_id:
-                    return "PR 已创建，但当前绑定任务已变化，平台归属登记未更新。"
-                linked = await dao.link_work_task_pull(
-                    db,
-                    session=context.session, session_repo_id=active_task.session_repo_id,
-                    plan_id=active_task.plan_id,
-                    task_id=work_task_id,
-                    pull_request_id=pull_id, pushed_sha=pushed_sha,
-                )
-            if linked is not None and context and context.workspace:
-                workspace = context.workspace
-                if workspace.task.task_id == work_task_id:
-                    context.bind_workspace(context.session, workspace.with_task(
-                        replace(workspace.task, pull_request_id=pull_id),
-                        {**(workspace.details or {}), "status": "active"},
-                    ))
         if existing is not None:
             return (
                 f"PR 已存在，直接复用：{data.get('html_url')}"
