@@ -386,7 +386,16 @@ def build_handoff_tools(ctx: HandoffContext) -> list[BaseTool]:
                 interrupts = await stream.interrupts() if callable(getattr(stream, "interrupts", None)) else []
                 if interrupts:
                     item = interrupts[0]
+                    # Only the first interrupt reaches the outer graph. The other
+                    # tools may stay paused across a worker restart without replay.
+                    workspaces = {}
+                    for pause in interrupts:
+                        if isinstance(pause.value, dict) and (approval_id := pause.value.get("approval_id")):
+                            checkpoint = turn_context.approval_checkpoint(approval_id)
+                            if checkpoint is not None:
+                                workspaces[approval_id] = checkpoint
                     handoff.approval = {
+                        "workspaces": workspaces,
                         "tool_call_id": tool_call_id,
                         "ordinal": ordinal,
                         "intent": target_intent,

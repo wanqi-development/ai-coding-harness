@@ -262,8 +262,8 @@ class BoundaryMiddleware(AgentMiddleware, MiddlewareProvider):
                             if workspace.source.blocked or workspace.source.relation == "advanced":
                                 return result.model_copy(update={"content": workspace.source.message + "\n" + result.text})
                         return result
-                    except GraphInterrupt:
-                        turn.approval_task = turn.task
+                    except GraphInterrupt as exc:
+                        self._remember_approvals(turn, exc)
                         raise
                     except (TimeoutError, CommandOutcomeUnknown):
                         if name not in {"execute", "write_file", "edit_file"}:
@@ -271,7 +271,23 @@ class BoundaryMiddleware(AgentMiddleware, MiddlewareProvider):
                         return self._tool_error(request, tool_error(
                             "COMMAND_OUTCOME_UNKNOWN", "操作结果未知，请先核验工作区，禁止自动重试。",
                         ))
-        return await self._checked(request, handler, turn, name, args)
+        try:
+            return await self._checked(request, handler, turn, name, args)
+        except GraphInterrupt as exc:
+            if name == "execute" and isinstance(turn, TurnContext):
+                self._remember_approvals(turn, exc)
+            raise
+
+    @staticmethod
+    def _remember_approvals(turn: TurnContext, exc: GraphInterrupt) -> None:
+        task = turn.task
+        if task is None:
+            return
+        for item in exc.args[0]:
+            if isinstance(item.value, Mapping):
+                approval_id = item.value.get("approval_id")
+                if isinstance(approval_id, str) and approval_id:
+                    turn.approval_tasks[approval_id] = task
 
     async def _checked(self, request, handler, turn, name, args):
         call = request.tool_call

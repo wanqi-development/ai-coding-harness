@@ -2,7 +2,7 @@
 
 import logging
 from collections.abc import AsyncIterable, AsyncIterator
-from contextlib import aclosing
+from contextlib import aclosing, nullcontext
 from dataclasses import dataclass
 from typing import Any
 
@@ -130,14 +130,23 @@ class TurnGraphRunner:
             "command_environment",
         }:
             raise RuntimeError("Unsupported graph interrupt")
-        continuation = TurnContinuation.capture(execution.context, graph.collector, execution.terms)
-        if execution.context.task and execution.context.task.operation == "repair":
+        context = execution.context
+        approval_id = payload.get("approval_id")
+        if not isinstance(approval_id, str) or not approval_id:
+            raise RuntimeError("Missing approval ID")
+        continuation = TurnContinuation.capture(context, graph.collector, execution.terms, approval_id=approval_id)
+        task = context.approval_tasks.get(approval_id)
+        if task and task.operation == "repair":
             from .local_repair import capture_repair_progress
 
-            await capture_repair_progress(execution.context, continuation.state["task_context"])
+            scope = nullcontext() if task is context.task else context.use_resource((task.task_id, task.session_repo_id))
+            with scope:
+                if context.task != task:
+                    raise ValueError("暂停前修复工作区已变化，无法保存原审批进度。")
+                await capture_repair_progress(context, continuation.state["task_context"])
         return await self._approvals.bind_interrupt(
             execution.context.session,
-            payload["approval_id"],
+            approval_id,
             item.id,
             **approval_turn,
             **continuation.to_details(),

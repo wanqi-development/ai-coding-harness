@@ -6,6 +6,7 @@ import pytest
 from langchain_core.messages import ToolMessage
 from langgraph.errors import GraphInterrupt
 from langgraph.prebuilt.tool_node import ToolCallRequest
+from langgraph.types import Interrupt
 from sqlalchemy import event
 
 from ai_coding_harness.agent.middleware.boundary import BoundaryMiddleware
@@ -132,13 +133,15 @@ async def test_qa_waits_for_coder_interrupt_and_resume_rechecks(tmp_path, monkey
             reader = asyncio.create_task(qa.binding_service.inspect_task(qa, query))
             await attempted.wait()
             qa.runtime.sandbox.run.assert_not_awaited()
-            raise GraphInterrupt()
+            raise GraphInterrupt((
+                Interrupt({"approval_id": "a"}), Interrupt({"approval_id": "b"}), Interrupt("unrelated"),
+            ))
 
         reader = None
         with pytest.raises(GraphInterrupt):
             await boundary.awrap_tool_call(request, pause)
         assert "HEAD x" in await reader
-        assert coder.approval_task is task
+        assert coder.approval_tasks == {"a": task, "b": task}
         sandbox.run.reset_mock()
         response = await boundary.awrap_tool_call(request, AsyncMock(side_effect=TimeoutError))
         assert response.status == "error" and "COMMAND_OUTCOME_UNKNOWN" in response.content

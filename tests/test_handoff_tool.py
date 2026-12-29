@@ -457,6 +457,53 @@ class TestFinalText:
         assert final_text({"messages": [_NotAi()]}) == ""
 
 
+async def test_handoff_retains_other_paused_workspace_across_rebuild(ambient, monkeypatch):
+    import json
+
+    from langgraph.errors import GraphInterrupt
+    from langgraph.types import Interrupt
+
+    from ai_coding_harness.agent.handoff_state import HandoffState
+    from ai_coding_harness.session.task_context import TaskContext
+
+    pauses = [Interrupt({"approval_id": key}, id=key) for key in ("a", "b")]
+
+    class Stream:
+        async def __aiter__(self):
+            for event in []:
+                yield event
+
+        async def interrupts(self):
+            return pauses
+
+    class Inner(_StreamingInner):
+        async def astream_events(self, *args, **kwargs):
+            return Stream()
+
+    def pause(payload):
+        if payload["approval_id"] == "a" and len(pauses) == 1:
+            return "allow"
+        raise GraphInterrupt((pauses[0],))
+
+    monkeypatch.setattr("ai_coding_harness.tools.handoff.interrupt", pause)
+    tool = build_handoff_tools(_context(Inner([], [])))[0]
+    context = ambient(TurnRequest(message="code"))
+    context.approval_tasks = {
+        key: TaskContext(1, index, f"/repo/{index}", task_id=3, operation="execute")
+        for index, key in enumerate(("a", "b"), 1)
+    }
+    with pytest.raises(GraphInterrupt):
+        await _call(tool, runtime=_runtime([]))
+    saved = json.loads(json.dumps(context.handoff.checkpoint()))
+    pauses.pop(0)
+    rebuilt = ambient(TurnRequest(message="code"))
+    rebuilt.handoff = HandoffState.restore(saved)
+    with pytest.raises(GraphInterrupt):
+        await _call(tool, runtime=_runtime([]))
+    assert rebuilt.approval_checkpoint("b")["session_repo_id"] == 2
+    assert rebuilt.approval_checkpoint("a") is None
+
+
 async def test_resume_nested_approval_replays_previous_answers_on_original_thread(ambient, monkeypatch):
     context = ambient(TurnRequest(message="继续"))
     context.handoff.count = 1

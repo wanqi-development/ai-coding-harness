@@ -260,12 +260,13 @@ async def test_multi_document_prepares_only_requested_repository_and_restores(tm
         assert (task_id, keys[-1]) not in turn.resources
         sandbox.run.return_value.exit_code = 0
         await turn.binding_service.prepare(turn, keys[-1])
-        turn.approval_task = turn.resources[(task_id, keys[-1])][1].task
+        turn.approval_tasks["git"] = turn.resources[(task_id, keys[-1])][1].task
         collector = SimpleNamespace(
             snapshot=lambda: SimpleNamespace(text="", parts=[], run_events=[]),
             run_log=SimpleNamespace(usage_snapshot=dict),
         )
-        saved = TurnContinuation.capture(turn, collector, ())
+        saved = TurnContinuation.capture(turn, collector, (), approval_id="git")
+        assert not TurnContinuation.capture(turn, collector, (), approval_id="unbound").workspace_checkpoint()
         checkpoint = json.loads(json.dumps(saved.workspace_checkpoint()))
         assert checkpoint["repository_id"] == db.owner.get_repository(keys[-1]).repository_id
         _, restored = await turn.binding_service.restore(*turn.base_workspace, checkpoint)

@@ -53,12 +53,13 @@ class TurnContinuation:
         context: TurnContext,
         collector: TurnStreamCollector,
         terms: tuple[str, ...],
+        *,
+        approval_id: str | None = None,
     ) -> TurnContinuation:
-        task = context.approval_task or context.task
-        checkpoint = task.checkpoint() if task else None
-        if context.approval_task is not None:
-            binding = context.base_workspace[0].get_repository(task.session_repo_id)
-            checkpoint["repository_id"] = binding.repository_id
+        if approval_id is None:
+            checkpoint = context.task.checkpoint() if context.task else None
+        else:
+            checkpoint = context.approval_checkpoint(approval_id)
         plan, pr = context.plan, context.pr
         result = collector.snapshot()
         guard_fields = context.guard.checkpoint()

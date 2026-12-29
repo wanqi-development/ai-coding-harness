@@ -108,7 +108,7 @@ class TurnContext:
         "_runtime",
         "_session",
         "accounting",
-        "approval_task",
+        "approval_tasks",
         "base_workspace",
         "binding_lock",
         "binding_receipts",
@@ -166,7 +166,7 @@ class TurnContext:
         self.resources: dict[ResourceKey, tuple[Session, Workspace]] = {}
         self.resource_locks: dict[ResourceKey, asyncio.Lock] = {}
         self.repository_pr: dict[int, PrState] = {}
-        self.approval_task: TaskContext | None = None
+        self.approval_tasks: dict[str, TaskContext] = {}
         self.opened_task: dict = {}
         self.task_closed = False
         self.task_id = getattr(getattr(runtime, "task", None), "task_id", None)
@@ -243,6 +243,18 @@ class TurnContext:
         else:
             self._session, self._runtime = session, workspace
             self.task_id = task.task_id
+
+    def approval_checkpoint(self, approval_id: str) -> dict | None:
+        task = self.approval_tasks.get(approval_id)
+        if task is None:
+            # Inner graphs expose one pause at a time through the handoff tool.
+            pending = self.handoff.approval or {}
+            return pending.get("workspaces", {}).get(approval_id)
+        checkpoint = task.checkpoint()
+        if (task.task_id, task.session_repo_id) in self.resources or self.opened_task:
+            binding = self.base_workspace[0].get_repository(task.session_repo_id)
+            checkpoint["repository_id"] = binding.repository_id
+        return checkpoint
 
     def restore_qa_view(self) -> None:
         """A handoff cannot change the logical turn's task identity."""
