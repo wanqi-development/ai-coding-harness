@@ -208,7 +208,8 @@ class WorkspaceBindingService:
                     try:
                         await TaskGit.bound(*cached).check(runtime.sandbox)
                     except WorkspaceMismatch as exc:
-                        del turn.resources[resource]
+                        if turn.resources.get(resource) is cached:
+                            del turn.resources[resource]
                         raise BindingError("WORKSPACE_UNAVAILABLE", str(exc)) from exc
                     return resource
 

@@ -88,7 +88,16 @@ class TurnEvents:
 
 # ToolNode runs sibling calls concurrently. Only the current call sees its resource.
 ResourceKey = tuple[int | None, int]
-_call_resource: ContextVar[tuple[TurnContext, ResourceKey] | None] = ContextVar("call_resource", default=None)
+
+
+@dataclass(slots=True)
+class _CallResource:
+    turn: TurnContext
+    key: ResourceKey
+    pair: tuple[Session, Workspace]
+
+
+_call_resource: ContextVar[_CallResource | None] = ContextVar("call_resource", default=None)
 
 
 class TurnContext:
@@ -173,13 +182,14 @@ class TurnContext:
     @property
     def resource_key(self) -> ResourceKey | None:
         call = _call_resource.get()
-        return call[1] if call and call[0] is self else None
+        return call.key if call and call.turn is self else None
 
     @contextmanager
     def use_resource(self, key: ResourceKey):
-        if key not in self.resources:
+        pair = self.resources.get(key)
+        if pair is None:
             raise ValueError("仓库资源不可用。")
-        token = _call_resource.set((self, key))
+        token = _call_resource.set(_CallResource(self, key, pair))
         try:
             yield
         finally:
@@ -187,8 +197,8 @@ class TurnContext:
 
     @property
     def session(self) -> Session:
-        key = self.resource_key
-        return self.resources[key][0] if key else self._session
+        call = _call_resource.get()
+        return call.pair[0] if call and call.turn is self else self._session
 
     @session.setter
     def session(self, session: Session) -> None:
@@ -196,8 +206,8 @@ class TurnContext:
 
     @property
     def runtime(self) -> SandboxRuntime | Workspace:
-        key = self.resource_key
-        return self.resources[key][1] if key else self._runtime
+        call = _call_resource.get()
+        return call.pair[1] if call and call.turn is self else self._runtime
 
     @runtime.setter
     def runtime(self, runtime: SandboxRuntime | Workspace) -> None:
@@ -223,7 +233,11 @@ class TurnContext:
         if key:
             if key != (task.task_id, task.session_repo_id):
                 raise ValueError("回执仓库与调用目标不匹配。")
-            self.resources[key] = session, workspace
+            call = _call_resource.get()
+            previous = call.pair
+            call.pair = session, workspace
+            if self.resources.get(key) is previous:
+                self.resources[key] = call.pair
         else:
             self._session, self._runtime = session, workspace
             self.task_id = task.task_id
@@ -257,8 +271,7 @@ def directory_for_sandbox(sandbox: object) -> str | None:
     """The graph's shared backend may execute only in this call's resolved checkout."""
     call = _call_resource.get()
     if call is not None:
-        turn, key = call
-        _, workspace = turn.resources[key]
+        _, workspace = call.pair
         if workspace.sandbox is sandbox:
             return workspace.task.repo_dir
     return None
