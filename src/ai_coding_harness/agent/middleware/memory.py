@@ -112,7 +112,7 @@ class MemoryMiddleware(AgentMiddleware):
         if not block:
             return "没有可用的仓库记忆，请直接核验代码。"
         rid = turn.base_workspace[0].get_repository(key).repository_id
-        return result.model_text(warning=rid in turn.memory_warnings, block=block)
+        return result.model_text(warning=turn.memory_refresh.warning(rid), block=block)
 
     async def awrap_model_call(
         self,

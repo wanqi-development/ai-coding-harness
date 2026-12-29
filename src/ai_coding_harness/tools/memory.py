@@ -160,21 +160,17 @@ def build_refresh_memory_tool(session, service, *, role: str) -> BaseTool:
             scoped = turn.session.for_repository(session_repo_id)
         except ValueError:
             return tool_error("REPOSITORY_MISMATCH", "目标仓库未绑定到本会话。")
-        rid = scoped.target_binding.repository_id
-        async with turn.memory_lock:
-            result = await service.refresh_manual(
-                scoped, turn.base_workspace[1], role=role, force_rebuild=force_rebuild,
-                on_publish=turn.events.memory_changed,
+        result = await service.refresh_manual(
+            scoped, turn.base_workspace[1], role=role, turn=turn, force_rebuild=force_rebuild,
+            on_publish=turn.events.memory_changed,
+        )
+        if not result["ok"]:
+            return tool_error(
+                "MEMORY_REFRESH_FAILED", result["reason"], session_repo_id=session_repo_id,
+                status=result["status"], base_ref=result["base_ref"], updated=False,
+                mode=result["mode"], stage=result.get("stage"), timed_out=result.get("timed_out", False),
+                target_sha=result.get("commit_sha"), reused=result.get("reused", False),
             )
-            turn.memory_attempted.add(rid)
-            if result["status"] == "ready":
-                turn.memory_warnings.discard(rid)
-            else:
-                turn.memory_warnings.add(rid)
-                return tool_error(
-                    "MEMORY_REFRESH_FAILED", result["reason"], session_repo_id=session_repo_id,
-                    status=result["status"], base_ref=result["base_ref"], updated=False,
-                )
         return json.dumps({"session_repo_id": session_repo_id, **result}, ensure_ascii=False)
 
     refresh.handle_validation_error = invalid_arguments
@@ -208,7 +204,7 @@ def build_memory_tools(ctx: MemoryContext, *, service=None, model_role="orchestr
         if result.content is None:
             code = "MEMORY_DOCUMENT_MISSING" if result.missing else "MEMORY_UNAVAILABLE"
             return tool_error(code, result.notice, status=result.status)
-        return result.model_text(warning=binding.repository_id in turn.memory_warnings)
+        return result.model_text(warning=turn.memory_refresh.warning(binding.repository_id))
 
     def paths(active: MemoryContext) -> tuple[str, str]:
         return (

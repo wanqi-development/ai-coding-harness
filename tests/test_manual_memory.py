@@ -74,6 +74,7 @@ async def test_unbound_refresh_reports_changes_and_reverifies_same_commit(env, c
     assert not turn.events.drain()
     assert again["status"] == "ready" and not again["updated"]
     assert again["mode"] == "unchanged" and again["previous_sha"] == COMMIT
+    assert again["reused"] and again["completed_mode"] == "initial"
     assert "trigger=manual mode=initial status=ready" in caplog.text
     assert "trigger=manual mode=unchanged status=ready" in caplog.text
     assert not any(again["changes"].values())
@@ -110,7 +111,7 @@ async def test_multiple_repositories_requires_binding_and_preserves_active_task(
     env.model.ainvoke.assert_not_awaited()
     assert (await refresh(env, turn))["updated"]
     assert turn.session is session and turn.runtime is runtime and turn.task == task
-    assert turn.memory_attempted == {env.rid}
+    assert set(turn.memory_refresh.attempts) == {env.rid}
     assert env.service.workspaces.resolve_repository_base.await_args.args[0].target_binding.id == env.db.binding_id
 
 
@@ -168,12 +169,15 @@ async def test_force_cannot_override_another_users_baseline(env):  # noqa: F811
 async def test_refresh_reinjects_updated_index_and_drops_deleted_document(env):  # noqa: F811
     turn = TurnContext(env.session, env.runtime, TurnRequest(message="刷新仓库记忆"))
     assert "Python" in await inject(env, turn)
+    turn = TurnContext(env.session, env.runtime, TurnRequest(message="全量重建仓库记忆"))
     draft = response()
     draft["documents"][0]["content"] = "- **技术栈**：Rust"
     draft["documents"].pop(4)
     env.model.ainvoke.return_value = reply(draft)
     result = await refresh(env, turn, force_rebuild=True)
     assert result["mode"] == "forced"
+    duplicate = await refresh(env, turn, force_rebuild=True)
+    assert duplicate["reused"] and duplicate["completed_mode"] == "forced"
     assert result["changes"]["removed"] == ["features/login.md"]
     assert "index.md" in result["changes"]["modified"]
     body = await inject(env, turn)
@@ -184,6 +188,7 @@ async def test_refresh_reinjects_updated_index_and_drops_deleted_document(env): 
 async def test_failure_uses_only_a_trusted_same_branch_version(env):  # noqa: F811
     turn = TurnContext(env.session, env.runtime, TurnRequest())
     assert (await refresh(env, turn))["updated"]
+    turn = TurnContext(env.session, env.runtime, TurnRequest())
     env.model.ainvoke.side_effect = RuntimeError("raw private error")
     failed = await refresh(env, turn, force_rebuild=True)
     assert not failed["details"]["updated"] and "生成" in failed["message"] and "raw private" not in str(failed)
@@ -192,6 +197,7 @@ async def test_failure_uses_only_a_trusted_same_branch_version(env):  # noqa: F8
     assert "旧版" in await inject(env, TurnContext(env.session, env.runtime, TurnRequest()))
     env.settings.gitee_base_branch = "release"
     env.service.workspaces.resolve_repository_base.side_effect = ValueError("raw private error")
+    turn = TurnContext(env.session, env.runtime, TurnRequest())
     failed = await refresh(env, turn)
     assert "目标分支" in failed["message"] and failed["details"]["base_ref"] == "release"
     body = await inject(env, turn)
@@ -208,8 +214,100 @@ async def test_refresh_timeout_does_not_retry_generation_on_next_model_call(env)
     turn = TurnContext(env.session, env.runtime, TurnRequest())
     failed = await refresh(env, turn)
     assert "超时" in failed["message"] and not failed["details"]["updated"]
+    assert failed["details"]["stage"] == "generate" and failed["details"]["timed_out"]
+    again = await refresh(env, turn, force_rebuild=True)
+    assert again["message"] == failed["message"] and again["details"]["reused"]
+    env.service.workspaces.resolve_repository_base.assert_awaited_once()
     assert "直接核验代码" in await inject(env, turn)
     env.model.ainvoke.assert_awaited_once()
+
+
+async def test_lazy_failure_shared_with_reader_and_manual_until_new_turn(env):  # noqa: F811
+    turn = TurnContext(env.session, env.runtime, TurnRequest())
+    assert await env.service.refresh_changed(env.session, env.runtime, "qa", turn=turn) == {env.rid: "idle"}
+    assert not turn.memory_refresh.attempts
+    env.model.ainvoke.side_effect = RuntimeError("private provider error")
+    assert "直接核验代码" in await inject(env, turn)
+    reader = tools(env, turn.session, turn.runtime)["read_repo_memory"]
+    assert "不可用" in await reader.ainvoke({"path": "index"}, config=tool_config(turn))
+    error = await refresh(env, turn, force_rebuild=True)
+    assert error["details"]["stage"] == "generate" and error["details"]["reused"]
+    assert "private" not in str(error)
+    env.model.ainvoke.assert_awaited_once()
+    env.model.ainvoke.side_effect = None
+    result = await refresh(env, unbound(env))
+    assert result["mode"] == "initial" and result["updated"]
+    assert env.model.ainvoke.await_count == 2
+
+
+async def test_concurrent_initialization_manual_and_read_share_one_publication(env):  # noqa: F811
+    turn = TurnContext(env.session, env.runtime, TurnRequest())
+    started, release = asyncio.Event(), asyncio.Event()
+
+    async def generate(*args, **kwargs):
+        started.set()
+        await release.wait()
+        return reply(response())
+
+    env.model.ainvoke.side_effect = generate
+    leader = asyncio.create_task(inject(env, turn))
+    try:
+        await asyncio.wait_for(started.wait(), 5)
+        follower = asyncio.create_task(refresh(env, turn, force_rebuild=True))
+        reader = asyncio.create_task(env.service.conversation_index(turn, env.db.binding_id, "qa"))
+        await asyncio.sleep(0)
+        assert not follower.done() and not reader.done()
+    finally:
+        release.set()
+    body, result, index = await asyncio.gather(leader, follower, reader)
+    assert "Python" in body and "Python" in index.content
+    assert result["reused"] and result["completed_mode"] == "initial"
+    assert len(turn.events.drain()) == 1
+    env.model.ainvoke.assert_awaited_once()
+    env.service.workspaces.resolve_repository_base.assert_awaited_once()
+
+
+async def test_repository_locks_and_failures_are_independent(env):  # noqa: F811
+    async with env.db.session() as db:
+        await add_binding(db, session_id=env.session.db_id, platform="gitee", owner="another", name="project",
+                          url="https://gitee.com/another/project")
+        env.session.repositories = repository_index(await list_bindings(db, env.session.db_id))
+    other = next(key for key in env.session.repositories if key != env.db.binding_id)
+    turn = unbound(env)
+    started, release = asyncio.Event(), asyncio.Event()
+
+    async def resolve(session, runtime):
+        if session.target_binding.repository_id == env.rid:
+            started.set()
+            await release.wait()
+            raise RuntimeError("private error")
+        return "main", COMMIT
+
+    env.service.workspaces.resolve_repository_base.side_effect = resolve
+    blocked = asyncio.create_task(refresh(env, turn))
+    try:
+        await asyncio.wait_for(started.wait(), 5)
+        other_result = await asyncio.wait_for(refresh(env, turn, session_repo_id=other), 5)
+        assert other_result["updated"]
+    finally:
+        release.set()
+    assert (await blocked)["details"]["stage"] == "resolve_base"
+    assert (await refresh(env, turn))["details"]["reused"]
+    assert (await refresh(env, turn, session_repo_id=other))["reused"]
+    env.model.ainvoke.assert_awaited_once()
+
+
+async def test_owner_branch_switch_keeps_first_use_available(env, monkeypatch):  # noqa: F811
+    assert (await refresh(env, unbound(env)))["updated"]
+    env.settings.gitee_base_branch = "release"
+    remote = SimpleNamespace(get_branch=AsyncMock(return_value={"name": "release", "commit": {"sha": COMMIT}}))
+    monkeypatch.setattr("ai_coding_harness.server.repository_memory._platform_client", lambda *_: remote)
+    env.service.workspaces.resolve_repository_base.return_value = ("release", COMMIT)
+    turn = unbound(env)
+    assert await env.service.refresh_changed(env.session, env.runtime, "qa", turn=turn) == {env.rid: "idle"}
+    assert not turn.memory_refresh.attempts
+    result = await refresh(env, turn)
+    assert result["updated"] and result["base_ref"] == "release"
 
 
 async def test_concurrent_auto_and_manual_share_generation_claim(env, monkeypatch):  # noqa: F811

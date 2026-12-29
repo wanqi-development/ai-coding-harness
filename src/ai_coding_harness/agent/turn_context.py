@@ -13,6 +13,7 @@ from langgraph.runtime import get_runtime
 
 from ai_coding_harness.agent.guard_state import GuardState
 from ai_coding_harness.agent.handoff_state import HandoffState
+from ai_coding_harness.agent.memory_state import TurnMemory
 from ai_coding_harness.agent.plan_state import PlanState
 from ai_coding_harness.agent.pr_state import PrState
 from ai_coding_harness.agent.skill_snapshot import SkillSnapshot
@@ -120,9 +121,7 @@ class TurnContext:
         "expired_credential_names",
         "guard",
         "handoff",
-        "memory_attempted",
-        "memory_lock",
-        "memory_warnings",
+        "memory_refresh",
         "opened_task",
         "plan",
         "preferences",
@@ -149,9 +148,7 @@ class TurnContext:
         self.retry_scope = uuid4().hex
         self.binding_version = 2
         self.binding_lock = asyncio.Lock()
-        self.memory_lock = asyncio.Lock()
-        self.memory_attempted: set[int] = set()
-        self.memory_warnings: set[int] = set()
+        self.memory_refresh = TurnMemory()
         self.pull_sync: dict[int, dict] = {}
         # Registered pull IDs for refreshes, (repository_id, number) for unregistered platform calls.
         self.pull_locks: dict[int | tuple[int, int], asyncio.Lock] = {}

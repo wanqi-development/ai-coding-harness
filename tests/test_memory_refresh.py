@@ -169,6 +169,44 @@ async def test_no_eager_initialization_or_refresh_due_to_pr_metadata(repo):
     repo.model.ainvoke.assert_not_awaited()
 
 
+async def test_same_turn_manual_checks_target_after_automatic_refresh(repo):
+    await initialize(repo)
+    first = repo.commit("login_v2()")
+    turn = unbound(repo)
+    assert await repo.service.refresh_changed(
+        repo.session, repo.runtime, "qa", turn=turn, on_publish=turn.events.memory_changed,
+    ) == {repo.rid: "ready"}
+    same = await manual_refresh(repo, turn)
+    assert same["reused"] and same["completed_mode"] == "incremental" and same["commit_sha"] == first
+    assert len(turn.events.drain()) == 1
+    repo.model.ainvoke.assert_awaited_once()
+    second = repo.commit("login_v3()")
+    new = await manual_refresh(repo, turn)
+    assert not new["reused"] and new["updated"] and new["commit_sha"] == second
+    assert repo.model.ainvoke.await_count == 2
+    repo.model.ainvoke.return_value = reply(response())
+    assert (await manual_refresh(repo, turn, force_rebuild=True))["mode"] == "forced"
+    assert (await manual_refresh(repo, turn))["completed_mode"] == "forced"
+    assert (await manual_refresh(repo, turn, force_rebuild=True))["reused"]
+    assert repo.model.ainvoke.await_count == 3
+
+
+async def test_automatic_failure_prevents_same_turn_force_but_preserves_old_read(repo):
+    await initialize(repo)
+    sha = repo.commit("login_v2()")
+    turn = unbound(repo)
+    repo.model.ainvoke.side_effect = RuntimeError("private provider failure")
+    assert await repo.service.refresh_changed(repo.session, repo.runtime, "qa", turn=turn) == {repo.rid: "unavailable"}
+    failure = await manual_refresh(repo, turn, force_rebuild=True)
+    assert failure["details"]["stage"] == "revise" and failure["details"]["target_sha"] == sha
+    assert failure["details"]["reused"] and "private" not in str(failure)
+    old = await repo.service.conversation_index(turn, repo.db.binding_id, "qa")
+    assert "Python" in old.content and old.status == "stale" and old.commit_sha == repo.old
+    repo.model.ainvoke.assert_awaited_once()
+    repo.model.ainvoke.side_effect = None
+    assert (await manual_refresh(repo, unbound(repo)))["mode"] == "incremental"
+
+
 async def test_manual_tool_revises_from_last_publication_and_auto_skips(repo):
     await initialize(repo)
     repo.service.workspaces.resolve_repository_base.reset_mock()

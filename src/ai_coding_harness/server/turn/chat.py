@@ -178,7 +178,7 @@ class ChatTurn:
         if intent in {"coding", "plan", "qa"} and self._claim_turn(session):
             async def refresh_memory():
                 return await self._manager.repository_memory.refresh_changed(
-                    session, runtime, profile_for(intent).form, on_publish=context.events.memory_changed,
+                    session, runtime, profile_for(intent).form, turn=context, on_publish=context.events.memory_changed,
                 )
 
             pulls, memory = await asyncio.gather(self._pull_sync.run(session), refresh_memory(), return_exceptions=True)
@@ -190,10 +190,9 @@ class ChatTurn:
                 logger.warning("本轮 PR 核验不可用")
             for notification in context.events.drain():
                 yield notification
-            if isinstance(memory, dict):
-                context.memory_warnings.update(rid for rid, status in memory.items() if status in {"busy", "unavailable"})
-            else:
-                context.memory_warnings.update(repositories)
+            if not isinstance(memory, dict):
+                for rid in repositories:
+                    context.memory_refresh.unavailable(rid)
                 logger.warning("本轮仓库记忆检查不可用")
         paused = False
         try:

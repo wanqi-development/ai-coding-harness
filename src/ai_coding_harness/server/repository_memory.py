@@ -6,11 +6,12 @@ import asyncio
 import contextvars
 import logging
 from collections import OrderedDict
-from contextlib import nullcontext
+from contextlib import nullcontext, suppress
 from dataclasses import dataclass, field
 from pathlib import PurePosixPath
 from time import perf_counter
 
+from ai_coding_harness.agent.memory_state import RefreshAttempt
 from ai_coding_harness.agent.profiles import ORCHESTRATE_FORM
 from ai_coding_harness.backends.composite import memory_store_key
 from ai_coding_harness.db import dao
@@ -31,6 +32,26 @@ from .memory_snapshot import _SHA, read_snapshot
 
 logger = logging.getLogger(__name__)
 
+_STAGES = {
+    "access": "会话与仓库授权核验", "queue": "等待刷新", "resolve_base": "获取目标分支快照",
+    "read_index": "读取索引", "receipt": "核验发布记录", "claim": "领取发布权限",
+    "fetch": "拉取目标提交", "ancestry": "核验提交历史", "revise": "增量更新或校验代码证据",
+    "snapshot": "读取目标提交或分析仓库资料", "generate": "生成记忆或校验代码证据",
+    "render": "校验记忆文档和索引", "publish": "发布仓库记忆", "acknowledge": "确认发布结果",
+}
+
+
+def _failure_reason(attempt):
+    if attempt.status == "conflict":
+        return "目标分支与共享仓库记忆基准不一致。"
+    if attempt.status == "busy":
+        return "仓库记忆正在更新或已有更新完成。"
+    stage = _STAGES.get(attempt.stage, "仓库记忆刷新")
+    outcome = "超时" if attempt.timed_out else "失败"
+    if attempt.stage in {"publish", "acknowledge"}:
+        return f"{stage}{outcome}，尚未确认发布成功。"
+    return f"{stage}{outcome}，未发布新记忆。"
+
 
 @dataclass(slots=True)
 class _RefreshLog:
@@ -44,12 +65,24 @@ class _RefreshLog:
     mode: str = "none"
     base: str | None = None
     target: str | None = None
+    base_ref: str | None = None
+    version: int | None = None
+    reused: RefreshAttempt | None = None
+
+    def outcome(self, status):
+        if self.reused:
+            return self.reused
+        return RefreshAttempt(
+            trigger=self.trigger, status="unavailable" if status in {"failed", "timeout"} else status,
+            mode=self.mode, stage=self.stage, base_ref=self.base_ref, target_sha=self.target,
+            version=self.version, timed_out=status == "timeout", updated=self.published,
+        )
 
     def emit(self, status):
         def sha(value):
             return value if isinstance(value, str) and _SHA.fullmatch(value) else "-"
 
-        failed = status in {"failed", "timeout", "cancelled", "unavailable", "conflict"}
+        failed = status in {"failed", "timeout", "cancelled", "unavailable", "conflict", "busy"}
         quiet = status == "idle" or self.mode == "cached"
         level = logging.WARNING if failed else logging.DEBUG if quiet else logging.INFO
         logger.log(
@@ -142,18 +175,18 @@ class RepositoryMemoryService:
     async def conversation_index(self, turn, session_repo_id, role):
         """Only the first actual conversational use may start generation."""
         session, runtime = turn.base_workspace
-        result = await self.read_index(session, session_repo_id)
-        if result.can_initialize:
-            scoped = session.for_repository(session_repo_id)
-            rid = scoped.target_binding.repository_id
-            async with turn.memory_lock:
-                if rid not in turn.memory_attempted:
-                    turn.memory_attempted.add(rid)
-                    await self.ensure_initialized(scoped, runtime, role, on_publish=turn.events.memory_changed)
+        scoped = session.for_repository(session_repo_id)
+        rid = scoped.target_binding.repository_id
+        async with turn.memory_refresh.lock(rid):
             result = await self.read_index(session, session_repo_id)
-        return result
+            if not result.can_initialize or rid in turn.memory_refresh.attempts:
+                return result
+            # The attempt records any failure. Cancellation still propagates to the caller.
+            with suppress(Exception):
+                await self._run(scoped, runtime, role, turn=turn, on_publish=turn.events.memory_changed)
+            return await self.read_index(session, session_repo_id)
 
-    async def refresh_manual(self, session, runtime, *, role, force_rebuild=False, on_publish=None):
+    async def refresh_manual(self, session, runtime, *, role, force_rebuild=False, on_publish=None, turn=None):
         """Check a fresh target and reuse a trusted publication unless a rebuild was requested."""
         result = {
             "ok": False, "status": "unavailable", "updated": False, "base_ref": None, "commit_sha": None,
@@ -163,36 +196,38 @@ class RepositoryMemoryService:
         if (role != ORCHESTRATE_FORM or not session.user_id or not session.target_binding
                 or session.request_actor_id not in (None, session.user_id)):
             return {**result, "reason": "仅 Coding 主控可以刷新当前会话已授权仓库的共享记忆。"}
-        try:
-            status = await self._run(
-                session, runtime, role, manual=result, force_rebuild=force_rebuild, on_publish=on_publish,
-            )
-            result["status"] = status
-            if status != "ready":
-                result["reason"] = {
-                    "conflict": "目标分支与共享仓库记忆基准不一致。",
-                    "busy": "仓库记忆正在更新或已有更新完成。",
-                }.get(status, "会话、账号或目标仓库未获授权。")
-            else:
-                result["ok"] = True
-                result.pop("reason", None)
-        except TimeoutError:
-            result["reason"] = "核验超时，尚未确认发布成功。"
-        except Exception:  # noqa: BLE001 - never reveal raw model, Git or Store errors
-            result.setdefault("reason", "无法核验当前用户的仓库配置和权限。")
+        rid = session.target_binding.repository_id
+        lock = turn.memory_refresh.lock(rid) if turn else None
+        before = turn.memory_refresh.attempts.get(rid) if turn else None
+        async with lock or nullcontext():
+            # Waiting behind a read alone does not establish a fresh target.
+            joined = turn is not None and turn.memory_refresh.attempts.get(rid) is not before
+            try:
+                await self._run(
+                    session, runtime, role, manual=result, force_rebuild=force_rebuild, on_publish=on_publish,
+                    turn=turn, waiting=joined,
+                )
+            except Exception:  # noqa: BLE001 - only return the fixed stage description from _run
+                result.setdefault("reason", "无法核验当前用户的仓库配置和权限。")
         return result
 
-    async def refresh_changed(self, session, runtime, role, *, on_publish=None):
+    async def refresh_changed(self, session, runtime, role, *, on_publish=None, turn=None):
         """Compare initialized repositories to their remote target tips, independently of PRs."""
         slots = asyncio.Semaphore(3)
 
         async def refresh(binding):
+            rid = binding.repository_id
             try:
-                scoped = session.for_repository(binding.id)
-                return await self._run(
-                    scoped, runtime, role, automatic=True, slots=slots, on_publish=on_publish,
-                )
+                async with turn.memory_refresh.lock(rid) if turn else nullcontext():
+                    if turn and rid in turn.memory_refresh.attempts:
+                        return turn.memory_refresh.attempts[rid].status
+                    scoped = session.for_repository(binding.id)
+                    return await self._run(
+                        scoped, runtime, role, automatic=True, slots=slots, on_publish=on_publish, turn=turn,
+                    )
             except Exception:  # noqa: BLE001 - isolate repositories
+                if turn:
+                    turn.memory_refresh.unavailable(rid)
                 return "unavailable"
 
         bindings = {b.repository_id: b for b in session.repositories.values()}
@@ -203,16 +238,19 @@ class RepositoryMemoryService:
 
     async def _run(
         self, session, runtime, role, *, automatic=False, manual=None, force_rebuild=False, slots=None, on_publish=None,
+        turn=None, waiting=False,
     ):
         trace = _RefreshLog("manual" if manual is not None else "branch" if automatic else "initial")
         status = "failed"
         try:
             trace.repository_id = getattr(session.target_binding, "repository_id", None)
+            prior = turn.memory_refresh.attempts.get(trace.repository_id) if turn else None
             timeout = self.settings_for(session).model_primary_timeout_seconds
             trace.stage = "queue"
             async with asyncio.timeout(timeout), slots or nullcontext():
                 status = await asyncio.create_task(
-                    self._update(session, runtime, role, trace, manual=manual, force_rebuild=force_rebuild),
+                    self._update(session, runtime, role, trace, manual=manual, force_rebuild=force_rebuild,
+                                 prior=prior, waiting=waiting),
                     context=contextvars.Context(),
                 )
             if trace.published and on_publish is not None:
@@ -225,13 +263,26 @@ class RepositoryMemoryService:
             status = "cancelled"
             raise
         finally:
+            attempt = trace.outcome(status)
+            # A turn-start skip for an unpublished repository leaves first use available.
+            if turn and trace.repository_id and not (status == "idle" and not trace.target):
+                turn.memory_refresh.attempts[trace.repository_id] = attempt
             if manual is not None:
                 manual.update(
-                    mode=trace.mode, previous_sha=trace.base, duration_ms=int((perf_counter() - trace.started) * 1000),
+                    ok=status == "ready", status=attempt.status if attempt.failed else status,
+                    mode=attempt.mode if attempt.failed else trace.mode, previous_sha=trace.base,
+                    base_ref=attempt.base_ref, commit_sha=attempt.target_sha,
+                    stage=attempt.stage, timed_out=attempt.timed_out, reused=trace.reused is not None,
+                    duration_ms=int((perf_counter() - trace.started) * 1000),
                 )
+                if attempt.failed:
+                    manual["reason"] = _failure_reason(attempt)
+                elif trace.reused:
+                    manual["message"] = "本轮已完成该版本的仓库记忆核验，复用原结果。"
+                    manual["completed_mode"] = attempt.mode
             trace.emit(status)
 
-    async def _update(self, session, runtime, role, trace, *, manual, force_rebuild):
+    async def _update(self, session, runtime, role, trace, *, manual, force_rebuild, prior, waiting):
         automatic = trace.trigger == "branch"
         trace.stage = "access"
         binding = session.target_binding
@@ -247,16 +298,24 @@ class RepositoryMemoryService:
         async with self.database.session() as db:
             if not await has_repository_access(db, session, binding):
                 return "unavailable"
+            if prior and prior.failed:
+                trace.reused = prior
+                trace.mode, trace.stage, trace.target = prior.mode, prior.stage, prior.target_sha
+                return prior.status
             state = await dao.get_memory_state(db, repository_id=rid)
             trace.base = state.commit_sha if state else None
             # Never initialize every attached repository just because a turn started.
             if automatic and (not state or not state.commit_sha):
                 return "idle"
-        if manual is not None:
-            manual.update(base_ref=base or None, reason="无法获取目标分支快照。")
+        trace.base_ref = base or None
         trace.stage = "resolve_base"
         commit = None
-        if automatic:
+        if (waiting and prior and state and state.status == "ready" and prior.version == state.version
+                and prior.base_ref == state.base_ref and prior.target_sha == state.commit_sha
+                and (not base or base == prior.base_ref) and (not force_rebuild or prior.full)):
+            # Concurrent callers share the leader's verified target. Later calls resolve a fresh tip.
+            base, commit = prior.base_ref, prior.target_sha
+        elif automatic:
             client = _platform_client(settings, repo)
             if not base:
                 self._defaults.pop((session.user_id, rid), None)
@@ -267,10 +326,13 @@ class RepositoryMemoryService:
             base = await self.read_base(session)
         elif not base:
             base, commit = await self.workspaces.resolve_repository_base(session, runtime)
-            if manual is not None:
-                manual.update(base_ref=base, commit_sha=commit)
-        if state and state.base_ref != base and (automatic or state.config_user_id != session.user_id):
-            return "conflict"
+        trace.base_ref = base
+        if state and state.base_ref != base:
+            if state.config_user_id != session.user_id:
+                return "conflict"
+            if automatic:
+                # Only actual use or a manual request may initialize the owner's new baseline.
+                return "idle"
         if trace.trigger == "initial" and state and state.base_ref == base and state.commit_sha:
             trace.stage = "read_index"
             result = await self.read_index(session, binding.id)
@@ -283,25 +345,22 @@ class RepositoryMemoryService:
         configured = settings.default_branch_for(repo.platform).strip()
         if not base or (configured and configured != base) or not _SHA.fullmatch(commit or "") or not commit.strip("0"):
             raise ValueError("未核验目标分支。")
-        if manual is not None:
-            manual.update(base_ref=base, commit_sha=commit)
+        trace.base_ref = base
         if not configured:
             self._remember_default(session, base)
         trace.target = commit
         unchanged = False
-        if (not force_rebuild and state and state.status == "ready"
+        same_attempt = (prior and prior.target_sha == commit and prior.base_ref == base
+                        and state and prior.version == state.version)
+        if ((not force_rebuild or (same_attempt and prior.full)) and state and state.status == "ready"
                 and state.base_ref == base and state.commit_sha == commit):
             trace.stage = "receipt"
-            if manual is not None:
-                manual["reason"] = "无法核验仓库记忆的发布记录。"
             receipt = await read_publication(self.store, index, rid)
             unchanged = (
                 receipt is not None and receipt.base_ref == base and receipt.commit == commit
                 and receipt.version <= state.version and await intact(self.store, receipt, index)
             )
         trace.stage = "claim"
-        if manual is not None:
-            manual["reason"] = "无法领取发布权限。"
         timeout = settings.model_primary_timeout_seconds
         async with self.database.session() as db:
             if not await has_repository_access(db, session, binding, lock=not unchanged):
@@ -313,6 +372,9 @@ class RepositoryMemoryService:
                     return "busy"
                 if unchanged:
                     trace.mode = "unchanged"
+                    trace.version = row.version
+                    if same_attempt:
+                        trace.reused = prior
                     return "idle" if automatic else "ready"
             if row and row.status in ("initializing", "refreshing"):
                 if not claim_expired(row, timeout):
@@ -326,11 +388,10 @@ class RepositoryMemoryService:
             old = row.commit_sha
             trace.base = old
             version = await dao.begin_memory_update(db, repository_id=rid, base_ref=base, version=row.version)
+            trace.version = version
         try:
             async with asyncio.timeout(timeout):
                 trace.stage = "receipt"
-                if manual is not None:
-                    manual["reason"] = "无法核验仓库记忆的发布记录。"
                 receipt = await read_publication(self.store, index, rid)
                 if receipt and receipt.version >= version:
                     raise ValueError("仓库记忆发布版本已变化。")
@@ -364,8 +425,6 @@ class RepositoryMemoryService:
                     if trusted and await is_ancestor(sandbox, directory, old, commit):
                         trace.mode = "incremental"
                         trace.stage = "revise"
-                        if manual is not None:
-                            manual["reason"] = "增量更新或校验代码证据失败，未发布新记忆。"
                         docs = await revise_documents(
                             sandbox, directory, old, commit, receipt.draft.documents,
                             self.model_for(role, session.user_id), credential_terms(settings, repo),
@@ -373,13 +432,9 @@ class RepositoryMemoryService:
                 if docs is None:
                     trace.mode = "forced" if force_rebuild else "rebuild" if state and state.commit_sha else "initial"
                     trace.stage = "snapshot"
-                    if manual is not None:
-                        manual["reason"] = "读取目标提交或分析仓库资料失败，未发布新记忆。"
                     model = self.model_for(role, session.user_id)
                     terms = credential_terms(settings, repo)
                     snapshot = await read_snapshot(sandbox, directory, commit, model, terms)
-                    if manual is not None:
-                        manual["reason"] = "生成记忆或校验代码证据失败，未发布新记忆。"
                     trace.stage = "generate"
                     docs = await generate_documents(model, snapshot, terms)
                 trace.stage = "render"
@@ -388,13 +443,11 @@ class RepositoryMemoryService:
                     repository_id=rid, version=version, base_ref=base, previous=old, commit=commit,
                     draft=Draft(documents=docs), digests={},
                 )
-                if manual is not None:
-                    manual["reason"] = "发布未确认。"
-                    if (force_rebuild and receipt and old == commit == receipt.commit and receipt.base_ref == base
-                            and receipt.draft == publication.draft and await intact(self.store, receipt, index)):
-                        trace.stage = "acknowledge"
-                        await self._finish(session, trace, version, commit)
-                        return "ready"
+                if (force_rebuild and receipt and old == commit == receipt.commit and receipt.base_ref == base
+                        and receipt.draft == publication.draft and await intact(self.store, receipt, index)):
+                    trace.stage = "acknowledge"
+                    await self._finish(session, trace, version, commit)
+                    return "ready"
                 trace.stage = "publish"
                 changes = await self._finish(session, trace, version, commit, files, index, publication)
                 if manual is not None:
