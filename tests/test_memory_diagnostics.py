@@ -9,11 +9,13 @@ from langchain_core.messages import AIMessage
 from pydantic import ValidationError
 
 from ai_coding_harness.server.memory_diagnostics import failure_detail
+from ai_coding_harness.server.memory_draft import Draft, GroupDraft
+from ai_coding_harness.server.memory_increment import Patch
 from ai_coding_harness.server.memory_overview import build_overview
 from ai_coding_harness.server.memory_requests import ask
 from tests.test_manual_memory import refresh, unbound
 from tests.test_memory_groups import outline, prepare, snapshot
-from tests.test_memory_initialization import env, reply  # noqa: F401
+from tests.test_memory_initialization import env, reply, response  # noqa: F401
 from tests.test_memory_refresh import repo, state  # noqa: F401
 
 
@@ -45,7 +47,7 @@ async def test_failed_overview_logs_first_field_without_leaking_response_or_chan
     ("summary", "field=modules[0].summary reason=sensitive_summary"),
     ("slug", "field=domains[0].slug reason=sensitive_slug"),
     ("duplicate", "field=domains[1].slug reason=duplicate_slug"),
-    ("extra", "field=modules[0].<unknown> reason=extra_forbidden"),
+    ("missing", "field=modules[0].slug reason=missing"),
     ("empty", "field=engineering[0].source_paths reason=too_short"),
 ])
 async def test_semantic_and_schema_failures_have_bounded_locations(case, expected):
@@ -58,8 +60,8 @@ async def test_semantic_and_schema_failures_have_bounded_locations(case, expecte
         plan["domains"][0]["slug"] = "private"
     elif case == "duplicate":
         plan["domains"] *= 2
-    elif case == "extra":
-        plan["modules"][0]["private\nfake=log"] = "private"
+    elif case == "missing":
+        plan["modules"][0]["misspelled_slug"] = plan["modules"][0].pop("slug")
     else:
         plan["engineering"][0]["source_paths"] = []
     model = SimpleNamespace(ainvoke=AsyncMock(return_value=reply(plan)))
@@ -68,6 +70,21 @@ async def test_semantic_and_schema_failures_have_bounded_locations(case, expecte
     detail = failure_detail(caught.value)
     assert expected in detail and "private" not in detail and "\n" not in detail
     assert "failure_step=outline" in detail
+
+
+@pytest.mark.parametrize("schema", [Draft, GroupDraft, Patch])
+def test_document_and_increment_extra_fields_still_rejected_and_redacted(schema):
+    data = response()
+    data["documents"][0]["private\nfake=log"] = "private"
+    key = "documents"
+    if schema is Patch:
+        data = {"upsert": data["documents"], "delete": []}
+        key = "upsert"
+    with pytest.raises(ValidationError) as caught:
+        schema.model_validate_json(json.dumps(data))
+    detail = failure_detail(caught.value)
+    assert f"field={key}[0].<unknown> reason=extra_forbidden" in detail
+    assert "private" not in detail and "\n" not in detail
 
 
 async def test_parallel_summary_with_invalid_json_records_only_safe_finish_reason():

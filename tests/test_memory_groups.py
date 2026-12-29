@@ -48,7 +48,8 @@ def prepare(fixture):
     return fixture.commit("print('entry')")
 
 
-async def test_grouped_full_refresh_publishes_once_after_all_writers(repo):  # noqa: F811
+@pytest.mark.parametrize("extras", [False, True])
+async def test_grouped_full_refresh_publishes_once_after_all_writers(repo, extras):  # noqa: F811
     sha = prepare(repo)
     entered = set()
     ready = asyncio.Event()
@@ -58,7 +59,13 @@ async def test_grouped_full_refresh_publishes_once_after_all_writers(repo):  # n
         data = json.loads(messages[1].content)
         assert data["commit"] == sha and config == {"callbacks": []}
         if "materials" in data:
-            return reply(outline())
+            plan = outline()
+            if extras:
+                plan["engineering"][0]["slug"] = "unexpected-engineering-id"
+                plan["modules"][0]["notes"] = "unused"
+                plan["domains"][0]["aliases"] = ["unused"]
+                plan["metadata"] = {"unused": True}
+            return reply(plan)
         assert data["overview"] == outline()
         assert delivered.isdisjoint(data["excerpts"])
         delivered.update(data["excerpts"])
@@ -164,7 +171,9 @@ async def test_large_evidence_is_summarized_inside_actual_window_and_shared_turn
             if "evidence" in messages[0].content:
                 paths = {x["path"] for x in data["materials"]}
                 summarized.update(paths)
-                return reply({"evidence": [{"summary": "代码证据", "source_paths": sorted(paths)}]})
+                note = {"summary": "代码证据", "source_paths": sorted(paths), "slug": "unused"}
+                return reply({"evidence": [note], "metadata": "unused"})
+            assert all(set(item) == {"summary", "source_paths"} for item in data["materials"])
             return reply(outline())
         finally:
             active -= 1

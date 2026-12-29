@@ -20,7 +20,7 @@ _OVERVIEW = """基于当前提交的只读材料制定仓库记忆总览。合�
 
 
 class Evidence(BaseModel):
-    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+    model_config = ConfigDict(extra="ignore", str_strip_whitespace=True)
     summary: str = Field(min_length=1, max_length=480)
     source_paths: list[str] = Field(min_length=1, max_length=20)
 
@@ -30,12 +30,12 @@ class Topic(Evidence):
 
 
 class Notes(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="ignore")
     evidence: list[Evidence] = Field(min_length=1, max_length=8)
 
 
 class Overview(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="ignore")
     modules: list[Topic] = Field(min_length=1, max_length=20)
     domains: list[Topic] = Field(max_length=12)
     engineering: list[Evidence] = Field(max_length=12)
