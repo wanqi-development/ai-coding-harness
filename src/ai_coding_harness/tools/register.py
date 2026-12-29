@@ -131,7 +131,7 @@ def build_main_tools(
 ) -> list[BaseTool | Callable[[Callable[..., Any] | Runnable[Any, Any]], BaseTool]]:
     """主智能体工具：联网 + 该形态该有的那几个（表见 ``_FORM_TOOLS``）。
 
-    仓库记忆由系统发布，Coding 主控可按用户要求发起全量核验。独立 Plan 直接使用现有规划工具。
+    仓库记忆由系统发布，Coding 主控可按用户要求刷新或强制重建。独立 Plan 直接使用现有规划工具。
 
     交接工具由 ``handoff`` 提供。交接保留原授权范围。
     """

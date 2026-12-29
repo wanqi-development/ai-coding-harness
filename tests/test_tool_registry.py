@@ -283,6 +283,11 @@ def test_registered_role_tools_bind_offline_for_both_providers(role):
         assert a["type"] == b["type"] == "object"
         assert set(a.get("required", [])) == set(b.get("required", []))
         assert set(a["properties"]) == set(b["properties"])
+        if name == "refreshRepositoryMemory":
+            for schema in (a, b):
+                assert schema["required"] == ["session_repo_id"]
+                flag = schema["properties"]["force_rebuild"]
+                assert flag["type"] == "boolean" and flag["default"] is False and flag["description"]
         assert not {"runtime", "tool_call_id", "allowed_actions"} & a["properties"].keys()
 
 

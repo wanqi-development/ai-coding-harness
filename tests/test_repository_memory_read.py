@@ -25,8 +25,10 @@ from tests.test_memory_initialization import COMMIT, env, reply, response  # noq
 from tests.turn_context import tool_config
 
 
-async def publish(fixture):
-    result = await fixture.service.refresh_manual(fixture.session, fixture.runtime, role="orchestrate")
+async def publish(fixture, *, force_rebuild=False):
+    result = await fixture.service.refresh_manual(
+        fixture.session, fixture.runtime, role="orchestrate", force_rebuild=force_rebuild,
+    )
     assert result["status"] == "ready"
 
 
@@ -85,7 +87,7 @@ async def test_cross_session_same_sha_change_during_detail_read(env, monkeypatch
         item = await get(namespace, path, **kwargs)
         if not changed and path.endswith("/features/login.md"):
             changed = True
-            await publish(env)
+            await publish(env, force_rebuild=True)
         return item
 
     monkeypatch.setattr(env.service, "store", SimpleNamespace(aget=replace_after_read, abatch=env.store.abatch))

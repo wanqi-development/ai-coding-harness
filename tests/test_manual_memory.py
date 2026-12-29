@@ -1,4 +1,4 @@
-"""Coding-only, session-scoped full verification through the deployed tool registry."""
+"""Coding-only, session-scoped incremental refresh and explicit rebuilds."""
 
 import asyncio
 import json
@@ -45,9 +45,9 @@ def unbound(fixture):
     return TurnContext(session, runtime, TurnRequest(message="刷新仓库记忆"))
 
 
-async def refresh(fixture, turn):
+async def refresh(fixture, turn, **options):
     tool = tools(fixture, turn.session, turn.runtime)["refreshRepositoryMemory"]
-    return json.loads(await tool.ainvoke({"session_repo_id": fixture.db.binding_id}, config=tool_config(turn)))
+    return json.loads(await tool.ainvoke({"session_repo_id": fixture.db.binding_id, **options}, config=tool_config(turn)))
 
 
 async def inject(fixture, turn):
@@ -64,6 +64,8 @@ async def test_unbound_refresh_reports_changes_and_reverifies_same_commit(env, c
     caplog.set_level("INFO", logger="ai_coding_harness.server.repository_memory")
     turn = unbound(env)
     result = await refresh(env, turn)
+    assert result["ok"] and result["mode"] == "initial" and result["previous_sha"] is None
+    assert result["duration_ms"] >= 0
     assert (result["status"], result["base_ref"], result["commit_sha"]) == ("ready", "main", COMMIT)
     assert result["updated"] and "features/login.md" in result["changes"]["added"]
     [notification] = turn.events.drain()
@@ -71,9 +73,13 @@ async def test_unbound_refresh_reports_changes_and_reverifies_same_commit(env, c
     again = await refresh(env, turn)
     assert not turn.events.drain()
     assert again["status"] == "ready" and not again["updated"]
-    assert "trigger=manual mode=full status=ready" in caplog.text
+    assert again["mode"] == "unchanged" and again["previous_sha"] == COMMIT
+    assert "trigger=manual mode=initial status=ready" in caplog.text
     assert "trigger=manual mode=unchanged status=ready" in caplog.text
     assert not any(again["changes"].values())
+    env.model.ainvoke.assert_awaited_once()
+    forced = await refresh(env, unbound(env), force_rebuild=True)
+    assert forced["mode"] == "forced" and not forced["updated"]
     assert env.model.ainvoke.await_count == 2
     assert turn.workspace is None and turn.session.target_binding is None
     async with env.db.session() as db:
@@ -92,6 +98,10 @@ async def test_multiple_repositories_requires_binding_and_preserves_active_task(
     turn = TurnContext(session, runtime, TurnRequest(message="刷新 owner/repo 的仓库记忆"))
     tool = tools(env, session, runtime)["refreshRepositoryMemory"]
     assert tool.args["session_repo_id"]["description"]
+    assert tool.args["force_rebuild"]["default"] is False and tool.args["force_rebuild"]["description"]
+    for invalid in ("true", "false", 1, 0, None):
+        error = await refresh(env, turn, force_rebuild=invalid)
+        assert error["code"] == "INVALID_ARGUMENTS"
     for args in ({}, {"session_repo_id": 0}, {"session_repo_id": True}, {"session_repo_id": other, "branch": "work"}):
         error = json.loads(await tool.ainvoke(args, config=tool_config(turn)))
         assert error["ok"] is False and error["code"] == "INVALID_ARGUMENTS"
@@ -125,6 +135,36 @@ async def test_no_write_with_wrong_actor_role_or_revoked_binding(env):  # noqa: 
     env.model.ainvoke.assert_not_awaited()
 
 
+async def test_same_sha_rechecks_access_after_receipt_verification(env, monkeypatch):  # noqa: F811
+    assert (await refresh(env, unbound(env)))["updated"]
+    batch = env.store.abatch
+
+    async def revoke(ops):
+        result = await batch(ops)
+        async with env.db.session() as db:
+            await db.delete(await db.get(SessionRepository, env.db.binding_id))
+        return result
+
+    monkeypatch.setattr(env.service, "store", SimpleNamespace(aget=env.store.aget, abatch=revoke))
+    result = await refresh(env, unbound(env))
+    assert not result["ok"] and result["details"]["status"] == "unavailable"
+    env.model.ainvoke.assert_awaited_once()
+
+
+async def test_force_cannot_override_another_users_baseline(env):  # noqa: F811
+    from ai_coding_harness.db import dao
+
+    async with env.db.session() as db:
+        other = User(username="other")
+        db.add(other)
+        await db.flush()
+        await dao.ensure_memory_base(db, repository_id=env.rid, user_id=other.id, base_ref="dev")
+    result = await refresh(env, unbound(env), force_rebuild=True)
+    assert not result["ok"] and result["details"]["status"] == "conflict"
+    env.service.workspaces.resolve_repository_base.assert_not_awaited()
+    env.model.ainvoke.assert_not_awaited()
+
+
 async def test_refresh_reinjects_updated_index_and_drops_deleted_document(env):  # noqa: F811
     turn = TurnContext(env.session, env.runtime, TurnRequest(message="刷新仓库记忆"))
     assert "Python" in await inject(env, turn)
@@ -132,7 +172,8 @@ async def test_refresh_reinjects_updated_index_and_drops_deleted_document(env): 
     draft["documents"][0]["content"] = "- **技术栈**：Rust"
     draft["documents"].pop(4)
     env.model.ainvoke.return_value = reply(draft)
-    result = await refresh(env, turn)
+    result = await refresh(env, turn, force_rebuild=True)
+    assert result["mode"] == "forced"
     assert result["changes"]["removed"] == ["features/login.md"]
     assert "index.md" in result["changes"]["modified"]
     body = await inject(env, turn)
@@ -144,7 +185,7 @@ async def test_failure_uses_only_a_trusted_same_branch_version(env):  # noqa: F8
     turn = TurnContext(env.session, env.runtime, TurnRequest())
     assert (await refresh(env, turn))["updated"]
     env.model.ainvoke.side_effect = RuntimeError("raw private error")
-    failed = await refresh(env, turn)
+    failed = await refresh(env, turn, force_rebuild=True)
     assert not failed["details"]["updated"] and "生成" in failed["message"] and "raw private" not in str(failed)
     body = await inject(env, turn)
     assert "旧版" in body and "Python" in body

@@ -57,7 +57,7 @@ flowchart LR
 ## 写入权限
 
 - 所有对话角色只读共享记忆。平台按 PR 创建目标分支初始化，确认合并后增量刷新。
-- 用户明确要求全量核验时，由 Coding 主控调用 `refreshRepositoryMemory(session_repo_id)`。
+- 用户明确要求刷新时，由 Coding 主控调用 `refreshRepositoryMemory(session_repo_id)`，默认优先增量更新。仅用户明确要求全量重建时传 `force_rebuild=true`。
 - 不从任务分支或工作树写回。PR 历史由平台独立维护。缺口与风险必须提供 `source_paths` 或 `verified_commit`。
 
 ---

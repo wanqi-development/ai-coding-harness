@@ -23,6 +23,8 @@ from ai_coding_harness.server import repository_memory
 from ai_coding_harness.tools.gitee_client import GiteeClient
 from ai_coding_harness.tools.github_client import GitHubClient
 from tests.postgres_database import postgres_dsn
+from tests.test_manual_memory import refresh as manual_refresh
+from tests.test_manual_memory import unbound
 from tests.test_memory_initialization import (
     env,  # noqa: F401 - shared PostgreSQL fixture
     reply,
@@ -167,6 +169,59 @@ async def test_no_eager_initialization_or_refresh_due_to_pr_metadata(repo):
     repo.model.ainvoke.assert_not_awaited()
 
 
+async def test_manual_tool_revises_from_last_publication_and_auto_skips(repo):
+    await initialize(repo)
+    repo.service.workspaces.resolve_repository_base.reset_mock()
+    sha = repo.commit("new_login()")
+    repo.model.ainvoke.return_value = reply({
+        "upsert": [{"kind": "feature", "slug": "login", "domain": "users",
+                    "content": "新版登录", "source_paths": ["app.py"]}], "delete": [],
+    })
+    turn = unbound(repo)
+    result = await manual_refresh(repo, turn)
+    assert result["ok"] and result["updated"] and result["mode"] == "incremental"
+    assert (result["previous_sha"], result["commit_sha"]) == (repo.old, sha)
+    assert "features/login.md" in result["changes"]["modified"]
+    assert "新版登录" in await text(repo, "features/login.md")
+    assert [e["type"] for e in turn.events.drain()] == ["memory_changed"]
+    repo.service.workspaces.resolve_repository_base.assert_awaited_once()
+    prompt = json.loads(repo.model.ainvoke.await_args.args[0][1].content)
+    assert (prompt["from"], prompt["to"]) == (repo.old, sha)
+    assert await repo.refresh() == {repo.rid: "idle"}
+    repo.model.ainvoke.assert_awaited_once()
+
+
+@pytest.mark.parametrize("case", ["history", "large_diff", "forced", "damaged"])
+async def test_manual_rebuild_uses_one_fixed_snapshot(repo, case):
+    await initialize(repo)
+    if case == "history":
+        repo.git("switch", "--orphan", "replacement")
+    if case == "damaged":
+        await repo.store.adelete(MEMORIES_NAMESPACE, repo.key)
+        sha = repo.old
+    else:
+        sha = repo.commit("a" * 9000 if case == "large_diff" else "new_login()")
+    repo.model.ainvoke.return_value = reply(response())
+    result = await manual_refresh(repo, unbound(repo), force_rebuild=case == "forced")
+    assert result["ok"] and result["updated"]
+    assert result["mode"] == ("forced" if case == "forced" else "rebuild")
+    repo.model.ainvoke.assert_awaited_once()
+    prompt = json.loads(repo.model.ainvoke.await_args.args[0][1].content)
+    assert prompt["commit"] == sha and "changes" not in prompt
+    assert (await state(repo)).commit_sha == sha
+
+
+async def test_manual_invalid_patch_cannot_fall_back_to_full_generation(repo):
+    await initialize(repo)
+    original = await text(repo)
+    repo.commit("new_login()")
+    repo.model.ainvoke.return_value = reply({"invalid": "patch"})
+    result = await manual_refresh(repo, unbound(repo))
+    assert not result["ok"] and "增量更新" in result["message"]
+    assert (await state(repo)).commit_sha == repo.old and await text(repo) == original
+    repo.model.ainvoke.assert_awaited_once()
+
+
 @pytest.mark.parametrize("damage", ["missing", "malformed", "modified", "missing_digest"])
 async def test_same_tip_repairs_damaged_publication_before_reporting_current(repo, damage):
     await initialize(repo)
@@ -301,7 +356,8 @@ async def test_concurrent_refresh_reclaim_and_late_result_fenced(repo):
     assert (await state(repo)).commit_sha == sha
 
 
-async def test_separate_store_receipt_recovers_without_second_generation(repo, monkeypatch, caplog):
+@pytest.mark.parametrize("manual", [False, True])
+async def test_separate_store_receipt_recovers_without_second_generation(repo, monkeypatch, caplog, manual):
     caplog.set_level(logging.INFO, logger=repository_memory.__name__)
     await initialize(repo)
     sha = repo.commit("new()")
@@ -318,7 +374,11 @@ async def test_separate_store_receipt_recovers_without_second_generation(repo, m
     assert (await state(repo)).commit_sha == repo.old
     assert "failure_stage=publish" in caplog.text
     assert "business transaction interrupted" not in caplog.text
-    assert await repo.refresh() == {repo.rid: "ready"}
+    if manual:
+        result = await manual_refresh(repo, unbound(repo))
+        assert result["mode"] == "recovery" and result["updated"] and result["commit_sha"] == sha
+    else:
+        assert await repo.refresh() == {repo.rid: "ready"}
     assert "mode=recovery status=ready" in caplog.text
     assert (await state(repo)).commit_sha == sha
     assert await repo.refresh() == {repo.rid: "idle"}

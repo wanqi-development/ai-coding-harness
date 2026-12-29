@@ -187,6 +187,8 @@ class TestCoding:
 
     def test_only_coding_can_request_a_refresh(self) -> None:
         assert "refreshRepositoryMemory" in CODING_PROMPT
+        assert "force_rebuild=true" in CODING_PROMPT
+        assert "优先增量更新" in CODING_PROMPT
         for prompt in (QA_AGENT_PROMPT, PLAN_AGENT_PROMPT, CODER_PROMPT, PLANNER_PROMPT, REVIEWER_PROMPT):
             assert "refreshRepositoryMemory" not in prompt
 

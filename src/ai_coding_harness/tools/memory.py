@@ -128,6 +128,10 @@ class RefreshRepositoryMemoryArgs(BaseModel):
     session_repo_id: int = Field(
         gt=0, strict=True, description="本会话中用户明确指定的仓库绑定 ID，由 listPlanRepositories 返回。",
     )
+    force_rebuild: bool = Field(
+        default=False, strict=True,
+        description="仅在用户明确要求全量重建仓库记忆时设为 true。普通刷新和重试默认优先增量更新。",
+    )
 
 
 class ReadRepositoryMemoryArgs(RepositoryArgs):
@@ -139,8 +143,9 @@ def build_refresh_memory_tool(session, service, *, role: str) -> BaseTool:
     session_id, user_id = session.db_id, session.user_id
 
     @tool("refreshRepositoryMemory", args_schema=RefreshRepositoryMemoryArgs)
-    async def refresh(session_repo_id: int) -> str:
-        """仅在用户明确要求刷新仓库记忆时，按配置的 PR 目标分支全量核验并发布。
+    async def refresh(session_repo_id: int, force_rebuild: bool = False) -> str:
+        """仅在用户明确要求时刷新目标分支的仓库记忆。首次初始化，已有版本优先增量，版本未变且完整则跳过。
+        仅用户明确要求全量重建时传 force_rebuild=true。
         仓库不明确时先澄清。无需任务、工作树或 Git 写权限，不改变本轮工作区。
         """
         turn = current_turn()
@@ -158,7 +163,8 @@ def build_refresh_memory_tool(session, service, *, role: str) -> BaseTool:
         rid = scoped.target_binding.repository_id
         async with turn.memory_lock:
             result = await service.refresh_manual(
-                scoped, turn.base_workspace[1], role=role, on_publish=turn.events.memory_changed,
+                scoped, turn.base_workspace[1], role=role, force_rebuild=force_rebuild,
+                on_publish=turn.events.memory_changed,
             )
             turn.memory_attempted.add(rid)
             if result["status"] == "ready":
