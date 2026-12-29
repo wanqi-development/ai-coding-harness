@@ -187,7 +187,7 @@ async def test_start_rechecks_repository_scope_and_dependencies(tmp_path):
             assert (await sql.get(Plan, pid)).status == "pending"
 
 
-async def test_failure_is_global_across_repositories(tmp_path):
+async def test_failure_is_global_across_repositories(tmp_path, monkeypatch):
     from ai_coding_harness.db.dao.session_repositories import add_binding, list_bindings
 
     async with _database(tmp_path) as (db, _):
@@ -215,6 +215,68 @@ async def test_failure_is_global_across_repositories(tmp_path):
         assert done["plan_status"] == turn.opened_task["plan_status"] == "failed"
         assert turn.plan.confirmed_plan_id is None
         assert (await _record(db, turn, pid, "B", b))["code"] == "STEP_CLAIM_BLOCKED"
+
+        revision = json.loads(await tools["create_plan"].ainvoke({
+            "plan_id": pid, "steps": [{"step_id": "B", "content_md": "corrected"}],
+        }, config=tool_config(_context(db))))
+        assert revision["status"] == "failed" and revision["reset_steps"] == ["B"]
+        retry = _context(db)
+        opened = await _open(db, retry, pid)
+        assert opened["task_id"] == turn.task_id and opened["plan_status"] == "failed"
+        run = await _record(db, retry, pid, "B", b)
+        assert run["plan_status"] == "executing"
+        result = await _record(db, retry, pid, "B", b, "done", execution_token=run["execution_token"],
+                               checks=[{"criterion": 1, "observation": "corrected test passed"}])
+        assert result["plan_status"] == "done"
+        assert all(row["pull_request_id"] is None for row in retry.opened_task["repositories"])
+        await _deliver_completed_plan(db, monkeypatch, pid, turn.task_id)
+
+
+async def _deliver_completed_plan(db, monkeypatch, pid, task_id):
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from ai_coding_harness.config import Settings
+    from ai_coding_harness.tools import git
+    from ai_coding_harness.tools.work_task import WorkTaskContext
+
+    delivery = _context(db)
+    await _invoke(db, delivery, "openWorkTask", target={"task_id": task_id})
+    assert delivery.opened_task["plan_status"] == "done" and not delivery.plan.confirmed_plan_id
+    monkeypatch.setattr(git, "reconcile_git", AsyncMock())
+    rows = delivery.opened_task["repositories"]
+    for number, row in enumerate(rows, 1):
+        key = row["session_repo_id"]
+        scoped = db.owner.for_repository(key)
+        branch, sha = f"topic-{key}", str(number) * 40
+        async with db.session() as sql:
+            await dao.append_task_submission(
+                sql, session=scoped, session_repo_id=key, plan_id=pid, task_id=task_id,
+                commit_sha=sha, head_sha=sha, branch=branch, base_ref="main", summary="verified",
+                changed_files=["src/change.py"], verification=["passed"],
+            )
+        remote = {
+            "number": number, "state": "open", "html_url": f"{scoped.repo.web_url}/pulls/{number}",
+            "head": {"ref": branch, "sha": sha}, "base": {"ref": "main"}, "title": "change",
+        }
+        client = SimpleNamespace(find_open_pull=AsyncMock(return_value=None), create_pr=AsyncMock(return_value=remote))
+        monkeypatch.setattr(git, "build_git_client", lambda *_, client=client: client)
+        pr = next(tool for tool in git.build_pr_tools(
+            Settings(_env_file=None), scoped.repo, database=db, session_id=scoped.db_id,
+            work_task_ctx=WorkTaskContext(db, scoped),
+        ) if tool.name == "create_pr")
+        bound = TaskContext(scoped.db_id, key, row["worktree"], task_id=task_id, plan_id=pid,
+                            branch=branch, base_ref="main", operation="deliver")
+        delivery.bind_workspace(scoped, turn_context(task=bound).runtime)
+        receipt = await pr.ainvoke({"task_id": task_id, "title": "change", "body": "passed"},
+                                   config=tool_config(delivery))
+        assert "PR 已创建" in receipt
+        assert row["pull_request_id"] == delivery.task.pull_request_id and row["pr_state"] == "open"
+        assert [r["pr_number"] for r in rows] == ([1, None] if number == 1 else [1, 2])
+    async with db.session() as sql:
+        task = await dao.get_task_by_plan(sql, session=db.owner, plan_id=pid)
+        assert task.status == "active" and (await sql.get(Plan, pid)).status == "done"
+        assert {r.pull_request_id for r in task.repositories} == {r["pull_request_id"] for r in rows}
 
 
 async def test_open_and_claim_rollback_do_not_publish_state(tmp_path, monkeypatch):
