@@ -217,6 +217,19 @@ async def finish_resume(
     return row
 
 
+async def lock_git_approval(
+    db: AsyncSession, *, session_id: int, interrupt_id: str, run_id: str, tool_call_id: str,
+) -> TurnInterrupt | None:
+    """Serialize the initial consumption and subsequent checks of this tool call."""
+    return await db.scalar(
+        select(TurnInterrupt).where(
+            TurnInterrupt.session_id == session_id, TurnInterrupt.id == interrupt_id,
+            TurnInterrupt.run_id == run_id, TurnInterrupt.tool_call_id == tool_call_id,
+            TurnInterrupt.kind == InterruptKind.GIT_APPROVAL,
+        ).with_for_update().execution_options(populate_existing=True)
+    )
+
+
 async def consume_response(
     db: AsyncSession, *, session_id: int, interrupt_id: str, decision: str, check_expiry: bool = True,
 ) -> bool:

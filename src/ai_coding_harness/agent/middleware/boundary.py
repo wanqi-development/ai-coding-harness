@@ -484,11 +484,14 @@ class BoundaryMiddleware(AgentMiddleware, MiddlewareProvider):
         if fingerprint != interrupts.details_for(row).get("fingerprint"):
             return self._tool_error(request, "Git 工作区已变化，命令未执行。")
         async with approval.database.session() as db:
-            consumed = await interrupts.consume_decision(db, row=row, decision="allow")
+            consumed = await interrupts.consume_git_approval(
+                db, session_id=approval.session_id, approval_id=row.id, thread_id=thread_id,
+                tool_call_id=call_id, command=command, risk=decision.risk, fingerprint=fingerprint,
+            )
         if not consumed:
             return self._tool_error(
                 request,
-                "审批已失效或已被使用，命令没有执行。",
+                "审批已失效或与当前 Git 命令不匹配，命令没有执行。",
             )
         return await handler(request)
 
