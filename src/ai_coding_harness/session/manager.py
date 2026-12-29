@@ -173,6 +173,7 @@ class SessionManager:
         database: Database,
         circuit_store: CircuitStore | None = None,
         skill_model_for: Callable[[str, int | None], BaseChatModel] | None = None,
+        memory_model_for: Callable[[str, int | None], BaseChatModel] | None = None,
         temporary_credentials: TemporaryCredentials | None = None,
     ) -> None:
         self._settings = settings
@@ -191,7 +192,7 @@ class SessionManager:
         self.workspaces = WorkspaceManager(settings=settings, database=database, store=store, safety=self._safety)
         self.repository_memory = RepositoryMemoryService(
             database=database, store=store, workspaces=self.workspaces,
-            model_for=self._model_for, settings_for=self.settings_for,
+            model_for=memory_model_for or self._model_for, settings_for=self.settings_for,
         )
         self._middleware_services = MiddlewareServices(
             database=database,

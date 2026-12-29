@@ -424,6 +424,15 @@ class Settings(BaseSettings):
     model_primary_timeout_seconds: float = Field(default=120.0, gt=0, allow_inf_nan=False)
     model_fallback_timeout_seconds: float = Field(default=120.0, gt=0, allow_inf_nan=False)
 
+    # 仓库记忆共用角色路由，客户端、分支检查与各入口的整次预算独立。
+    memory_model_timeout_seconds: float = Field(default=300, gt=0, allow_inf_nan=False)
+    memory_branch_timeout_seconds: float = Field(default=15, gt=0, allow_inf_nan=False)
+    memory_auto_timeout_seconds: float = Field(default=120, gt=0, allow_inf_nan=False)
+    memory_initial_timeout_seconds: float = Field(default=300, gt=0, allow_inf_nan=False)
+    memory_manual_timeout_seconds: float = Field(default=180, gt=0, allow_inf_nan=False)
+    memory_rebuild_timeout_seconds: float = Field(default=600, gt=0, allow_inf_nan=False)
+    memory_claim_grace_seconds: float = Field(default=60, ge=0, allow_inf_nan=False)
+
     # 兜底（2026-10-15 起**只有**「兜底模型」那一行这一个来源，``FALLBACK_PROVIDER`` 作废）：
     # 主模型在中间件重试后仍然失败时切换；那一行留空 = 关掉兜底。
     #

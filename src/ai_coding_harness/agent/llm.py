@@ -295,6 +295,17 @@ def build_model(
     )
 
 
+def build_memory_model(settings: Settings, *, role: str, user_id: int | None = None) -> BaseChatModel:
+    """Reuse role routing only. Memory calls have their own client and no SDK retries."""
+    return _model_from(
+        _config_for(settings, role, user_id),
+        label=f"仓库记忆 {role!r}",
+        settings=settings,
+        timeout_seconds=settings.memory_model_timeout_seconds,
+        sdk_max_retries=0,
+    )
+
+
 def build_fallback(
     settings: Settings, *, role: str, user_id: int | None = None
 ) -> BaseChatModel | None:
