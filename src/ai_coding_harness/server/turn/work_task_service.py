@@ -1,6 +1,7 @@
 """Resolve a single openWorkTask target without preparing a checkout."""
 
-from sqlalchemy import select
+from sqlalchemy import select, tuple_
+from sqlalchemy.orm import lazyload
 
 from ai_coding_harness.core.tool_errors import BindingError
 from ai_coding_harness.db import dao
@@ -9,30 +10,94 @@ from ai_coding_harness.db.dao.pull_requests import (
     PR_SOURCE_OWNED,
     PR_SOURCE_UNKNOWN,
 )
+from ai_coding_harness.db.dao.session_repositories import has_repository_access
 from ai_coding_harness.db.models import (
+    AgentSession,
     ExecutionRun,
+    PlanCheckout,
     PlanRepository,
     PullRequest,
+    TaskSubmission,
     WorkTaskRepository,
 )
 from ai_coding_harness.server.output_run_context import current_execution_id
 from ai_coding_harness.tools.pr_client import PrLookupError
 
 
+async def _has_history(db, task, rows):
+    if any(row.prepared or row.workspace_version != 1 or row.base_commit or row.branch
+           or row.base_ref or row.latest_commit_sha or row.latest_head_sha or row.pull_request_id
+           for row in rows):
+        return True
+    keys = [row.session_repo_id for row in rows]
+    identities = [(row.identity.platform, row.identity.owner_key, row.identity.name_key) for row in rows]
+    checkout = select(PlanCheckout.plan_id).where(
+        PlanCheckout.plan_id == task.plan_id, PlanCheckout.session_repo_id.in_(keys),
+    )
+    submission = select(TaskSubmission.id).where(
+        TaskSubmission.task_id == task.id, TaskSubmission.session_repo_id.in_(keys),
+    )
+    # Historical PRs can outlive the binding's current pull_request_id.
+    pull = select(PullRequest.id).where(
+        PullRequest.plan_id == task.plan_id,
+        tuple_(PullRequest.platform, PullRequest.repo_owner, PullRequest.repo_name).in_(identities),
+    )
+    return await db.scalar(select(checkout.exists() | submission.exists() | pull.exists()))
+
+
+async def _sync_scope(db, task, keys):
+    current = {row.session_repo_id: row for row in task.repositories}
+    wanted = set(keys)
+    if current.keys() == wanted:
+        return
+    removed = current.keys() - wanted
+    if removed:
+        # Lock the FK targets before checking history. Deleting them cascades to submissions.
+        query = select(WorkTaskRepository).where(
+            WorkTaskRepository.task_id == task.id, WorkTaskRepository.session_repo_id.in_(removed),
+        ).options(lazyload(WorkTaskRepository.task)).with_for_update(of=WorkTaskRepository)
+        rows = list(await db.scalars(query.execution_options(populate_existing=True)))
+        if len(rows) != len(removed) or await _has_history(db, task, rows):
+            raise BindingError("TASK_SCOPE_CONFLICT", "待移除仓库存在工作区、提交或 PR 记录，无法同步任务范围。")
+        for row in rows:
+            task.repositories.remove(row)
+    for key in keys:
+        if key not in current:
+            task.repositories.append(WorkTaskRepository(session_repo_id=key))
+    await db.flush()
+    await db.refresh(task, ["repositories"])
+
+
 async def _plan_task(db, session, plan_id, bound_id):
-    # Serialize the lookup and insert on the existing plan, even before a task exists.
-    plan = await dao.get_plan(db, session_id=session.db_id, plan_id=plan_id, for_update=True)
-    if plan is None:
-        raise ValueError("本会话未找到该方案。")
+    # Match close/start (task before plan) and planner revisions (session before plan).
+    while True:
+        task = await dao.get_task_by_plan(db, session=session, plan_id=plan_id, lock=True)
+        async with db.begin_nested() as locks:
+            await db.scalar(select(AgentSession.id).where(
+                AgentSession.id == session.db_id,
+            ).with_for_update(read=True))
+            plan = await dao.get_plan(db, session_id=session.db_id, plan_id=plan_id, for_update=True)
+            if plan is None:
+                raise ValueError("本会话未找到该方案。")
+            if task is not None or not await dao.get_task_by_plan(db, session=session, plan_id=plan_id):
+                break
+            # A concurrent first open won. Release the plan before locking its new task.
+            db.expire(plan)
+            await locks.rollback()
+
     keys = list(await db.scalars(select(PlanRepository.session_repo_id).where(
         PlanRepository.plan_id == plan_id,
     ).order_by(PlanRepository.position)))
     if not keys:
         raise ValueError("方案没有绑定仓库。")
-    task = await dao.get_task_by_plan(db, session=session, plan_id=plan_id)
+    for key in keys:
+        if not await has_repository_access(db, session, session.get_repository(key), lock=True):
+            raise ValueError("无法核验当前会话的方案仓库权限。")
     if task is not None:
-        if {row.session_repo_id for row in task.repositories} != set(keys):
-            raise ValueError("方案与原任务的仓库范围不一致。")
+        if bound_id and bound_id != task.id:
+            raise BindingError("TARGET_MISMATCH", "本轮不能切换到其他任务。")
+        if task.status in dao.ACTIVE_TASK_STATUSES:
+            await _sync_scope(db, task, keys)
         return task
     if bound_id:
         raise BindingError("TARGET_MISMATCH", "本轮不能切换到其他任务。")

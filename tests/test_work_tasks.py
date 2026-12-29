@@ -297,6 +297,116 @@ async def test_plan_only_opens_and_does_not_start(tmp_path):
             assert (await sql.get(Plan, 57)).status == "failed"
 
 
+async def _revised_scope(db):
+    from ai_coding_harness.tools.plan import build_plan_tools
+
+    async with db.session() as sql:
+        for name in ("api", "ui"):
+            await add_binding(sql, session_id=db.owner.db_id, platform="gitee", owner="owner",
+                              name=name, url=f"https://gitee.com/owner/{name}")
+        db.owner.set_repositories(await list_bindings(sql, db.owner.db_id))
+    a, b, c = db.owner.repositories
+    tools = build_plan_tools(db, db.owner, Settings(_env_file=None))
+    create = next(tool for tool in tools if tool.name == "create_plan")
+    plan = json.loads(await create.ainvoke({
+        "title": "scope", "content": "change",
+        "steps": [{"step_id": "A", "session_repo_id": a, "goal": "first"},
+                  {"step_id": "B", "session_repo_id": b, "goal": "second", "depends_on": ["A"]}],
+    }))
+    target = {"plan_id": plan["plan_id"]}
+    async with db.session() as sql:
+        await dao.set_plan_status(sql, plan["plan_id"], "failed", session_id=db.owner.db_id)
+    turn = _context(db)
+    opened = await turn.binding_service.bind_tool(turn, {"target": target}, call_id="open", terms=())
+    task_id = json.loads(opened)["task_id"]
+    revised = json.loads(await create.ainvoke({**target, "steps": [{"step_id": "B", "session_repo_id": c}]}))
+    assert revised["plan_id"] == plan["plan_id"]
+    assert await turn.binding_service.bind_tool(turn, {"target": target}, call_id="open", terms=()) == opened
+    return target, task_id, a, b, c
+
+
+async def test_plan_reopen_syncs_only_changed_bindings(tmp_path):
+    from ai_coding_harness.db.models import WorkTaskRepository
+
+    async with _database(tmp_path) as (db, _):
+        target, task_id, a, b, c = await _revised_scope(db)
+        async with db.session() as sql:
+            kept = await sql.get(WorkTaskRepository, (task_id, a))
+            kept.branch, kept.base_ref, kept.base_commit, kept.prepared = "feature", "main", "a" * 40, True
+        direct = await _invoke(db, _context(db), "openWorkTask", target={"task_id": task_id})
+        assert {r["session_repo_id"] for r in direct["repositories"]} == {a, b}
+        turn = _context(db)
+        synced = await _invoke(db, turn, "openWorkTask", target=target)
+        assert synced == turn.opened_task and synced["task_id"] == task_id
+        repos = {r["session_repo_id"]: r for r in synced["repositories"]}
+        assert set(repos) == {a, c} and not repos[c]["prepared"]
+        assert repos[a]["prepared"] and repos[a]["branch"] == "feature"
+        assert await _invoke(db, _context(db), "openWorkTask", target=target) == synced
+
+
+async def test_plan_reopen_waits_for_concurrent_revision(tmp_path, monkeypatch):
+    from ai_coding_harness.db.models import PlanRepository
+
+    async with _database(tmp_path) as (db, _):
+        target, task_id, a, _b, c = await _revised_scope(db)
+        locking = asyncio.Event()
+        get_plan = dao.get_plan
+
+        async def observe_lock(*args, **kwargs):
+            if kwargs.get("for_update"):
+                locking.set()
+            return await get_plan(*args, **kwargs)
+
+        async with db.session() as sql:
+            plan = await get_plan(sql, session_id=db.owner.db_id, for_update=True, **target)
+            await sql.delete(await sql.get(PlanRepository, (plan.id, a)))
+            await sql.flush()
+            monkeypatch.setattr(dao, "get_plan", observe_lock)
+            opening = asyncio.create_task(_invoke(db, _context(db), "openWorkTask", target=target))
+            await asyncio.wait_for(locking.wait(), 5)
+        result = await asyncio.wait_for(opening, 5)
+        assert result["task_id"] == task_id
+        assert [row["session_repo_id"] for row in result["repositories"]] == [c]
+
+
+@pytest.mark.parametrize("history", ["baseline", "submission", "checkout", "pr", "rollback"])
+async def test_scope_change_preserves_evidence_and_rolls_back(tmp_path, monkeypatch, history):
+    from ai_coding_harness.db.models import PlanCheckout, TaskSubmission, WorkTaskRepository
+    from ai_coding_harness.server.turn import work_task_service
+
+    async with _database(tmp_path) as (db, _):
+        target, task_id, a, b, c = await _revised_scope(db)
+        async with db.session() as sql:
+            if history == "baseline":
+                (await sql.get(WorkTaskRepository, (task_id, b))).base_commit = "b" * 40
+            elif history == "submission":
+                sql.add(TaskSubmission(task_id=task_id, session_repo_id=b, branch="topic",
+                                       commit_sha="b" * 40, head_sha="b" * 40, summary="saved"))
+            elif history == "pr":
+                repo = db.owner.get_repository(b)
+                await dao.upsert_pull_request(sql, platform=repo.platform, owner=repo.owner, repo=repo.name,
+                                              number=11, state="closed", **target)
+            elif history == "checkout":
+                sql.add(PlanCheckout(**target, session_repo_id=b, base_ref="main", base_commit="b" * 40))
+            else:
+                def fail(manager, session, task, status):
+                    assert {row.session_repo_id for row in task.repositories} == {a, c}
+                    raise ValueError("descriptor failed")
+
+                monkeypatch.setattr(work_task_service, "task_descriptor", fail)
+        turn = _context(db)
+        result = await _invoke(db, turn, "openWorkTask", target=target)
+        assert result["code"] == ("BINDING_FAILED" if history == "rollback" else "TASK_SCOPE_CONFLICT")
+        if history == "rollback":
+            assert "descriptor failed" in str(result)
+        assert not turn.task_id and not turn.opened_task
+        async with db.session() as sql:
+            task = await dao.get_task_by_id(sql, session=db.owner, task_id=task_id)
+            assert {row.session_repo_id for row in task.repositories} == {a, b}
+            if history == "submission":
+                assert len(await dao.submissions_for(sql, task_id, b)) == 1
+
+
 async def test_invalid_repository_and_unprepared_git_do_not_grant_access(tmp_path):
     async with _database(tmp_path) as (db, _):
         turn = _context(db)

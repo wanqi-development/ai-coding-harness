@@ -263,9 +263,11 @@ async def list_repository_tasks(
 
 
 async def get_task_by_plan(
-    db: AsyncSession, *, session: Session, plan_id: int,
+    db: AsyncSession, *, session: Session, plan_id: int, lock: bool = False,
 ) -> WorkTask | None:
     query = session_tasks(session_id=session.db_id, user_id=session.user_id)
+    if lock:
+        query = query.with_for_update().execution_options(populate_existing=True)
     return await db.scalar(query.where(WorkTask.plan_id == plan_id))
 
 
