@@ -67,10 +67,6 @@ class TurnMemory:
     def lock(self, rid: int) -> asyncio.Lock:
         return self._locks.setdefault(rid, asyncio.Lock())
 
-    def warning(self, rid: int) -> bool:
-        attempt = self.attempts.get(rid)
-        return attempt is not None and attempt.failed
-
     def unavailable(self, rid: int) -> None:
         self.attempts.setdefault(rid, RefreshAttempt(trigger="branch", status="unavailable"))
 

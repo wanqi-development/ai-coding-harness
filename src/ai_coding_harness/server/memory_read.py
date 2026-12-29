@@ -7,6 +7,7 @@ from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from typing import Literal
 
+from ai_coding_harness.agent.memory_state import RefreshAttempt
 from ai_coding_harness.agent.middleware.repo_memory_pack import (
     MemoryDocument,
     document_entries,
@@ -49,12 +50,17 @@ class MemoryRead:
     def notice(self):
         return "仓库记忆文档不存在或已移出目录。" if self.missing else _NOTICES[self.status]
 
-    def model_text(self, *, warning=False, block=None):
+    def model_text(self, *, attempt: RefreshAttempt | None = None, block=None):
+        prefix = ""
+        if attempt and attempt.timed_out:
+            prefix = "本轮仓库记忆刷新超时，本轮不再重试。"
+            if attempt.trigger == "branch":
+                prefix += "如需重建，可在下一轮明确要求手动重建仓库记忆。"
         if self.content is None:
-            return self.notice + "请直接核验代码。"
-        notice = _NOTICES["stale"] if warning and self.status == "ready" else self.notice
+            return prefix + self.notice + "请直接核验代码。"
+        notice = _NOTICES["stale"] if attempt and attempt.failed and self.status == "ready" else self.notice
         text = self.content if block is None else block
-        return notice + "请核验相关代码。\n" + text if notice else text
+        return prefix + notice + "请核验相关代码。\n" + text if notice else text
 
 
 def claim_expired(state, timeout):

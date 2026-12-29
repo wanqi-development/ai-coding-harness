@@ -12,8 +12,9 @@ from ai_coding_harness.config import Settings
 from ai_coding_harness.db import dao
 from ai_coding_harness.server import repository_memory
 from ai_coding_harness.server.memory_timeout import RefreshBudget
-from tests.test_manual_memory import refresh, unbound
+from tests.test_manual_memory import refresh, tools, unbound
 from tests.test_memory_initialization import COMMIT, env  # noqa: F401
+from tests.turn_context import tool_config
 
 
 async def test_budget_uses_original_start_including_queue_and_preflight():
@@ -120,3 +121,17 @@ async def test_model_native_timeout_keeps_verified_old_version(env):  # noqa: F8
     assert (await refresh(env, turn))["message"] == error["message"]
     env.model.ainvoke.side_effect = None
     assert (await refresh(env, unbound(env)))["mode"] == "unchanged"
+
+
+async def test_auto_timeout_warns_on_old_read_and_does_not_retry(env, monkeypatch):  # noqa: F811
+    assert (await refresh(env, unbound(env)))["updated"]
+    remote = SimpleNamespace(get_branch=AsyncMock(side_effect=httpx.ReadTimeout("private payload")))
+    monkeypatch.setattr(repository_memory, "_platform_client", lambda *_: remote)
+    turn = unbound(env)
+    assert await env.service.refresh_changed(env.session, env.runtime, "qa", turn=turn) == {env.rid: "unavailable"}
+    reader = tools(env, turn.session, turn.runtime)["read_repo_memory"]
+    body = await reader.ainvoke({"path": "index"}, config=tool_config(turn))
+    assert all(word in body for word in ("超时", "旧版", "下一轮", "Python"))
+    assert "private" not in body
+    assert (await refresh(env, turn, force_rebuild=True))["details"]["reused"]
+    remote.get_branch.assert_awaited_once()

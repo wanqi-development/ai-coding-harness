@@ -202,10 +202,12 @@ def build_memory_tools(ctx: MemoryContext, *, service=None, model_role="orchestr
             result = await service.conversation_index(turn, key, model_role)
         else:
             result = await service.read_document(session, key, raw)
+        attempt = turn.memory_refresh.attempts.get(binding.repository_id)
         if result.content is None:
             code = "MEMORY_DOCUMENT_MISSING" if result.missing else "MEMORY_UNAVAILABLE"
-            return tool_error(code, result.notice, status=result.status)
-        return result.model_text(warning=turn.memory_refresh.warning(binding.repository_id))
+            message = result.notice if result.missing else result.model_text(attempt=attempt)
+            return tool_error(code, message, status=result.status)
+        return result.model_text(attempt=attempt)
 
     def paths(active: MemoryContext) -> tuple[str, str]:
         return (

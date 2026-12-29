@@ -338,6 +338,9 @@ class RepositoryMemoryService:
                 budget.switch(settings.memory_initial_timeout_seconds)
         trace.mode = "forced" if force_rebuild else "incremental" if trace.base else "initial"
         trace.base_ref = base or None
+        if base and state and state.base_ref != base and state.config_user_id != session.user_id:
+            trace.previous_available = False
+            return "conflict"
         trace.stage = "resolve_base"
         if trace.trigger == "initial" and state and state.commit_sha and not base:
             base = await self.read_base(session)
@@ -432,6 +435,8 @@ class RepositoryMemoryService:
                     and await intact(self.store, receipt, index)):
                 # A separate Store transaction may have committed before the business DB.
                 trace.mode = "recovery"
+                trace.stage = "acknowledge"
+                trace.previous_available = None
                 await self._finish(session, trace, version, commit)
                 if manual is not None:
                     manual["updated"] = True

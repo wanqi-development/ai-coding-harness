@@ -385,7 +385,7 @@ async def test_approval_keeps_full_result_without_content_or_events(env):  # noq
     env.model.ainvoke.assert_awaited_once()
     state["memory_refresh"][str(env.rid)] = {"stage": "unexpected"}
     invalid = TurnContinuation.from_details(saved).restore_context(*turn.base_workspace, message="继续")
-    assert invalid.memory_refresh.warning(env.rid)
+    assert invalid.memory_refresh.attempts[env.rid].failed
     del state["memory_refresh"]
     legacy = TurnContinuation.from_details(saved).restore_context(*turn.base_workspace, message="继续")
     assert not legacy.memory_refresh.attempts

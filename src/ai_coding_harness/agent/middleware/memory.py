@@ -106,13 +106,14 @@ class MemoryMiddleware(AgentMiddleware):
         if not self._service:
             return None
         result = await self._service.conversation_index(turn, key, self._model_role)
+        rid = turn.base_workspace[0].get_repository(key).repository_id
+        attempt = turn.memory_refresh.attempts.get(rid)
         if result.content is None:
-            return result.model_text()
+            return result.model_text(attempt=attempt)
         block = self._block(result.content, path=result.path)
         if not block:
             return "没有可用的仓库记忆，请直接核验代码。"
-        rid = turn.base_workspace[0].get_repository(key).repository_id
-        return result.model_text(warning=turn.memory_refresh.warning(rid), block=block)
+        return result.model_text(attempt=attempt, block=block)
 
     async def awrap_model_call(
         self,
