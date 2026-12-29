@@ -18,6 +18,10 @@ from tests.git_repo import GIT, git, requires_git
 
 @pytest.fixture(params=[False, True], ids=["linked", "external"])
 def source(tmp_path, request):
+    return make_source(tmp_path, external=request.param)
+
+
+def make_source(tmp_path, *, external, task_id=1, repo_id=7):
     shell = Path(GIT).resolve().parents[1] / "bin/sh.exe"
     shell = str(shell) if shell.exists() else shutil.which("sh")
     remote = tmp_path / "remote"
@@ -25,11 +29,11 @@ def source(tmp_path, request):
     git(remote, "init", "-qb", "main")
     git(remote, "commit", "--allow-empty", "-qm", "A")
     base = git(remote, "rev-parse", "HEAD").strip()
-    branch = "topic" if request.param else "harness/task-1-repo-7"
+    branch = "topic" if external else f"harness/task-{task_id}-repo-{repo_id}"
     git(remote, "branch", branch)
-    task = tmp_path / "tasks/1/7"
-    repo = tmp_path / "repos/repo-7"
-    if request.param:
+    task = tmp_path / f"tasks/{task_id}/{repo_id}"
+    repo = tmp_path / f"repos/repo-{repo_id}"
+    if external:
         git(tmp_path, "clone", "-qb", branch, remote.as_uri(), task.as_posix())
     else:
         git(tmp_path, "clone", "-q", remote.as_uri(), repo.as_posix())
@@ -47,7 +51,7 @@ def source(tmp_path, request):
         proc = await run(*args, **kwargs)
         return SimpleNamespace(exit_code=proc.returncode, stdout=proc.stdout, stderr=proc.stderr)
 
-    guard = TaskGit("/project/tasks/1/7", 1, 7, branch, remote.as_uri(), base, request.param)
+    guard = TaskGit(f"/project/tasks/{task_id}/{repo_id}", task_id, repo_id, branch, remote.as_uri(), base, external)
     return remote, task, guard, SimpleNamespace(run=execute)
 
 
