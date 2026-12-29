@@ -8,7 +8,7 @@ import json
 import logging
 import time
 from collections.abc import Awaitable, Callable
-from typing import Any
+from typing import Any, TypeVar
 from urllib.parse import urlsplit
 
 from langchain.agents.middleware import (
@@ -35,6 +35,7 @@ from ai_coding_harness.safety.redact import redact
 from ai_coding_harness.tools.context import get_redact_terms
 
 logger = logging.getLogger(__name__)
+_T = TypeVar("_T")
 
 # 查降级走这个关键字：grep MODEL_FALLBACK logs/agent.log
 FALLBACK_LOG_TAG = "MODEL_FALLBACK"
@@ -163,20 +164,17 @@ class FallbackMiddleware(ModelFallbackMiddleware, MiddlewareProvider):
         """
         super().__init__(fallback)
         self._role = role
-        self._user_id = user_id
         self._agent = agent
-        # 熔断期那行要报兜底是谁，而那一刻 handler 还没拿到兜底请求，所以先存下来
-        self._fallback_name = model_name(fallback)
-        self._threshold = circuit_threshold
-        self._cooldown = circuit_cooldown
-        self._circuit = circuit or _MEMORY_CIRCUITS
+        self._router = ModelRouter(
+            role=role, agent=agent, fallback=fallback, user_id=user_id, circuit=circuit,
+            circuit_threshold=circuit_threshold, circuit_cooldown=circuit_cooldown,
+        )
 
     async def awrap_model_call(
         self,
         request: ModelRequest,
         handler: Callable[[ModelRequest], Awaitable[ModelResponse]],
     ) -> ModelResponse | ExtendedModelResponse:
-        primary = model_name(request.model)
         attempted_primary = False
         cause: Exception | None = None
 
@@ -185,38 +183,76 @@ class FallbackMiddleware(ModelFallbackMiddleware, MiddlewareProvider):
             if not attempted_primary:
                 attempted_primary = True
                 try:
-                    return await self._call_primary(primary, request_, handler)
+                    return await self._router.call_primary(request_.model, lambda: handler(request_))
                 except Exception as exc:
                     cause = exc
                     raise
-            skipped = isinstance(cause, _PrimarySkipped)
-            if not skipped:
-                logger.warning(
-                    "%s role=%s primary=%s fallback=%s error=%s",
-                    FALLBACK_LOG_TAG, self._role, primary, model_name(request_.model),
-                    _error_summary(cause), extra={"agent": self._agent},
-                )
-            with model_log_route("备用模型", count_call=skipped):
-                return await handler(request_)
+            # LangChain sanitizes the fallback request and preserves chat's existing error policy.
+            return await self._router.call_backup(request.model, cause, lambda: handler(request_))
 
         return await super().awrap_model_call(request, counted)
 
-    async def _call_primary(
-        self,
-        primary: str,
-        request: ModelRequest,
-        handler: Callable[[ModelRequest], Awaitable[ModelResponse]],
-    ) -> ModelResponse:
+
+class ModelRouter:
+    """Share primary health across clients. Sticky routing belongs to one refresh only."""
+
+    def __init__(
+        self, *, role: str, agent: str, fallback: BaseChatModel, user_id: int | None,
+        circuit: CircuitStore | None, circuit_threshold: int, circuit_cooldown: float,
+        sticky: bool = False,
+    ) -> None:
+        self._role = role
+        self._agent = agent
+        self._user_id = user_id
+        self._fallback_name = model_name(fallback)
+        self._threshold = circuit_threshold
+        self._cooldown = circuit_cooldown
+        self._circuit = circuit or _MEMORY_CIRCUITS
+        self._sticky = sticky
+        self._pinned = False
+
+    async def call_backup(
+        self, model: BaseChatModel, cause: Exception | None, call: Callable[[], Awaitable[_T]],
+    ) -> _T:
+        skipped = isinstance(cause, _PrimarySkipped)
+        if not skipped:
+            # Repository requests must not log provider messages containing source text.
+            error = type(cause).__name__ if self._sticky else _error_summary(cause)
+            logger.warning(
+                "%s role=%s primary=%s fallback=%s error=%s",
+                FALLBACK_LOG_TAG, self._role, model_name(model), self._fallback_name,
+                error, extra={"agent": self._agent},
+            )
+        with model_log_route("备用模型", count_call=skipped):
+            return await call()
+
+    async def invoke(
+        self, model: BaseChatModel, primary: Callable[[], Awaitable[_T]], backup: Callable[[], Awaitable[_T]],
+    ) -> _T:
+        """Direct calls have no retry middleware. Only transient failures permit a switch."""
+        if self._pinned:
+            with model_log_route("备用模型"):
+                return await backup()
+        try:
+            return await self.call_primary(model, primary)
+        except Exception as exc:
+            if not isinstance(exc, _PrimarySkipped) and not is_retryable_model_error(exc):
+                raise
+            return await self.call_backup(model, exc, backup)
+
+    async def call_primary(self, model: BaseChatModel, call: Callable[[], Awaitable[_T]]) -> _T:
+        primary = model_name(model)
         ticket = None
         heartbeat = None
         if self._threshold > 0:
             decision = await self._circuit.acquire(
-                _circuit_key(request.model, self._user_id),
+                _circuit_key(model, self._user_id),
                 cooldown=self._cooldown,
                 lease_seconds=PROBE_LEASE_SECONDS,
             )
             ticket = decision.ticket
             if ticket is None:
+                self._pinned = self._sticky
                 self._log_skip(primary, decision)
                 raise _PrimarySkipped
             if ticket.probe_token:
@@ -224,14 +260,19 @@ class FallbackMiddleware(ModelFallbackMiddleware, MiddlewareProvider):
 
         outcome: Outcome = "ignored"
         try:
+            # Another group may have switched while this call was awaiting Redis.
+            if self._pinned:
+                raise _PrimarySkipped
             with model_log_route("主模型"):
-                result = await handler(request)
+                result = await call()
             outcome = "success"
             return result
         except GraphBubbleUp:
             raise
         except Exception as exc:
             if is_retryable_model_error(exc):
+                # Switch before awaiting completion of the circuit ticket or the backup.
+                self._pinned = self._sticky
                 outcome = "failure"
             raise
         finally:
