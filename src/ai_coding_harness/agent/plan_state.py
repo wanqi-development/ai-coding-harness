@@ -17,6 +17,12 @@ class PlanState:
     pending_versions: dict[int, str] = field(default_factory=dict)
     _attempts: dict[tuple[int, str], int] = field(default_factory=dict)
 
+    def version_changed(self, plan) -> bool:
+        known = self.pending_versions.get(plan.id)
+        if known is None:
+            return plan.updated_at > self.turn_started_at
+        return known != plan.updated_at.astimezone(UTC).isoformat()
+
     def published_for_confirmation(self, plan_id: int) -> None:
         self.plan_id = self.awaiting_confirmation_id = plan_id
         self.published.add(plan_id)

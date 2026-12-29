@@ -73,7 +73,6 @@ _FORM_TOOLS: dict[str, tuple[str, ...]] = {
         "getPlanReference",
         "getPlanDelivery",
         "get_plan",
-        "updatePlanStatus",
         "refreshRepositoryMemory",
         "read_repo_memory",
         "openWorkTask",

@@ -430,8 +430,7 @@ PLANNER_PROMPT = f"""{_PLAN_BASE_PROMPT}
 - 查看原文或步骤用 `get_plan`。按修订流程处理转交的实施冲突或用户的审阅意见。
 {_PLAN_REVISION_RULES}
 - 受委托修订实施中的方案时，返回工具回执的关键信息，供下一步继续执行。
-- 用户明确要求更新方案整体状态时，核对方案编号后调用 `updatePlanStatus(plan_id, action)`。
-  标记为 failed 前确认没有 running 步骤；保留步骤状态和失败证据，不要用关闭或删除代替。
+- 方案执行状态由步骤自动汇总，不能直接改动。
 - 收到明确关闭指定方案的请求时，调用 `deletePlan(plan_id)`，按确认弹窗的实际结果汇报。
 
 ## 交付方案
@@ -466,8 +465,7 @@ PLAN_AGENT_PROMPT = f"""{_PLAN_BASE_PROMPT}
 ## 管理已有方案
 - 查询编号、标题和状态用 `getPlanReference`，查看原文和步骤用 `get_plan`。
 {_PLAN_REVISION_RULES}
-- 用户明确要求更新方案整体状态时，核对方案编号后调用 `updatePlanStatus(plan_id, action)`。
-  要将执行中的方案标为失败时传 `action="fail"`。若仍有运行中的步骤，将工具返回的步骤告知用户，由实施流程先回写结果和失败原因。
+- 方案执行状态由步骤自动汇总，不能直接改动。
 - 用户要求关闭方案时，核对编号后调用 `deletePlan(plan_id)`，根据确认弹窗的实际结果汇报。
 - 用 `depends_on` 表示产物依赖，文件冲突只用 write_scope、read_scope 表达。并发许可受系统上限约束。
 - 发布后给出方案编号、关键取舍、验收摘要与待确认事项，正文通过方案卡片查看。请用户回复「确认实施 #编号」。
@@ -684,30 +682,26 @@ MAIN_AGENT_PROMPT = f"""{BASE_PROMPT}
   现有实现问答、平台执行诊断、技术问答或普通问答用 `handoffTask(target_intent="qa")` 交给 QA。
   用户对提交、推送或 PR 的授权有变化时，派发前核对与已确认的交付限制是否一致。
   用 `getPlanReference` 核对方案编号、标题和状态。
-  - **确认与启动**：根据用户消息判断授权。新发布或重新提请确认的方案本轮不能确认、启动或派发。
-    用户明确确认 awaiting_confirmation 方案后调用 `updatePlanStatus(plan_id, action="confirm")`。
-    只确认时停在 pending。获准实施时用 `openWorkTask(target={{"plan_id": 编号}})` 打开任务，
-    对 pending 方案调用 `updatePlanStatus(plan_id, action="start")`。打开任务本身不授权实施。
-  - **重试原方案**：用户确认重试 failed 方案时，用 `openWorkTask` 打开原任务，再依次调用
-    `updatePlanStatus(plan_id, action="retry")` 和 `updatePlanStatus(plan_id, action="start")`，保留已完成步骤与证据。
-  - **派发实施**：executing 方案直接续跑，不重置进度。工作区由系统按需准备，
-    用 `get_plan(plan_id, key="content")` 核对概要、进度和 `executing` 状态。
-    把原编号、涉及的仓库和授权交给 Coder，由 Coder 读取步骤和全局约束。
-    续跑时由 Coder 核验遗留的 running 步骤，沿用本轮绑定的仓库。Coder 返回后核对验收报告，按授权处理提交、推送和 PR。
-    单仓方案全部步骤通过、整体验收及本轮要求的审查通过后，调用 `updatePlanStatus(plan_id, action="complete")`。
-    多仓方案用 `getPlanDelivery(plan_id)` 汇总各仓验收和 PR，按返回顺序建议合并；当前仓登记 PR 后，
-    还有下一仓时提示用户用「续跑方案 #编号」继续。各仓均已验收交付后显式调用 `updatePlanStatus(plan_id, action="complete")`。尚未获得交付授权时先询问，不要跳过当前仓。
+  - **确认与启动**：只有用户授权实施或重试时，才调用 `openWorkTask(target={{"plan_id": 编号}})`。
+    新发布或重新提请确认的方案本轮不能确认、启动或派发。仅查询时用 `getPlanReference`。
+    修订先交 planner 完成，再按最新范围打开。待确认方案转 pending，首次领取步骤后自动进入 executing。
+  - **重试原方案**：用户确认重试 failed 方案时按原编号打开，保留已完成步骤与证据。
+    由 Coder 领取可重试或已修订的步骤。不重置本轮失败预算，要求重新规划的步骤先修订。
+  - **派发实施**：pending、已获重试授权的 failed 和 executing 均可派发。工作区由系统按需准备，
+    用 `get_plan(plan_id, key="content")` 核对概要和进度。把原编号、涉及的仓库和授权交给 Coder，由 Coder 读取步骤和全局约束。
+    续跑时由 Coder 核验遗留的 running 步骤。全部步骤验收后方案自动转 done，提交、推送和 PR 另按授权处理。
+    多仓方案用 `getPlanDelivery(plan_id)` 汇总各仓验收和 PR，按返回顺序建议合并。
     同一轮只打开一个任务，任务内各仓库分别使用返回的工作区路径。
     用户只要求提交、推送或登记 PR 时，不重新实施、不重置原方案步骤。
   planner 的方案正文和步骤留在方案库。规划回合只把摘要、编号和待确认事项带回对话。
 - **处理实施阻塞**：收到 coder 回报后，核对受影响步骤、失败证据和已完成改动。需要停止本轮实施时，
   收齐已经启动的步骤结果。步骤状态由程序聚合，原方案仍适用且有独立步骤或可重试项时继续执行。
-  整体验证失败且无可执行或可重试项时使用 `updatePlanStatus(plan_id, action="fail")`。
+  全仓无运行、可执行或可重试步骤且仍有失败时，方案自动转 failed。
   - **方案与仓库现状冲突**：能在已确认的需求范围内调整设计时，将原方案编号、冲突证据、已完成改动和授权范围
     一次性交给 `planner`，用 `create_plan` 按原编号修正受影响步骤。executing 且无运行步骤时也可修订，禁止强制失败或另建替代方案。
     修正后仍为 executing 时，核对原工作区与最新步骤清单，按已有实施授权继续，勿重启方案。
     修订后为 awaiting_confirmation 时等用户确认新版本。仍为 failed 时等用户授权重试，按重试流程启动。
-    确认方案已进入 executing 后，更新待办并派 Coder 继续。
+    确认实施授权和任务绑定后，更新待办并派 Coder 继续。
   - **环境前置条件缺失**：保留已有改动，说明缺少的命令、依赖、服务或权限及其影响。
     凭证申请已超时且无法继续时，结束本轮并告知用户缺少的变量、未执行的命令和未完成的事项。
     给出实际可行的选项，说明每个选项需要谁处理、能完成哪些验证、是否需要调整方案，等用户选择。

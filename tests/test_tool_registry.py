@@ -138,7 +138,6 @@ def test_main_can_read_and_post_pr_comments():
         "getPlanReference",
         "getPlanDelivery",
         "get_plan",
-        "updatePlanStatus",
         "refreshRepositoryMemory",
         "read_repo_memory",
         "openWorkTask", "recoverTaskBranch", "updateWorkTask",
@@ -220,9 +219,10 @@ def test_other_forms_cannot_edit_plan_contents(form):
     assert not set(_main_with_handoff(form)) & {"create_plan", "deletePlan"}
 
 
-def test_orchestrate_can_read_plan_contents_and_change_status():
+def test_orchestrate_can_read_plan_contents_without_status_actions():
     names = set(_main_with_handoff(ORCHESTRATE_FORM))
-    assert {"getPlanReference", "get_plan", "updatePlanStatus"} <= names
+    assert {"getPlanReference", "get_plan"} <= names
+    assert "updatePlanStatus" not in names
 
 
 @pytest.mark.parametrize(

@@ -193,8 +193,8 @@ class TestCoding:
     def test_confirmed_failed_plan_restarts_without_a_second_confirmation(self) -> None:
         duties = CODING_PROMPT.split("## 你的职责\n", 1)[1].split("\n## ", 1)[0]
         implementation = duties.split("- **处理实施阻塞**", 1)[0]
-        assert "`openWorkTask`" in implementation
-        assert all(f'action="{action}"' in implementation for action in ("confirm", "start", "retry"))
+        assert 'openWorkTask(target={"plan_id":' in implementation
+        assert "updatePlanStatus" not in implementation and "首次领取步骤" in implementation
         assert "startTaskWork" not in implementation and "保留已完成步骤" in implementation
         from ai_coding_harness.tools.work_task import OpenWorkTaskArgs
 

@@ -203,7 +203,10 @@ class WorkspaceBindingService:
                         raise BindingError("REPOSITORY_MISMATCH", "核验期间任务仓库或 PR 关联已变化。")
                 if existing and not row["prepared"]:
                     raise BindingError("WORKSPACE_REQUIRED", "此操作需要已有的任务工作区。")
-                if snapshot["plan_id"] and snapshot["plan_status"] != "executing":
+                plan_id = snapshot["plan_id"]
+                preclaim = (plan_id and snapshot["plan_status"] in {"pending", "failed"}
+                            and turn.plan.confirmed_plan_id == plan_id and plan_id in turn.plan.pending_versions)
+                if plan_id and snapshot["plan_status"] != "executing" and not preclaim:
                     if not row["prepared"] or snapshot["plan_status"] not in {"failed", "pending", "done"}:
                         raise BindingError("PLAN_NOT_EXECUTING", "方案未执行，无法准备实施工作区。")
                     operation = "deliver"
@@ -256,7 +259,8 @@ class WorkspaceBindingService:
                 raise BindingError("WORKSPACE_UNAVAILABLE", "审批对应的来源工作区已变化，不能重新绑定。")
             scoped, workspace = await self._bind_fn(
                 self._manager, self._database, self._records, session, runtime,
-                WorkTarget(task_id=task_id, session_repo_id=key, operation=operation),
+                WorkTarget(task_id=task_id, session_repo_id=key, operation=operation,
+                           plan_id=turn.plan.confirmed_plan_id if task_id and operation == "execute" else None),
                 **({"notify": turn.events.workspace_notice} if base else {}),
             )
             task = workspace.task

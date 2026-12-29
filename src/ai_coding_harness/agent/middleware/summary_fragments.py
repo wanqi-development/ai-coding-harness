@@ -33,12 +33,7 @@ def _stage_completed(call: dict, result: ToolMessage) -> bool:
         plan_id = args.get("plan_id")
         if not isinstance(plan_id, int) or plan_id <= 0:
             return False
-        if args.get("action") == "publish":
-            return text.startswith(f"方案 #{plan_id} 已发布。")
-        status = {"complete": "done", "fail": "failed"}.get(args.get("action"))
-        return bool(status and text in {
-            f"方案 {plan_id} 状态已更新为 {status}。", f"方案 {plan_id} 已处于 {status} 状态。",
-        })
+        return args.get("action") == "publish" and text.startswith(f"方案 #{plan_id} 已发布。")
     if name == "create_pr":
         return bool(re.fullmatch(r"PR 已创建：[^\n]+（编号 [1-9]\d*）", text))
     if name == "handoffTask":

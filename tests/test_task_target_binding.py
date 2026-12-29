@@ -27,12 +27,13 @@ from tests.postgres_database import PostgresTestDatabase, postgres_url
 @pytest.mark.parametrize(("initial_status", "operation", "checkout_ok", "already_bound"), [
     ("failed", "execute", True, False),
     ("pending", "resume", True, False),
+    ("pending", "execute", True, False),
     ("failed", "execute", False, False),
     ("failed", "execute", True, True),
     ("pending", "execute", True, True),
-], ids=["retry-failed", "resume-already-reset", "preserve-pending-on-bind-failure",
+], ids=["retry-failed", "resume-already-reset", "first-claim", "preserve-failed-on-bind-failure",
         "retry-same-bound-task", "start-repaired-bound-plan"])
-async def test_only_explicit_start_allows_plan_checkout_and_step_claims(initial_status, operation, checkout_ok, already_bound):
+async def test_plan_open_allows_checkout_but_only_claim_starts_execution(initial_status, operation, checkout_ok, already_bound):
     import json
 
     from ai_coding_harness.server.turn.task_target import WorkTarget, bind_work_target
@@ -107,30 +108,41 @@ async def test_only_explicit_start_allows_plan_checkout_and_step_claims(initial_
 
         turn = turn_context(session=session)
         await open_task(manager, database, session, {"plan_id": 84}, turn)
-        status = next(t for t in build_plan_tools(database, session, settings) if t.name == "updatePlanStatus")
-        if initial_status == "failed":
-            assert "已更新为 pending" in await status.ainvoke(
-                {"plan_id": 84, "action": "retry"}, config=tool_config(turn),
-            )
-        assert "已更新为 executing" in await status.ainvoke(
-            {"plan_id": 84, "action": "start"}, config=tool_config(turn),
-        )
+        assert turn.plan.confirmed_plan_id == 84
+        target = target.model_copy(update={"plan_id": 84})
         if checkout_ok:
-            scoped, workspace = await bind_work_target(manager, database, records, session, runtime, target)
+            if operation == "execute" and not already_bound:
+                from ai_coding_harness.agent.coder_target import TaskGrant
+                from ai_coding_harness.server.turn.binding_service import WorkspaceBindingService
+
+                sandbox.id, sandbox.generation = "sandbox", 1
+                turn.base_workspace = session, runtime
+                service = WorkspaceBindingService(manager=manager, database=database, records=records)
+                grant = TaskGrant.capture(turn)
+                await grant.verify(database, session)
+                key = await service.step_repository(turn, 84, "Acceptance")
+                resource = await service.prepare(turn, key)
+                scoped, workspace = turn.resources[resource]
+                assert grant == TaskGrant.capture(turn)
+            else:
+                scoped, workspace = await bind_work_target(manager, database, records, session, runtime, target)
             assert workspace.task.task_id == task_id and workspace.task.operation == operation
-            assert workspace.task_payload()["plan_status"] == "executing"
+            assert workspace.task_payload()["plan_status"] == initial_status
             if already_bound:
                 assert workspace.task.repo_dir == runtime.task.repo_dir
                 sandbox.run.assert_awaited_once()
-            # A new transaction must see the restart before any Coder tool has run.
+            # Preparing a checkout never claims a step.
             async with database.session() as db:
                 plan = await db.get(Plan, 84)
-                assert plan.status == "executing" and plan.started_at and plan.finished_at is None
+                assert plan.status == initial_status and plan.started_at is None
                 step = await db.get(PlanStep, (84, "Acceptance"))
-                assert step.status == "pending" and step.execution_token is None
-                assert len(step.evidence["reset_history"]) == 1
+                assert step.status == initial_status and step.execution_token is None
+                if initial_status == "failed":
+                    assert step.evidence == bygone
             graph_context = turn_context(task=workspace.task, session=scoped)
-            graph_context.plan.bind(84)
+            graph_context.plan = turn.plan
+            graph_context.opened_task = turn.opened_task
+            graph_context.task_id = task_id
             coder = {tool.name: tool for tool in build_plan_tools(database, scoped, settings, reader="coder")}
             claim = json.loads(await coder["recordPlanStep"].ainvoke(
                 {"plan_id": 84, "step_id": "Acceptance", "status": "running"}, config=tool_config(graph_context),
@@ -143,9 +155,10 @@ async def test_only_explicit_start_allows_plan_checkout_and_step_claims(initial_
         async with database.session() as db:
             plan = await db.get(Plan, 84)
             step = await db.get(PlanStep, (84, "Acceptance"))
-            assert (plan.status, bool(plan.started_at)) == ("executing", True)
-            assert (step.status, bool(step.execution_token)) == (("running", True) if checkout_ok else ("pending", False))
-            assert step.evidence["reset_history"][0]["evidence"] == bygone
+            assert (plan.status, bool(plan.started_at)) == (("executing", True) if checkout_ok else (initial_status, False))
+            assert (step.status, bool(step.execution_token)) == (("running", True) if checkout_ok else (initial_status, False))
+            if checkout_ok or initial_status == "pending":
+                assert step.evidence["reset_history"][0]["evidence"] == bygone
             done = await db.get(PlanStep, (84, "Build"))
             assert done.status == "done" and done.evidence == complete
     finally:

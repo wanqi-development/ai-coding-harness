@@ -138,6 +138,13 @@ def _coder_binding_error() -> str | None:
     if state is not None and state.awaiting_confirmation_id is not None:
         return tool_error("PLAN_CONFIRMATION_REQUIRED", f"方案 #{state.awaiting_confirmation_id} 等待用户确认，本轮未派发 coder。")
     if turn and turn.opened_task and turn.task_id:
+        opened = turn.opened_task
+        if opened.get("plan_status") in {"pending", "failed"} and (
+            state.confirmed_plan_id != opened.get("plan_id") and not any(
+                row["prepared"] for row in opened["repositories"]
+            )
+        ):
+            return tool_error("PLAN_CONFIRMATION_REQUIRED", "请在用户授权实施后按方案编号打开任务。")
         return None
     task = current_task()
     if task is None or task.task_id is None:

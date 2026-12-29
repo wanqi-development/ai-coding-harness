@@ -39,7 +39,8 @@ class CoderTarget:
             plan = await dao.get_plan(db, session_id=task.session_id, plan_id=task.plan_id)
             if plan is None or plan.format_version not in (1, STRUCTURED_FORMAT):
                 raise ValueError("方案不存在或版本不受支持。")
-            if plan.status != "executing":
+            if plan.status != "executing" and not (plan.format_version == STRUCTURED_FORMAT
+                                                   and plan.status in {"pending", "failed"}):
                 raise ValueError("方案不在可实施状态。")
             stages = await list_repository_stages(db, session_id=task.session_id, plan_id=task.plan_id)
             stage = next_repository_stage(stages)
@@ -82,6 +83,7 @@ class TaskGrant:
     sandbox_id: str
     generation: int
     credential_version: int
+    confirmed_plan_id: int | None = field(default=None, compare=False)
     source_checks: dict[ResourceKey, int] = field(default_factory=dict, compare=False, repr=False)
 
     @classmethod
@@ -97,7 +99,7 @@ class TaskGrant:
         if not keys or any(session.get_repository(k).repository_id != rid for k, rid in keys):
             raise ValueError("任务仓库绑定已变化。")
         return cls(session.db_id, session.user_id, turn.task_id, keys, sandbox.id,
-                   sandbox.generation, runtime.credential_version)
+                   sandbox.generation, runtime.credential_version, turn.plan.confirmed_plan_id)
 
     async def verify(self, database, session):
         async with database.session() as db:
@@ -107,6 +109,8 @@ class TaskGrant:
                 raise ValueError("任务或仓库范围已变化。")
             if task.plan_id:
                 status = await dao.plan_status(db, session_id=self.session_id, plan_id=task.plan_id)
+                if self.confirmed_plan_id == task.plan_id and status in {"pending", "failed"}:
+                    return
                 if status != "executing" and (status not in {"pending", "done", "failed"}
                                               or not any(row.prepared for row in task.repositories)):
                     raise ValueError("方案不在可实施状态，且没有可交付的工作区。")

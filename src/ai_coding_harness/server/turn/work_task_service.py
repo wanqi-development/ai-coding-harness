@@ -1,5 +1,7 @@
 """Resolve a single openWorkTask target without preparing a checkout."""
 
+from datetime import UTC, datetime
+
 from sqlalchemy import select, tuple_
 from sqlalchemy.orm import lazyload
 
@@ -11,6 +13,7 @@ from ai_coding_harness.db.dao.pull_requests import (
     PR_SOURCE_UNKNOWN,
 )
 from ai_coding_harness.db.dao.session_repositories import has_repository_access
+from ai_coding_harness.db.dao.structured_plans import AWAITING_CONFIRMATION, STRUCTURED_FORMAT
 from ai_coding_harness.db.models import (
     AgentSession,
     ExecutionRun,
@@ -68,7 +71,7 @@ async def _sync_scope(db, task, keys):
     await db.refresh(task, ["repositories"])
 
 
-async def _plan_task(db, session, plan_id, bound_id):
+async def _plan_task(db, session, plan_id, bound_id, state):
     # Match close/start (task before plan) and planner revisions (session before plan).
     while True:
         task = await dao.get_task_by_plan(db, session=session, plan_id=plan_id, lock=True)
@@ -85,6 +88,22 @@ async def _plan_task(db, session, plan_id, bound_id):
             db.expire(plan)
             await locks.rollback()
 
+    if state.confirmed_plan_id not in (None, plan_id):
+        raise BindingError("TARGET_MISMATCH", "本轮已授权实施其他方案。")
+    if plan_id in state.published or state.awaiting_confirmation_id == plan_id:
+        raise BindingError("PLAN_CONFIRMATION_REQUIRED", "本轮提请确认的方案不能在同轮实施。")
+    if plan.status == AWAITING_CONFIRMATION and plan.format_version != STRUCTURED_FORMAT:
+        raise BindingError("INVALID_PLAN_VERSION", "该方案格式不支持确认。")
+    authorize = plan.format_version == STRUCTURED_FORMAT and plan.status in (
+        AWAITING_CONFIRMATION, "pending", "failed", "executing",
+    )
+    if authorize and plan.status != "executing" and state.version_changed(plan):
+        raise BindingError("PLAN_CHANGED", "方案版本已变化，本轮授权不适用。")
+    confirmed = plan.status == AWAITING_CONFIRMATION
+    if confirmed:
+        plan.status = "pending"
+        plan.updated_at = datetime.now(UTC)
+        await db.flush()
     keys = list(await db.scalars(select(PlanRepository.session_repo_id).where(
         PlanRepository.plan_id == plan_id,
     ).order_by(PlanRepository.position)))
@@ -98,15 +117,16 @@ async def _plan_task(db, session, plan_id, bound_id):
             raise BindingError("TARGET_MISMATCH", "本轮不能切换到其他任务。")
         if task.status in dao.ACTIVE_TASK_STATUSES:
             await _sync_scope(db, task, keys)
-        return task
+        return task, plan, authorize, confirmed
     if bound_id:
         raise BindingError("TARGET_MISMATCH", "本轮不能切换到其他任务。")
     if plan.status not in {"awaiting_confirmation", "pending", "executing", "failed"}:
         raise ValueError("当前方案状态不允许创建任务。")
-    return await dao.create_work_task(
+    task = await dao.create_work_task(
         db, session=session, session_repo_id=keys[0], plan_id=plan_id, title=f"方案 #{plan_id}",
         requirement_summary=plan.title or f"方案 #{plan_id}",
     )
+    return task, plan, authorize, confirmed
 
 
 async def _document_task(db, session, document, prior_id):
@@ -211,7 +231,8 @@ async def open_task(manager, database, session, target, turn):
                 raise ValueError("无法核验当前执行记录。")
         frozen = turn.task_id or (run.task_id if run else None)
         if plan_id:
-            task = await _plan_task(db, session, plan_id, frozen)
+            task, plan, authorize, confirmed = await _plan_task(db, session, plan_id, frozen, turn.plan)
+            version = plan.updated_at.astimezone(UTC).isoformat()
         elif document:
             task = await _document_task(db, session, document, frozen)
         elif number:
@@ -225,4 +246,10 @@ async def open_task(manager, database, session, target, turn):
             run.task_id = task.id
     # Only publish after commit. A retry reconciles the locked execution row above.
     turn.task_id, turn.opened_task = result["task_id"], result
+    if plan_id:
+        turn.plan.bind(plan_id, delivery_only=not authorize)
+        if authorize:
+            turn.plan.pending_versions[plan_id] = version
+        if confirmed and turn.events is not None:
+            turn.events.plan_changed(plan_id)
     return result

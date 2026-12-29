@@ -119,6 +119,9 @@ class WorkspaceManager:
             if plan is None:
                 raise ValueError("未找到当前会话的方案，无法绑定工作区。")
             stages = await list_repository_stages(db, session_id=session.db_id, plan_id=plan_id)
+            if (not delivery_only and plan.status in {"pending", "failed"} and expected_binding is not None
+                    and not any(stage.binding.id == expected_binding and stage.steps for stage in stages)):
+                raise ValueError("目标仓库没有匹配的方案步骤。")
             if delivery_only:
                 if plan.status not in {"pending", "executing", "done", "failed"}:
                     raise ValueError("该方案尚未确认，不能交付。")

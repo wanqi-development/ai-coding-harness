@@ -7,6 +7,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from ai_coding_harness.db import dao
 from ai_coding_harness.db.dao.pull_requests import PR_SOURCE_EXTERNAL, PR_SOURCE_UNKNOWN
+from ai_coding_harness.db.dao.structured_plans import STRUCTURED_FORMAT
 from ai_coding_harness.session.task_context import TaskOperation
 from ai_coding_harness.session.workspace import check_workspace_version
 
@@ -21,6 +22,13 @@ class WorkTarget(BaseModel):
     pr_number: int | None = Field(default=None, gt=0)
     review_id: int | None = Field(default=None, gt=0)
     operation: TaskOperation = "verify"
+
+
+def _can_prepare(plan, target):
+    return plan is not None and (plan.status == "executing" or (
+        plan.format_version == STRUCTURED_FORMAT and target.plan_id == plan.id
+        and plan.status in {"pending", "failed"}
+    ))
 
 
 async def repositories(db, session, task_id):
@@ -70,7 +78,8 @@ async def bind_work_target(manager, database, records, session, runtime, target:
         raise ValueError("平台 PR 原工作区未准备，不能自动初始化。")
     if plan_id and execute:
         async with database.session() as db:
-            if await dao.plan_status(db, session_id=session.db_id, plan_id=plan_id) != "executing":
+            plan = await dao.get_plan(db, session_id=session.db_id, plan_id=plan_id)
+            if not _can_prepare(plan, target):
                 raise ValueError("方案未处于执行状态，无法准备实施工作区。")
         scoped, workspace = await manager.workspaces.prepare_plan(
             session, runtime, plan_id, expected_binding=key, resume_approval=bool(saved),
@@ -109,9 +118,9 @@ async def bind_work_target(manager, database, records, session, runtime, target:
         payload = dao.task_repository_payload(current, await dao.submissions_for(db, current.task_id, key))
         if plan_id and execute:
             plan = await dao.get_plan(db, session_id=session.db_id, plan_id=plan_id, for_update=True)
-            if plan is None or plan.status != "executing":
+            if not _can_prepare(plan, target):
                 raise ValueError("方案状态已变化。")
-            payload["plan_status"] = "executing"
+            payload["plan_status"] = plan.status
     bound = replace(prepared, task_id=row.task_id, plan_id=plan_id, operation=target.operation,
                     pr_number=number, pull_request_id=row.pull_request_id)
     return scoped, workspace.with_task(bound, payload)

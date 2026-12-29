@@ -2,16 +2,17 @@
 
 import json
 from datetime import UTC, datetime
-from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 
 from ai_coding_harness.agent.plan_state import PlanState
 from ai_coding_harness.db import dao
 from ai_coding_harness.db.models import Plan, PlanStep
+from ai_coding_harness.session.task_context import TaskContext
 from tests.test_structured_plans import _tools
 from tests.test_work_tasks import _context, _database, _invoke
-from tests.turn_context import tool_config
+from tests.turn_context import tool_config, turn_context
 
 
 async def _publish(db, turn):
@@ -33,100 +34,109 @@ async def _status(tools, turn, pid, action):
     )
 
 
-async def test_confirm_open_start_without_checkout(tmp_path):
+async def _open(db, turn, pid):
+    return await _invoke(db, turn, "openWorkTask", target={"plan_id": pid})
+
+
+async def _record(db, turn, pid, step="S1", key=None, status="running", **kwargs):
+    task = TaskContext(db.owner.db_id, key or db.binding_id, "/tree", task_id=turn.task_id,
+                       plan_id=pid, operation="execute")
+    turn.runtime = turn_context(task=task).runtime
+    tools = _tools(db, db.owner.db_id, reader="coder", user_id=db.owner.user_id)
+    return json.loads(await tools["recordPlanStep"].ainvoke({
+        "plan_id": pid, "step_id": step, "status": status, **kwargs,
+    }, config=tool_config(turn)))
+
+
+async def test_open_claim_finish_and_replay_without_pr(tmp_path):
+    async with _database(tmp_path) as (db, _):
+        tools, pid = await _publish(db, _context(db))
+        turn = _context(db)
+        turn.events = Mock()
+        await tools["getPlanReference"].ainvoke({"plan_id": pid}, config=tool_config(turn))
+        assert not turn.plan.confirmed_plan_id
+        async with db.session() as sql:
+            assert (await sql.get(Plan, pid)).status == "awaiting_confirmation"
+        opened = await _open(db, turn, pid)
+        assert opened["plan_status"] == "pending" and turn.plan.confirmed_plan_id == pid
+        assert not opened["repositories"][0]["prepared"] and turn.workspace is None
+        assert await _open(db, turn, pid) == opened
+        turn.events.plan_changed.assert_called_once_with(pid)
+        other = _context(db)
+        await _invoke(db, other, "openWorkTask", target={"task_id": turn.task_id})
+        assert (await _record(db, other, pid))["code"] == "STEP_CLAIM_BLOCKED"
+        turn.plan = PlanState.restore(turn.plan.checkpoint())
+        running = await _record(db, turn, pid)
+        assert running["plan_status"] == turn.opened_task["plan_status"] == "executing"
+        assert (await _record(db, turn, pid))["code"] == "STEP_CLAIM_BLOCKED"
+        token = running["execution_token"]
+        assert (await _record(db, turn, pid, status="resume"))["execution_token"] == token
+        result = {"status": "done", "checks": [{"criterion": 1, "observation": "ok"}]}
+        assert (await _record(db, turn, pid, execution_token="old", **result))["code"] == "STEP_CLAIM_BLOCKED"
+        done = await _record(db, turn, pid, execution_token=token, **result)
+        assert done["plan_status"] == turn.opened_task["plan_status"] == "done"
+        assert (await _record(db, turn, pid, execution_token=token, **result))["idempotent"]
+        async with db.session() as sql:
+            plan = await sql.get(Plan, pid)
+            assert plan.started_at <= plan.finished_at and plan.status == "done"
+            assert (await dao.get_task_by_plan(sql, session=db.owner, plan_id=pid)).status == "active"
+
+
+async def test_publication_and_revision_require_new_authorization(tmp_path):
     async with _database(tmp_path) as (db, _):
         publisher = _context(db)
         tools, pid = await _publish(db, publisher)
-        turn = _context(db)
-        await tools["getPlanReference"].ainvoke({"plan_id": pid}, config=tool_config(turn))
-        assert "已更新为 pending" in await _status(tools, turn, pid, "confirm")
-        assert "已处于 pending" in await _status(tools, turn, pid, "confirm")
-        assert json.loads(await _status(tools, turn, pid, "start"))["code"] == "TASK_REQUIRED"
-        opened = await _invoke(db, turn, "openWorkTask", target={"plan_id": pid})
-        assert not opened["repositories"][0]["prepared"]
-        assert "已更新为 executing" in await _status(tools, turn, pid, "start")
-        assert "已处于 executing" in await _status(tools, turn, pid, "start")
-        assert turn.workspace is None
-
-
-async def test_open_before_confirmation_is_inert(tmp_path):
-    async with _database(tmp_path) as (db, _):
-        turn = _context(db)
-        tools, pid = await _publish(db, turn)
-        opened = await _invoke(db, turn, "openWorkTask", target={"plan_id": pid})
-        assert opened["plan_id"] == pid
-        turn.plan = PlanState.restore(turn.plan.checkpoint())
-        assert json.loads(await _status(tools, turn, pid, "confirm"))["code"] == "PLAN_CONFIRMATION_REQUIRED"
-        assert json.loads(await _status(tools, turn, pid, "start"))["ok"] is False
+        publisher.plan = PlanState.restore(publisher.plan.checkpoint())
+        assert (await _open(db, publisher, pid))["code"] == "PLAN_CONFIRMATION_REQUIRED"
         async with db.session() as sql:
-            assert await dao.plan_status(sql, session_id=db.owner.db_id, plan_id=pid) == "awaiting_confirmation"
-        turn = _context(db)
-        assert (await _invoke(db, turn, "openWorkTask", target={"plan_id": pid}))["task_id"] == opened["task_id"]
-        assert "已更新为 pending" in await _status(tools, turn, pid, "confirm")
-        turn.plan = PlanState.restore(turn.plan.checkpoint())
-        assert "已更新为 executing" in await _status(tools, turn, pid, "start")
-
-
-async def test_revision_invalidates_confirmation_and_cannot_be_reapproved_in_turn(tmp_path):
-    async with _database(tmp_path) as (db, _):
-        tools, pid = await _publish(db, _context(db))
-        old = _context(db)
-        editor = _context(db)
+            assert await dao.get_task_by_plan(sql, session=db.owner, plan_id=pid) is None
+        old, editor = _context(db), _context(db)
         await tools["create_plan"].ainvoke({"plan_id": pid, "title": "修订"}, config=tool_config(editor))
-        assert json.loads(await _status(tools, old, pid, "confirm"))["code"] == "PLAN_CHANGED"
+        assert (await _open(db, old, pid))["code"] == "PLAN_CHANGED"
         editor.restore_qa_view()
-        assert json.loads(await _status(tools, editor, pid, "confirm"))["code"] == "PLAN_CONFIRMATION_REQUIRED"
+        assert (await _open(db, editor, pid))["code"] == "PLAN_CONFIRMATION_REQUIRED"
         turn = _context(db)
-        assert "已更新为 pending" in await _status(tools, turn, pid, "confirm")
-        await _invoke(db, turn, "openWorkTask", target={"plan_id": pid})
+        await _open(db, turn, pid)
         async with db.session() as sql:
             (await sql.get(Plan, pid)).updated_at = datetime.now(UTC)
-        assert json.loads(await _status(tools, turn, pid, "start"))["code"] == "PLAN_CHANGED"
+        assert (await _record(db, turn, pid))["code"] == "PLAN_CHANGED"
         revised = json.loads(await tools["create_plan"].ainvoke(
             {"plan_id": pid, "title": "再次修订"}, config=tool_config(turn),
         ))
-        assert revised["status"] == "awaiting_confirmation"
-        assert json.loads(await _status(tools, turn, pid, "start"))["code"] == "PLAN_CONFIRMATION_REQUIRED"
+        assert revised["status"] == turn.opened_task["plan_status"] == "awaiting_confirmation"
+        assert (await _open(db, turn, pid))["code"] == "PLAN_CONFIRMATION_REQUIRED"
 
 
-async def test_confirmation_checks_session_and_start_checks_opened_task(tmp_path):
-    async with _database(tmp_path) as (db, uid):
+async def test_no_direct_actions_or_cross_task_confirmation(tmp_path):
+    async with _database(tmp_path) as (db, _):
         tools, pid = await _publish(db, _context(db))
         turn = _context(db)
-        turn.session = SimpleNamespace(db_id=db.owner.db_id, user_id=uid + 1)
-        assert json.loads(await _status(tools, turn, pid, "confirm"))["code"] == "SESSION_MISMATCH"
-        forged = _tools(db, db.owner.db_id, user_id=uid + 1)
-        assert json.loads(await _status(forged, turn, pid, "confirm"))["code"] == "PLAN_NOT_FOUND"
-        turn = _context(db)
-        assert "已更新为 pending" in await _status(tools, turn, pid, "confirm")
         await _invoke(db, turn, "openWorkTask", target={
             "document": {"session_repo_ids": [db.binding_id], "requirement": "文档"},
         })
-        assert json.loads(await _status(tools, turn, pid, "start"))["code"] == "TASK_MISMATCH"
-        turn = _context(db)
-        await _invoke(db, turn, "openWorkTask", target={"plan_id": pid})
-        turn.task_closed = True
-        assert json.loads(await _status(tools, turn, pid, "start"))["code"] == "TASK_REQUIRED"
+        for action in ("confirm", "start", "retry", "complete", "fail"):
+            assert json.loads(await _status(tools, turn, pid, action))["code"] == "INVALID_ARGUMENTS"
+        assert (await _open(db, turn, pid))["code"] == "TARGET_MISMATCH"
         async with db.session() as sql:
-            assert (await sql.get(Plan, pid)).status == "pending"
+            assert (await sql.get(Plan, pid)).status == "awaiting_confirmation"
 
 
 @pytest.mark.parametrize("terminal", ["done", "closed", "superseded"])
 async def test_terminal_plan_stays_terminal(tmp_path, terminal):
     async with _database(tmp_path) as (db, _):
-        tools, pid = await _publish(db, _context(db))
+        _, pid = await _publish(db, _context(db))
         async with db.session() as sql:
             await dao.set_plan_status(sql, pid, terminal, session_id=db.owner.db_id)
-        turn = _context(db)
-        for action in ("start", "retry", "confirm"):
-            assert json.loads(await _status(tools, turn, pid, action))["code"] == "INVALID_PLAN_STATE"
+        assert not (await _open(db, _context(db), pid))["ok"]
+        async with db.session() as sql:
+            assert (await sql.get(Plan, pid)).status == terminal
 
 
 async def test_retry_preserves_failure_budget_and_replan_requirement(tmp_path):
     async with _database(tmp_path) as (db, _):
-        tools, pid = await _publish(db, _context(db))
+        _, pid = await _publish(db, _context(db))
         turn = _context(db)
-        opened = await _invoke(db, turn, "openWorkTask", target={"plan_id": pid})
+        await _open(db, turn, pid)
         async with db.session() as sql:
             await dao.set_plan_status(sql, pid, "failed", session_id=db.owner.db_id)
             step = await sql.get(PlanStep, (pid, "S1"))
@@ -134,27 +144,25 @@ async def test_retry_preserves_failure_budget_and_replan_requirement(tmp_path):
             step.evidence = {"failure_run": turn.retry_scope, "failures": 3, "failure_reason": "broken"}
         resumed = _context(db)
         resumed.retry_scope = turn.retry_scope
-        await _invoke(db, resumed, "openWorkTask", target={"task_id": opened["task_id"]})
-        assert json.loads(await _status(tools, resumed, pid, "retry"))["code"] == "RETRY_LIMIT"
+        await _open(db, resumed, pid)
+        resumed.plan = PlanState.restore(resumed.plan.checkpoint())
+        assert (await _record(db, resumed, pid))["code"] == "STEP_BLOCKED"
         async with db.session() as sql:
             step = await sql.get(PlanStep, (pid, "S1"))
             step.evidence = {**step.evidence, "requires_replan": True}
         fresh = _context(db)
-        assert json.loads(await _status(tools, fresh, pid, "retry"))["code"] == "TASK_REQUIRED"
-        await _invoke(db, fresh, "openWorkTask", target={"plan_id": pid})
-        assert json.loads(await _status(tools, fresh, pid, "retry"))["code"] == "STEP_BLOCKED"
+        await _open(db, fresh, pid)
+        assert (await _record(db, fresh, pid))["code"] == "STEP_BLOCKED"
         async with db.session() as sql:
             step = await sql.get(PlanStep, (pid, "S1"))
             assert step.status == "failed" and not step.evidence.get("reset_history")
             step.evidence = {**step.evidence, "requires_replan": False}
-        assert "已更新为 pending" in await _status(tools, fresh, pid, "retry")
-        assert "已处于 pending" in await _status(tools, fresh, pid, "retry")
-        assert "已更新为 executing" in await _status(tools, fresh, pid, "start")
+        assert (await _record(db, fresh, pid))["plan_status"] == "executing"
         async with db.session() as sql:
             step = await sql.get(PlanStep, (pid, "S1"))
             [entry] = step.evidence["reset_history"]
             assert entry["evidence"]["failure_reason"] == "broken"
-            assert (await dao.get_task_by_plan(sql, session=db.owner, plan_id=pid)).status == "active"
+            assert (await sql.get(Plan, pid)).finished_at is None
 
 
 async def test_start_rechecks_repository_scope_and_dependencies(tmp_path):
@@ -162,19 +170,86 @@ async def test_start_rechecks_repository_scope_and_dependencies(tmp_path):
     from ai_coding_harness.db.models import PlanRepository
 
     async with _database(tmp_path) as (db, _):
-        tools, pid = await _publish(db, _context(db))
+        _, pid = await _publish(db, _context(db))
         turn = _context(db)
-        assert "已更新为 pending" in await _status(tools, turn, pid, "confirm")
         await _invoke(db, turn, "openWorkTask", target={"plan_id": pid})
         async with db.session() as sql:
             (await sql.get(PlanStep, (pid, "S1"))).depends_on = ["missing"]
-        assert json.loads(await _status(tools, turn, pid, "start"))["code"] == "INVALID_PLAN_DEPENDENCIES"
+        assert (await _record(db, turn, pid))["code"] == "INVALID_PLAN_DEPENDENCIES"
         async with db.session() as sql:
             (await sql.get(PlanStep, (pid, "S1"))).depends_on = []
             await add_binding(sql, session_id=db.owner.db_id, platform="gitee", owner="owner",
                               name="extra", url="https://gitee.com/owner/extra")
             extra = next(row for row in await list_bindings(sql, db.owner.db_id) if row.id != db.binding_id)
             sql.add(PlanRepository(plan_id=pid, session_repo_id=extra.id, position=2))
-        assert json.loads(await _status(tools, turn, pid, "start"))["code"] == "PLAN_REPOSITORY_MISMATCH"
+        assert (await _record(db, turn, pid))["code"] == "PLAN_REPOSITORY_MISMATCH"
         async with db.session() as sql:
             assert (await sql.get(Plan, pid)).status == "pending"
+
+
+async def test_failure_is_global_across_repositories(tmp_path):
+    from ai_coding_harness.db.dao.session_repositories import add_binding, list_bindings
+
+    async with _database(tmp_path) as (db, _):
+        async with db.session() as sql:
+            await add_binding(sql, session_id=db.owner.db_id, platform="gitee", owner="owner",
+                              name="extra", url="https://gitee.com/owner/extra")
+            db.owner.set_repositories(await list_bindings(sql, db.owner.db_id))
+        a, b = db.owner.repositories
+        tools = _tools(db, db.owner.db_id, user_id=db.owner.user_id)
+        pid = json.loads(await tools["create_plan"].ainvoke({
+            "title": "two", "content": "independent",
+            "steps": [{"step_id": name, "session_repo_id": key, "goal": name, "content_md": name,
+                       "done_criteria": ["test"]} for name, key in (("A", a), ("B", b))],
+        }))["plan_id"]
+        assert "已发布" in await _status(tools, _context(db), pid, "publish")
+        turn = _context(db)
+        await _open(db, turn, pid)
+        token = (await _record(db, turn, pid, "B", b))["execution_token"]
+        failed = await _record(db, turn, pid, "B", b, "failed", execution_token=token,
+                               failure_reason="conflict", requires_replan=True)
+        assert failed["plan_status"] == "executing"
+        token = (await _record(db, turn, pid, "A", a))["execution_token"]
+        done = await _record(db, turn, pid, "A", a, "done", execution_token=token,
+                             checks=[{"criterion": 1, "observation": "ok"}])
+        assert done["plan_status"] == turn.opened_task["plan_status"] == "failed"
+        assert turn.plan.confirmed_plan_id is None
+        assert (await _record(db, turn, pid, "B", b))["code"] == "STEP_CLAIM_BLOCKED"
+
+
+async def test_open_and_claim_rollback_do_not_publish_state(tmp_path, monkeypatch):
+    from ai_coding_harness.db.dao import structured_plans
+    from ai_coding_harness.server.turn import work_task_service
+
+    async with _database(tmp_path) as (db, _):
+        _, pid = await _publish(db, _context(db))
+        turn = _context(db)
+        turn.events = Mock()
+
+        def fail(*args, **kwargs):
+            raise ValueError("cannot publish")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(work_task_service, "task_descriptor", fail)
+            assert (await _open(db, turn, pid))["code"] == "BINDING_FAILED"
+        assert not turn.task_id and not turn.plan.confirmed_plan_id
+        turn.events.plan_changed.assert_not_called()
+        async with db.session() as sql:
+            assert (await sql.get(Plan, pid)).status == "awaiting_confirmation"
+            assert await dao.get_task_by_plan(sql, session=db.owner, plan_id=pid) is None
+        await _open(db, turn, pid)
+        start = structured_plans.start_attempt
+
+        def fail_after_claim(plan, step, **kwargs):
+            start(plan, step, **kwargs)
+            assert plan.status == "executing" and step.execution_token
+            fail()
+
+        monkeypatch.setattr(structured_plans, "start_attempt", fail_after_claim)
+        with pytest.raises(ValueError, match="cannot publish"):
+            await _record(db, turn, pid)
+        turn.events.plan_changed.assert_called_once_with(pid)
+        async with db.session() as sql:
+            assert (await sql.get(Plan, pid)).status == turn.opened_task["plan_status"] == "pending"
+            step = await sql.get(PlanStep, (pid, "S1"))
+            assert step.status == "pending" and step.execution_token is None

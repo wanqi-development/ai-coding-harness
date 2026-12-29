@@ -148,7 +148,7 @@ class ExistingTaskTarget(_OpenTarget):
 
 
 class PlanTaskTarget(_OpenTarget):
-    plan_id: PositiveInt = Field(description="已确定的方案编号")
+    plan_id: PositiveInt = Field(description="用户已授权实施或重试的方案编号")
 
 
 class PullRequestTaskTarget(_OpenTarget):
@@ -293,7 +293,7 @@ def build_work_task_tools(ctx: WorkTaskContext) -> list[BaseTool]:
 
     @tool(args_schema=OpenWorkTaskArgs)
     async def openWorkTask(target: WorkTaskTarget, runtime: ToolRuntime = None) -> str:
-        """唯一创建或复用并绑定任务的入口。目标明确时直接打开，目标不明确先用 getWorkTask 查询。不启动方案，不授予写权限。"""
+        """唯一创建或复用并绑定任务的入口。仅获用户授权实施或重试时按 plan_id 打开，待确认方案转 pending。查询用 getWorkTask，交付用 task_id。"""
         return await dispatch(runtime, target=target.model_dump())
 
     @tool(args_schema=RecoverTaskBranchArgs)

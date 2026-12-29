@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from graphlib import CycleError, TopologicalSorter
+from uuid import uuid4
 
 from sqlalchemy import case, func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -144,6 +145,28 @@ def reset_failed_step(step: PlanStep, *, reset_at: str) -> None:
         "reset_history": history,
         **{key: evidence[key] for key in ("failure_run", "failures") if key in evidence},
     }
+
+
+def start_attempt(plan: Plan, step: PlanStep, *, task_id: int | None, run_id: str | None) -> int:
+    """Caller owns the plan lock and has checked eligibility against the current graph."""
+    if plan.status in {"pending", "failed"}:
+        now = _now()
+        if plan.status == "failed":
+            plan.parallel_validation = None
+        plan.status, plan.started_at, plan.finished_at = "executing", now, None
+        if step.status == "failed":
+            reset_failed_step(step, reset_at=now.isoformat())
+    evidence = dict(step.evidence or {})
+    previous = evidence.get("attempts")
+    attempts = list(previous) if isinstance(previous, list) else []
+    number = len(attempts) + 1
+    attempts.append({"attempt": number, "status": "running"})
+    if task_id is not None:
+        evidence["claim"] = {"task_id": task_id, "run_id": run_id}
+    step.evidence = {**evidence, "attempts": attempts}
+    step.execution_token = uuid4().hex
+    step.status = "running"
+    return number
 
 
 def plan_document(plan: Plan, steps: Sequence[PlanStep]) -> str:

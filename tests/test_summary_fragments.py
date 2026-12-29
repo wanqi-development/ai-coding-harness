@@ -47,7 +47,6 @@ def test_complete_turns_take_precedence_over_internal_tool_batches():
     ("bind_and_publish_skill", {"name": "demo"}, {"name": "demo", "version": 2}),
     ("handoffTask", {"target_intent": "qa"}, "已交给「qa」形态完成，它回给你的结果：\n\nok"),
     ("updatePlanStatus", {"plan_id": 84, "action": "publish"}, "方案 #84 已发布。请用户查看"),
-    ("updatePlanStatus", {"plan_id": 84, "action": "complete"}, "方案 84 状态已更新为 done。"),
     ("closeWorkTask", {"task_id": 19}, {"ok": True, "task_id": 19, "status": "closed"}),
 ])
 def test_stage_requires_positive_receipt_and_complete_parallel_batch(name, args, receipt):
@@ -64,7 +63,7 @@ def test_stage_requires_positive_receipt_and_complete_parallel_batch(name, args,
     ("closeWorkTask", {"task_id": 19}, {"ok": False, "task_id": 19, "status": "closed"}),
     ("closeWorkTask", {"task_id": 19}, {"ok": True, "task_id": 20, "status": "closed"}),
     ("save_review", {}, "审查未保存：失败"),
-    ("updatePlanStatus", {"plan_id": 84, "action": "complete"}, "方案 85 状态已更新为 done。"),
+    ("updatePlanStatus", {"plan_id": 84, "action": "complete"}, "方案 84 状态已更新为 done。"),
     ("recordPlanStep", {"plan_id": 84, "step_id": "s1", "status": "running"},
      {"plan_id": 84, "step_id": "s1", "status": "running", "plan_status": "executing"}),
     ("execute", {}, "passed"), ("create_pr", {}, "PR 已创建，但登记失败"),
