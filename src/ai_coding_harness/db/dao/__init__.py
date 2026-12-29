@@ -86,6 +86,7 @@ from .repository_memory import (
     ensure_memory_base,
     finish_memory_update,
     get_memory_state,
+    reschedule_memory_update,
 )
 from .reviews import (
     findings_for,
@@ -203,6 +204,7 @@ __all__ = [
     "recent_user_summaries",
     "record_login_failure",
     "record_login_success",
+    "reschedule_memory_update",
     "reset_local_password",
     "review_payload",
     "revoke_auth_session",

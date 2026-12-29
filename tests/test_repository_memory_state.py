@@ -1,13 +1,14 @@
 """Storage contracts for baseline ownership and memory publication."""
 
 import asyncio
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 
 import pytest
 
 from ai_coding_harness.config import Settings
 from ai_coding_harness.db import dao
 from ai_coding_harness.db.models import RepositoryIdentity, User
+from ai_coding_harness.server.memory_read import claim_expired
 from ai_coding_harness.server.pull_tracking import PullTracker
 from tests.postgres_database import PostgresTestDatabase, postgres_url
 from tests.test_work_tasks import _database
@@ -86,3 +87,27 @@ async def test_concurrent_creation_and_stale_results(database):
         assert row.status == "refreshing"
         await dao.finish_memory_update(db, repository_id=1, version=refresh)
         assert row.commit_sha == "b" * 40 and row.status == "failed" and row.last_error
+
+
+async def test_writer_expiry_controls_reclaim_and_publication(database):
+    now = datetime.now(UTC)
+    async with database.session() as db:
+        row = await dao.ensure_memory_base(db, **BASE, user_id=1)
+        version = await dao.begin_memory_update(db, **BASE, version=0, claim_expires_at=now + timedelta(minutes=4))
+        row.updated_at = now - timedelta(days=1)
+        assert not claim_expired(row, 1)
+        expiry = now + timedelta(minutes=11)
+        await dao.reschedule_memory_update(db, repository_id=1, version=version, claim_expires_at=expiry)
+        assert row.claim_expires_at == expiry
+        row.claim_expires_at = now - timedelta(seconds=1)
+        await db.flush()
+        assert claim_expired(row, 9999)
+        with pytest.raises(ValueError, match="过期"):
+            await dao.finish_memory_update(db, repository_id=1, version=version, commit_sha="a" * 40)
+        await dao.finish_memory_update(db, repository_id=1, version=version)
+        assert row.claim_expires_at is None
+        next_version = await dao.begin_memory_update(db, **BASE, version=version, claim_expires_at=expiry)
+        with pytest.raises(ValueError, match="过期"):
+            await dao.reschedule_memory_update(db, repository_id=1, version=version, claim_expires_at=expiry)
+        await dao.finish_memory_update(db, repository_id=1, version=next_version, commit_sha="b" * 40)
+        assert row.claim_expires_at is None

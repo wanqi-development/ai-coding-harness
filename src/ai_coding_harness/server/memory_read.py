@@ -58,7 +58,9 @@ class MemoryRead:
 
 
 def claim_expired(state, timeout):
-    return state.updated_at <= datetime.now(UTC) - timedelta(seconds=timeout + 60)
+    # Only claims created before the migration use the old chat timeout.
+    expiry = state.claim_expires_at or state.updated_at + timedelta(seconds=timeout + 60)
+    return expiry <= datetime.now(UTC)
 
 
 async def _state(database, session, binding):

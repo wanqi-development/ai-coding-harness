@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from datetime import datetime
+
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -50,6 +52,7 @@ async def ensure_memory_base(
 
 async def begin_memory_update(
     db: AsyncSession, *, repository_id: int, base_ref: str, version: int,
+    claim_expires_at: datetime | None = None,
 ) -> int:
     """Return a generation number to fence delayed or duplicate results."""
     row = await get_memory_state(db, repository_id=repository_id, lock=True)
@@ -59,9 +62,28 @@ async def begin_memory_update(
         raise ValueError("仓库记忆正在更新。")
     row.version += 1
     row.status = "refreshing" if row.commit_sha else "initializing"
+    row.claim_expires_at = claim_expires_at
     row.last_error = None
     await db.flush()
     return row.version
+
+
+async def _active_claim(db: AsyncSession, repository_id: int, version: int) -> RepositoryMemoryState:
+    row = await get_memory_state(db, repository_id=repository_id, lock=True)
+    if not row or row.version != version or row.status not in ("initializing", "refreshing"):
+        raise ValueError("仓库记忆更新结果已过期。")
+    return row
+
+
+async def reschedule_memory_update(
+    db: AsyncSession, *, repository_id: int, version: int, claim_expires_at: datetime,
+) -> None:
+    """Only the current writer may change its expiry when switching modes."""
+    row = await _active_claim(db, repository_id, version)
+    if row.claim_expires_at is not None and row.claim_expires_at <= _now():
+        raise ValueError("仓库记忆更新结果已过期。")
+    row.claim_expires_at = claim_expires_at
+    await db.flush()
 
 
 async def finish_memory_update(
@@ -69,17 +91,18 @@ async def finish_memory_update(
     commit_sha: str | None = None,
 ) -> None:
     """Only a completed publication advances the repository baseline."""
-    row = await get_memory_state(db, repository_id=repository_id, lock=True)
-    if not row or row.version != version or row.status not in ("initializing", "refreshing"):
-        raise ValueError("仓库记忆更新结果已过期。")
+    row = await _active_claim(db, repository_id, version)
     if commit_sha is None:
         row.status = "failed"
         row.last_error = "仓库记忆更新失败"
     else:
         now = _now()
+        if row.claim_expires_at is not None and row.claim_expires_at <= now:
+            raise ValueError("仓库记忆更新结果已过期。")
         row.commit_sha = commit_sha
         row.initialized_at = row.initialized_at or now
         row.refreshed_at = now
         row.status = "ready"
         row.last_error = None
+    row.claim_expires_at = None
     await db.flush()

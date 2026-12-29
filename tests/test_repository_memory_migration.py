@@ -11,6 +11,31 @@ from alembic.script import ScriptDirectory
 from tests.postgres_database import postgres_url
 
 
+def test_claim_expiry_preserves_legacy_writer_on_upgrade_and_rollback():
+    scripts = ScriptDirectory(str(Path(__file__).resolve().parents[1] / "alembic"))
+    revision = scripts.get_revision("c847d3e2a651")
+    engine = sa.create_engine(postgres_url())
+    try:
+        with engine.begin() as db, Operations.context(MigrationContext.configure(db)):
+            for step in reversed(list(scripts.walk_revisions(head=revision.down_revision))):
+                step.module.upgrade()
+            q = db.exec_driver_sql
+            q("INSERT INTO repository_identities(id,platform,owner_key,name_key) VALUES (3,'github','team','demo')")
+            q("""INSERT INTO repository_memory_states(repository_id,base_ref,version,status)
+                 VALUES (3,'main',7,'initializing')""")
+            query = "SELECT version,status,updated_at FROM repository_memory_states"
+            old = q(query).one()
+            revision.module.upgrade()
+            assert q("SELECT claim_expires_at FROM repository_memory_states").scalar_one() is None
+            q("UPDATE repository_memory_states SET claim_expires_at=now()")
+            assert q("SELECT claim_expires_at FROM repository_memory_states").scalar_one().tzinfo
+            revision.module.downgrade()
+            assert "claim_expires_at" not in set(q("SELECT * FROM repository_memory_states").keys())
+            assert q(query).one() == old
+    finally:
+        engine.dispose()
+
+
 def test_upgrade_existing_pulls_and_rollback():
     scripts = ScriptDirectory(str(Path(__file__).resolve().parents[1] / "alembic"))
     revision = scripts.get_revision("da7b4e028c36")
