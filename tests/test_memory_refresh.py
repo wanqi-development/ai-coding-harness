@@ -3,8 +3,10 @@
 import asyncio
 import json
 import logging
+import shlex
 import shutil
 import subprocess
+import sys
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -70,6 +72,8 @@ async def repo(env, tmp_path, request, monkeypatch):  # noqa: F811 - pytest fixt
         return sha
 
     async def execute(script, **kwargs):
+        if sys.platform == "win32":
+            script = script.replace("python3 -I", shlex.quote(Path(sys.executable).as_posix()) + " -I")
         result = await asyncio.to_thread(
             subprocess.run, [shell, "-s"], cwd=tmp_path, input=script, text=True,
             capture_output=True, check=True,

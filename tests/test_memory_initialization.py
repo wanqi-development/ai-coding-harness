@@ -3,8 +3,10 @@
 import asyncio
 import base64
 import json
+import shlex
 import shutil
 import subprocess
+import sys
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
@@ -77,7 +79,7 @@ async def env(tmp_path, monkeypatch):
                 assert COMMIT in cmd
                 out = "\n".join(f"100644 blob {BLOB}\t{x}" for x in ("app.py", ".env", "credentials.py"))
             elif "cat-file" in cmd:
-                assert f"for oid in {BLOB};" in cmd
+                assert f"\n{BLOB}\nBLOBS" in cmd
                 out = BLOB + ":" + base64.b64encode(b"print('hello')").decode()
             else:
                 raise AssertionError(cmd)
@@ -230,7 +232,7 @@ async def test_unbound_and_review_only_calls_do_not_initialize(env):
 
 async def test_file_selection_is_limited_to_safe_tree_entries():
     listing = "\n".join(
-        [f"100644 blob {BLOB}\tapp{i}.py" for i in range(25)]
+        [f"100644 blob {BLOB}\tapp{i}.py" for i in range(81)]
         + [f"120000 blob {BLOB}\tlink.py", f"100644 blob {BLOB}\t.env"]
     )
     run = AsyncMock(return_value=SimpleNamespace(stdout=listing, exit_code=0))
@@ -310,6 +312,8 @@ async def test_git_snapshot_ignores_dirty_worktree_and_redacts_credentials(tmp_p
     (tmp_path / "app.py").write_text("local draft", encoding="utf-8")
 
     async def execute(script, **kwargs):
+        if sys.platform == "win32":
+            script = script.replace("python3 -I", shlex.quote(Path(sys.executable).as_posix()) + " -I")
         result = await asyncio.to_thread(
             subprocess.run, [shell, "-s"], cwd=tmp_path, input=script, text=True,
             capture_output=True, check=True,

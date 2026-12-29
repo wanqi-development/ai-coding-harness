@@ -43,6 +43,8 @@ class MemoryModel:
     def __init__(self, client, timeout: float):
         self.client = client
         self.timeout = timeout
+        self.profile = getattr(client, "profile", None)
+        self.max_tokens = getattr(client, "max_tokens", None)
 
     async def ainvoke(self, *args, **kwargs):
         async with asyncio.timeout(self.timeout):

@@ -16,7 +16,8 @@ from ai_coding_harness.tools.memory import (
     build_memory_tools,
 )
 
-from .memory_snapshot import MemorySnapshot, ask
+from .memory_requests import ask
+from .memory_snapshot import MemorySnapshot
 
 
 class Document(BaseModel):

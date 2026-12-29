@@ -9,7 +9,10 @@ from pydantic import BaseModel, ConfigDict, Field
 from ai_coding_harness.safety.redact import redact
 
 from .memory_draft import Document, Draft, validate_documents
-from .memory_snapshot import _LIMIT, _SHA, ask, run_git, source_tree
+from .memory_requests import ask, fits
+from .memory_snapshot import _SHA, run_git, source_tree
+
+_MAX_CHANGES = 24
 
 _INSTRUCTION = """根据目标分支实际变化修订中文仓库记忆。previous 为已有文档，changes 是路径对应的差异或新增、删除内容。
 仅输出 {"upsert":[完整文档],"delete":[{"kind":"feature","slug":"old","evidence":["变更路径"]}]}。
@@ -45,7 +48,7 @@ async def is_ancestor(sandbox, directory, old, new):
 
 async def _changes(sandbox, directory, before, after, terms):
     paths = sorted(p for p in before.keys() | after.keys() if before.get(p) != after.get(p))
-    if len(paths) > _LIMIT:
+    if len(paths) > _MAX_CHANGES:
         return None
     if not paths:
         return {}
@@ -86,10 +89,13 @@ async def revise_documents(sandbox, directory, old, new, previous, model, terms)
     if sum(len(d.content) for d in documents) + sum(len(c["text"]) for c in changes.values()) > 100_000:
         return None
     by_key = {(d.kind, d.slug): d for d in documents}
-    response = await ask(model, _INSTRUCTION, {
+    payload = {
         "from": old, "to": new, "changes": changes,
         "previous": [d.model_dump() for d in documents],
-    })
+    }
+    if not fits(model, _INSTRUCTION, payload):
+        return None
+    response = await ask(model, _INSTRUCTION, payload)
     patch = Patch.model_validate_json(response)
     used = set()
     for removal in patch.delete:
