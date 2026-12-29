@@ -27,6 +27,7 @@ class RefreshAttempt(BaseModel):
     version: int | None = None
     timed_out: bool = False
     updated: bool = False
+    previous_available: bool | None = None
 
     @property
     def failed(self) -> bool:

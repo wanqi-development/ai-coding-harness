@@ -170,6 +170,7 @@ def build_refresh_memory_tool(session, service, *, role: str) -> BaseTool:
                 status=result["status"], base_ref=result["base_ref"], updated=False,
                 mode=result["mode"], stage=result.get("stage"), timed_out=result.get("timed_out", False),
                 target_sha=result.get("commit_sha"), reused=result.get("reused", False),
+                previous_available=result.get("previous_available"),
             )
         return json.dumps({"session_repo_id": session_repo_id, **result}, ensure_ascii=False)
 

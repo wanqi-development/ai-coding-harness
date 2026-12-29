@@ -58,11 +58,16 @@ def reply(data):
 
 
 @pytest.fixture
-async def env(tmp_path):
+async def env(tmp_path, monkeypatch):
     async with _database(tmp_path) as (db, user_id):
         session = db.owner
         repo = session.repo
         settings = Settings(_env_file=None, gitee_base_branch="main")
+        async def get_branch(*, branch, **kwargs):
+            return {"name": branch, "commit": {"sha": COMMIT}}
+
+        remote = SimpleNamespace(get_branch=get_branch)
+        monkeypatch.setattr("ai_coding_harness.server.repository_memory._platform_client", lambda *_: remote)
         store = InMemoryStore()
         key = memory_store_key(repo.platform.value, repo.owner, repo.repo)
         sandbox = Mock()
@@ -201,7 +206,7 @@ async def test_timeout_releases_initialization_claim(env):
         await asyncio.Event().wait()
 
     env.model.ainvoke.side_effect = wait
-    env.settings.model_primary_timeout_seconds = 1
+    env.settings.memory_initial_timeout_seconds = 1
     assert await env.service.ensure_initialized(env.session, env.runtime, "qa") == "unavailable"
     async with env.db.session() as db:
         assert (await dao.get_memory_state(db, repository_id=env.rid)).status == "failed"

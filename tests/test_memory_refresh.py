@@ -239,7 +239,14 @@ async def test_manual_rebuild_uses_one_fixed_snapshot(repo, case):
         sha = repo.old
     else:
         sha = repo.commit("a" * 9000 if case == "large_diff" else "new_login()")
-    repo.model.ainvoke.return_value = reply(response())
+
+    async def generate(*args, **kwargs):
+        row = await state(repo)
+        assert row.status == "refreshing"
+        assert 640 < (row.claim_expires_at - datetime.now(UTC)).total_seconds() <= 660
+        return reply(response())
+
+    repo.model.ainvoke.side_effect = generate
     result = await manual_refresh(repo, unbound(repo), force_rebuild=case == "forced")
     assert result["ok"] and result["updated"]
     assert result["mode"] == ("forced" if case == "forced" else "rebuild")
@@ -247,6 +254,7 @@ async def test_manual_rebuild_uses_one_fixed_snapshot(repo, case):
     prompt = json.loads(repo.model.ainvoke.await_args.args[0][1].content)
     assert prompt["commit"] == sha and "changes" not in prompt
     assert (await state(repo)).commit_sha == sha
+    assert (await state(repo)).claim_expires_at is None
 
 
 async def test_manual_invalid_patch_cannot_fall_back_to_full_generation(repo):
@@ -382,7 +390,7 @@ async def test_concurrent_refresh_reclaim_and_late_result_fenced(repo):
         assert await repo.refresh() == {repo.rid: "busy"}
         async with repo.db.session() as db:
             row = await dao.get_memory_state(db, repository_id=repo.rid, lock=True)
-            row.updated_at = datetime.now(UTC) - timedelta(days=2)
+            row.claim_expires_at = datetime.now(UTC) - timedelta(days=2)
             await db.flush()
         repo.model.ainvoke.side_effect = None
         assert await repo.refresh() == {repo.rid: "ready"}
@@ -462,7 +470,7 @@ async def test_refresh_timeout_releases_claim_without_acknowledging(repo, caplog
         await wait.wait()
 
     repo.service.workspaces.resolve_repository_base.side_effect = stalled
-    repo.settings.model_primary_timeout_seconds = 1
+    repo.settings.memory_auto_timeout_seconds = 1
     assert await repo.refresh() == {repo.rid: "unavailable"}
     assert entered.is_set()
     assert "status=timeout" in caplog.text and "failure_stage=fetch" in caplog.text

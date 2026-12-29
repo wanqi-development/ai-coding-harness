@@ -210,7 +210,7 @@ async def test_refresh_timeout_does_not_retry_generation_on_next_model_call(env)
     async def slow(*args, **kwargs):
         await asyncio.Event().wait()
 
-    env.settings.model_primary_timeout_seconds = 1
+    env.settings.memory_model_timeout_seconds = 1
     env.model.ainvoke.side_effect = slow
     turn = TurnContext(env.session, env.runtime, TurnRequest())
     failed = await refresh(env, turn)
@@ -292,7 +292,7 @@ async def test_repository_locks_and_failures_are_independent(env):  # noqa: F811
         assert other_result["updated"]
     finally:
         release.set()
-    assert (await blocked)["details"]["stage"] == "resolve_base"
+    assert (await blocked)["details"]["stage"] == "fetch"
     assert (await refresh(env, turn))["details"]["reused"]
     assert (await refresh(env, turn, session_repo_id=other))["reused"]
     env.model.ainvoke.assert_awaited_once()
