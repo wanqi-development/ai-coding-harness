@@ -23,7 +23,7 @@ async def test_failed_overview_logs_first_field_without_leaking_response_or_chan
     prepare(repo)
     plan = outline()
     plan["modules"][0]["slug"] = "PRIVATE-MODEL-TEXT"
-    plan["domains"][0]["summary"] = "x" * 481
+    plan["domains"][0]["summary"] = "  "
     repo.model.ainvoke.return_value = AIMessage(
         content=json.dumps(plan), response_metadata={"finish_reason": "stop", "other": "PRIVATE-METADATA"},
     )

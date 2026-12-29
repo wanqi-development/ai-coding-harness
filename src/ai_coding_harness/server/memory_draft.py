@@ -16,7 +16,7 @@ from ai_coding_harness.tools.memory import (
     build_memory_tools,
 )
 
-from .memory_overview import build_overview
+from .memory_overview import build_overview, fit_summaries
 from .memory_requests import ask, fits, parallel
 from .memory_snapshot import MemorySnapshot
 
@@ -92,7 +92,7 @@ async def _generate_groups(model, snapshot, terms, outline):
                 "domain_ids": [d.slug for d in outline.domains],
                 "evidence": [topic.model_dump() for topic in topics],
             }
-            if not fits(model, _GROUP_PROMPT, payload):
+            if not fit_summaries(model, _GROUP_PROMPT, payload, payload["overview"]["evidence"], step=name):
                 raise ValueError("分组证据超出文档生成预算。")
         for path in paths:
             if path not in supplied:

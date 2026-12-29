@@ -70,7 +70,9 @@ flowchart TD
 4. 其余仓库由 `memory_overview.py` 分组提炼超预算材料，再汇总模块、领域标识和来源。按需生成基础与架构、业务领域与功能、契约及工程三组文档。共享总览，同一份补充原文只分配给一个出稿组。一个逻辑轮次内跨仓库最多同时调用 3 次记忆模型。
 5. 每组核验文档类型、证据和标识。合并后核验必备文档、同名冲突、领域引用与敏感内容，再通过现有模板在临时 Store 渲染。最多 40 份文档，每份最多 20 条来源，主索引最多 6000 字符，目录和文件双向核对。任一组失败即取消并等待其余调用结束，整批通过后才发布。
 
-证据提炼和总览在解析时丢弃未声明的字段，包括 `engineering` 条目中多出的 `slug`。这些字段不会传给后续出稿组。模块和领域仍须提供有效的 `slug`，必填字段、类型、长度、数量、来源和敏感内容校验保持不变。文件选择、分组草稿、最终文档和增量补丁仍拒绝未声明的字段。
+证据提炼和总览在解析时丢弃未声明的字段，包括 `engineering` 条目中多出的 `slug`。模块和领域仍须提供有效的 `slug`。文件选择、分组草稿、最终文档和增量补丁仍拒绝未声明的字段。
+
+中间证据和总览的摘要建议控制在 480 字以内。平台先对完整摘要核验非空、来源和敏感内容，再按下一次请求的实际输入预算决定是否截断。预算足够就保留全文。出稿时若共享总览过大，先保留全局标识与本组证据。仍超预算时，按序列化请求估算可用长度，只缩短较长的摘要并在末尾加 `…`，保留全部标识和来源路径。若结构化字段和非空摘要仍放不下，提炼阶段继续按原规则分组，无法再缩减或无法出稿时停止发布。正式文档的长度限制保持不变。
 
 ## 模型降级与熔断
 
@@ -131,6 +133,7 @@ flowchart TD
 - `duration_ms` 包含排队耗时。排查时用 `status` 和 `failure_stage` 区分远端核验 `resolve_base`、拉取 `fetch`、增量 `revise`、取材 `snapshot`、总览 `overview`、分组 `groups`、小仓出稿 `generate`、渲染 `render`、发布 `publish` 和确认 `acknowledge`。刷新日志不记录地址、分支名、标题、凭据、原始异常、代码或模型正文。
 - 刷新抛出异常时，同一行追加 `error_type`、`field`、`reason` 和 `error_count`。校验失败只展示首个问题的字段路径和原因码。数组下标从 0 开始，`$` 表示根节点，未知字段名显示为 `<unknown>`。
 - 在 `failure_stage=overview` 时，`failure_step=summarize` 表示分批提炼，`failure_step=outline` 表示总览生成。优先检查 `reason`，如 `json_invalid`、`unknown_source` 或 `duplicate_slug`。模型提供的结束原因仅记录已知值，`finish_reason=length` 或 `max_tokens` 可辅助判断输出截断，`-` 表示无可用信息。
+- 在 `ai_coding_harness.server.memory_overview` 中查看 `repository_memory summary_trim`。每次截断仅记录请求步骤、受影响的条数和该请求全部摘要截断前后的字符总数。
 - 手动失败查看 `details.stage`、`timed_out`、`base_ref`、`target_sha`、`previous_available` 和 `reused`。旧版可用性为空表示尚未核实。发布或确认中断时只报告未确认，下一轮先核对回执。
 
 参见[记忆模板](repo-memory-template.md)、[验收清单](repository-memory-acceptance.md)与[工作区设计](task-workspace-design.md)。

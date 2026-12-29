@@ -17,7 +17,7 @@
 python -m pytest -q -rs tests/test_memory_refresh.py tests/test_memory_reconcile.py tests/test_repo_memory_sync.py tests/test_repository_base.py tests/test_work_task_binding.py tests/test_target_scope.py tests/test_work_task_lifecycle.py
 python -m pytest -q -rs tests/test_memory_deadline_regression.py tests/test_memory_groups.py tests/test_memory_snapshot.py tests/test_manual_memory.py tests/test_direct_workspace_binding.py tests/test_turn_collector.py tests/test_interrupted_record.py tests/test_turn_pull_sync.py tests/test_repository_memory_read.py tests/test_memory_initialization.py tests/test_memory_timeout.py tests/test_memory_route.py tests/test_repository_memory_migration.py tests/test_repository_memory_state.py tests/test_memory_tool.py tests/test_model_adapters.py tests/test_llm_config.py
 python -m pytest -q -rs tests/test_memory_lifecycle.py tests/test_tool_registry.py tests/test_profiles.py tests/test_prompts.py tests/test_pull_requests.py tests/test_pr_workspace.py tests/test_interrupts.py tests/test_git_approvals.py tests/test_resources.py tests/test_workspace_runtime.py tests/test_model_fallback.py
-python -m pytest -q -rs tests/test_memory_fallback.py tests/test_circuit.py tests/test_memory_diagnostics.py
+python -m pytest -q -rs tests/test_memory_fallback.py tests/test_circuit.py tests/test_memory_diagnostics.py tests/test_memory_summary_budget.py
 python scripts/check_prompts.py
 npm.cmd --prefix frontend test
 ```
@@ -67,6 +67,7 @@ try {
 | 同轮失败 | 同仓后续手动请求包含原失败阶段，强制请求也不重试。下一轮可重新尝试且不继承强制标志。其他仓库不受影响 |
 | 手动优先 | 明确且唯一的手动目标跳过轮首自动检查和本轮隐式初始化，等待主控调用。多仓有歧义时不推断目标或强制重建 |
 | 分组生成 | 检查超过 600 条候选路径、大文件后段中文、二进制过滤及模型窗口约束。多仓模型峰值不超过 3，分组失败取消其余调用并等待结束，旧版和通知不变 |
+| 中间摘要 | 第 6 条证据和工程总览摘要超过 480 字时，预算允许则保留全文。超预算时只截断摘要，保留来源和标识。摘要末尾含敏感信息时仍拒绝，正式文档长度约束不变 |
 | 模型降级 | 模拟总览连接失败。主模型只调用一次，备用完成总览与三组文档，只发布一次。下一次增量重新判断路由。检查取材遵守主备较小输入预算 |
 | 并行与熔断 | 并行请求保留已成功结果，排队请求在触发降级后直接使用备用。三个主请求连续失败触发共享熔断，备用失败保留旧版，同轮不再生成 |
 | 审批与通知 | 恢复后重新核验仓库绑定，读取最新正文。同一版本不重复通知。独立 Store 已提交且业务确认中断时，下轮核验回执后只补确认 |
