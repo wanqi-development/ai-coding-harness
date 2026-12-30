@@ -448,6 +448,7 @@ class TestPrompts:
         prompt = build_main_prompt("https://gitee.com/o/r.git")
         assert "委派 reviewer" in prompt
         assert "用户明确要求" in prompt and "comment_pr" in prompt
+        assert "REVIEW_VERSION_MISMATCH" in prompt and "不得自动重审" in prompt
         assert "openWorkTask" in prompt
 
     def test_orchestrate_reviews_and_fixes_through_the_same_crew(self) -> None:

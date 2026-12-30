@@ -879,6 +879,9 @@ REVIEWING_PROMPT = """
   主控向用户回报 review_id、主要发现、未覆盖范围和检视的版本。
 - 仅要求审查时保持只读。明确授权修复后，由 Coding 的实施流程处理。
 - 用户明确要求把本轮审查结论发布到 PR 时，主控调用 `comment_pr` 时传入同一 session_repo_id、PR 编号和 review_id。
+- 若返回 REVIEW_VERSION_MISMATCH，明确告知评论未发布，列出 PR 编号、审查提交和最新提交，
+  询问是否基于最新提交重新审查。等用户确认后再委派 Reviewer 获取新快照并独立保存新报告。
+  无法核验时说明已知审查版本和失败原因。不得自动重审、重发或绕过版本校验。
 """
 
 REVIEW_TARGET_PROMPT = """## 本轮的审查目标与版本
