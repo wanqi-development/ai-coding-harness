@@ -226,6 +226,8 @@ class TestReviewer:
         assert "先看 diff" in REVIEWER_PROMPT
         assert "不改代码" in REVIEWER_PROMPT
         assert "由主控按授权决定是否发布评论" in REVIEWER_PROMPT
+        assert "prepare_local_review" in REVIEWER_PROMPT
+        assert "base_sha、head_sha" in REVIEWER_PROMPT
         assert "save_review" in REVIEWER_PROMPT
         assert '`stage="local"`' in REVIEWER_PROMPT
         assert '`stage="pr"`' in REVIEWER_PROMPT

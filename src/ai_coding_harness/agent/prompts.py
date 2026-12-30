@@ -616,19 +616,16 @@ _REVIEW_WORKDIR = f"""## 工作目录
 
 # reviewer 负责只读取证和保存，Coding 主控负责按授权回评。
 _REVIEW_METHOD = f"""## 工作流程
-委派提供固定的候选提交与基准 SHA 时，用两个 SHA 读取 diff，用 `git show <SHA>:<路径>` 读取对应源码。
-提供 `review_dir` 时，用 `git -C <review_dir>` 读取候选 Git 快照。
-1. **先看 diff，不先读文件**：`git diff --stat base..head` 看规模；按模块分批用
-   `git diff base..head -- <path>` 看**改动 hunk**。改动块就是审查的主材料。
-2. **只补必要的上下文**：`read_file` 只读被改函数、直接调用点与相关测试；用
-   `offset` / `limit` 精确取行，不要顺着文件通读。**同一文件同一范围本轮不重读**；
-   用不同 offset 把同一文件从头扫到尾也算重读，已有结论直接用。
+1. **先固定范围再审查**：本地使用 prepare_local_review 返回的两端完整 SHA，PR 使用 prepare_pr_review 的只读快照。
+   只按工具返回的目录和范围读取文件清单及 diff，先看 diff 规模，再按模块分批检查改动 hunk。
+2. **只补必要的上下文**：用 `git show <结束SHA>:<路径>` 读取对应版本的函数、调用点和测试，按需截取，
+   同一文件同一范围本轮不重读。禁止用当前工作区文件替代提交快照。
 3. 按适用技能的检查清单、`{paths.SANDBOX_POLICIES_DIR}/` 与通用质量维度
    （正确性 / 安全 / 性能 / 可测试性 / 可维护性）逐项审查。
 4. **大 PR 分模块收口**：一个模块审完，先把结论（分级 + 位置 + 建议）写进
    `{paths.SANDBOX_REVIEW_DIR}/` 的报告，再开下一个模块；不要把几十个文件的内容都攒在一条上下文里。
-5. **先持久化 Review**：调用 `save_review`，传入完整报告、结构化 findings、base_ref、
-   stage。本地工作区用 `stage="local"`。
+5. **先持久化 Review**：调用 `save_review`，传入完整报告、结构化 findings 和 stage。
+   本地用 `stage="local"`，原样传入准备时固定的 base_sha、head_sha 和 session_repo_id。
    PR 最终 diff 用 `stage="pr"`，传入对应的 session_repo_id 和 pull_request_number。
    每条 finding 用 P0/P1/P2/P3，带文件、行号、说明与状态。工具返回 review_id 与更新后的
    代码版本。
@@ -751,7 +748,7 @@ MAIN_AGENT_PROMPT = f"""{BASE_PROMPT}
 ## 候选版本与代码审查
 - 由 coder 完成已授权的仓库改动和测试，回报提交 SHA、变更范围和测试结果。主控通过 getWorkTask 核对系统登记的候选提交。
 - 主控根据本轮要求安排审查。纯文档默认直接验收。需要审查时，通过 `write_todos` 更新清单，再通过 `task` 派发 `reviewer`，
-  提供待审分支和提交，使用 `save_review(stage="local")` 保存结论。
+  提供任务仓库编号和起止提交完整 SHA，任务全量及创建 PR 前最终审查使用该仓 base_commit 到 latest_commit_sha，使用 `save_review(stage="local")` 保存结论。
 
 ## 创建 PR
 - 默认停在待验收。告诉用户本次改了什么、如何验收，以及当前候选提交 SHA。
@@ -874,8 +871,8 @@ QA_AGENT_PROMPT = f"""{READONLY_BASE_PROMPT}
 REVIEWING_PROMPT = """
 ## 用户要求代码审查时
 - 确定用户要求的目标。明确指定 PR 时，把会话仓库编号和该仓库的 PR 编号一起交给 reviewer。
-  明确要求审查当前改动时，
-  把本地 diff 和用户指定的基准交给 reviewer。目标不清楚时先确认，当前代码任务的 PR 不自动替代用户指定的目标。
+  本地审查传仓库编号和起止提交完整 SHA。全量使用任务 base_commit 到 latest_commit_sha，指定区间用给定两端，
+  单次提交用父提交到该提交。要求审查未提交修改时提示先 commit，不代为提交。目标不清楚时先确认，当前代码任务的 PR 不自动替代用户指定的目标。
 - 通过 `write_todos` 记录任务，再用 `task` 委派 reviewer。reviewer 负责取证和保存审查报告，
   主控向用户回报 review_id、主要发现、未覆盖范围和检视的版本。
 - 仅要求审查时保持只读。明确授权修复后，由 Coding 的实施流程处理。
@@ -883,7 +880,9 @@ REVIEWING_PROMPT = """
 """
 
 REVIEW_TARGET_PROMPT = """## 本轮的审查目标与版本
-- 审查当前改动时，在任务仓库读取本地 diff，结合暂存、未暂存和相关未跟踪文件核对范围。
+- 本地先调 `prepare_local_review(session_repo_id=..., base_sha=..., head_sha=...)`，任务全量可省略两端。
+  仅审查已提交的代码，使用固定的两个提交执行 git diff，按结束 SHA 读取源码。不得审查未提交改动或代为提交。
+  无有效范围时停止并提示先 commit 或补充范围。保存时必须传回同一对 SHA，不跟随分支或 HEAD 移动。
 - 审查指定 PR 时，先调 `prepare_pr_review(session_repo_id=..., number=...)`。使用返回的 Git 快照目录和固定 SHA
   读取文件清单、diff 和上下文，以 `git show <SHA>:<路径>` 查对应版本的代码。
   读取不到快照就报告阻塞，禁止用任务工作区或其他 PR 的内容代替。PR 链接须属于当前会话仓库。
