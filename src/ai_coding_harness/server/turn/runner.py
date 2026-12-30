@@ -22,7 +22,6 @@ from ai_coding_harness.server.output_run_context import current_logical_run
 from ai_coding_harness.session.manager import SessionManager
 
 from .approvals import ApprovalStore
-from .changes import TurnChanges
 from .clarify import TurnClarifications
 from .collector import TurnStreamCollector
 from .continuation import TurnContinuation
@@ -46,7 +45,6 @@ class TurnExecutor:
         settings: Settings,
         manager: SessionManager,
         approvals: ApprovalStore,
-        changes: TurnChanges,
         clarifications: TurnClarifications,
         records: TurnRecords,
         usage: TurnUsage,
@@ -61,7 +59,7 @@ class TurnExecutor:
             manager=manager, approvals=approvals, records=records, usage=usage, database=database,
         )
         self._finalizer = TurnFinalizer(
-            manager=manager, changes=changes, clarifications=clarifications, records=records, usage=usage,
+            manager=manager, clarifications=clarifications, records=records, usage=usage,
         )
 
     async def execute(

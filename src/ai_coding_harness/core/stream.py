@@ -24,9 +24,6 @@ from ai_coding_harness.safety.redact import redact
 TODO_TOOL = "write_todos"
 # 委派子智能体的工具（``run_log`` 也认这一个名字）
 TASK_TOOL = "task"
-#: 建 PR 的工具名。收尾时要拿它的入参（base / head）去本地缓存算「这一轮改了什么」——
-#: 那是**这一轮的 PR 自己声明的**两边，比回头猜「最新那个 PR」可靠。
-CREATE_PR_TOOL = "create_pr"
 
 # 中间件自己的模型调用会带上这个 metadata 键（值是一次性随机 token，见
 # ``langchain/agents/middleware/internal_call_transformer.py``）。langchain 靠

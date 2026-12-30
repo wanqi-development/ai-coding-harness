@@ -49,7 +49,6 @@ from ai_coding_harness.server.resources import (
     workspace_path,
 )
 from ai_coding_harness.server.turn.common import (
-    _CHANGES_MAX_FILES,
     WORKSPACE_ERROR_MESSAGE,
     load_plan_payload,
 )
@@ -59,6 +58,7 @@ from ai_coding_harness.tools.pr_client import PrLookupError, pull_summary
 
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/sessions", tags=["resources"])
+_CHANGES_MAX_FILES = 200
 _CACHE_HEADERS = {"Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff"}
 
 

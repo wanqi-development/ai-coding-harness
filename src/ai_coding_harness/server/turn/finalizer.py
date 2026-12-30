@@ -13,7 +13,6 @@ from ai_coding_harness.safety.redact import redact
 from ai_coding_harness.session.context import Session
 from ai_coding_harness.session.manager import SessionManager
 
-from .changes import TurnChanges
 from .clarify import TurnClarifications
 from .execution import TurnExecution
 from .graph_runner import TurnGraphState
@@ -32,12 +31,12 @@ def _round_deliveries(context):
         for (repo_id, number), delivery in state.deliveries.items():
             binding = context.session.get_repository(binding_id)
             if binding.repository_id == repo_id:
-                yield binding_id, {**delivery, "session_repo_id": binding_id, "repository_id": repo_id,
-                                   "repository": binding.full_name, "pr_number": number}
+                yield {**delivery, "session_repo_id": binding_id, "repository_id": repo_id,
+                       "repository": binding.full_name, "pr_number": number}
         if state.refs and not state.deliveries:
-            yield binding_id, {"refs": state.refs, "pr_number": state.number}
+            yield {"refs": state.refs, "pr_number": state.number}
     if context.pr.refs:
-        yield None, {"refs": context.pr.refs, "pr_number": context.pr.number}
+        yield {"refs": context.pr.refs, "pr_number": context.pr.number}
 
 
 class TurnFinalizer:
@@ -45,33 +44,14 @@ class TurnFinalizer:
         self,
         *,
         manager: SessionManager,
-        changes: TurnChanges,
         clarifications: TurnClarifications,
         records: TurnRecords,
         usage: TurnUsage,
     ) -> None:
         self._manager = manager
-        self._changes = changes
         self._clarifications = clarifications
         self._records = records
         self._usage = usage
-
-    async def _delivery_records(self, context, *, compare=True):
-        deliveries, diffs = [], []
-        for key, delivery in _round_deliveries(context):
-            deliveries.append(delivery)
-            if not compare:
-                continue
-            scoped = context.session.for_repository(key) if key is not None else context.session
-            changes = await self._changes.for_round(scoped, delivery["refs"])
-            if changes is not None:
-                if "repository_id" in delivery:
-                    changes = {**changes, **{k: v for k, v in delivery.items() if k != "refs"}}
-                diffs.append(changes)
-        # Preserve the single-diff shape for existing history and resource viewers.
-        if len(diffs) > 1:
-            return deliveries, {**diffs[0], "additional": diffs[1:]}
-        return deliveries, diffs[0] if diffs else None
 
     async def record_interrupted(
         self,
@@ -81,7 +61,7 @@ class TurnFinalizer:
         started_at: float,
         exc: Exception | None = None,
         stop: TurnStop | None = None,
-    ) -> dict[str, Any] | None:
+    ) -> None:
         context, intent, terms = execution.context, execution.intent, execution.terms
         session = context.session
         log_turn_calls(context.accounting, interrupted=True)
@@ -93,7 +73,6 @@ class TurnFinalizer:
             session, intent, graph.collector.run_log, accounting=context.accounting,
             interrupted=True, model_role=graph.profile.form,
         )
-        deliveries, changes = await self._delivery_records(context, compare=exc is not None or stop is not None)
         self._usage.log_cost(session, intent, usage, chars=len(result.text))
         await self._records.record_interrupted(
             session,
@@ -106,11 +85,9 @@ class TurnFinalizer:
             closing=stop.marker if stop is not None else None,
             extra=stop.extra if stop is not None else None,
             usage=usage,
-            changes=changes,
-            deliveries=deliveries,
+            deliveries=list(_round_deliveries(context)),
             elapsed_ms=_elapsed_ms(started_at),
         )
-        return changes
 
     async def finish(
         self,
@@ -123,9 +100,7 @@ class TurnFinalizer:
     ) -> AsyncIterator[dict[str, Any]]:
         context, intent, terms = execution.context, execution.intent, execution.terms
         if (stop := context.guard.aborted) is not None:
-            changes = await self.record_interrupted(execution, graph, started_at=started_at, stop=stop)
-            if changes is not None:
-                yield {"type": "changes", "changes": changes}
+            await self.record_interrupted(execution, graph, started_at=started_at, stop=stop)
             yield {"type": "ai", "content": stop.marker}
             return
 
@@ -151,13 +126,8 @@ class TurnFinalizer:
             extra["clarification"] = clarification_frame
         if clarification_frame is None and (parts := result.record_parts(text, terms)):
             extra["parts"] = parts
-        # 「这一轮改了什么」：只有本轮**建过 PR** 才算数（用户口径：这就是「写完 + 提了 PR」的场景）。
-        # 算不出来（本地没缓存过这个仓库 / 缺分支）就整块不出现 —— 宁可不显示，也不显示半份。
-        deliveries, changes = await self._delivery_records(context)
-        if deliveries:
+        if deliveries := list(_round_deliveries(context)):
             extra["deliveries"] = deliveries
-        if changes is not None:
-            extra["changes"] = changes
         if (checkpoint_id := await self._completed_checkpoint_id(graph)) is not None:
             extra["completed_checkpoint_id"] = checkpoint_id
         record_id = await self._records.record(
@@ -167,8 +137,6 @@ class TurnFinalizer:
             yield {"type": "ai", "content": text}
         if clarification_frame is not None:
             yield {"type": "clarification", "clarification": clarification_frame}
-        if changes is not None:
-            yield {"type": "changes", "changes": changes}
         # 最后把这一轮的账推给前端：**落在正文之后**，这样它贴在回复末尾（前端按顺序处理帧），
         # 也不必让用户刷新页面才看到本轮的消耗与上下文压力。落库那份与这一帧同源。
         yield {
@@ -212,7 +180,7 @@ class TurnFinalizer:
             return result
         labels = [
             f"{item.get('repository', '')} PR #{item['pr_number']}".strip()
-            for _, item in _round_deliveries(context) if item["pr_number"] is not None
+            for item in _round_deliveries(context) if item["pr_number"] is not None
         ]
         if labels:
             return f"本轮关联 {'、'.join(labels)}，可查看交付记录。"

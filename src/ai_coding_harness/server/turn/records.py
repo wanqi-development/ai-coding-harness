@@ -177,7 +177,6 @@ class TurnRecords:
         closing: str | None = None,
         extra: Mapping[str, Any] | None = None,
         usage: dict[str, Any] | None = None,
-        changes: Mapping[str, Any] | None = None,
         deliveries: list[dict] | None = None,
         elapsed_ms: int | None = None,
     ) -> None:
@@ -216,10 +215,6 @@ class TurnRecords:
             fields["elapsed_ms"] = max(0, int(elapsed_ms))
         if deliveries:
             fields["deliveries"] = deliveries
-        if changes is not None:
-            # 中止前已经建成的 PR 仍要展示改动（2026-10-20：reviewer 触发循环守卫后
-            # 整块「本轮改动」消失，用户以为功能没了）
-            fields["changes"] = changes
         if has_todos or progress:
             # 有 parts 时前端按 parts 回放、content 整段被忽略，标记得补进块序列尾部
             fields["parts"] = [

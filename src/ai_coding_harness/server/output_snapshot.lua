@@ -16,7 +16,7 @@ if kind == 'stream_reset' then redis.call('HSET', snapshot, 'complete', '0') end
 -- other resource IDs and could overwrite the initial plan record link.
 local slot = nil
 if kind == 'usage' or kind == 'todos' or kind == 'tool' or
-   kind == 'plan' or kind == 'review' or kind == 'changes' then
+   kind == 'plan' or kind == 'review' then
     slot = 'latest:' .. kind
 end
 local index = slot and redis.call('HGET', snapshot, slot) or false

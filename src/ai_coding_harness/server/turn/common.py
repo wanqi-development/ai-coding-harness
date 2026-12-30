@@ -1,9 +1,7 @@
 """Server 轮次编排的共享常量与小工具。"""
 
 
-import json
 import logging
-from collections.abc import Mapping
 from typing import Any
 
 from ai_coding_harness.agent.llm import (
@@ -126,31 +124,6 @@ def _main_model(
 #: 跑动中重发 usage 帧的最小间隔（秒）。工具调用密集的轮次里每帧几百字节，
 #: 不节流会让同一条消息在一秒内重渲染几十次；0.5 秒对「看着它长」已经足够。
 _USAGE_FRAME_MIN_GAP = 0.5
-
-#: 改动的文件清单最多列这么多条（超出只报总数）：一轮改上百个文件更像事故而不是成果，
-#: 界面上也不该为它铺一屏。
-_CHANGES_MAX_FILES = 200
-
-
-def _pr_refs(raw: Any) -> dict[str, str] | None:
-    """从 ``create_pr`` 的**入参**里取 ``base`` / ``head`` —— 两个都缺就返回 ``None``。
-
-    拿入参而不是去查 PR 列表：这一轮的 PR 是这一轮建的，入参就是它自己的声明（没有歧义，
-    也不用多打一次平台接口）。v3 的工具入参有时是 dict、有时是一段 JSON 字符串
-    （与 ``subagent_name`` 同一个坑），两种都认。
-    """
-    data: Any = raw
-    if isinstance(raw, str):
-        try:
-            data = json.loads(raw)
-        except ValueError:
-            return None
-    if not isinstance(data, Mapping):
-        return None
-    base = str(data.get("base") or "").strip()
-    head = str(data.get("head") or "").strip()
-    return {"base": base, "head": head} if base and head else None
-
 
 def _redacted_todos(items: list[dict], terms: tuple[str, ...]) -> list[dict]:
     """待办树脱敏：主项和它的 children 都得过，漏一层等于没做。

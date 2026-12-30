@@ -75,7 +75,7 @@ async def test_closing_executor_preserves_snapshots_only_after_approval(monkeypa
     for key in (1, 2):
         context.repository_pr[key] = PrState(review_snapshot_dirs={f"/review/{key}-a", f"/review/{key}-b"})
     executor = TurnExecutor(
-        settings=Settings(_env_file=None), manager=Mock(), approvals=Mock(), changes=Mock(),
+        settings=Settings(_env_file=None), manager=Mock(), approvals=Mock(),
         clarifications=Mock(), records=Mock(), usage=Mock(),
     )
     calls = []
@@ -120,7 +120,7 @@ async def test_graph_approval_saves_paused_output_before_done():
     approvals = Mock(bind_interrupt=AsyncMock(return_value={"id": "approval-1"}))
     records = Mock(save_output_snapshot=AsyncMock(return_value=1))
     executor = TurnExecutor(
-        settings=Settings(_env_file=None), manager=Mock(), approvals=approvals, changes=Mock(),
+        settings=Settings(_env_file=None), manager=Mock(), approvals=approvals,
         clarifications=Mock(), records=records, usage=Mock(snapshot=Mock(return_value={})),
     )
     agent = Mock(astream_events=AsyncMock(return_value=PausingStream()))
@@ -162,7 +162,7 @@ async def test_pause_and_resume_keep_distinct_executions_under_one_logical_run(m
 
         context = turn_context(session=SimpleNamespace(db_id=session_id, public_id=thread))
         executor = TurnExecutor(
-            settings=Settings(_env_file=None), manager=Mock(_checkpointer=None), approvals=Mock(), changes=Mock(),
+            settings=Settings(_env_file=None), manager=Mock(_checkpointer=None), approvals=Mock(),
             clarifications=Mock(), records=Mock(record=AsyncMock(), save_output_snapshot=AsyncMock()),
             usage=Mock(snapshot=Mock(return_value={})), database=database,
         )

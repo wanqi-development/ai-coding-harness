@@ -270,10 +270,10 @@ def test_an_interrupted_round_keeps_the_usage_on_the_record() -> None:
     assert fields["usage"]["interrupted"] is True
 
 
-async def test_an_interrupted_round_keeps_changes_on_the_record(
+async def test_an_interrupted_round_keeps_deliveries_on_the_record(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """中止前已经建成的 PR 仍要留改动清单（2026-10-20 reviewer 触发守卫那轮）。"""
+    """中止前已创建的 PR 保留交付记录。"""
     service = TurnRecords(database=SimpleNamespace())
     captured: dict[str, Any] = {}
 
@@ -283,11 +283,7 @@ async def test_an_interrupted_round_keeps_changes_on_the_record(
         captured.update(extra)
 
     monkeypatch.setattr(service, "record", fake_record)
-    changes = {
-        "base": "master",
-        "head": "feature/x",
-        "files": [{"path": "a.java", "added": 1, "deleted": 0, "status": "A"}],
-    }
+    deliveries = [{"pr_number": 8, "refs": {"base": "master", "head": "feature/x"}}]
 
     await service.record_interrupted(
         _session(),
@@ -297,10 +293,11 @@ async def test_an_interrupted_round_keeps_changes_on_the_record(
         (),
         closing="〔已中止：同一工具重复调用，本轮未取得进展〕",
         extra={"aborted": "repeated_tool"},
-        changes=changes,
+        deliveries=deliveries,
     )
 
-    assert captured["changes"] == changes
+    assert captured["deliveries"] == deliveries
+    assert "changes" not in captured
     assert captured["aborted"] == "repeated_tool"
     assert captured["partial"] is True
 
