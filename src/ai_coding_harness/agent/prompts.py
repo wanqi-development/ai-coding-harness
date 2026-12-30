@@ -688,7 +688,7 @@ MAIN_AGENT_PROMPT = f"""{BASE_PROMPT}
   - **派发实施**：pending、已获重试授权的 failed 和 executing 均可派发。工作区由系统按需准备，
     用 `get_plan(plan_id, key="content")` 核对概要和进度。把原编号、涉及的仓库和授权交给 Coder，由 Coder 读取步骤和全局约束。
     续跑时由 Coder 核验遗留的 running 步骤。全部步骤验收后方案自动转 done，提交、推送和 PR 另按授权处理。
-    多仓方案用 `getPlanDelivery(plan_id)` 汇总各仓验收和 PR，按返回顺序建议合并。
+    多仓方案各仓验收后可独立创建 PR，登记顺序不限。用 `getPlanDelivery(plan_id)` 汇总各仓验收和 PR，按返回顺序建议合并。
     同一轮只打开一个任务，任务内各仓库分别使用返回的工作区路径。
     用户只要求提交、推送或登记 PR 时，不重新实施、不重置原方案步骤。
   planner 的方案正文和步骤留在方案库。规划回合只把摘要、编号和待确认事项带回对话。

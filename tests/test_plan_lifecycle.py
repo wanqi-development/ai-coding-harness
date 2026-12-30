@@ -245,7 +245,8 @@ async def _deliver_completed_plan(db, monkeypatch, pid, task_id):
     assert delivery.opened_task["plan_status"] == "done" and not delivery.plan.confirmed_plan_id
     monkeypatch.setattr(git, "reconcile_git", AsyncMock())
     rows = delivery.opened_task["repositories"]
-    for number, row in enumerate(rows, 1):
+    # Register B before A. Scheduling order is only a recommendation for PR creation.
+    for number, row in enumerate(reversed(rows), 1):
         key = row["session_repo_id"]
         scoped = db.owner.for_repository(key)
         branch, sha = f"topic-{key}", str(number) * 40
@@ -273,7 +274,12 @@ async def _deliver_completed_plan(db, monkeypatch, pid, task_id):
                                    config=tool_config(delivery))
         assert "PR 已创建" in receipt
         assert row["pull_request_id"] == delivery.task.pull_request_id and row["pr_state"] == "open"
-        assert [r["pr_number"] for r in rows] == ([1, None] if number == 1 else [1, 2])
+        assert [r["pr_number"] for r in rows] == ([None, 1] if number == 1 else [2, 1])
+        async with db.session() as sql:
+            stages = await git.list_repository_stages(sql, session_id=scoped.db_id, plan_id=pid)
+            assert {s.binding.id for s in stages if s.delivered} == {
+                r["session_repo_id"] for r in rows if r["pr_number"]
+            }
     async with db.session() as sql:
         task = await dao.get_task_by_plan(sql, session=db.owner, plan_id=pid)
         assert task.status == "active" and (await sql.get(Plan, pid)).status == "done"
