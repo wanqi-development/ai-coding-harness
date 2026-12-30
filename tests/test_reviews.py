@@ -50,7 +50,7 @@ from tests.turn_context import tool_config, turn_context
 
 
 @asynccontextmanager
-async def _database(tmp_path: Path):
+async def _database(tmp_path: Path, platform="gitee"):
     engine = create_async_engine(postgres_url())
     factory = async_sessionmaker(engine, expire_on_commit=False)
     async with engine.begin() as connection:
@@ -76,7 +76,7 @@ async def _database(tmp_path: Path):
         await session.flush()
         session_id = row.id
         await add_binding(
-            session, session_id=row.id, platform="gitee", owner="owner", name="repo", url="https://gitee.com/owner/repo",
+            session, session_id=row.id, platform=platform, owner="owner", name="repo", url=f"https://{platform}.com/owner/repo",
         )
         db.owner = Session.from_row(row)
         db.owner.repositories = repository_index(await list_bindings(session, row.id))
@@ -397,12 +397,18 @@ async def test_create_pr_uses_only_task_and_submission_from_current_session(
 
     monkeypatch.setattr("ai_coding_harness.tools.git.reconcile_git", AsyncMock())
     calls: list[str] = []
-    pull_data = {"number": 8, "state": "open", "html_url": "https://example/pr/8"}
+    pull_data = {"number": 8, "state": "open", "html_url": "https://example/pr/8",
+                 "head": {"ref": "feature/x", "sha": "a" * 40}, "base": {"ref": "master"}}
 
     class _Client:
         async def find_open_pull(self, *, head, base):
             calls.append("find")
             return pull_data if existing else None
+
+        async def get_pull(self, *, owner, repo, number):
+            assert (owner, repo, number) == ("owner", "repo", 8)
+            calls.append("verify")
+            return pull_data
 
         async def create_pr(self, *, title, head, base, body):
             assert (head, base) == ("feature/x", "master")
@@ -488,7 +494,6 @@ async def test_create_pr_uses_only_task_and_submission_from_current_session(
         assert current == expected
         current.clear()
         current["session_repo_id"] = db.binding_id
-        monkeypatch.setattr(git_mod, "refresh_task_pulls", AsyncMock(return_value={db.binding_id: pull_id}))
         reused = await create.ainvoke({"title": "t", "task_id": task_id, "body": "b"}, config=tool_config(context))
         assert "直接复用" in reused and current == expected
         assert other_row == {"session_repo_id": db.binding_id + 1}
@@ -515,7 +520,83 @@ async def test_create_pr_uses_only_task_and_submission_from_current_session(
 
     assert ("PR 已存在，直接复用" if existing else "PR 已创建") in allowed
     assert context.pr.number == 8
-    assert calls == (["find"] if existing else ["find", "create"])
+    assert calls == (["find"] if existing else ["find", "create"]) + ["verify", "verify"]
+
+
+async def test_pr_first_response_conflict_is_visible_even_if_tip_returns_to_expected():
+    initial = {"number": 7, "head": {"ref": "topic", "sha": "b" * 40}}
+    fresh = {"number": 7, "head": {"ref": "topic", "sha": "a" * 40}, "base": {"ref": "main"}, "state": "open"}
+    tracker = SimpleNamespace(fetch=AsyncMock(return_value=fresh))
+    data, issue = await git_mod._verify_delivery_pull(
+        tracker, 7, initial, head="topic", base="main", expected="a" * 40, detail="PR #7",
+    )
+    assert data == fresh and "PR_VERSION_CHANGED" in issue
+    assert "b" * 40 in issue and "a" * 40 in issue
+
+
+@pytest.mark.parametrize("platform", ["github", "gitee"])
+@pytest.mark.parametrize("existing", [False, True])
+async def test_task_pr_version_checks(tmp_path, monkeypatch, platform, existing):
+    expected, moved = "a" * 40, "b" * 40
+    async with _database(tmp_path, platform) as (db, sid):
+        async with db.session() as sql:
+            task = await dao.create_work_task(
+                sql, session=db.owner, session_repo_id=db.binding_id, title="task",
+                requirement_summary="feature", base_ref="main", branch="topic",
+            )
+            await dao.append_task_submission(
+                sql, session=db.owner, session_repo_id=db.binding_id, task_id=task.id,
+                commit_sha=expected, head_sha=expected, branch="topic", base_ref="main", summary="change",
+            )
+        raw = {"number": 17, "state": "open", "html_url": "https://example.org/pull/17",
+               "head": {"ref": "topic", "sha": expected}, "base": {"ref": "main"}}
+        changed = {**raw, "head": {"ref": "topic", "sha": moved}}
+        client = SimpleNamespace(
+            find_open_pull=AsyncMock(return_value=raw if existing else None),
+            create_pr=AsyncMock(return_value=raw), get_pull=AsyncMock(return_value=changed),
+        )
+        monkeypatch.setattr(git_mod, "build_git_client", lambda *_: client)
+        check = AsyncMock(side_effect=TimeoutError())
+        monkeypatch.setattr(git_mod, "reconcile_git", check)
+        tool = next(t for t in build_pr_tools(
+            Settings(_env_file=None), db.owner.repo, database=db, session_id=sid,
+            work_task_ctx=WorkTaskContext(db, db.owner),
+        ) if t.name == "create_pr")
+        context = turn_context(session=db.owner, task=TaskContext(sid, db.binding_id, "/test", task_id=task.id))
+        async def invoke():
+            return await tool.ainvoke({"title": "t", "body": "b", "task_id": task.id}, config=tool_config(context))
+
+        assert expected in await invoke()
+        check.side_effect = None
+        for tip in ("", moved, expected):
+            async with db.session() as sql:
+                row = await dao.get_task_repository(sql, session=db.owner, session_repo_id=db.binding_id, task_id=task.id)
+                row.latest_head_sha = tip
+            if tip != expected:
+                result = await invoke()
+                assert expected in result and (tip or "分支不存在") in result
+                client.find_open_pull.assert_not_awaited()
+                client.create_pr.assert_not_awaited()
+        assert check.await_args.kwargs["expected_commit"] == expected
+        if platform == "github":
+            client.get_pull.side_effect = git_mod.PrLookupError("unavailable")
+        result = await invoke()
+        assert expected in result and "#17" in result and "请用户确认" in result
+        assert ("PR_VERSION_UNKNOWN" if platform == "github" else moved) in result
+        assert context.task.pull_request_id and not context.pr.number
+        async with db.session() as sql:
+            pull = await sql.get(PullRequest, context.task.pull_request_id)
+            assert pull.head_sha == ("" if platform == "github" else moved)
+            assert pull.synced_head_sha == expected
+        client.get_pull.side_effect = None
+        assert moved in await invoke()
+        client.get_pull.return_value = raw
+        assert "直接复用" in await invoke()
+        client.get_pull.side_effect = git_mod.PrLookupError("unavailable")
+        result = await invoke()
+        assert expected in result and "PR_VERSION_UNKNOWN" in result
+        assert client.create_pr.await_count == int(not existing)
+        client.find_open_pull.assert_awaited_once()
 
 
 async def test_create_pr_rejects_task_and_submission_ref_mismatch_before_remote(

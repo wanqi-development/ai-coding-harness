@@ -19,7 +19,7 @@ def _sha(value):
     return value
 
 
-async def reconcile_git(database, turn, *, remote=False):
+async def reconcile_git(database, turn, *, remote=False, expected_commit=None):
     """Serialize observations and updates for a task repository, including late receipts."""
     workspace = turn.workspace
     task = workspace.task
@@ -51,6 +51,8 @@ async def reconcile_git(database, turn, *, remote=False):
                         session.for_repository(binding.id).repo.web_url, base, task.pr_number is not None)
         check = guard.command() + "git rev-parse --verify HEAD"
         head = _sha(await run(check))
+        if expected_commit is not None and (head != expected_commit or row.latest_commit_sha != expected_commit):
+            raise ValueError(f"候选提交 {expected_commit} 与工作区 {head} 或最新任务提交 {row.latest_commit_sha} 不一致。")
         tracking_ref = shlex.quote("refs/remotes/origin/" + row.branch)
         history = await run(f"""git merge-base --is-ancestor {base} {head}
 git rev-parse --verify --quiet {tracking_ref} || echo missing
@@ -99,7 +101,10 @@ echo END""")
         submissions = await dao.submissions_for(db, task.task_id, task.session_repo_id)
         if remote:
             ref = "refs/heads/" + row.branch
-            output = await run(f"git ls-remote --refs origin {shlex.quote(ref)}")
+            try:
+                output = await run(f"git ls-remote --refs origin {shlex.quote(ref)}")
+            except (ValueError, OSError, TimeoutError, RuntimeError) as exc:
+                raise ValueError(f"远端分支 {row.branch} 查询失败，当前提交 {head}。") from exc
             tip = ""
             if output:
                 value, name = output.split("\t")

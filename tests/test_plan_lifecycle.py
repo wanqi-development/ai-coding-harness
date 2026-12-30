@@ -259,7 +259,8 @@ async def _deliver_completed_plan(db, monkeypatch, pid, task_id):
             "number": number, "state": "open", "html_url": f"{scoped.repo.web_url}/pulls/{number}",
             "head": {"ref": branch, "sha": sha}, "base": {"ref": "main"}, "title": "change",
         }
-        client = SimpleNamespace(find_open_pull=AsyncMock(return_value=None), create_pr=AsyncMock(return_value=remote))
+        client = SimpleNamespace(find_open_pull=AsyncMock(return_value=None), create_pr=AsyncMock(return_value=remote),
+                                 get_pull=AsyncMock(return_value=remote))
         monkeypatch.setattr(git, "build_git_client", lambda *_, client=client: client)
         pr = next(tool for tool in git.build_pr_tools(
             Settings(_env_file=None), scoped.repo, database=db, session_id=scoped.db_id,

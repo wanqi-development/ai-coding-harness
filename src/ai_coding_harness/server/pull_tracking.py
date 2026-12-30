@@ -95,8 +95,8 @@ class PullTracker:
     repo_url: str = ""
     repo_dir: str | None = None
 
-    async def _fetch(self, number: int) -> dict:
-        """Read the exact PR in this session's repository; refresh the local mirror."""
+    async def fetch(self, number: int) -> dict:
+        """Read the exact PR before deciding which facts to persist."""
         try:
             raw = await self.client.get_pull(owner=self.repo.owner, repo=self.repo.repo, number=number)
         except httpx.HTTPError as exc:
@@ -109,7 +109,7 @@ class PullTracker:
         return raw
 
     async def lookup(self, number: int) -> tuple[dict, PullRequest]:
-        raw = await self._fetch(number)
+        raw = await self.fetch(number)
         return raw, await self.record(raw)
 
     async def record(
@@ -151,7 +151,7 @@ class PullTracker:
                 break
             except PullConflict as exc:
                 # The transaction has released its locks before any network I/O.
-                check = await self._fetch(number)
+                check = await self.fetch(number)
                 if (attempt == 2 or pull_state(check) != fields["state"] or pull_head(check) != pull_head(raw)):
                     raise PrLookupError(f"PR #{number} 两次核验结果不一致，保留原状态。") from exc
                 fields["confirmed_version"] = exc.version

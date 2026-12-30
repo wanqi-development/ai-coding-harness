@@ -27,10 +27,10 @@ from ai_coding_harness.db import Database, dao
 from ai_coding_harness.db.dao.session_repositories import RepositoryBinding
 from ai_coding_harness.db.models import PullRequest
 from ai_coding_harness.server.git_receipts import reconcile_git
+from ai_coding_harness.server.pr_workspace import pull_head
 from ai_coding_harness.server.plan_delivery import list_repository_stages
 from ai_coding_harness.server.pull_tracking import (
     PullTracker,
-    refresh_task_pulls,
     resolve_pull_repository,
 )
 from ai_coding_harness.tools.gitee_client import GiteeClient
@@ -41,6 +41,7 @@ from ai_coding_harness.tools.pr_client import (
     _format_pr,
     _format_pr_comments,
     _format_pr_list,
+    pull_state,
 )
 from ai_coding_harness.tools.repository_args import RepositoryArgs
 from ai_coding_harness.tools.work_task import WorkTaskContext
@@ -103,6 +104,35 @@ class GetPullRequestArgs(RepositoryArgs):
     model_config = ConfigDict(extra="forbid")
     source: str = Field(description="当前会话已绑定的仓库地址、owner/repo 或 PR 链接。")
     state: str = Field(default="all", description="仓库 PR 状态筛选，open / closed / merged / all。")
+
+
+async def _verify_delivery_pull(
+    tracker: PullTracker, number: int, data: dict, *, head: str, base: str, expected: str, detail: str,
+) -> tuple[dict, str | None]:
+    """Verify a newly created or discovered PR before recording the delivery."""
+    first_sha = pull_head(data)[1]
+    try:
+        async with asyncio.timeout(10):
+            fresh = await tracker.fetch(number)
+    except (PrLookupError, TimeoutError, ValueError, OSError):
+        fresh = None
+    actual = pull_head(fresh)[1] if fresh else ""
+    if not actual:
+        # An initial response can identify the PR but cannot prove the current version.
+        pending = {**data, "head": {"ref": pull_head(data)[0] or head}}
+        observed = f"首次响应提交 {first_sha}。" if first_sha else ""
+        return pending, tool_error("PR_VERSION_UNKNOWN", f"{detail}{observed}无法查询最新提交，未确认交付，请用户确认。")
+    if actual != expected:
+        return fresh, tool_error("PR_VERSION_MISMATCH", f"{detail}PR 最新提交 {actual} 与当前提交不一致，"
+                                 "未确认交付，请用户确认。")
+    target = fresh.get("base")
+    if (pull_head(fresh)[0] != head or not isinstance(target, dict) or target.get("ref") != base
+            or pull_state(fresh) != "open"):
+        return fresh, tool_error("PR_VERSION_MISMATCH", f"{detail}PR 最新提交 {actual}，分支或状态不符，请用户确认。")
+    if first_sha and first_sha != expected:
+        return fresh, tool_error("PR_VERSION_CHANGED", f"{detail}首次响应提交 {first_sha}，"
+                                 f"复查提交 {actual}，请用户确认版本变化。")
+    return fresh, None
 
 
 def _publish_task_pull(turn: TurnContext, task_id: int, key: int, pull: PullRequest) -> None:
@@ -230,7 +260,7 @@ def build_pr_tools(
     ) -> str:
         """在代码平台（Gitee / GitHub，按本会话仓库所在平台）上创建 Pull Request。
 
-        幂等：若该 head → base 已有**未关闭**的 PR，则直接复用并返回它的编号与链接，
+        幂等：若该 head → base 已有**未关闭**的 PR，则核验版本后复用并返回编号与链接，
         不会新建重复 PR（因此无需先自己查一遍）。
 
         Args:
@@ -241,13 +271,13 @@ def build_pr_tools(
             body: PR 描述（改动内容、原因、验证结果）。
         """
         context = current_turn()
-        active_repo, active_client, _active_tracker = delivery_target()
+        active_repo, active_client, tracker = delivery_target()
         if active_repo is None or active_client is None:
             return tool_error("REPOSITORY_MISMATCH", "当前轮次没有匹配的仓库工作区，PR 工具未执行。")
         state = context.pr if context else None
         bound = context.task if context else None
         work_task_id: int | None = None
-        pushed_sha = ""
+        label = pushed_sha = ""
         if work_task_ctx is not None:
             if context is None or context.session.db_id != session_id:
                 return tool_error("SESSION_MISMATCH", "当前轮次没有匹配的会话，PR 创建未执行。")
@@ -256,32 +286,35 @@ def build_pr_tools(
             active_task = context.task
             if active_task is None or active_task.task_id != task_id:
                 return tool_error("PR_CREATE_BLOCKED", "创建 PR 被拒绝：任务与本轮绑定不一致。")
+            async with work_task_ctx.database.session() as db:
+                initial = await dao.get_task_repository(
+                    db, session=context.session, session_repo_id=active_task.session_repo_id, task_id=task_id,
+                )
+                if not initial or initial.task.plan_id != active_task.plan_id:
+                    return tool_error("PR_CREATE_BLOCKED", f"创建 PR 被拒绝：当前仓库没有任务 #{task_id}。")
+                expected = initial.latest_commit_sha
+                linked_pull = initial.pull
+            if not expected:
+                return tool_error("PR_CREATE_BLOCKED", "任务还没有候选提交，请先核对当前 commit。")
+            label = f"{active_repo.owner}/{active_repo.repo} {initial.branch}，当前提交 {expected}"
+            if linked_pull:
+                label += f"，已关联 PR #{linked_pull.number} {linked_pull.url}"
+                if linked_pull.state != "open":
+                    return tool_error("PR_CREATE_BLOCKED", f"{label} 已结束，不自动创建替代 PR。")
             try:
-                links = await refresh_task_pulls(work_task_ctx.database, context.session,
-                                                 task_id=task_id, settings=settings, binding_id=active_task.session_repo_id)
-                if links and links.get(active_task.session_repo_id):
-                    async with work_task_ctx.database.session() as db:
-                        row = await dao.get_task_repository(
-                            db, session=context.session, session_repo_id=active_task.session_repo_id, task_id=task_id,
-                        )
-                        if row is None or not row.pull or row.pull.id != links[active_task.session_repo_id]:
-                            return tool_error("PR_CREATE_BLOCKED", "创建 PR 被拒绝：关联 PR 已变化。")
-                        if row.pull.state != "open":
-                            return tool_error("PR_CREATE_BLOCKED", f"关联 PR #{row.pull.number} 已结束，不自动创建替代 PR。")
-                        pull = row.pull
-                    _publish_task_pull(context, task_id, active_task.session_repo_id, pull)
-                    return f"PR 已存在，直接复用：{pull.url}（编号 {pull.number}，未新建）"
-                await reconcile_git(work_task_ctx.database, context, remote=True)
+                await reconcile_git(work_task_ctx.database, context, remote=True, expected_commit=expected)
             except ValueError as exc:
-                return tool_error("PR_CREATE_BLOCKED", f"创建 PR 被拒绝：{exc}")
-            except Exception:  # noqa: BLE001 - fail closed without exposing credentials
-                return tool_error("PR_CREATE_BLOCKED", "创建 PR 被拒绝：无法核验工作区和远端提交。")
+                return tool_error("PR_CREATE_BLOCKED", f"{label}。未创建 PR，{exc} 请用户确认。")
+            except Exception:  # noqa: BLE001 - never expose sandbox errors
+                return tool_error("PR_CREATE_BLOCKED", f"{label}。未创建 PR，无法核验工作区或远端提交，请用户确认。")
             async with work_task_ctx.database.session() as db:
                 row = await dao.get_task_repository(
                     db, session=context.session, session_repo_id=active_task.session_repo_id, task_id=task_id,
                 )
                 if row is None or row.task.plan_id != active_task.plan_id:
                     return tool_error("PR_CREATE_BLOCKED", f"创建 PR 被拒绝：当前仓库没有任务 #{task_id}。")
+                if row.pull_request_id != initial.pull_request_id or row.latest_commit_sha != expected:
+                    return tool_error("PR_CREATE_BLOCKED", f"{label}。任务提交或关联 PR 已变化，请用户确认。")
                 submissions = await dao.submissions_for(db, row.task_id, row.session_repo_id)
                 if active_task.plan_id is not None:
                     if state is None or (
@@ -303,10 +336,26 @@ def build_pr_tools(
                 return tool_error("PR_CREATE_BLOCKED", "创建 PR 被拒绝：任务分支与当前方案工作区不一致。")
             if not submissions:
                 return tool_error("PR_CREATE_BLOCKED", "创建 PR 被拒绝：任务还没有 coder 提交记录。")
-            if not row.latest_head_sha or not row.latest_commit_sha:
-                return tool_error("PR_CREATE_BLOCKED", "创建 PR 被拒绝：任务缺少已验证的 commit/head。")
-            if row.latest_head_sha != row.latest_commit_sha:
-                return tool_error("PR_CREATE_BLOCKED", "创建 PR 被拒绝：最新提交还没有成功 push。")
+            if linked_pull:
+                try:
+                    async with asyncio.timeout(10):
+                        raw, pull = await tracker.lookup(linked_pull.number)
+                except Exception:  # noqa: BLE001 - cached PR data is not verification
+                    return tool_error("PR_VERSION_UNKNOWN", f"{label}。查询失败，无法确认 PR 最新提交，请用户确认。")
+                if pull.id != linked_pull.id or pull.state != "open":
+                    return tool_error("PR_CREATE_BLOCKED", f"{label}。关联已变化或 PR 已结束，不自动创建替代 PR。")
+                actual = pull_head(raw)[1]
+                if not actual:
+                    return tool_error("PR_VERSION_UNKNOWN", f"{label}。平台未返回 PR 提交，请用户确认。")
+                if (actual != expected or pull.head_sha != expected or row.latest_head_sha != expected
+                        or (pull.head_ref, pull.base_ref) != (row.branch, row.base_ref)):
+                    return tool_error("PR_VERSION_MISMATCH", f"{label}。PR 提交 {actual}，远端分支提交 "
+                                      f"{row.latest_head_sha or '不存在'}，版本或分支不一致，未确认交付，请用户确认。")
+                _publish_task_pull(context, task_id, active_task.session_repo_id, pull)
+                return f"PR 已存在，直接复用：{pull.url}（编号 {pull.number}，未新建）"
+            if row.latest_head_sha != expected:
+                return tool_error("PR_CREATE_BLOCKED", f"{label}，远端提交 {row.latest_head_sha or '分支不存在'}。"
+                                  "未创建 PR，请用户确认版本差异。")
             if not row.branch or not row.base_ref:
                 return tool_error("PR_CREATE_BLOCKED", "创建 PR 被拒绝：任务缺少 branch/base_ref。")
             latest = next((s for s in submissions if s.commit_sha == row.latest_commit_sha), None)
@@ -326,22 +375,37 @@ def build_pr_tools(
             return tool_error("PR_CREATE_BLOCKED", "创建 PR 被拒绝：head 与 base 不能相同。")
         try:
             existing = await active_client.find_open_pull(head=head, base=base)
-        except (httpx.HTTPError, PrLookupError):
-            return tool_error("PR_CREATE_BLOCKED", "查询已有 PR 失败，未创建新 PR。")
+        except (httpx.HTTPError, PrLookupError, TimeoutError, ValueError):
+            detail = f"{label}。" if work_task_id else ""
+            return tool_error("PR_CREATE_BLOCKED", f"{detail}查询已有 PR 失败，未创建新 PR，请用户确认。")
         data = existing
         if data is None:
             try:
                 data = await active_client.create_pr(title=title, head=head, base=base, body=body)
             except httpx.HTTPStatusError as exc:
                 return tool_error("PR_CREATE_BLOCKED", f"创建 PR 失败：HTTP {exc.response.status_code}")
-        if "error" in data:
+            except (httpx.RequestError, TimeoutError):
+                return tool_error("PR_CREATE_UNKNOWN", f"{label} 创建请求未收到回执，请用户确认平台状态，勿重复创建。")
+        if not isinstance(data, dict) or "error" in data:
             return tool_error("PR_CREATE_BLOCKED", "创建 PR 失败，平台返回异常。")
-        number = int(data.get("number") or 0)
+        try:
+            number = int(data.get("number") or 0)
+        except (ValueError, TypeError):
+            number = 0
+        issue = None
+        if work_task_id is not None:
+            if number <= 0:
+                return tool_error("PR_LINK_FAILED", f"{label}。平台返回的 PR 编号无效，请确认平台状态，勿重复创建。")
+            action = "已创建" if existing is None else "已存在"
+            detail = f"{label}。PR #{number} {action} {data.get('html_url') or ''}。"
+            data, issue = await _verify_delivery_pull(
+                tracker, number, data, head=head, base=base, expected=pushed_sha, detail=detail,
+            )
         warning, pull = await register_pull(data, mark_synced=work_task_ctx is None)
         pull_id = pull.id if pull else None
         if work_task_id is not None:
             if pull is None:
-                return tool_error("PR_LINK_FAILED", warning or "PR 已存在，但登记失败，请核对平台记录。")
+                return tool_error("PR_LINK_FAILED", f"{detail}登记失败，请核对平台记录，勿重复创建。")
             try:
                 async with work_task_ctx.database.session() as db:
                     linked = await dao.link_work_task_pull(
@@ -352,8 +416,12 @@ def build_pr_tools(
                     if linked is None:
                         raise ValueError("任务关联已变化。")
             except Exception:  # noqa: BLE001 - the remote operation already succeeded
-                return tool_error("PR_LINK_FAILED", f"平台已有 PR #{number}，任务关联登记失败，请先核对，勿重复创建。")
+                return tool_error("PR_LINK_FAILED", f"{detail}任务关联登记失败，请先核对，勿重复创建。")
             _publish_task_pull(context, work_task_id, active_task.session_repo_id, pull)
+            if issue:
+                return issue
+            if pull.head_sha != pushed_sha:
+                return tool_error("PR_VERSION_MISMATCH", f"{detail}登记版本 {pull.head_sha} 与预期不符，请用户确认。")
         if number > 0 and state is not None:
             refs = {"head": head, "base": base}
             binding = getattr(context.session, "target_binding", None)

@@ -96,6 +96,8 @@ async def test_receipts_from_real_checkout(tmp_path, monkeypatch):
         assert payload["current_summary"] == "original"
         assert payload["submissions"][-1]["changed_files"] == ["文档 1"]
         assert payload["submissions"][-1]["verification"] == []
+        with pytest.raises(ValueError, match=second):
+            await reconcile_git(database, turn, remote=True, expected_commit=first)
         git(checkout, "push", "origin", f"{first}:refs/heads/topic")
         payload = await reconcile_git(database, turn, remote=True)
         assert payload["latest_commit_sha"] == second and payload["latest_head_sha"] == first
