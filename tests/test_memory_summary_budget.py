@@ -11,7 +11,7 @@ from ai_coding_harness.server.memory_diagnostics import MemoryRuleError
 from ai_coding_harness.server.memory_draft import Document, generate_documents
 from ai_coding_harness.server.memory_overview import Evidence, fit_summaries
 from ai_coding_harness.server.memory_requests import _tokens, input_limit
-from tests.test_memory_groups import group_docs, outline, snapshot
+from tests.test_memory_groups import group_response, outline, snapshot
 from tests.test_memory_initialization import reply
 
 
@@ -49,7 +49,7 @@ async def test_sixth_evidence_and_engineering_summary_follow_each_request_budget
                     assert view["evidence"] == outline()["modules"]
             else:
                 check_summary(view["engineering"][0]["summary"])
-            return reply({"documents": group_docs(name)})
+            return reply(group_response(name))
         if "evidence" in messages[0].content:
             paths = sorted({item["path"] for item in data["materials"]})
             notes = [{"summary": "短证据", "source_paths": paths}]

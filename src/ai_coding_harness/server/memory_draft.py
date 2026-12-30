@@ -4,7 +4,7 @@ from typing import Literal
 
 from deepagents.backends import StoreBackend
 from langgraph.store.memory import InMemoryStore
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
 from ai_coding_harness.agent.middleware.repo_memory_pack import document_entries
 from ai_coding_harness.backends.composite import MEMORIES_NAMESPACE, memory_store_key
@@ -22,18 +22,21 @@ from .memory_requests import ask, fits, parallel
 from .memory_snapshot import MemorySnapshot
 
 
-class Document(BaseModel):
+class DocumentContent(BaseModel):
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+    content: str = Field(min_length=1, max_length=MAX_DOCUMENT)
+    title: str = Field(default="", max_length=120, pattern=r"^[^\n\r`]*$")
+    summary: str = Field(default="", max_length=180, pattern=r"^[^\n\r`]*$")
+    source_paths: list[str] = Field(min_length=1, max_length=20)
+
+
+class Document(DocumentContent):
     kind: Literal[
         "profile", "directory", "architecture", "domain", "feature", "contract",
         "operation", "gaps", "risks",
     ]
-    content: str = Field(min_length=1, max_length=MAX_DOCUMENT)
     slug: str = Field(default="", pattern=r"^(?:[a-z0-9]+(?:-[a-z0-9]+)*)?$", max_length=64)
     domain: str = Field(default="", pattern=r"^(?:[a-z0-9]+(?:-[a-z0-9]+)*)?$", max_length=64)
-    title: str = Field(default="", max_length=120, pattern=r"^[^\n\r`]*$")
-    summary: str = Field(default="", max_length=180, pattern=r"^[^\n\r`]*$")
-    source_paths: list[str] = Field(min_length=1, max_length=20)
 
 
 class Draft(BaseModel):
@@ -41,15 +44,55 @@ class Draft(BaseModel):
     documents: list[Document] = Field(min_length=4, max_length=40)
 
 
-_PROMPT = """为指定提交首次建立中文仓库记忆。目录和文件片段是只读证据，可能不完整，不得编造或包含凭据。
-返回 {"documents":[{"kind":"profile","content":"- **技术栈**：...","source_paths":["实际取证路径"]}]}。
-每份都要有 content（Markdown 正文，不写文件头）、source_paths（只选 excerpts 中的路径）。
-必须输出 profile（每行 - **字段**：值，字段仅限技术栈、启动方式、测试 / 构建、已知约定），
-directory（目录和入口）、architecture 的 overview（系统关系）及 modules（模块依赖）。
-按证据补充 domain 领域，feature 主要功能的入口、流程、异常、测试，contract 契约，
-operation 构建测试部署手册，gaps 已确认的缺口和 risks 风险。无依据则省略。
-除 profile、directory、gaps、risks 外每份指定唯一英文小写短横线 slug 和中文 title，
-feature 须另给 domain 对应已输出的领域 slug。可给一句 summary。不要手写索引。"""
+_FOUNDATION = {
+    "profile": ("profile", ""),
+    "directory": ("directory", ""),
+    "overview": ("architecture", "overview"),
+    "modules": ("architecture", "modules"),
+}
+_REQUIRED = set(_FOUNDATION.values())
+
+
+class FixedContent(DocumentContent):
+    @model_validator(mode="before")
+    @classmethod
+    def discard_identity(cls, value):
+        if isinstance(value, dict):
+            return {key: item for key, item in value.items() if key not in ("kind", "slug")}
+        return value
+
+
+class FoundationDraft(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    profile: FixedContent
+    directory: FixedContent
+    overview: FixedContent
+    modules: FixedContent
+    documents: list[Document] = Field(default_factory=list, max_length=40 - len(_FOUNDATION))
+
+    def to_documents(self) -> list[Document]:
+        fixed = [
+            Document(kind=kind, slug=slug, **getattr(self, key).model_dump())
+            for key, (kind, slug) in _FOUNDATION.items()
+        ]
+        return fixed + self.documents
+
+
+_FOUNDATION_FORMAT = """返回一个 JSON 对象，四个必填字段分别对应一份文档，不要为它们生成 kind 或 slug：
+{"profile":{"content":"- **技术栈**：…","source_paths":["实际路径"]},
+"directory":{"content":"目录和入口","source_paths":["实际路径"]},
+"overview":{"content":"系统架构和关系","source_paths":["实际路径"]},
+"modules":{"content":"模块职责和依赖","source_paths":["实际路径"]}}
+profile 每行 - **字段**：值，字段仅限技术栈、启动方式、测试 / 构建、已知约定。
+每份 content 只写 Markdown 正文，不写文件头或索引。每份至多 10000 字、1 至 20 个来源，整仓合计不超过 40 份。
+仅将额外文档放入同级可选的 documents 数组，元素包含 kind、content、source_paths，可给一句 summary。
+除 gaps、risks 外，额外文档还需唯一英文小写短横线 slug 和中文 title。
+"""
+_PROMPT = """为指定提交建立中文仓库记忆。目录和文件片段是只读证据，可能不完整，不得编造或包含凭据。
+source_paths 只选 excerpts 中的路径。
+""" + _FOUNDATION_FORMAT + """按证据补充 architecture 专题、domain 领域、feature 主要功能的入口、流程、异常、测试，
+contract 契约、operation 构建测试部署手册、gaps 已确认的缺口和 risks 风险。无依据则省略。
+feature 须另给 domain 对应已输出的领域 slug。"""
 
 
 _GROUPS = {
@@ -57,13 +100,14 @@ _GROUPS = {
     "business": {"domain", "feature"},
     "engineering": {"contract", "operation", "gaps", "risks"},
 }
-_REQUIRED = {("profile", ""), ("directory", ""), ("architecture", "overview"), ("architecture", "modules")}
+_FOUNDATION_PROMPT = """为当前提交编写中文仓库基础和架构记忆。沿用输入 overview 中的模块标识描述依赖关系。
+excerpts 为补充原文。source_paths 只能引用本组 allowed_paths 中的实际证据，覆盖不足时明确说明，不编造。
+额外文档只允许有证据的 architecture 专题，slug 不得为 directory、overview 或 modules。
+""" + _FOUNDATION_FORMAT
 _GROUP_PROMPT = """为当前提交编写一组中文仓库记忆，仅输出 assigned_kinds 指定类型。overview 给出共享标识和事实，
 excerpts 为可用的补充原文。每份只能引用本组 allowed_paths 中的实际证据，覆盖不足时明确说明，不编造。
 返回 {"documents":[{"kind":"类型","content":"Markdown 正文","source_paths":["路径"]}]}。
-整仓合计不超过 40 份。每份至多 10000 字、20 个来源。除 profile、directory、gaps、risks 外指定唯一英文小写短横线 slug 和中文 title。
-foundation 必含 profile（每行 - **字段**：值，字段仅限技术栈、启动方式、测试 / 构建、已知约定）、
-directory、architecture 的 overview 和 modules，沿用模块标识描述依赖关系。
+整仓合计不超过 40 份。每份至多 10000 字、20 个来源。除 gaps、risks 外指定唯一英文小写短横线 slug 和中文 title。
 business 为每个已规划领域输出对应 slug 的 domain。按证据补充 feature 的入口、流程、异常和测试，
 每个 feature 指定 domain 字段引用上述领域 slug。engineering 按证据写契约、运行、测试或风险。不要手写索引。"""
 
@@ -82,38 +126,43 @@ async def _generate_groups(model, snapshot, terms, outline):
         if not topics:
             continue
         with response_step("prepare", group=name):
+            prompt = _FOUNDATION_PROMPT if name == "foundation" else _GROUP_PROMPT
             paths = sorted({path for topic in topics for path in topic.source_paths})
             payload = {
                 "commit": snapshot.commit, "group": name, "assigned_kinds": sorted(_GROUPS[name]),
                 "overview": outline.model_dump(), "allowed_paths": paths, "excerpts": {},
             }
-            if not fits(model, _GROUP_PROMPT, payload):
+            if not fits(model, prompt, payload):
                 # Keep global identifiers and only this group's facts in narrow windows.
                 payload["overview"] = {
                     "module_ids": [m.slug for m in outline.modules],
                     "domain_ids": [d.slug for d in outline.domains],
                     "evidence": [topic.model_dump() for topic in topics],
                 }
-                if not fit_summaries(model, _GROUP_PROMPT, payload, payload["overview"]["evidence"], step=name):
+                if not fit_summaries(model, prompt, payload, payload["overview"]["evidence"], step=name):
                     raise MemoryRuleError("分组证据超出文档生成预算。", "group_budget_exceeded")
             for path in paths:
                 if path not in supplied:
                     payload["excerpts"][path] = snapshot.excerpts[path]
-                    if fits(model, _GROUP_PROMPT, payload):
+                    if fits(model, prompt, payload):
                         supplied.add(path)
                     else:
                         del payload["excerpts"][path]
-            groups.append(payload)
+            groups.append((prompt, payload))
 
-    async def write(payload):
+    async def write(item):
+        prompt, payload = item
         group = payload["group"]
         with response_step("request", group=group) as info:
-            response = await ask(model, _GROUP_PROMPT, payload, info=info)
+            response = await ask(model, prompt, payload, info=info)
             info.step = "parse"
             try:
-                docs = GroupDraft.model_validate_json(response).documents
+                if group == "foundation":
+                    docs = FoundationDraft.model_validate_json(response).to_documents()
+                else:
+                    docs = GroupDraft.model_validate_json(response).documents
             except ValidationError as exc:
-                info.observe_invalid_document(exc, response)
+                info.observe_invalid_document(exc, response, _FOUNDATION if group == "foundation" else {})
                 raise
             info.step = "validate"
             _validate_group(group, docs, payload["allowed_paths"], terms, outline)
@@ -159,7 +208,7 @@ def _validate_group(group, docs, paths, terms, outline):
 async def generate_documents(model, snapshot: MemorySnapshot, terms: tuple[str, ...], *, progress=None) -> list[Document]:
     payload = {"commit": snapshot.commit, "paths": snapshot.paths, "excerpts": snapshot.excerpts}
     if len(snapshot.paths) <= 8 and fits(model, _PROMPT, payload):
-        docs = Draft.model_validate_json(await ask(model, _PROMPT, payload)).documents
+        docs = FoundationDraft.model_validate_json(await ask(model, _PROMPT, payload)).to_documents()
     else:
         if progress:
             progress("overview")

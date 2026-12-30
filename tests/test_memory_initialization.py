@@ -42,17 +42,16 @@ MERGE = "c" * 40
 
 
 def response():
-    return {"documents": [
-        {"source_paths": ["app.py"], "content": "示例", **doc}
-        for doc in [
-            {"kind": "profile", "content": "- **技术栈**：Python"},
-            {"kind": "directory", "content": "app.py 是启动入口"},
-            {"kind": "architecture", "slug": "overview", "content": "框架调用模块"},
-            {"kind": "architecture", "slug": "modules"},
-            {"kind": "feature", "slug": "login", "domain": "users"},
-            {"kind": "domain", "slug": "users"},
-        ]
-    ]}
+    return {
+        "profile": {"source_paths": ["app.py"], "content": "- **技术栈**：Python"},
+        "directory": {"source_paths": ["app.py"], "content": "app.py 是启动入口"},
+        "overview": {"source_paths": ["app.py"], "content": "框架调用模块"},
+        "modules": {"source_paths": ["app.py"], "content": "示例"},
+        "documents": [
+            {"source_paths": ["app.py"], "content": "示例", "kind": "feature", "slug": "login", "domain": "users"},
+            {"source_paths": ["app.py"], "content": "示例", "kind": "domain", "slug": "users"},
+        ],
+    }
 
 
 def reply(data):
@@ -244,6 +243,40 @@ async def test_file_selection_is_limited_to_safe_tree_entries():
     assert ".env" not in prompt and "link.py" not in prompt
 
 
+async def test_small_draft_uses_named_fields_and_preserves_extra_architecture():
+    data = response()
+    data["profile"].update(kind="architecture", slug="overview")
+    data["directory"].update(slug="modules")
+    data["overview"].update(title="模块目录", slug="modules")
+    data["modules"].update(title="架构概览", kind="profile")
+    data["documents"].append({**data["modules"], "kind": "architecture", "slug": "decisions", "content": "取舍"})
+    model = Mock(ainvoke=AsyncMock(return_value=reply(dict(reversed(data.items())))))
+    docs = await generate_documents(model, MemorySnapshot(COMMIT, ("app.py",), {"app.py": "hello"}), ())
+    model.ainvoke.assert_awaited_once()
+    assert {(doc.kind, doc.slug): doc.content for doc in docs} == {
+        ("profile", ""): "- **技术栈**：Python",
+        ("directory", ""): "app.py 是启动入口",
+        ("architecture", "overview"): "框架调用模块",
+        ("architecture", "modules"): "示例",
+        ("architecture", "decisions"): "取舍",
+        ("feature", "login"): "示例",
+        ("domain", "users"): "示例",
+    }
+
+
+@pytest.mark.parametrize("invalid", [
+    {"content": "   "}, {"source_paths": []}, {"source_paths": ["outside.py"]}, {"unknown": "extra"},
+])
+async def test_fixed_fields_still_require_valid_content_and_evidence(invalid):
+    data = response()
+    data["overview"].update(invalid)
+    with pytest.raises(ValueError):
+        await generate_documents(
+            Mock(ainvoke=AsyncMock(return_value=reply(data))),
+            MemorySnapshot(COMMIT, ("app.py",), {"app.py": "hello"}), (),
+        )
+
+
 @pytest.mark.parametrize("issue", ["domain", "path", "secret", "incomplete"])
 async def test_reject_unsupported_or_unsafe_drafts(issue):
     data = response()
@@ -253,9 +286,9 @@ async def test_reject_unsupported_or_unsafe_drafts(issue):
     elif issue == "path":
         docs[-1]["slug"] = "../outside"
     elif issue == "secret":
-        docs[0]["content"] = "example-sensitive-token"
+        data["profile"]["content"] = "example-sensitive-token"
     else:
-        docs.pop(0)
+        data.pop("profile")
     with pytest.raises(ValueError):
         await generate_documents(
             Mock(ainvoke=AsyncMock(return_value=reply(data))),

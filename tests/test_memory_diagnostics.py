@@ -11,15 +11,17 @@ from pydantic import ValidationError
 from ai_coding_harness.server.memory_diagnostics import failure_detail
 from ai_coding_harness.server.memory_draft import (
     Draft,
+    FoundationDraft,
     GroupDraft,
     _generate_groups,
     generate_documents,
+    validate_documents,
 )
 from ai_coding_harness.server.memory_increment import Patch
 from ai_coding_harness.server.memory_overview import Overview, build_overview
 from ai_coding_harness.server.memory_requests import ask
 from tests.test_manual_memory import refresh, unbound
-from tests.test_memory_groups import group_docs, outline, prepare, snapshot
+from tests.test_memory_groups import group_response, outline, prepare, snapshot
 from tests.test_memory_initialization import env, reply, response  # noqa: F401
 from tests.test_memory_refresh import repo, state  # noqa: F401
 
@@ -79,7 +81,7 @@ async def test_semantic_and_schema_failures_have_bounded_locations(case, expecte
 
 @pytest.mark.parametrize("schema", [Draft, GroupDraft, Patch])
 def test_document_and_increment_extra_fields_still_rejected_and_redacted(schema):
-    data = response()
+    data = Draft(documents=FoundationDraft.model_validate(response()).to_documents()).model_dump()
     data["documents"][0]["private\nfake=log"] = "private"
     key = "documents"
     if schema is Patch:
@@ -142,10 +144,9 @@ async def test_group_budget_failure_identifies_group_before_model_request():
 
 
 @pytest.mark.parametrize(("group", "reason", "kind", "field"), [
-    ("foundation", "missing_architecture_overview", "architecture", "documents"),
-    ("foundation", "missing_required_document", "profile", "documents"),
-    ("foundation", "unexpected_slug", "profile", "documents[0].slug"),
-    ("foundation", "reserved_slug", "architecture", "documents[2].slug"),
+    ("foundation", "unexpected_slug", "profile", "documents[4].slug"),
+    ("foundation", "reserved_slug", "architecture", "documents[4].slug"),
+    ("foundation", "duplicate_document", "architecture", "documents[4].slug"),
     ("business", "unknown_source", "feature", "documents[0].source_paths"),
     ("business", "missing_domain", "domain", "documents"),
     ("business", "unexpected_domain", "domain", "documents[1].slug"),
@@ -160,16 +161,12 @@ async def test_group_validation_identifies_document_without_disclosing_values(gr
         payload = json.loads(messages[1].content)
         if "materials" in payload:
             return reply(outline())
-        docs = group_docs(payload["group"])
+        data = group_response(payload["group"])
         if payload["group"] == group:
-            if reason == "missing_architecture_overview":
-                docs.pop(2)
-            elif reason == "missing_required_document":
-                docs.pop(0)
-            elif reason == "unexpected_slug":
-                docs[0]["slug"] = "unused"
-            elif reason == "reserved_slug":
-                docs[2]["slug"] = "directory"
+            docs = data.setdefault("documents", [])
+            if group == "foundation":
+                slug = {"unexpected_slug": "unused", "reserved_slug": "directory", "duplicate_document": "overview"}
+                docs.append({**data["overview"], "kind": kind, "slug": slug[reason]})
             elif reason == "unknown_source":
                 docs[0]["source_paths"] = ["private/file.py"]
             elif reason == "missing_domain":
@@ -186,7 +183,7 @@ async def test_group_validation_identifies_document_without_disclosing_values(gr
                 docs *= 2
             elif reason == "unassigned_kind":
                 docs[0]["kind"] = "feature"
-        result = reply({"documents": docs})
+        result = reply(data)
         result.response_metadata = {"finish_reason": "stop"}
         return result
 
@@ -210,8 +207,9 @@ async def test_group_failures_keep_safe_step_and_kind(case, expected, identity):
         data = json.loads(messages[1].content)
         if "materials" in data:
             return reply(outline())
-        docs = group_docs(data["group"])
+        result = group_response(data["group"])
         if data["group"] == "engineering":
+            docs = result["documents"]
             if case == "request":
                 raise ConnectionError("private")
             if case == "json":
@@ -221,8 +219,8 @@ async def test_group_failures_keep_safe_step_and_kind(case, expected, identity):
             if case == "kind":
                 docs[0]["kind"] = "private\nfake=log"
             if case == "merge":
-                docs = [{**docs[0], "slug": f"op-{i}"} for i in range(35)]
-        return reply({"documents": docs})
+                docs[:] = [{**docs[0], "slug": f"op-{i}"} for i in range(35)]
+        return reply(result)
 
     with pytest.raises((ConnectionError, ValueError)) as caught:
         await generate_documents(SimpleNamespace(ainvoke=generate), snapshot(), ())
@@ -231,3 +229,37 @@ async def test_group_failures_keep_safe_step_and_kind(case, expected, identity):
     if case == "json":
         assert "finish_reason=length" in detail
     assert "private" not in detail and "\n" not in detail
+
+
+@pytest.mark.parametrize(("key", "kind"), [
+    ("profile", "profile"), ("directory", "directory"), ("overview", "architecture"), ("modules", "architecture"),
+])
+async def test_missing_foundation_field_cannot_be_supplied_by_dynamic_documents(key, kind):
+    async def generate(messages, config):
+        payload = json.loads(messages[1].content)
+        if "materials" in payload:
+            return reply(outline())
+        data = group_response(payload["group"])
+        if payload["group"] == "foundation":
+            slug = key if kind == "architecture" else ""
+            data["documents"] = [{**data.pop(key), "kind": kind, "slug": slug}]
+        return reply(data)
+
+    with pytest.raises(ValidationError) as caught:
+        await generate_documents(SimpleNamespace(ainvoke=generate), snapshot(), ())
+    detail = failure_detail(caught.value)
+    assert f"failure_step=parse field={key} reason=missing " in detail
+    assert f"group=foundation document_kind={kind}" in detail
+
+
+@pytest.mark.parametrize(("key", "reason"), [
+    ("overview", "missing_architecture_overview"),
+    ("modules", "missing_architecture_modules"),
+    ("profile", "missing_required_document"),
+])
+def test_stored_documents_still_require_all_foundation_identities(key, reason):
+    docs = FoundationDraft.model_validate(response()).to_documents()
+    incomplete = [doc for doc in docs if (doc.slug or doc.kind) != key]
+    with pytest.raises(ValueError) as caught:
+        validate_documents(incomplete, ["app.py"], ())
+    assert f"field=documents reason={reason} " in failure_detail(caught.value)

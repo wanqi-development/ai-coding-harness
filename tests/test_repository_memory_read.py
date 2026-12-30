@@ -76,8 +76,8 @@ async def test_cross_session_same_sha_change_during_detail_read(env, monkeypatch
     config = tool_config(turn)
     assert "Python" in await reader.ainvoke({"path": "index"}, config=config)
     draft = response()
-    draft["documents"][0]["content"] = "- **技术栈**：Rust"
-    draft["documents"].pop(4)
+    draft["profile"]["content"] = "- **技术栈**：Rust"
+    draft["documents"].pop(0)
     env.model.ainvoke.return_value = reply(draft)
     get = env.store.aget
     changed = False

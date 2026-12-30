@@ -26,14 +26,15 @@ def outline():
     }
 
 
-def group_docs(name):
-    docs = response()["documents"]
+def group_response(name):
+    data = response()
+    docs = data.pop("documents")
     if name == "foundation":
-        return docs[:4]
+        return data
     if name == "business":
-        return [{**doc, "source_paths": ["users.py"]} for doc in docs[4:]]
+        return {"documents": [{**doc, "source_paths": ["users.py"]} for doc in docs]}
     assert name == "engineering"
-    return [{"kind": "operation", "slug": "test", "content": "测试入口", "source_paths": ["tests.py"]}]
+    return {"documents": [{"kind": "operation", "slug": "test", "content": "测试入口", "source_paths": ["tests.py"]}]}
 
 
 def snapshot(size=4):
@@ -74,7 +75,14 @@ async def test_grouped_full_refresh_publishes_once_after_all_writers(repo, extra
             ready.set()
         await asyncio.wait_for(ready.wait(), 3)
         assert await text(repo) is None
-        return reply({"documents": group_docs(data["group"])})
+        result = group_response(data["group"])
+        if data["group"] == "foundation":
+            assert '"overview":{' in messages[0].content and '"modules":{' in messages[0].content
+            if extras:
+                result["overview"].update(kind="feature", slug="modules")
+                result["modules"].update(kind="directory", slug="../outside")
+                result = dict(reversed(result.items()))
+        return reply(result)
 
     repo.model.ainvoke.side_effect = generate
     turn = unbound(repo)
@@ -83,6 +91,9 @@ async def test_grouped_full_refresh_publishes_once_after_all_writers(repo, extra
     assert entered == {"foundation", "business", "engineering"}
     assert delivered == {"app.py", "users.py", "tests.py"}
     assert "Python" in await text(repo)
+    assert "框架调用模块" in await text(repo, "architecture/overview.md")
+    assert "示例" in await text(repo, "architecture/modules.md")
+    assert "app.py 是启动入口" in await text(repo, "architecture/directory.md")
     assert "login.md" in await text(repo, "domains/users.md")
     assert repo.model.ainvoke.await_count == 4 and len(turn.events.drain()) == 1
     assert (await state(repo)).claim_expires_at is None
@@ -105,7 +116,9 @@ async def test_invalid_group_cancels_and_drains_siblings_before_releasing_claim(
             ready.set()
         if name == "foundation":
             await asyncio.wait_for(ready.wait(), 3)
-            return reply({"documents": group_docs(name)[:3]})
+            result = group_response(name)
+            del result["modules"]
+            return reply(result)
         try:
             await asyncio.Event().wait()
         finally:
@@ -118,10 +131,10 @@ async def test_invalid_group_cancels_and_drains_siblings_before_releasing_claim(
     assert result["details"]["stage"] == "groups"
     [record] = [r for r in caplog.records if "failure_stage=groups" in r.getMessage()]
     message = record.getMessage()
-    assert "failure_step=validate field=documents reason=missing_architecture_modules" in message
+    assert "failure_step=parse field=modules reason=missing" in message
     assert "group=foundation document_kind=architecture" in message
     assert not record.exc_info and "app.py" not in message
-    assert "missing_architecture_modules" not in str(result)
+    assert "field=modules" not in str(result)
     assert cancelled == {"business", "engineering"}
     row = await state(repo)
     assert row.status == "failed" and row.claim_expires_at is None and row.commit_sha == repo.old
@@ -136,7 +149,7 @@ async def test_grouped_receipt_recovers_without_generating_again(repo, monkeypat
         data = json.loads(messages[1].content)
         if "materials" in data:
             return reply(outline())
-        return reply({"documents": group_docs(data["group"])})
+        return reply(group_response(data["group"]))
 
     publish = repository_memory.publish_documents
 
@@ -173,7 +186,7 @@ async def test_large_evidence_is_summarized_inside_actual_window_and_shared_turn
         try:
             await asyncio.sleep(0.01)
             if "group" in data:
-                return reply({"documents": group_docs(data["group"])})
+                return reply(group_response(data["group"]))
             if "evidence" in messages[0].content:
                 paths = {x["path"] for x in data["materials"]}
                 summarized.update(paths)
@@ -208,10 +221,11 @@ async def test_group_validation_rejects_unsupported_materials(bad):
                 plan["domains"] *= 2
             return reply(plan)
         group = data["group"]
-        docs = group_docs(group)
+        result = group_response(group)
         if bad == "collision" and group == "foundation":
-            docs.append({**docs[-1], "slug": "directory"})
+            result["documents"] = [{**result["modules"], "kind": "architecture", "slug": "directory"}]
         if group == "business":
+            docs = result["documents"]
             if bad == "outside":
                 docs[0]["source_paths"] = ["tests.py"]
             if bad == "domain":
@@ -219,8 +233,8 @@ async def test_group_validation_rejects_unsupported_materials(bad):
             if bad == "type":
                 docs.append({"kind": "risks", "content": "unsupported", "source_paths": ["users.py"]})
         if bad == "total" and group == "engineering":
-            docs = [{**docs[0], "slug": f"test-{i}"} for i in range(35)]
-        return reply({"documents": docs})
+            result["documents"] = [{**result["documents"][0], "slug": f"test-{i}"} for i in range(35)]
+        return reply(result)
 
     model = SimpleNamespace(ainvoke=AsyncMock(side_effect=generate))
     with pytest.raises(ValueError):
@@ -236,7 +250,7 @@ async def test_partial_snapshot_records_scope_in_published_directory():
         payload = json.loads(messages[1].content)
         if "materials" in payload:
             return reply(outline())
-        return reply({"documents": group_docs(payload["group"])})
+        return reply(group_response(payload["group"]))
 
     docs = await generate_documents(SimpleNamespace(ainvoke=generate), partial, ())
     directory = next(d for d in docs if d.kind == "directory")

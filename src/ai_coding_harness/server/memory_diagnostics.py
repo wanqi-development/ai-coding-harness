@@ -11,7 +11,7 @@ from pydantic import ValidationError
 from pydantic_core import ErrorType
 
 _FIELDS = frozenset({
-    "modules", "domains", "engineering", "evidence", "summary", "slug", "source_paths",
+    "profile", "directory", "overview", "modules", "domains", "engineering", "evidence", "summary", "slug", "source_paths",
     "documents", "kind", "title", "domain", "content", "paths", "delete", "upsert",
 })
 _ERRORS = frozenset(get_args(ErrorType))
@@ -65,13 +65,17 @@ class ResponseInfo:
             if type(reason) is str and reason in _FINISH:
                 self.finish = reason
 
-    def observe_invalid_document(self, error: ValidationError, response: str):
+    def observe_invalid_document(self, error: ValidationError, response: str, fixed):
         # Only on parse failure. Never retain the response or an unrecognized model-supplied kind.
         with suppress(ValueError, IndexError, KeyError, TypeError, RecursionError):
             first = error.errors(include_input=False, include_context=False, include_url=False)[0]
             if first["type"] == "json_invalid":
                 return
-            section, index, *_ = first["loc"]
+            section, *path = first["loc"]
+            if section in fixed:
+                self.document_kind = fixed[section][0]
+                return
+            index = path[0] if path else None
             if section == "documents" and type(index) is int and index >= 0:
                 kind = json.loads(response)["documents"][index]["kind"]
                 if type(kind) is str and kind in _DOCUMENT_KINDS:

@@ -173,8 +173,8 @@ async def test_refresh_reinjects_updated_index_and_drops_deleted_document(env): 
     assert "Python" in await inject(env, turn)
     turn = TurnContext(env.session, env.runtime, TurnRequest(message="全量重建仓库记忆"))
     draft = response()
-    draft["documents"][0]["content"] = "- **技术栈**：Rust"
-    draft["documents"].pop(4)
+    draft["profile"]["content"] = "- **技术栈**：Rust"
+    draft["documents"].pop(0)
     env.model.ainvoke.return_value = reply(draft)
     result = await refresh(env, turn, force_rebuild=True)
     assert result["mode"] == "forced"

@@ -12,7 +12,7 @@ from ai_coding_harness.server.memory_draft import generate_documents
 from ai_coding_harness.server.memory_requests import _tokens, input_limit
 from ai_coding_harness.server.repository_memory import RepositoryMemoryService
 from tests.test_manual_memory import refresh, unbound
-from tests.test_memory_groups import group_docs, outline, prepare, snapshot
+from tests.test_memory_groups import group_response, outline, prepare, snapshot
 from tests.test_memory_initialization import env, reply  # noqa: F401
 from tests.test_memory_refresh import EMPTY, initialize, repo, state, text  # noqa: F401
 
@@ -42,7 +42,7 @@ async def test_overview_switches_once_and_all_writers_use_backup(repo):  # noqa:
         data = json.loads(messages[1].content)
         if "materials" in data:
             return reply(outline())
-        return reply({"documents": group_docs(data["group"])})
+        return reply(group_response(data["group"]))
 
     backup = client("backup", generate)
     repo.service.fallback_for = lambda *_: backup
@@ -175,7 +175,7 @@ async def test_smaller_backup_budget_applies_before_first_request_including_outp
         assert _tokens(messages) <= 4500
         data = json.loads(messages[1].content)
         if "group" in data:
-            return reply({"documents": group_docs(data["group"])})
+            return reply(group_response(data["group"]))
         if "evidence" in messages[0].content:
             paths = {item["path"] for item in data["materials"]}
             return reply({"evidence": [{"summary": "证据", "source_paths": sorted(paths)}]})
