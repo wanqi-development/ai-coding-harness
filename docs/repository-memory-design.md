@@ -133,6 +133,8 @@ flowchart TD
 - `duration_ms` 包含排队耗时。排查时用 `status` 和 `failure_stage` 区分远端核验 `resolve_base`、拉取 `fetch`、增量 `revise`、取材 `snapshot`、总览 `overview`、分组 `groups`、小仓出稿 `generate`、渲染 `render`、发布 `publish` 和确认 `acknowledge`。刷新日志不记录地址、分支名、标题、凭据、原始异常、代码或模型正文。
 - 刷新抛出异常时，同一行追加 `error_type`、`field`、`reason` 和 `error_count`。校验失败只展示首个问题的字段路径和原因码。数组下标从 0 开始，`$` 表示根节点，未知字段名显示为 `<unknown>`。
 - 在 `failure_stage=overview` 时，`failure_step=summarize` 表示分批提炼，`failure_step=outline` 表示总览生成。优先检查 `reason`，如 `json_invalid`、`unknown_source` 或 `duplicate_slug`。模型提供的结束原因仅记录已知值，`finish_reason=length` 或 `max_tokens` 可辅助判断输出截断，`-` 表示无可用信息。
+- 在 `failure_stage=groups` 时，`failure_step` 区分准备材料 `prepare`、模型调用 `request`、解析响应 `parse`、组内校验 `validate` 和合并校验 `merge`。`group` 标明基础架构 `foundation`、业务 `business` 或工程 `engineering`，跨组合并时为 `-`。`document_kind` 仅显示已知的文档类型，无法确定时为 `-`。
+- 分组校验失败时结合 `field` 和 `reason` 定位。比如 `group=business`、`document_kind=feature`、`field=documents[0].source_paths`、`reason=unknown_source` 表示业务组第一份功能文档引用了允许范围外的来源。缺失必备文档时记录缺失的类型和原因，如 `missing_architecture_modules`。单组失败取消其余请求时，日志保留最先抛出的失败，不记录来源路径或模型给出的标识值。
 - 在 `ai_coding_harness.server.memory_overview` 中查看 `repository_memory summary_trim`。每次截断仅记录请求步骤、受影响的条数和该请求全部摘要截断前后的字符总数。
 - 手动失败查看 `details.stage`、`timed_out`、`base_ref`、`target_sha`、`previous_available` 和 `reused`。旧版可用性为空表示尚未核实。发布或确认中断时只报告未确认，下一轮先核对回执。
 

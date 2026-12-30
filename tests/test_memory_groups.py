@@ -88,7 +88,7 @@ async def test_grouped_full_refresh_publishes_once_after_all_writers(repo, extra
     assert (await state(repo)).claim_expires_at is None
 
 
-async def test_invalid_group_cancels_and_drains_siblings_before_releasing_claim(repo):  # noqa: F811
+async def test_invalid_group_cancels_and_drains_siblings_before_releasing_claim(repo, caplog):  # noqa: F811
     await initialize(repo)
     old = await text(repo)
     prepare(repo)
@@ -116,6 +116,12 @@ async def test_invalid_group_cancels_and_drains_siblings_before_releasing_claim(
     turn = unbound(repo)
     result = await asyncio.wait_for(refresh(repo, turn, force_rebuild=True), 15)
     assert result["details"]["stage"] == "groups"
+    [record] = [r for r in caplog.records if "failure_stage=groups" in r.getMessage()]
+    message = record.getMessage()
+    assert "failure_step=validate field=documents reason=missing_architecture_modules" in message
+    assert "group=foundation document_kind=architecture" in message
+    assert not record.exc_info and "app.py" not in message
+    assert "missing_architecture_modules" not in str(result)
     assert cancelled == {"business", "engineering"}
     row = await state(repo)
     assert row.status == "failed" and row.claim_expires_at is None and row.commit_sha == repo.old

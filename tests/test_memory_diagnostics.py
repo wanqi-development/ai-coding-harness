@@ -9,12 +9,17 @@ from langchain_core.messages import AIMessage
 from pydantic import ValidationError
 
 from ai_coding_harness.server.memory_diagnostics import failure_detail
-from ai_coding_harness.server.memory_draft import Draft, GroupDraft
+from ai_coding_harness.server.memory_draft import (
+    Draft,
+    GroupDraft,
+    _generate_groups,
+    generate_documents,
+)
 from ai_coding_harness.server.memory_increment import Patch
-from ai_coding_harness.server.memory_overview import build_overview
+from ai_coding_harness.server.memory_overview import Overview, build_overview
 from ai_coding_harness.server.memory_requests import ask
 from tests.test_manual_memory import refresh, unbound
-from tests.test_memory_groups import outline, prepare, snapshot
+from tests.test_memory_groups import group_docs, outline, prepare, snapshot
 from tests.test_memory_initialization import env, reply, response  # noqa: F401
 from tests.test_memory_refresh import repo, state  # noqa: F401
 
@@ -124,3 +129,105 @@ async def test_over_budget_request_keeps_existing_rejection_before_model_call():
         await ask(model, "private", {"private": "x" * 1024})
     assert "reason=input_budget_exceeded" in failure_detail(caught.value)
     model.ainvoke.assert_not_awaited()
+
+
+async def test_group_budget_failure_identifies_group_before_model_request():
+    model = SimpleNamespace(profile={"max_input_tokens": 80}, ainvoke=AsyncMock())
+    with pytest.raises(ValueError) as caught:
+        await _generate_groups(model, snapshot(), (), Overview.model_validate(outline()))
+    detail = failure_detail(caught.value)
+    assert "failure_step=prepare field=$ reason=group_budget_exceeded" in detail
+    assert "group=business document_kind=-" in detail
+    model.ainvoke.assert_not_awaited()
+
+
+@pytest.mark.parametrize(("group", "reason", "kind", "field"), [
+    ("foundation", "missing_architecture_overview", "architecture", "documents"),
+    ("foundation", "missing_required_document", "profile", "documents"),
+    ("foundation", "unexpected_slug", "profile", "documents[0].slug"),
+    ("foundation", "reserved_slug", "architecture", "documents[2].slug"),
+    ("business", "unknown_source", "feature", "documents[0].source_paths"),
+    ("business", "missing_domain", "domain", "documents"),
+    ("business", "unexpected_domain", "domain", "documents[1].slug"),
+    ("business", "unknown_feature_domain", "feature", "documents[0].domain"),
+    ("engineering", "sensitive_document", "operation", "documents[0].title"),
+    ("engineering", "missing_slug", "operation", "documents[0].slug"),
+    ("engineering", "duplicate_document", "operation", "documents[1].slug"),
+    ("engineering", "unassigned_kind", "feature", "documents[0].kind"),
+])
+async def test_group_validation_identifies_document_without_disclosing_values(group, reason, kind, field):
+    async def generate(messages, config):
+        payload = json.loads(messages[1].content)
+        if "materials" in payload:
+            return reply(outline())
+        docs = group_docs(payload["group"])
+        if payload["group"] == group:
+            if reason == "missing_architecture_overview":
+                docs.pop(2)
+            elif reason == "missing_required_document":
+                docs.pop(0)
+            elif reason == "unexpected_slug":
+                docs[0]["slug"] = "unused"
+            elif reason == "reserved_slug":
+                docs[2]["slug"] = "directory"
+            elif reason == "unknown_source":
+                docs[0]["source_paths"] = ["private/file.py"]
+            elif reason == "missing_domain":
+                docs.pop(1)
+            elif reason == "unexpected_domain":
+                docs[1]["slug"] = "other-domain"
+            elif reason == "unknown_feature_domain":
+                docs[0]["domain"] = "other-domain"
+            elif reason == "sensitive_document":
+                docs[0]["title"] = "private"
+            elif reason == "missing_slug":
+                del docs[0]["slug"]
+            elif reason == "duplicate_document":
+                docs *= 2
+            elif reason == "unassigned_kind":
+                docs[0]["kind"] = "feature"
+        result = reply({"documents": docs})
+        result.response_metadata = {"finish_reason": "stop"}
+        return result
+
+    with pytest.raises(ValueError) as caught:
+        await generate_documents(SimpleNamespace(ainvoke=generate), snapshot(), ("private",))
+    detail = failure_detail(caught.value)
+    assert f"failure_step=validate field={field} reason={reason} " in detail
+    assert f"finish_reason=stop group={group} document_kind={kind}" in detail
+    assert all(value not in detail for value in ("private", "other-domain", "unused", ".py"))
+
+
+@pytest.mark.parametrize(("case", "expected", "identity"), [
+    ("request", "request field=- reason=exception", "engineering document_kind=-"),
+    ("json", "parse field=$ reason=json_invalid", "engineering document_kind=-"),
+    ("schema", "parse field=documents[0].<unknown> reason=extra_forbidden", "engineering document_kind=operation"),
+    ("kind", "parse field=documents[0].kind reason=literal_error", "engineering document_kind=-"),
+    ("merge", "merge field=documents reason=too_long", "- document_kind=-"),
+])
+async def test_group_failures_keep_safe_step_and_kind(case, expected, identity):
+    async def generate(messages, config):
+        data = json.loads(messages[1].content)
+        if "materials" in data:
+            return reply(outline())
+        docs = group_docs(data["group"])
+        if data["group"] == "engineering":
+            if case == "request":
+                raise ConnectionError("private")
+            if case == "json":
+                return AIMessage(content='{"private":', response_metadata={"finish_reason": "length"})
+            if case == "schema":
+                docs[0]["private\nfake=log"] = "private"
+            if case == "kind":
+                docs[0]["kind"] = "private\nfake=log"
+            if case == "merge":
+                docs = [{**docs[0], "slug": f"op-{i}"} for i in range(35)]
+        return reply({"documents": docs})
+
+    with pytest.raises((ConnectionError, ValueError)) as caught:
+        await generate_documents(SimpleNamespace(ainvoke=generate), snapshot(), ())
+    detail = failure_detail(caught.value)
+    assert f"failure_step={expected}" in detail and f"group={identity}" in detail
+    if case == "json":
+        assert "finish_reason=length" in detail
+    assert "private" not in detail and "\n" not in detail

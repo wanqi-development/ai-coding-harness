@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from typing import get_args
@@ -15,9 +16,18 @@ _FIELDS = frozenset({
 })
 _ERRORS = frozenset(get_args(ErrorType))
 _FINISH = frozenset({"stop", "length", "max_tokens", "end_turn", "content_filter", "tool_calls"})
+_GROUPS = frozenset({"foundation", "business", "engineering"})
+_STEPS = frozenset({"summarize", "outline", "prepare", "request", "parse", "validate", "merge"})
+_DOCUMENT_KINDS = frozenset({
+    "profile", "directory", "architecture", "domain", "feature", "contract", "operation", "gaps", "risks",
+})
 _RULES = frozenset({
     "unknown_source", "sensitive_summary", "duplicate_slug", "sensitive_slug",
     "evidence_too_large", "summary_not_reduced", "input_budget_exceeded",
+    "group_budget_exceeded", "unassigned_kind", "sensitive_document", "missing_slug",
+    "unexpected_slug", "duplicate_document", "reserved_slug", "missing_required_document",
+    "missing_architecture_overview", "missing_architecture_modules", "unexpected_domain",
+    "missing_domain", "unknown_feature_domain", "directory_too_long",
 })
 _EXCEPTIONS = frozenset({
     "ValueError", "TypeError", "KeyError", "IndexError", "AttributeError", "RuntimeError",
@@ -45,6 +55,8 @@ def _location(parts):
 class ResponseInfo:
     step: str
     finish: str = "-"
+    group: str = "-"
+    document_kind: str = "-"
 
     def observe(self, reply):
         metadata = getattr(reply, "response_metadata", None)
@@ -53,11 +65,23 @@ class ResponseInfo:
             if type(reason) is str and reason in _FINISH:
                 self.finish = reason
 
+    def observe_invalid_document(self, error: ValidationError, response: str):
+        # Only on parse failure. Never retain the response or an unrecognized model-supplied kind.
+        with suppress(ValueError, IndexError, KeyError, TypeError, RecursionError):
+            first = error.errors(include_input=False, include_context=False, include_url=False)[0]
+            if first["type"] == "json_invalid":
+                return
+            section, index, *_ = first["loc"]
+            if section == "documents" and type(index) is int and index >= 0:
+                kind = json.loads(response)["documents"][index]["kind"]
+                if type(kind) is str and kind in _DOCUMENT_KINDS:
+                    self.document_kind = kind
+
 
 @contextmanager
-def response_step(step):
+def response_step(step, *, group="-"):
     # Keep metadata local to the failing parallel call. Preserve the original exception and type.
-    info = ResponseInfo(step)
+    info = ResponseInfo(step, group=group)
     try:
         yield info
     except Exception as exc:
@@ -67,18 +91,21 @@ def response_step(step):
 
 
 class MemoryRuleError(ValueError):
-    def __init__(self, message, reason, *location):
+    def __init__(self, message, reason, *location, document_kind="-"):
         super().__init__(message)
         self.reason = reason
         self.location = location
+        self.document_kind = document_kind
 
 
 def failure_detail(exc: BaseException) -> str:
     """Return only internal labels and indices, even for unexpected exception types."""
     kind = next((cls.__name__ for cls in type(exc).__mro__ if cls.__name__ in _EXCEPTIONS), "Exception")
     info = getattr(exc, "_memory_response", None)
-    step = info.step if isinstance(info, ResponseInfo) and info.step in ("summarize", "outline") else "-"
+    step = info.step if isinstance(info, ResponseInfo) and info.step in _STEPS else "-"
     finish = info.finish if isinstance(info, ResponseInfo) and info.finish in _FINISH else "-"
+    group = info.group if isinstance(info, ResponseInfo) and info.group in _GROUPS else "-"
+    document = info.document_kind if isinstance(info, ResponseInfo) else "-"
     location, reason, count = "-", "exception", 1
     if isinstance(exc, ValidationError):
         kind = "ValidationError"
@@ -92,7 +119,11 @@ def failure_detail(exc: BaseException) -> str:
         kind = "MemoryRuleError"
         location = _location(exc.location)
         reason = exc.reason if exc.reason in _RULES else "rule_violation"
+        document = exc.document_kind
+    if type(document) is not str or document not in _DOCUMENT_KINDS:
+        document = "-"
+    context = f" group={group} document_kind={document}" if group != "-" or step == "merge" else ""
     return (
         f" error_type={kind} failure_step={step} field={location} reason={reason}"
-        f" error_count={count} finish_reason={finish}"
+        f" error_count={count} finish_reason={finish}{context}"
     )

@@ -4,7 +4,7 @@ from typing import Literal
 
 from deepagents.backends import StoreBackend
 from langgraph.store.memory import InMemoryStore
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from ai_coding_harness.agent.middleware.repo_memory_pack import document_entries
 from ai_coding_harness.backends.composite import MEMORIES_NAMESPACE, memory_store_key
@@ -16,6 +16,7 @@ from ai_coding_harness.tools.memory import (
     build_memory_tools,
 )
 
+from .memory_diagnostics import MemoryRuleError, response_step
 from .memory_overview import build_overview, fit_summaries
 from .memory_requests import ask, fits, parallel
 from .memory_snapshot import MemorySnapshot
@@ -80,47 +81,79 @@ async def _generate_groups(model, snapshot, terms, outline):
                          ("foundation", outline.modules)):
         if not topics:
             continue
-        paths = sorted({path for topic in topics for path in topic.source_paths})
-        payload = {
-            "commit": snapshot.commit, "group": name, "assigned_kinds": sorted(_GROUPS[name]),
-            "overview": outline.model_dump(), "allowed_paths": paths, "excerpts": {},
-        }
-        if not fits(model, _GROUP_PROMPT, payload):
-            # Keep global identifiers and only this group's facts in narrow windows.
-            payload["overview"] = {
-                "module_ids": [m.slug for m in outline.modules],
-                "domain_ids": [d.slug for d in outline.domains],
-                "evidence": [topic.model_dump() for topic in topics],
+        with response_step("prepare", group=name):
+            paths = sorted({path for topic in topics for path in topic.source_paths})
+            payload = {
+                "commit": snapshot.commit, "group": name, "assigned_kinds": sorted(_GROUPS[name]),
+                "overview": outline.model_dump(), "allowed_paths": paths, "excerpts": {},
             }
-            if not fit_summaries(model, _GROUP_PROMPT, payload, payload["overview"]["evidence"], step=name):
-                raise ValueError("分组证据超出文档生成预算。")
-        for path in paths:
-            if path not in supplied:
-                payload["excerpts"][path] = snapshot.excerpts[path]
-                if fits(model, _GROUP_PROMPT, payload):
-                    supplied.add(path)
-                else:
-                    del payload["excerpts"][path]
-        groups.append(payload)
+            if not fits(model, _GROUP_PROMPT, payload):
+                # Keep global identifiers and only this group's facts in narrow windows.
+                payload["overview"] = {
+                    "module_ids": [m.slug for m in outline.modules],
+                    "domain_ids": [d.slug for d in outline.domains],
+                    "evidence": [topic.model_dump() for topic in topics],
+                }
+                if not fit_summaries(model, _GROUP_PROMPT, payload, payload["overview"]["evidence"], step=name):
+                    raise MemoryRuleError("分组证据超出文档生成预算。", "group_budget_exceeded")
+            for path in paths:
+                if path not in supplied:
+                    payload["excerpts"][path] = snapshot.excerpts[path]
+                    if fits(model, _GROUP_PROMPT, payload):
+                        supplied.add(path)
+                    else:
+                        del payload["excerpts"][path]
+            groups.append(payload)
 
     async def write(payload):
         group = payload["group"]
-        response = await ask(model, _GROUP_PROMPT, payload)
-        docs = GroupDraft.model_validate_json(response).documents
-        if any(doc.kind not in _GROUPS[group] for doc in docs):
-            raise ValueError("分组草稿包含未分配的文档类型。")
-        seen = _validate_entries(docs, payload["allowed_paths"], terms)
-        if group == "foundation" and not _REQUIRED.issubset(seen):
-            raise ValueError("基础文档不完整。")
-        if group == "business":
-            domains = {topic.slug for topic in outline.domains}
-            if ({doc.slug for doc in docs if doc.kind == "domain"} != domains
-                    or any(doc.domain not in domains for doc in docs if doc.kind == "feature")):
-                raise ValueError("业务文档与已核验领域不一致。")
-        return docs
+        with response_step("request", group=group) as info:
+            response = await ask(model, _GROUP_PROMPT, payload, info=info)
+            info.step = "parse"
+            try:
+                docs = GroupDraft.model_validate_json(response).documents
+            except ValidationError as exc:
+                info.observe_invalid_document(exc, response)
+                raise
+            info.step = "validate"
+            _validate_group(group, docs, payload["allowed_paths"], terms, outline)
+            return docs
 
     batches = await parallel(groups, write)
-    return Draft(documents=[doc for batch in batches for doc in batch]).documents
+    with response_step("merge"):
+        docs = Draft(documents=[doc for batch in batches for doc in batch]).documents
+        return _finalize_documents(docs, snapshot, terms)
+
+
+def _doc_error(message, reason, index, doc, field):
+    return MemoryRuleError(message, reason, "documents", index, field, document_kind=doc.kind)
+
+
+def _require_foundation(seen, message):
+    if not _REQUIRED.issubset(seen):
+        kind, slug = min(_REQUIRED - seen)
+        reason = f"missing_architecture_{slug}" if kind == "architecture" else "missing_required_document"
+        raise MemoryRuleError(message, reason, "documents", document_kind=kind)
+
+
+def _validate_group(group, docs, paths, terms, outline):
+    for index, doc in enumerate(docs):
+        if doc.kind not in _GROUPS[group]:
+            raise _doc_error("分组草稿包含未分配的文档类型。", "unassigned_kind", index, doc, "kind")
+    seen = _validate_entries(docs, paths, terms)
+    if group == "foundation":
+        _require_foundation(seen, "基础文档不完整。")
+    if group == "business":
+        domains = {topic.slug for topic in outline.domains}
+        message = "业务文档与已核验领域不一致。"
+        for index, doc in enumerate(docs):
+            if doc.kind == "domain" and doc.slug not in domains:
+                raise _doc_error(message, "unexpected_domain", index, doc, "slug")
+        if {doc.slug for doc in docs if doc.kind == "domain"} != domains:
+            raise MemoryRuleError(message, "missing_domain", "documents", document_kind="domain")
+        for index, doc in enumerate(docs):
+            if doc.kind == "feature" and doc.domain not in domains:
+                raise _doc_error(message, "unknown_feature_domain", index, doc, "domain")
 
 
 async def generate_documents(model, snapshot: MemorySnapshot, terms: tuple[str, ...], *, progress=None) -> list[Document]:
@@ -133,40 +166,50 @@ async def generate_documents(model, snapshot: MemorySnapshot, terms: tuple[str, 
         outline = await build_overview(model, snapshot, terms)
         if progress:
             progress("groups")
-        docs = await _generate_groups(model, snapshot, terms, outline)
+        return await _generate_groups(model, snapshot, terms, outline)
+    return _finalize_documents(docs, snapshot, terms)
+
+
+def _finalize_documents(docs, snapshot, terms):
     partial = sum("[... omitted" in text for text in snapshot.excerpts.values())
     if len(snapshot.excerpts) < len(snapshot.paths) or partial:
         scope = (f"全量分析范围：{len(snapshot.paths)} 个候选文件中读取 {len(snapshot.excerpts)} 个，"
                  f"其中 {partial} 个仅截取部分内容。未覆盖部分请核验代码。")
-        for doc in docs:
+        for index, doc in enumerate(docs):
             if doc.kind == "directory":
                 doc.content += "\n\n" + scope
                 if len(doc.content) > MAX_DOCUMENT:
-                    raise ValueError("目录文档超出长度上限。")
+                    raise _doc_error("目录文档超出长度上限。", "directory_too_long", index, doc, "content")
     return validate_documents(docs, snapshot.excerpts, terms)
 
 
 def _validate_entries(docs, paths, terms):
     seen = set()
-    for doc in docs:
-        if any(redact(text, terms) != text for text in (doc.content, doc.summary, doc.title, doc.slug, doc.domain)):
-            raise ValueError("仓库记忆包含敏感内容。")
+    for index, doc in enumerate(docs):
+        for field in ("content", "summary", "title", "slug", "domain"):
+            text = getattr(doc, field)
+            if redact(text, terms) != text:
+                raise _doc_error("仓库记忆包含敏感内容。", "sensitive_document", index, doc, field)
         if not set(doc.source_paths).issubset(paths):
-            raise ValueError("记忆缺少当前快照的代码证据。")
+            raise _doc_error("记忆缺少当前快照的代码证据。", "unknown_source", index, doc, "source_paths")
         single = doc.kind in ("profile", "directory", "gaps", "risks")
-        if (single == bool(doc.slug) or (doc.kind, doc.slug) in seen
-                or (doc.kind == "architecture" and doc.slug == "directory")):
-            raise ValueError("记忆文档名称缺失或重复。")
+        message = "记忆文档名称缺失或重复。"
+        if single == bool(doc.slug):
+            raise _doc_error(message, "unexpected_slug" if single else "missing_slug", index, doc, "slug")
+        if (doc.kind, doc.slug) in seen:
+            raise _doc_error(message, "duplicate_document", index, doc, "slug")
+        if doc.kind == "architecture" and doc.slug == "directory":
+            raise _doc_error(message, "reserved_slug", index, doc, "slug")
         seen.add((doc.kind, doc.slug))
     return seen
 
 
 def validate_documents(docs, paths, terms) -> list[Document]:
     seen = _validate_entries(docs, paths, terms)
-    if not _REQUIRED.issubset(seen):
-        raise ValueError("记忆主索引内容不完整。")
-    if any(("domain", doc.domain) not in seen for doc in docs if doc.kind == "feature"):
-        raise ValueError("功能引用了不存在的领域。")
+    _require_foundation(seen, "记忆主索引内容不完整。")
+    for index, doc in enumerate(docs):
+        if doc.kind == "feature" and ("domain", doc.domain) not in seen:
+            raise _doc_error("功能引用了不存在的领域。", "unknown_feature_domain", index, doc, "domain")
     return sorted(docs, key=lambda d: d.kind == "feature")
 
 
