@@ -326,23 +326,10 @@ export interface FileChange {
   added: number
   deleted: number
   status: string
-  /** 点开之后才有：这个文件的 diff 正文（服务端已脱敏，可能被截断） */
-  diff?: string
-  /** 加载状态或失败原因（没点开过就是空） */
-  diffState?: string
-  diffTruncated?: boolean
 }
 
-/**
- * 这一轮改了什么（**建成 PR 才有**）。
- *
- * 数据源是宿主机上那份代码缓存（`repo_cache`），`base...head` 两支来自 `create_pr` 的入参 ——
- * 与沙箱是否还在无关，所以沙箱被回收之后这些 diff 照样点得开。
- */
+/** PR 资源详情返回的文件差异。 */
 export interface ChangesInfo {
-  repository?: string
-  pr_number?: number
-  additional?: ChangesInfo[]
   session_repo_id?: number
   base: string
   head: string
@@ -575,7 +562,6 @@ export interface ChatEvent {
     | 'memory_changed'
     | 'review'
     | 'usage'
-    | 'changes'
     | 'clarification'
     | 'interrupt'
     | 'run'
@@ -608,11 +594,6 @@ export interface ChatEvent {
    */
   usage?: UsageDetail
   record_id?: number
-  /**
-   * `changes` 帧：这一轮**建成 PR** 时下发的「改了哪些文件」（在本地那份代码缓存里算的）。
-   * 与 `usage` 一样贴在回复末尾：一条消息的**属性**，不是一段内容。
-   */
-  changes?: ChangesInfo
   /** `run` 帧：handoff 内层事件，用 run_id / parent_run_id 挂在 run 树上。 */
   run?: RunTrace
 }

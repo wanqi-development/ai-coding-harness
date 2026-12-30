@@ -1,9 +1,6 @@
 <script setup lang="ts">
 /**
- * 右栏内嵌页：本轮改动。
- *
- * 从聊天流里的「改动 N 个文件」角标点进来 —— **不是新标签**，而是盖在当前标签页上的一页；
- * 左上角「返回」回到原来的标签。文件列表在上，点一个文件在下面看**左右两排**的 diff。
+ * 从 PR 资源详情查看文件差异，点击返回可回到原标签。
  *
  * diff 数据仍是后端那份 unified 文本（`GET /sessions/{id}/repo/diff`），左右两列由前端拆：
  * 连续的 `-` / `+` 行按行配对，context 两边都显示。没有新增后端接口。
@@ -330,7 +327,7 @@ function sideBySide(text: string): DiffRow[] {
   <div class="changes-page">
     <header class="changes-page-head">
       <button class="changes-back" type="button" title="返回" @click="emit('close')">← 返回</button>
-      <span class="changes-page-title">本轮改动</span>
+      <span class="changes-page-title">PR 改动</span>
       <span class="changes-page-sum">
         {{ total }} 个文件 · <b class="chg-add">+{{ added }}</b>
         <b class="chg-del">−{{ deleted }}</b>

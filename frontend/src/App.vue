@@ -109,12 +109,6 @@ interface Message {
    */
   usage?: UsageDetail | null
   /**
-   * 这一轮改了什么（**建成 PR 才有**）。历史来自记录里的 `changes`，实时来自 SSE 的
-   * `changes` 帧 —— 同一份形状，一条渲染路径。数据是服务端在**本地代码缓存**里算的，
-   * 所以沙箱被回收之后点开某个文件照样看得到 diff。
-   */
-  changes?: ChangesInfo | null
-  /**
    * 这一轮从什么时候开始跑的（epoch 毫秒）—— 用来在回复最上面显示 `working… 12s`。
    *
    * 两个来源：**自己发的**那轮就是发送时刻；**刷新/重新打开时正跑着的那轮**取
@@ -162,10 +156,7 @@ function toggleUsage(index: number) {
   usageOpen.value[index] = !usageOpen.value[index]
 }
 
-/**
- * 右栏里的「本轮改动」内嵌页：`null` ＝ 没开；有值 ＝ 盖在当前标签页上。
- * 再点同一个角标会关掉它（返回原来的标签）。
- */
+// PR 资源详情的文件差异页，关闭后返回原标签。
 const changesPage = ref<ChangesInfo | null>(null)
 const resourceTabs = ref<{ key: string; link: ResourceLink; title: string }[]>([])
 const activeResource = ref<string | null>(null)
@@ -204,10 +195,6 @@ function closeResource(key: string) {
 
 
 function openChanges(info: ChangesInfo) {
-  if (changesPage.value === info && !panelCollapsed.value) {
-    changesPage.value = null
-    return
-  }
   changesPage.value = info
   panelCollapsed.value = false
 }
@@ -241,24 +228,6 @@ function usageRows(u: UsageDetail): { actor: string; label: string; summary: str
     }
   })
 }
-
-/**
- * 「这一轮改了什么」：摘要那一行的文案 + 文件列表的展开状态。
- *
- * 折叠状态与「看过的 diff」都按**消息下标**记（与 token 明细同一个口径：窗口往前滑时
- * 下标不能跟着变，所以用绝对下标）。
- */
-function changesKey(info: ChangesInfo): string {
-  return [info.session_repo_id, info.pr_number, info.head, info.base].join('/')
-}
-
-function changesSummary(info: ChangesInfo): string {
-  const files = info.total ?? info.files.length
-  const added = info.files.reduce((sum, f) => sum + f.added, 0)
-  const deleted = info.files.reduce((sum, f) => sum + f.deleted, 0)
-  return `改动 ${files} 个文件 · +${added} −${deleted}`
-}
-
 
 /**
  * 这一轮跑了多久：`working… 12s` 的依据。
@@ -1254,7 +1223,6 @@ function recordToMessage(r: ChatRecord): Message {
     parts: partsOf(r),
     at: r.created_at,
     usage: r.usage ?? undefined,
-    changes: (r.extra?.changes as ChangesInfo | undefined) ?? undefined,
     // 旧归档只在 extra 中保存逻辑轮次。
     runId: r.type === 'assistant'
       ? r.run_id ?? (typeof r.extra?.run_id === 'string' ? r.extra.run_id : undefined)
@@ -1548,7 +1516,7 @@ const panelTabs = computed<
 
 /**
  * 点竖标签：切过去并展开；**再点当前标签＝收起**（2026-10-21 用户口径）。
- * 「本轮改动」内嵌页开着时，点任意标签先关掉那一页、再切过去。
+ * PR 差异页开着时，点任意标签先关掉那一页、再切过去。
  */
 function selectTab(tab: PanelTab) {
   if (changesPage.value || activeResource.value) {
@@ -1810,9 +1778,6 @@ function attachStream(msg: Message, isCurrent: () => boolean) {
       // —— 它是这条消息的**属性**，不是一段内容（渲染在时间那一行上面）。
       msg.usage = ev.usage ?? null
       if (ev.record_id !== undefined) msg.recordId = ev.record_id
-    } else if (ev.type === 'changes') {
-      // 这一轮改了什么：同样贴在这条消息上（只有建成 PR 的轮次才发这一帧）
-      msg.changes = ev.changes ?? null
     } else if (ev.type === 'clarification') {
       clarification.value = ev.clarification ?? null
       activity.value = '等待确认'
@@ -1835,7 +1800,6 @@ function attachStream(msg: Message, isCurrent: () => boolean) {
     pending = []
     msg.parts = []
     msg.usage = undefined
-    msg.changes = undefined
     msg.recordId = undefined
     msg.at = ''
     msg.elapsedMs = undefined
@@ -1942,7 +1906,7 @@ async function runStream(
       append('\n\n[连接在完成帧前中断，本轮可能仍在后台运行。请刷新页面接回。]')
       flush()
     }
-    if (!persisted && ended && receivedCard && !msg.parts.length && !msg.changes && isCurrent()) {
+    if (!persisted && ended && receivedCard && !msg.parts.length && isCurrent()) {
       // 只有卡片事件且没有助手正文时，移除流式占位气泡。
       const at = messages.value.indexOf(msg)
       if (at >= 0) messages.value.splice(at, 1)
@@ -2608,22 +2572,6 @@ onUnmounted(() => {
           <!-- 本轮消耗：贴在时间那一行上面。默认显示（藏起来等于没做），可在右栏关掉。
                展开态用**绝对**下标（hiddenCount + i）—— 窗口往前滑时下标不能跟着变 -->
           <div
-            v-for="change in (!readOnlyChat && m.changes ? [m.changes, ...(m.changes.additional ?? [])] : [])"
-            :key="changesKey(change)"
-            class="msg-changes"
-            :class="{ open: changesPage === change }"
-          >
-            <button
-              class="msg-changes-badge"
-              :title="changesPage === change ? '收起改动' : '在右侧查看本轮改动'"
-              @click="openChanges(change)"
-            >
-              <span class="msg-changes-dot"></span>
-              <span v-if="change.repository">{{ change.repository }} #{{ change.pr_number }}</span>
-              {{ changesSummary(change) }}
-            </button>
-          </div>
-          <div
             v-if="showUsage && m.role === 'assistant' && m.usage"
             class="msg-usage"
             :class="{ open: usageOpen[hiddenCount + i] }"
@@ -2949,7 +2897,7 @@ onUnmounted(() => {
           :active="panelsVisible && activeResource === tab.key" :revision="resourceVersion(tab.link)"
           @title="tab.title = $event" @changes="openChanges" />
 
-        <!-- 本轮改动：从聊天流的角标点进来的内嵌页（盖在当前标签上，不占竖标签） -->
+        <!-- PR 资源详情的文件差异页 -->
         <ChangesPanel
           v-if="changesPage && !panelCollapsed"
           :session-id="currentId"
