@@ -3,7 +3,7 @@ name: code-review
 description: >
   基于本地 git diff 的代码审查。查看固定提交范围内的改动，按代码规则与通用质量维度
   逐项审查（含 SOLID/架构、删除候选、安全与并发、代码质量），问题按 P0-P3
-  分级，输出审查报告并评论到 PR。当用户要求代码审查、PR review、评审 diff
+  分级，保存审查报告并交给主控。当用户要求代码审查、PR review、评审 diff
   或审查 Pull Request 时使用。只读审查，不改代码。
   Triggers on: 代码审查, code review, PR review, 评审 diff, review diff,
   审查 Pull Request, review pull request.
@@ -111,7 +111,11 @@ P3 低   —— 风格、命名、轻微建议。可选改进。
 
 ### 6. 输出报告
 
-写报告到 `/ai_coding/review/`（如 `review-<时间戳或PR号>.md`），并调用 `comment_pr` 工具把结论与关键问题评论到 PR。
+调用 `save_review` 保存完整报告和结构化 findings，传入准备审查时的 `session_repo_id`。
+本地审查使用 `stage="local"` 和已固定的 `base_sha`、`head_sha`。PR 审查使用 `stage="pr"` 和对应的 `pull_request_number`。
+将 `review_id`、审查版本和结论交给主控。本地审查不发布评论。
+
+仅当用户明确要求发布 PR 审查结论时，由主控调用 `comment_pr`。若返回 `REVIEW_VERSION_MISMATCH`，主控告知用户评论未发布，列出审查提交和 PR 最新提交，询问是否重新审查。无法核验时说明已知版本和原因，停止发布。
 
 ## 审查维度（检查清单）
 

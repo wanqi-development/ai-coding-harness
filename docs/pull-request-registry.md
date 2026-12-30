@@ -38,12 +38,12 @@ QA、Plan、Coding 每个新用户轮次按授权仓库核对数据库已登记�
 | --- | --- |
 | `get_pr_info` | 按已绑定的仓库地址列出 PR，或按链接读取单个 PR。读取详情时可以登记或刷新平台记录 |
 | `list_pr_comments` | 在指定仓库读取给定 PR 编号的评论 |
-| `comment_pr` | 核对本轮已保存的审查报告、仓库、PR 编号和数据库归属。存在多份报告时须传入匹配的 `review_id` |
+| `comment_pr` | 核对本轮已保存的审查报告、仓库、PR 编号和数据库归属。存在多份报告时须传入匹配的 `review_id`。发布前实时核对 PR 最新提交与报告的 `head_sha`，不一致或无法核验时不发布 |
 | `close_pr` | 取得用户明确授权后先核对平台状态。仅对开放的 PR 按需发布关闭原因，再关闭并回查。关闭响应丢失时只核验结果，不自动重发 |
 
 多仓时，完整链接或 `owner/repo` 能唯一匹配会话仓库即可查询。若两个平台存在同名仓库，使用带平台域名的完整链接或指定 `session_repo_id`。只提供 PR 编号时，多仓会话必须指定 `session_repo_id`。地址与编号冲突时拒绝调用，不能借用其他仓库的凭据。并发关闭同一仓库的同一 PR 时，同轮内串行核验和执行，其他仓库独立处理。
 
-`prepare_pr_review` 仍按需准备审查代码。`create_pr` 仍要求已有任务工作区，并执行提交、推送和交付校验。对应测试见[平台工具验收](../tests/test_platform_pr.py)与[审查报告核验](../tests/test_reviews.py)。
+`prepare_pr_review` 仍按需准备审查代码。`create_pr` 仍要求已有任务工作区，并执行提交、推送和交付校验。对应测试见[平台工具验收](../tests/test_platform_pr.py)、[审查报告核验](../tests/test_reviews.py)和[从本地审查到 PR 评论及聊天记录的联合验收](../tests/test_review_delivery.py)。
 
 ### 创建和复用时核验提交
 
