@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
 from dataclasses import dataclass, replace
 from typing import Any
 
@@ -466,15 +467,40 @@ def build_pr_tools(
                 review_id = saved_id
         if not target or not saved_id or review_id != saved_id:
             return tool_error("REVIEW_MISMATCH", "评论未发布，审查报告与目标 PR 不匹配。")
-        try:
-            _, pull = await selected.tracker.lookup(number)
-        except PrLookupError:
-            return tool_error("PR_SYNC_FAILED", "评论未发布，无法核验目标 PR。")
         async with database.session() as db:
             result = await dao.get_review(db, session_id=session_id, review_id=review_id)
-            if (not pull or pull.id != target.pull_request_id or not result
-                    or result[0].stage != "pr" or result[0].pull_request_id != pull.id):
+            if not result or result[0].stage != "pr" or result[0].pull_request_id != target.pull_request_id:
                 return tool_error("REVIEW_MISMATCH", "评论未发布，审查记录与仓库或 PR 不一致。")
+            reviewed = result[0].head_sha
+        if not re.fullmatch(r"[0-9a-f]{40}", reviewed or ""):
+            return tool_error("REVIEW_MISMATCH", f"PR #{number} 评论未发布，报告 #{review_id} 缺少有效的审查提交。")
+        label = f"PR #{number} 评论未发布。报告 #{review_id} 审查提交 {reviewed}。"
+        try:
+            async with asyncio.timeout(10):
+                raw = await selected.tracker.fetch(number)
+                # Validate the live value before recording it. A missing SHA can leave an old mirror value.
+                latest = pull_head(raw)[1]
+                if not re.fullmatch(r"[0-9a-f]{40}", latest):
+                    return tool_error("PR_SYNC_FAILED", f"{label}平台未返回有效的最新提交。")
+                pull = await selected.tracker.record(raw)
+        except (PrLookupError, TimeoutError, OSError, ValueError, httpx.HTTPError):
+            return tool_error("PR_SYNC_FAILED", f"{label}平台查询失败或返回信息无法核验。")
+        if not pull or pull.id != target.pull_request_id:
+            return tool_error("REVIEW_MISMATCH", f"{label}审查记录与目标 PR 不一致。")
+        if reviewed != latest:
+            # A later, explicitly requested review must prepare a fresh snapshot.
+            async with state.review_lock:
+                if state.review_targets.get(key) is target and state.reports.get(key) == review_id:
+                    state.review_targets.pop(key)
+                    state.reports.pop(key)
+            return tool_error(
+                "REVIEW_VERSION_MISMATCH",
+                f"{label}PR 最新提交 {latest}。是否基于最新提交重新审查？",
+                review_id=review_id, number=number, reviewed_sha=reviewed, latest_sha=latest,
+            )
+        if (target.head_sha != reviewed or state.review_targets.get(key) is not target
+                or state.reports.get(key) != review_id):
+            return tool_error("REVIEW_MISMATCH", f"{label}本轮审查快照或报告已变化。")
         try:
             data = await selected.tracker.client.comment_pr(number=number, body=body)
         except httpx.HTTPStatusError as exc:

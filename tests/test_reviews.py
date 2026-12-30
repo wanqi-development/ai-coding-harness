@@ -335,10 +335,47 @@ async def test_review_intent_saves_pinned_pr_without_using_workspace_head(
                 assert local[0].status == "completed"
 
             assert "未发布" in await comment.ainvoke({"number": 43, "body": "review"})
-            assert "已发布" in await comment.ainvoke({"number": 42, "body": "review"})
+            args = {"number": 42, "body": "review", "review_id": reviewed.id}
+            snapshot = client.get_pull.return_value
+            client.get_pull.side_effect = git_mod.PrLookupError("offline")
+            failed = json.loads(await comment.ainvoke(args))
+            assert failed["code"] == "PR_SYNC_FAILED" and head_sha in failed["message"]
+            client.get_pull.side_effect = None
+            for missing in ({}, {"sha": "invalid"}):
+                client.get_pull.return_value = {**snapshot, "head": missing}
+                failed = json.loads(await comment.ainvoke(args))
+                assert failed["code"] == "PR_SYNC_FAILED" and head_sha in failed["message"]
+            async with db.session() as session:
+                mirror = await session.get(PullRequest, reviewed.pull_request_id)
+                assert mirror.head_sha == head_sha
+            moved = "3" * 40
+            client.get_pull.return_value = {**snapshot, "head": {**snapshot["head"], "sha": moved}}
+            blocked = json.loads(await comment.ainvoke(args))
+            assert blocked["code"] == "REVIEW_VERSION_MISMATCH"
+            assert all(value in blocked["message"] for value in ("#42", head_sha, moved, "重新审查"))
+            assert blocked["details"]["reviewed_sha"] == head_sha
+            assert blocked["details"]["latest_sha"] == moved
+            client.comment_pr.assert_not_awaited()
+            assert execute.await_count == 1
+            async with db.session() as session:
+                original, _ = await dao.get_review(session, session_id=session_id, review_id=reviewed.id)
+                assert original.head_sha == head_sha and original.report_markdown == report["report_markdown"]
+
+            # Only the subsequent explicit review request should fetch a new snapshot.
+            assert moved in await prepare.ainvoke({"number": 42})
+            assert execute.await_count == 2
+            assert "review_id=" in await review_tools["save_review"].ainvoke(report)
+            new_id = context.pr.reports[db.owner.target_binding.repository_id, 42]
+            assert new_id != reviewed.id
+            assert "REVIEW_MISMATCH" in await comment.ainvoke(args)
+            client.comment_pr.assert_not_awaited()
+            assert "已发布" in await comment.ainvoke({**args, "review_id": new_id})
             client.comment_pr.assert_awaited_once_with(number=42, body="review")
             await cleanup_pr_review_snapshots(backend, context.pr)
-            assert execute.call_args.args[0] == f"rm -rf -- {context.pr.review_targets[db.owner.target_binding.repository_id, 42].snapshot_dir}"
+            cleanup = shlex.split(execute.call_args.args[0])
+            assert cleanup[:3] == ["rm", "-rf", "--"]
+            assert len(context.pr.review_snapshot_dirs) == 2
+            assert set(cleanup[3:]) == context.pr.review_snapshot_dirs
     finally:
         var_child_runnable_config.reset(state_token)
 

@@ -18,7 +18,7 @@ from ai_coding_harness.config import Settings
 from ai_coding_harness.core.tool_errors import BindingError
 from ai_coding_harness.db import dao
 from ai_coding_harness.db.dao.session_repositories import add_binding, list_bindings
-from ai_coding_harness.db.models import User, WorkTask
+from ai_coding_harness.db.models import Review, User, WorkTask
 from ai_coding_harness.safety.policy import policy_for
 from ai_coding_harness.server.pull_tracking import resolve_pull_repository
 from ai_coding_harness.tools.git import build_pr_tools
@@ -74,7 +74,7 @@ async def test_platform_calls_through_middleware_never_prepare_code(tmp_path, mo
 
         async def pull(**kwargs):
             events.append("read")
-            return {"number": kwargs["number"], "title": "GitHub PR", "state": state}
+            return {"number": kwargs["number"], "title": "GitHub PR", "state": state, "head": {"sha": "2" * 40}}
 
         async def comment(**kwargs):
             events.append(kwargs["body"])
@@ -136,6 +136,11 @@ async def test_platform_calls_through_middleware_never_prepare_code(tmp_path, mo
         turn.repository_pr[b] = PrState(review_targets={key: target}, reports={key: review.id})
         args = {"number": 7, "body": "report", "review_id": review.id}
         assert "REVIEW_MISMATCH" in await call("comment_pr", session_repo_id=a, **args)
+        async with db.session() as sql:
+            (await sql.get(Review, review.id)).head_sha = ""
+        assert "缺少有效的审查提交" in await call("comment_pr", session_repo_id=b, **args)
+        async with db.session() as sql:
+            (await sql.get(Review, review.id)).head_sha = target.head_sha
         assert "已发布" in await call("comment_pr", session_repo_id=b, **args)
         assert "已关闭" in await call("close_pr", session_repo_id=b, number=7, comment="reason")
         assert "未重复关闭" in await call("close_pr", session_repo_id=b, number=7, comment="reason")
