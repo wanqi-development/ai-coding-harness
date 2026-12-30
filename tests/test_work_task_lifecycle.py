@@ -229,29 +229,38 @@ async def test_new_clean_reviews_keep_their_submission_link(tmp_path, monkeypatc
         task_id, submission_id = await _candidate(db)
         task = TaskContext(db.owner.db_id, db.binding_id, "/verified", task_id=task_id, plan_id=84)
         context = turn_context(task=task, session=db.owner)
-        version = CodeVersion("main", "a" * 40, "plan", "b" * 40, "e" * 64, False)
-        monkeypatch.setattr("ai_coding_harness.tools.review.current_code_version", AsyncMock(return_value=version))
-        save = next(t for t in build_review_tools(ReviewContext(
+        async with db.session() as sql:
+            row = (await dao.get_task_by_id(sql, session=db.owner, task_id=task_id)).repositories[0]
+            row.base_commit = "a" * 40
+        monkeypatch.setattr("ai_coding_harness.tools.review._exec", AsyncMock(return_value=("commit", 0)))
+        tools = {t.name: t for t in build_review_tools(ReviewContext(
             db, db.owner.db_id, "gitee", "owner", "repo", "/verified", None, plan_id=84,
-        )) if t.name == "save_review")
-        for _ in range(2):
-            await save.ainvoke({"report_markdown": "review", "findings": []}, config=tool_config(context))
-            async with db.session() as sql:
-                assert (await sql.get(Review, context.pr.review_id)).submission_id == submission_id
+        ))}
+        config = tool_config(context)
+        prepare, save = tools["prepare_local_review"], tools["save_review"]
+        assert "b" * 40 in await prepare.ainvoke({}, config=config)
+        async with db.session() as sql:
+            row, new = await dao.append_task_submission(
+                sql, session=db.owner, session_repo_id=db.binding_id, task_id=task_id, plan_id=84,
+                commit_sha="c" * 40, head_sha="", branch="plan", base_ref="main", summary="new",
+            )
+            # Mirror the verified checkout update from reconcile_git after a new commit.
+            row.latest_commit_sha = new.commit_sha
+        report = {"report_markdown": "review", "findings": [], "base_sha": "a" * 40}
+        assert "review_id=" in await save.ainvoke({**report, "head_sha": "b" * 40}, config=config)
+        original_id = context.pr.review_id
+        assert "c" * 40 in await prepare.ainvoke({}, config=config)
+        assert "review_id=" in await save.ainvoke({**report, "head_sha": "c" * 40}, config=config)
         get = next(t for t in build_review_tools(ReviewContext(
             db, db.owner.db_id, "gitee", "owner", "repo", "/verified", None, dynamic=True,
         )) if t.name == "getReview")
-        original_id = context.pr.review_id
-        monkeypatch.setattr("ai_coding_harness.tools.review.current_code_version", AsyncMock(
-            return_value=replace(version, dirty=True, code_revision="d" * 64),
-        ))
-        await save.ainvoke({"report_markdown": "dirty", "findings": []}, config=tool_config(context))
         unbound = turn_context(session=db.owner)
         older = json.loads(await get.ainvoke({"review_id": original_id}, config=tool_config(unbound)))
         latest = json.loads(await get.ainvoke({}, config=tool_config(unbound)))
         assert older["task_id"] == latest["task_id"] == task_id
         assert older["status"] == "stale" and older["submission_id"] == submission_id
-        assert latest["submission_id"] is None and latest["report_markdown"] == "dirty"
+        assert latest["submission_id"] == new.id and latest["head_sha"] == "c" * 40
+        assert older["head_sha"] == "b" * 40
         assert unbound.task_id is None and not unbound.resources
 
 

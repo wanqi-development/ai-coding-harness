@@ -26,6 +26,7 @@ class PrState:
     review_id: int | None = None
     review_payload: dict[str, Any] | None = None
     review_targets: dict[PrKey, PrReviewTarget] = field(default_factory=dict)
+    local_ranges: set[tuple[int, int, str, str]] = field(default_factory=set)
     reports: dict[PrKey, int] = field(default_factory=dict)
     deliveries: dict[PrKey, dict[str, Any]] = field(default_factory=dict)
     review_snapshot_dirs: set[str] = field(default_factory=set)
@@ -36,6 +37,7 @@ class PrState:
             "pr": self.number,
             "review_snapshot_dirs": sorted(self.review_snapshot_dirs),
             "review_targets": [[*key, asdict(v)] for key, v in self.review_targets.items()],
+            "local_ranges": [list(item) for item in sorted(self.local_ranges)],
             "reports": [[*key, v] for key, v in self.reports.items()],
             "deliveries": [[*key, v] for key, v in self.deliveries.items()],
         }
@@ -54,6 +56,7 @@ class PrState:
             review_payload=runtime.get("review_payload"),
             review_snapshot_dirs=set(saved.get("review_snapshot_dirs", ())),
             review_targets={(rid, n): PrReviewTarget(**v) for rid, n, v in targets},
+            local_ranges={tuple(item) for item in saved.get("local_ranges", [])},
             reports={(rid, n): v for rid, n, v in saved.get("reports", [])},
             deliveries={(rid, n): v for rid, n, v in saved.get("deliveries", [])},
         )

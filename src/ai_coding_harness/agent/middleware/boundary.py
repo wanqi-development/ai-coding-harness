@@ -213,7 +213,7 @@ class BoundaryMiddleware(AgentMiddleware, MiddlewareProvider):
         if bindings and len(batch) != 1:
             return self._tool_error(request, tool_error("INVALID_TOOL_BATCH", "打开任务不能与其他工具并行。"))
         if isinstance(turn, TurnContext) and self._settings and not self._is_skill_creator:
-            shared = name in {"ls", "glob", "grep", "read_file", "save_review"}
+            shared = name in {"ls", "glob", "grep", "read_file", "prepare_local_review", "save_review"}
             lock_task = not self._is_main and (shared or name in {"write_file", "edit_file", "execute"})
             async with AsyncExitStack() as stack:
                 try:

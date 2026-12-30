@@ -18,7 +18,7 @@ PLATFORM_PR_TOOLS = frozenset({"get_pr_info", "list_pr_comments", "comment_pr", 
 BASE = {"sync_repo_code", "prepare_pr_review"}
 STEPS = {"recordPlanStep", "update_step_definition"}
 ROUTED = FILES | BASE | STEPS | {
-    "execute", "getExecutionEnvironment", "create_pr", "save_review", "invalidateTaskEnv",
+    "execute", "getExecutionEnvironment", "create_pr", "prepare_local_review", "save_review", "invalidateTaskEnv",
 }
 
 

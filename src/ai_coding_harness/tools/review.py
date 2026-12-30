@@ -38,6 +38,7 @@ from ai_coding_harness.tools.repository_args import RepositoryArgs
 
 SAVE_REVIEW_TOOL = "save_review"
 _COMMIT_SHA = re.compile(r"[0-9a-f]{40}")
+_LOCAL_SHA_PATTERN = r"^[0-9a-f]{40}(?:[0-9a-f]{24})?$"
 _FULL_NAME = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
 
 
@@ -86,10 +87,6 @@ async def _exec(
     output = str(getattr(response, "output", "") or "").strip()
     code = getattr(response, "exit_code", None)
     return output, int(code if code is not None else 0)
-
-
-def _first_line(text: str) -> str:
-    return text.splitlines()[0].strip() if text.strip() else ""
 
 
 def _fetch_pr_snapshot(
@@ -163,92 +160,21 @@ async def _prepare_review_target(
 
 
 async def current_code_version(
-    backend: BackendProtocol,
-    repo_dir: str,
-    *,
-    base_ref: str = "",
-    head_ref: str = "",
+    backend: BackendProtocol, repo_dir: str, *, base_sha: str, head_sha: str,
+    base_ref: str = "", head_ref: str = "",
 ) -> CodeVersion:
-    """Compute a revision that survives the local-edit → commit transition.
-
-    The canonical fingerprint is ``base_sha + diff(base_sha..worktree)`` plus
-    untracked file hashes. A local review therefore remains valid after those
-    same edits are committed, but becomes stale as soon as content changes.
-    """
-    root = shlex.quote(repo_dir.rstrip("/"))
-    requested_base = base_ref.strip()
-    if requested_base:
-        base_cmd = (
-            f"git -C {root} rev-parse --verify {shlex.quote('origin/' + requested_base)} "
-            f"2>/dev/null || git -C {root} rev-parse --verify {shlex.quote(requested_base)}"
-        )
-        base_out, code = await _exec(backend, base_cmd)
-        if code != 0 or not base_out:
-            base_cmd = f"git -C {root} rev-parse --verify HEAD"
-            base_out, code = await _exec(backend, base_cmd)
-    else:
-        base_cmd = (
-            f"git -C {root} symbolic-ref --quiet --short refs/remotes/origin/HEAD "
-            "2>/dev/null | sed 's#^origin/##'"
-        )
-        base_name, _ = await _exec(backend, base_cmd)
-        requested_base = _first_line(base_name) or "master"
-        base_cmd = (
-            f"git -C {root} rev-parse --verify {shlex.quote('origin/' + requested_base)} "
-            f"2>/dev/null || git -C {root} rev-parse --verify {shlex.quote(requested_base)}"
-        )
-        base_out, code = await _exec(backend, base_cmd)
-        if code != 0 or not base_out:
-            base_cmd = f"git -C {root} rev-parse --verify HEAD"
-            base_out, code = await _exec(backend, base_cmd)
-    if code != 0 or not base_out:
-        raise ValueError("无法解析目标分支 SHA")
-    base_sha = _first_line(base_out)
-
-    head_out, head_code = await _exec(backend, f"git -C {root} rev-parse HEAD")
-    if head_code != 0 or not head_out:
-        raise ValueError("无法解析当前 HEAD SHA")
-    head_sha = _first_line(head_out)
-
-    diff_cmd = (
-        f"git -C {root} diff --binary {shlex.quote(base_sha)} -- . | sha256sum"
-    )
-    diff_out, diff_code = await _exec(backend, diff_cmd)
-    if diff_code != 0:
-        raise ValueError("无法计算工作区差异指纹")
-    diff_hash = _first_line(diff_out).split()[0] if diff_out else ""
-
-    untracked_cmd = (
-        f"cd {root} && "
-        "git ls-files --others --exclude-standard -z | sort -z | "
-        "xargs -0 -r sha256sum | sort | sha256sum"
-    )
-    untracked_out, untracked_code = await _exec(backend, untracked_cmd)
-    if untracked_code != 0:
-        raise ValueError("无法计算未跟踪文件指纹")
-    untracked_hash = (
-        _first_line(untracked_out).split()[0] if untracked_out else ""
-    )
-
-    status_out, status_code = await _exec(
-        backend, f"git -C {root} status --porcelain"
-    )
-    if status_code != 0:
-        raise ValueError("无法读取 Git 工作区状态")
-    revision = hashlib.sha256(
-        f"{base_sha}\n{diff_hash}\n{untracked_hash}".encode()
-    ).hexdigest()
-    current_head_ref, _ = await _exec(
-        backend, f"git -C {root} branch --show-current"
-    )
-    return CodeVersion(
-        base_ref=requested_base,
-        base_sha=base_sha,
-        head_ref=head_ref.strip() or _first_line(current_head_ref),
-        head_sha=head_sha,
-        code_revision=revision,
-        dirty=bool(status_out.strip()),
-    )
+    """Verify exact commit objects without consulting refs, the index or the worktree."""
+    git = f"git -C {shlex.quote(repo_dir)}"
+    if not base_sha or not head_sha or base_sha == head_sha:
+        raise ValueError("没有可审查的提交范围，请先 commit 并确认起止提交。")
+    for sha in (base_sha, head_sha):
+        if not re.fullmatch(_LOCAL_SHA_PATTERN, sha):
+            raise ValueError("审查范围必须使用完整的提交 SHA。")
+        kind, code = await _exec(backend, f"{git} cat-file -t {sha}")
+        if code or kind != "commit":
+            raise ValueError(f"当前仓库无法读取提交 {sha}。")
+    revision = hashlib.sha256(f"{base_sha}\n{head_sha}".encode()).hexdigest()
+    return CodeVersion(base_ref, base_sha, head_ref, head_sha, revision, dirty=False)
 
 
 def _review_summary(
@@ -281,15 +207,23 @@ class PrepareReviewArgs(RepositoryArgs):
     number: int = Field(gt=0, description="目标仓库的 PR 编号。")
 
 
+class LocalReviewArgs(RepositoryArgs):
+    model_config = ConfigDict(extra="forbid")
+    base_sha: str | None = Field(None, pattern=_LOCAL_SHA_PATTERN, description="起始提交完整 SHA，省略两端时审查整个任务。")
+    head_sha: str | None = Field(None, pattern=_LOCAL_SHA_PATTERN, description="结束提交完整 SHA，指定区间时两端一起提供。")
+
+
 class SaveReviewArgs(RepositoryArgs):
     model_config = ConfigDict(extra="forbid")
+    base_sha: str | None = Field(None, pattern=_LOCAL_SHA_PATTERN, description="本地审查固定的起始提交 SHA，PR 审查省略。")
+    head_sha: str | None = Field(None, pattern=_LOCAL_SHA_PATTERN, description="本地审查固定的结束提交 SHA，PR 审查省略。")
     report_markdown: str = Field(description="完整审查报告。")
     findings: list[dict] = Field(description="结构化审查发现。")
-    base_ref: str = Field("", description="审查基准分支。")
+    base_ref: str = Field("", description="仅用于展示的基准分支。")
     summary: str = Field("", description="审查摘要。")
     stage: str = Field("local", description="审查类型 local 或 pr。")
     pull_request_number: int | None = Field(None, gt=0, description="仓库内 PR 编号。")
-    head_ref: str = Field("", description="审查源分支。")
+    head_ref: str = Field("", description="仅用于展示的源分支。")
     provider: str = Field("", description="模型提供方。")
     model_name: str = Field("", description="审查模型名称。")
 
@@ -354,10 +288,53 @@ def build_review_tools(ctx: ReviewContext) -> list[BaseTool]:
             f"保存时传 stage=pr、pull_request_number={number}。"
         )
 
+    @tool(args_schema=LocalReviewArgs)
+    async def prepare_local_review(
+        session_repo_id: int | None = None, base_sha: str | None = None, head_sha: str | None = None,
+    ) -> str:
+        """本地审查前固定提交范围。默认使用任务初始至最新提交，指定范围须同时提供两端完整 SHA。"""
+        active, turn, state = active_context(), current_turn(), current_pr()
+        binding = turn.session.target_binding if turn else None
+        if not active or not binding or state is None or session_repo_id not in (None, binding.id):
+            return tool_error("REPOSITORY_MISMATCH", "请先选择本轮审查仓库。")
+        if (binding.platform, binding.owner, binding.name) != (active.platform, active.owner.lower(), active.repo.lower()):
+            return tool_error("REPOSITORY_MISMATCH", "审查与目标仓库不一致。")
+        if (base_sha is None) != (head_sha is None):
+            return tool_error("INVALID_ARGUMENTS", "请同时提供起止提交。")
+        bound = current_task()
+        task_id = bound.task_id if bound else None
+        if task_id:
+            if bound.session_repo_id != binding.id:
+                return tool_error("REPOSITORY_MISMATCH", "任务仓库不一致。")
+            async with active.database.session() as db:
+                row = await dao.get_task_repository(
+                    db, session=turn.session, task_id=task_id, session_repo_id=binding.id,
+                )
+                if not row or row.task.plan_id != bound.plan_id or row.identity.id != binding.repository_id:
+                    return tool_error("REVIEW_TARGET_MISMATCH", "审查任务归属不一致。")
+                if base_sha is None:
+                    base_sha, head_sha = row.base_commit, row.latest_commit_sha
+        if not base_sha or not head_sha:
+            return tool_error("REVIEW_TARGET_REQUIRED", "请先 commit 并确认任务提交，或指定起止提交的完整 SHA。")
+        try:
+            await current_code_version(active.backend, active.repo_dir, base_sha=base_sha, head_sha=head_sha)
+        except (ValueError, TypeError) as exc:
+            return tool_error("REVIEW_TARGET_REQUIRED", str(exc))
+        state.local_ranges.add((binding.id, task_id or 0, base_sha, head_sha))
+        git = f"git -C {shlex.quote(active.repo_dir)}"
+        return (
+            f"本地审查已固定 base_sha={base_sha} head_sha={head_sha}。保存时原样传入两端 SHA。\n"
+            f"文件清单：{git} diff --name-status {base_sha} {head_sha}\n"
+            f"差异：{git} diff {base_sha} {head_sha} -- <文件路径>\n"
+            f"源码：{git} show {head_sha}:<文件路径>"
+        )
+
     @tool(args_schema=SaveReviewArgs)
     async def save_review(
         report_markdown: str,
         findings: list[dict],
+        base_sha: str | None = None,
+        head_sha: str | None = None,
         base_ref: str = "",
         summary: str = "",
         stage: str = "local",
@@ -367,9 +344,9 @@ def build_review_tools(ctx: ReviewContext) -> list[BaseTool]:
         model_name: str = "",
         session_repo_id: int | None = None,
     ) -> str:
-        """Persist a code review bound to the exact current code revision.
+        """本地审查必须传入 prepare_local_review 固定的两端 SHA。PR 审查使用 PR 快照。
 
-        Do not report a review as complete until the report and findings are ready.
+        报告和发现保存成功后才可回报审查完成。
         """
         if stage not in {"local", "pr"}:
             return tool_error("REVIEW_SAVE_FAILED", "审查未保存：stage 必须是 local 或 pr。")
@@ -389,13 +366,14 @@ def build_review_tools(ctx: ReviewContext) -> list[BaseTool]:
         if stage == "pr":
             if not pull_request_number:
                 return tool_error("INVALID_ARGUMENTS", "缺少仓库内 PR 编号。")
-            if active.pr_client is not None or ctx.dynamic:
-                if not binding or not state:
-                    return tool_error("REPOSITORY_MISMATCH", "缺少审查仓库。")
-                key = binding.repository_id, pull_request_number
-                target = state.review_targets.get(key)
-                if target is None:
-                    return tool_error("REVIEW_TARGET_REQUIRED", "审查未保存，目标仓库的 PR 缺少快照。")
+            if base_sha or head_sha:
+                return tool_error("INVALID_ARGUMENTS", "PR 审查使用平台快照，不接受本地提交范围。")
+            if not binding or not state:
+                return tool_error("REVIEW_TARGET_REQUIRED", "缺少 PR 审查上下文。")
+            key = binding.repository_id, pull_request_number
+            target = state.review_targets.get(key)
+            if target is None:
+                return tool_error("REVIEW_TARGET_REQUIRED", "审查未保存，目标仓库的 PR 缺少快照。")
         if not report_markdown.strip():
             return tool_error("REVIEW_SAVE_FAILED", "审查未保存：report_markdown 不能为空。")
         plan_id = active.plan_id
@@ -406,8 +384,14 @@ def build_review_tools(ctx: ReviewContext) -> list[BaseTool]:
                 plan_id = plan.plan_id
         try:
             if target is None:
+                bound = current_task()
+                task_id = bound.task_id if bound else None
+                if (not binding or state is None or not base_sha or not head_sha
+                        or (binding.id, task_id or 0, base_sha, head_sha) not in state.local_ranges):
+                    return tool_error("REVIEW_TARGET_REQUIRED", "请先调用 prepare_local_review，按固定范围审查并保存。")
                 version = await current_code_version(
-                    active.backend, active.repo_dir, base_ref=base_ref, head_ref=head_ref,
+                    active.backend, active.repo_dir, base_sha=base_sha, head_sha=head_sha,
+                    base_ref=base_ref, head_ref=head_ref,
                 )
             else:
                 version = CodeVersion(
@@ -438,11 +422,10 @@ def build_review_tools(ctx: ReviewContext) -> list[BaseTool]:
                     if not row or row.task.plan_id != plan_id or row.identity.id != binding.repository_id:
                         return tool_error("REVIEW_TARGET_MISMATCH", "本地审查与任务归属不一致。")
                     task_id = bound.task_id
-                    if not version.dirty:
-                        submission_id = await db.scalar(select(TaskSubmission.id).where(
-                            TaskSubmission.task_id == task_id, TaskSubmission.session_repo_id == bound.session_repo_id,
-                            TaskSubmission.commit_sha == version.head_sha,
-                        ))
+                    submission_id = await db.scalar(select(TaskSubmission.id).where(
+                        TaskSubmission.task_id == task_id, TaskSubmission.session_repo_id == bound.session_repo_id,
+                        TaskSubmission.commit_sha == version.head_sha,
+                    ))
                 origin = {
                     "task_id": task_id, "repository_id": binding.repository_id if binding else None,
                     "session_repo_id": binding.id if binding else None, "pr_number": pull_request_number,
@@ -524,7 +507,7 @@ def build_review_tools(ctx: ReviewContext) -> list[BaseTool]:
             }}
         return json.dumps(payload, ensure_ascii=False)
 
-    tools = [save_review, getReview]
+    tools = [save_review, getReview, prepare_local_review]
     if ctx.pr_client is not None or ctx.dynamic:
         tools.append(prepare_pr_review)
     for item in tools:

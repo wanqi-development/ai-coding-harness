@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import json
+import shlex
+import subprocess
 import uuid
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -15,6 +17,7 @@ from langchain_core.runnables.config import var_child_runnable_config
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
+from ai_coding_harness.agent.pr_state import PrReviewTarget, PrState
 from ai_coding_harness.config import Settings
 from ai_coding_harness.db import Base, dao
 from ai_coding_harness.db.dao.session_repositories import (
@@ -36,7 +39,6 @@ from ai_coding_harness.tools import git as git_mod
 from ai_coding_harness.tools import review as review_mod
 from ai_coding_harness.tools.git import GiteeRepo, build_pr_tools
 from ai_coding_harness.tools.review import (
-    CodeVersion,
     ReviewContext,
     build_review_tools,
     cleanup_pr_review_snapshots,
@@ -84,17 +86,6 @@ async def _database(tmp_path: Path):
         yield db, session_id
     finally:
         await engine.dispose()
-
-
-def _version(revision: str = "a" * 64) -> CodeVersion:
-    return CodeVersion(
-        base_ref="master",
-        base_sha="1" * 40,
-        head_ref="feature/review-gate",
-        head_sha="2" * 40,
-        code_revision=revision,
-        dirty=True,
-    )
 
 
 async def test_dynamic_pr_tool_resolves_repository_from_current_turn(tmp_path, monkeypatch):
@@ -168,34 +159,30 @@ async def test_save_review_updates_turn_context_and_reminds_before_pr(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     async with _database(tmp_path) as (db, session_id):
-        async def fake_version(*_args, **_kwargs):
-            return _version()
-
-        monkeypatch.setattr(review_mod, "current_code_version", fake_version)
+        monkeypatch.setattr(review_mod, "_exec", AsyncMock(return_value=("commit", 0)))
         async with db.session() as sql:
             sql.add(Plan(id=17, session_id=session_id, content="review target"))
         context = turn_context(session=db.owner)
         context.plan.plan_id = 17
         token = var_child_runnable_config.set(tool_config(context))
         try:
-            tool = next(
-                item
-                for item in build_review_tools(
-                    ReviewContext(
-                        database=db,
-                        session_id=session_id,
-                        platform="gitee",
-                        owner="owner",
-                        repo="repo",
-                        repo_dir="/ai_coding/project/repo",
-                        backend=SimpleNamespace(),
-                        plan_id=None,
-                    )
-                )
-                if item.name == "save_review"
-            )
+            tools = {t.name: t for t in build_review_tools(ReviewContext(
+                db, session_id, "gitee", "owner", "repo", "/ai_coding/project/repo", SimpleNamespace(),
+            ))}
+            tool = tools["save_review"]
+            span = {"base_sha": "1" * 40, "head_sha": "2" * 40}
+            report = {"report_markdown": "review", "findings": [], **span}
+            assert "REVIEW_TARGET_REQUIRED" in await tool.ainvoke(report)
+            prepare = tools["prepare_local_review"]
+            assert "REVIEW_TARGET_REQUIRED" in await prepare.ainvoke({})
+            assert "REPOSITORY_MISMATCH" in await prepare.ainvoke({**span, "session_repo_id": db.binding_id + 1})
+            assert "INVALID_ARGUMENTS" in await prepare.ainvoke({"base_sha": span["base_sha"]})
+            assert "已固定" in await prepare.ainvoke(span)
+            assert "REVIEW_TARGET_REQUIRED" in await tool.ainvoke({**report, "head_sha": "3" * 40})
+            assert PrState.restore(context.pr.checkpoint(), None).local_ranges == context.pr.local_ranges
             message = await tool.ainvoke(
                 {
+                    **span,
                     "report_markdown": "# Review\n\nLooks good.",
                     "findings": [],
                 }
@@ -231,10 +218,10 @@ async def test_pr_stage_review_resolves_pull_request_number(
             await session.flush()
             pull_id = pull.id
 
-        async def fake_version(*_args, **_kwargs):
-            return _version()
-
-        monkeypatch.setattr(review_mod, "current_code_version", fake_version)
+        context = turn_context(session=db.owner)
+        context.pr.review_targets[db.owner.target_binding.repository_id, 12] = PrReviewTarget(
+            pull_id, "main", "1" * 40, "topic", "2" * 40, "/snapshot",
+        )
         tool = next(
             item
             for item in build_review_tools(
@@ -256,7 +243,7 @@ async def test_pr_stage_review_resolves_pull_request_number(
                 "findings": [],
                 "stage": "pr",
                 "pull_request_number": 12,
-            }
+            }, config=tool_config(context)
         )
 
         assert "review_id=" in message
@@ -356,38 +343,46 @@ async def test_review_intent_saves_pinned_pr_without_using_workspace_head(
         var_child_runnable_config.reset(state_token)
 
 
-async def test_current_code_version_stays_stable_across_commit(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    head_sha = {"value": "2" * 40}
+async def test_local_review_uses_only_fixed_commits(tmp_path):
+    def git(*args):
+        return subprocess.check_output(["git", "-C", str(tmp_path), *args], text=True).strip()
 
-    async def fake_exec(_backend, command: str):
-        if "rev-parse --verify" in command:
-            return "1" * 40 + "\n", 0
-        if "rev-parse HEAD" in command:
-            return head_sha["value"] + "\n", 0
-        if "diff --binary" in command:
-            return "d" * 64 + "  -\n", 0
-        if "ls-files --others" in command:
-            return "e" * 64 + "  -\n", 0
-        if "status --porcelain" in command:
-            return " M app.py\n", 0
-        if "branch --show-current" in command:
-            return "feature/review-gate\n", 0
-        raise AssertionError(command)
+    git("init", "-b", "topic")
+    path = tmp_path / "file"
 
-    monkeypatch.setattr(review_mod, "_exec", fake_exec)
-    before = await current_code_version(
-        SimpleNamespace(), "/ai_coding/project/repo", base_ref="master"
-    )
-    head_sha["value"] = "3" * 40
-    after = await current_code_version(
-        SimpleNamespace(), "/ai_coding/project/repo", base_ref="master"
-    )
+    def commit(value):
+        path.write_text(value)
+        git("add", "file")
+        git("-c", "user.name=Test", "-c", "user.email=test@example.org", "commit", "-m", value)
+        return git("rev-parse", "HEAD")
 
-    assert before.code_revision == after.code_revision
-    assert before.head_sha != after.head_sha
-    assert before.dirty and after.dirty
+    start, middle, end = (commit(v) for v in ("one", "two", "three"))
+
+    async def execute(command, timeout):
+        args = shlex.split(command)
+        assert args[:3] == ["git", "-C", str(tmp_path)]
+        result = subprocess.run(args, capture_output=True, text=True, timeout=timeout)
+        return SimpleNamespace(output=result.stdout, exit_code=result.returncode)
+
+    async def version(base, head):
+        return await current_code_version(
+            SimpleNamespace(aexecute=execute), str(tmp_path), base_sha=base, head_sha=head,
+        )
+
+    fixed = await version(start, end)
+    commit("four")
+    path.write_text("staged")
+    git("add", "file")
+    path.write_text("unstaged")
+    (tmp_path / "untracked").touch()
+    assert await version(start, end) == fixed
+    assert (await version(middle, end)).code_revision != fixed.code_revision
+    assert git("show", f"{end}:file") == "three"
+    assert "+three" in git("diff", fixed.base_sha, fixed.head_sha)
+    assert not fixed.dirty
+    for bad in ("", "master", "HEAD", "f" * 40, git("rev-parse", f"{end}:file"), start):
+        with pytest.raises(ValueError):
+            await version(start, bad)
 
 
 @pytest.mark.parametrize("existing", [False, True])

@@ -176,11 +176,12 @@ def test_reviewer_can_read_pr_comments_and_returns_review_to_main():
         "get_pr_info",
         "save_review",
         "getReview",
+        "prepare_local_review",
         "prepare_pr_review",
         "read_repo_memory",
     ]
     assert _subagent("reviewer") == [
-        "list_pr_comments", "get_pr_info", "save_review", "getReview", "prepare_pr_review",
+        "list_pr_comments", "get_pr_info", "save_review", "getReview", "prepare_local_review", "prepare_pr_review",
         "read_repo_memory",
     ]
 
