@@ -207,7 +207,9 @@ async def test_failure_uses_only_a_trusted_same_branch_version(env):  # noqa: F8
     assert await env.store.aget(MEMORIES_NAMESPACE, env.key)
 
 
-async def test_refresh_timeout_does_not_retry_generation_on_next_model_call(env):  # noqa: F811
+async def test_refresh_timeout_does_not_retry_generation_on_next_model_call(env, monkeypatch):  # noqa: F811
+    monkeypatch.setattr("langchain.agents.middleware.model_retry.calculate_delay", lambda *a, **kw: 0)
+
     async def slow(*args, **kwargs):
         await asyncio.Event().wait()
 
@@ -217,11 +219,14 @@ async def test_refresh_timeout_does_not_retry_generation_on_next_model_call(env)
     failed = await refresh(env, turn)
     assert "超时" in failed["message"] and not failed["details"]["updated"]
     assert failed["details"]["stage"] == "generate" and failed["details"]["timed_out"]
+    # One invocation plus the three retries shared with normal agent calls.
+    attempts = env.model.ainvoke.await_count
+    assert attempts == 4
     again = await refresh(env, turn, force_rebuild=True)
     assert again["message"] == failed["message"] and again["details"]["reused"]
     env.service.workspaces.resolve_repository_base.assert_awaited_once()
     assert "直接核验代码" in await inject(env, turn)
-    env.model.ainvoke.assert_awaited_once()
+    assert env.model.ainvoke.await_count == attempts
 
 
 async def test_lazy_failure_shared_with_reader_and_manual_until_new_turn(env):  # noqa: F811
