@@ -46,12 +46,27 @@ async def run(case, commit, *responses, prior=None, force=False):
         settings=case.settings, model=case.model, prior=prior or PriorMemory(),
         terms=("private-example",),
     )
-    case.model.ainvoke.side_effect = [reply(response) for response in responses]
-    return await build_generation_graph().ainvoke({"commit": commit, "force": force}, context=context)
+    analysis = iter(responses)
+
+    async def respond(messages, **kwargs):
+        fixed = json.loads(messages[1].content)["context"]
+        if "template" not in fixed:
+            return reply(next(analysis))
+        return reply({
+            n: {"content": "- **技术栈**：Python" if target["kind"] == "profile" else "正文",
+                "source_paths": target["source_paths"]}
+            for n, target in fixed["targets"].items()
+        })
+
+    case.model.ainvoke.side_effect = respond
+    result = await build_generation_graph().ainvoke({"commit": commit, "force": force}, context=context)
+    assert result["draft"] is not None, result["batches"]
+    return result
 
 
 def payload(case, n=-1):
-    return json.loads(case.model.ainvoke.await_args_list[n].args[0][1].content)
+    calls = [json.loads(call.args[0][1].content) for call in case.model.ainvoke.await_args_list]
+    return [data for data in calls if "template" not in data["context"]][n]
 
 
 async def test_first_generation_explores_pinned_commit_and_keeps_graph_state_small(repo):  # noqa: F811
@@ -64,7 +79,7 @@ async def test_first_generation_explores_pinned_commit_and_keeps_graph_state_sma
     with pytest.raises(ValueError, match="未提供正文"):
         await run(repo, sha, plan(path="z.py"))
     result = await run(repo, sha, {**request, "summary": "核对入口"}, plan(path="z.py"))
-    assert set(result) == {"commit", "force", "plan"}
+    assert set(result) == {"commit", "force", "plan", "draft", "batches"}
     assert list(result["plan"].targets) == ["D001", "D002", "D003", "D004"]
     assert payload(repo)["context"]["require_full"]
     history = payload(repo)["history"]
@@ -147,3 +162,48 @@ async def test_large_change_inventory_keeps_counts_and_per_document_evidence(rep
     assert not delta["complete"] and len(delta["paths"]) < delta["count"] == 181
     assert all(d["changed_sources"] == ["app.py"] for d in fixed["previous"])
     assert len(result["plan"].targets) == 4
+
+
+async def test_writer_reads_extra_pinned_evidence_and_merges_deletion(repo):  # noqa: F811
+    (repo.root / "obsolete.py").write_text("old()", encoding="utf-8")
+    base = repo.commit("main()")
+    repo.git("rm", "obsolete.py")
+    (repo.root / "impl.py").write_text("run('private-example')", encoding="utf-8")
+    commit = repo.commit("main()")
+    (repo.root / "impl.py").write_text("uncommitted()", encoding="utf-8")
+
+    old = VerifiedDocument(kind="operation", slug="old", source_paths=["obsolete.py"],
+                           content="旧内容", verified_commit=base)
+    prior = PriorMemory((*previous(base), old))
+    response = plan("reuse")
+    response["documents"]["operation"]["old"] = {
+        "op": "delete", "reason": "路径已删除", "evidence": ["obsolete.py"],
+    }
+    response["documents"]["contract"]["new-api"] = {
+        "op": "create", "title": "接口", "summary": "入口", "source_paths": ["app.py"],
+    }
+    seen = []
+
+    async def respond(messages, **kwargs):
+        data = json.loads(messages[1].content)
+        if "template" not in data["context"]:
+            return reply(response)
+        seen.append(data)
+        if not data["history"]:
+            return reply({"action": "read_file", "path": "impl.py", "start_line": 1, "end_line": 1})
+        return reply({"D001": {"content": "调用说明", "source_paths": ["impl.py"]}})
+
+    repo.model.ainvoke.side_effect = respond
+    ctx = GenerationContext(
+        repo.runtime.sandbox, repo.session.target_binding.checkout_subdir, repo.model,
+        repo.settings, terms=("private-example",), prior=prior,
+    )
+    result = await build_generation_graph().ainvoke({"commit": commit}, context=ctx)
+    assert len(seen) == 2 and [m["path"] for m in seen[0]["materials"]] == ["app.py"]
+    assert "run(" in str(seen[1]["history"]) and "uncommitted" not in str(seen)
+    assert "private-example" not in str(seen)
+    docs = result["draft"].documents
+    assert len(docs) == 5 and docs[-1].slug == "new-api"
+    assert docs[-1].source_paths == ["impl.py"]
+    assert {doc.verified_commit for doc in docs} == {commit}
+    assert {doc.verified_commit for doc in prior.documents} == {base}

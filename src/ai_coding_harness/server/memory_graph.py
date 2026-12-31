@@ -3,16 +3,29 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Any, NotRequired, TypedDict
+from typing import Annotated, Any, NotRequired, TypedDict
 
+from langgraph.errors import GraphBubbleUp, NodeCancelledError
 from langgraph.graph import END, START, StateGraph
 from langgraph.runtime import Runtime
+from langgraph.types import Send
 
 from ai_coding_harness.config import Settings
 
 from .memory_analysis import analyze
 from .memory_basis import PriorMemory
-from .memory_plan import CheckedPlan
+from .memory_diagnostics import failure_detail
+from .memory_draft import VerifiedDocument, VerifiedDraft, validate_documents
+from .memory_plan import CheckedPlan, Delete
+from .memory_schedule import (
+    BatchResult,
+    available_documents,
+    merge_batches,
+    next_wave,
+    upstream_for,
+)
+from .memory_snapshot import source_tree
+from .memory_writer import WRITERS, Batch, write_batch
 
 
 @dataclass(frozen=True)
@@ -32,8 +45,20 @@ class GenerationInput(TypedDict):
     force: NotRequired[bool]
 
 
-class GenerationState(GenerationInput):
+class GenerationOutput(GenerationInput):
     plan: CheckedPlan
+    batches: Annotated[dict[str, BatchResult], merge_batches]
+    draft: VerifiedDraft | None
+
+
+@dataclass(frozen=True)
+class Job:
+    batch: Batch
+    upstream: tuple[VerifiedDocument, ...]
+
+
+class GenerationState(GenerationOutput):
+    wave: list[Job]
 
 
 async def analyze_repository(
@@ -47,9 +72,73 @@ async def analyze_repository(
     return {"plan": plan}
 
 
+def schedule(state: GenerationState, runtime: Runtime[GenerationContext]):
+    ctx = runtime.context
+    commit, plan, results = state["commit"], state["plan"], state["batches"]
+    available = available_documents(commit, plan, ctx.prior, results)
+    wave = next_wave(ctx, commit, plan, results, available)
+    return {"wave": [
+        Job(batch, () if batch.blocked else upstream_for(plan, batch.numbers, available))
+        for batch in wave
+    ]}
+
+
+def dispatch(state: GenerationState):
+    if not state["wave"]:
+        return "merge"
+    return [
+        Send(job.batch.writer, {"commit": state["commit"], "plan": state["plan"], "job": job})
+        for job in state["wave"]
+    ]
+
+
+async def generate_batch(state, runtime: Runtime[GenerationContext]):
+    job = state["job"]
+    batch = job.batch
+    if batch.blocked:
+        result = BatchResult(batch, "blocked")
+    else:
+        try:
+            docs = await write_batch(
+                runtime.context, state["commit"], state["plan"], batch, job.upstream,
+            )
+            result = BatchResult(batch, "success", docs)
+        except (GraphBubbleUp, NodeCancelledError):
+            raise
+        # Model providers use different exception types. Isolate failures at the batch boundary.
+        except Exception as exc:  # noqa: BLE001
+            result = BatchResult(batch, "failed", error=failure_detail(exc))
+    return {"batches": {batch.numbers[0]: result}}
+
+
+async def merge(state: GenerationState, runtime: Runtime[GenerationContext]):
+    ctx = runtime.context
+    commit, plan, results = state["commit"], state["plan"], state["batches"]
+    if any(result.status != "success" for result in results.values()):
+        return {"draft": None}
+    available = available_documents(commit, plan, ctx.prior, results)
+    expected = [key for key, op in plan.analysis.documents.entries() if not isinstance(op, Delete)]
+    if set(expected) != available.keys():
+        raise ValueError("出稿结果与最终文档清单不一致。")
+    ordered = [available[key] for key in expected]
+    paths = await source_tree(ctx.sandbox, ctx.directory, commit, ctx.terms)
+    return {"draft": VerifiedDraft(documents=validate_documents(ordered, paths, ctx.terms))}
+
+
 def build_generation_graph():
-    graph = StateGraph(GenerationState, input_schema=GenerationInput, context_schema=GenerationContext)
+    graph = StateGraph(
+        GenerationState, input_schema=GenerationInput, output_schema=GenerationOutput,
+        context_schema=GenerationContext,
+    )
     graph.add_node("analyze", analyze_repository)
+    graph.add_node("schedule", schedule)
+    graph.add_node("merge", merge)
     graph.add_edge(START, "analyze")
-    graph.add_edge("analyze", END)
-    return graph.compile(name="repository_memory")
+    graph.add_edge("analyze", "schedule")
+    graph.add_conditional_edges("schedule", dispatch, [*WRITERS, "merge"])
+    for name in WRITERS:
+        graph.add_node(name, generate_batch)
+        graph.add_edge(name, "schedule")
+    graph.add_edge("merge", END)
+    # A chain of 40 individual drafts requires two supersteps per document.
+    return graph.compile(name="repository_memory").with_config(recursion_limit=90)
