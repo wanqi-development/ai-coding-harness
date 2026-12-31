@@ -26,6 +26,22 @@ def input_limit(model, *, cap: int = _MAX_INPUT):
     return _client_input_limit(model, cap)
 
 
+def output_limit(model):
+    """Smallest usable per-call generation budget across all eligible routes."""
+    if isinstance(model, MemoryModel):
+        primary = output_limit(model.client)
+        return min(primary, output_limit(model.router.fallback)) if model.router else primary
+    profile = getattr(model, "profile", None)
+    profile = profile if isinstance(profile, Mapping) else {}
+    window = profile.get("max_input_tokens")
+    reserved = min(8192, window // 4) if isinstance(window, int) and window > 0 else 8192
+    configured = getattr(model, "max_tokens", None)
+    if isinstance(configured, int) and configured > 0:
+        reserved = configured
+    ceiling = profile.get("max_output_tokens")
+    return min(reserved, ceiling) if isinstance(ceiling, int) and ceiling > 0 else reserved
+
+
 def _client_input_limit(model, cap):
     profile = getattr(model, "profile", None)
     window = profile.get("max_input_tokens") if isinstance(profile, Mapping) else None

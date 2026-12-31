@@ -112,6 +112,26 @@ def _checked(value: object, *, limit: int, what: str) -> tuple[str, str | None]:
     return text, None
 
 
+def profile_fields(body: str) -> tuple[dict[str, str], str | None]:
+    fields: dict[str, str] = {}
+    for line in body.splitlines():
+        match = _PROFILE_FIELD.match(line)
+        if match is None:
+            continue
+        label = match.group("label").strip().replace("测试构建", "测试 / 构建")
+        if label not in BASIC_FIELDS:
+            return {}, f"profile 不支持的字段「{label}」。只收：" + "、".join(BASIC_FIELDS)
+        value, issue = _checked(
+            match.group("value"), limit=MAX_FIELD, what=f"字段「{label}」"
+        )
+        if issue:
+            return {}, issue
+        fields[label] = value
+    if not fields:
+        return {}, "profile 需要至少一个 `- **字段**：值`。"
+    return fields, None
+
+
 def _clean_list(value: list[str] | None, *, limit: int) -> tuple[str, ...]:
     return tuple(str(item).strip() for item in (value or []) if str(item).strip())[:limit]
 
@@ -333,22 +353,9 @@ def build_memory_tools(ctx: MemoryContext, *, service=None, model_role="orchestr
         now = now_stamp()
 
         if kind == "profile":
-            fields: dict[str, str] = {}
-            for line in body.splitlines():
-                match = _PROFILE_FIELD.match(line)
-                if match is None:
-                    continue
-                label = match.group("label").strip().replace("测试构建", "测试 / 构建")
-                if label not in BASIC_FIELDS:
-                    return f"profile 不支持的字段「{label}」。只收：" + "、".join(BASIC_FIELDS)
-                value, issue = _checked(
-                    match.group("value"), limit=MAX_FIELD, what=f"字段「{label}」"
-                )
-                if issue:
-                    return issue
-                fields[label] = value
-            if not fields:
-                return "profile 需要至少一个 `- **字段**：值`。"
+            fields, issue = profile_fields(body)
+            if issue:
+                return issue
             doc = parse(index_text)
             patch_basic(doc, fields, allowed=BASIC_FIELDS)
             rendered = restamp(render_memory(doc), now=now)
