@@ -20,7 +20,7 @@ from ai_coding_harness.db.dao.session_repositories import has_repository_access
 from ai_coding_harness.safety.credential_pii import credential_terms
 
 from .memory_diagnostics import failure_detail
-from .memory_draft import Draft, generate_documents, render_documents
+from .memory_draft import VerifiedDraft, generate_documents, render_documents
 from .memory_increment import is_ancestor, revise_documents
 from .memory_publication import (
     Publication,
@@ -490,7 +490,9 @@ class RepositoryMemoryService:
                 if await is_ancestor(sandbox, directory, old, commit):
                     trace.stage = "revise"
                     model = self._refresh_model(role, session.user_id, settings, model_slots)
-                    docs = await revise_documents(sandbox, directory, old, commit, receipt.draft.documents, model, terms)
+                    docs = await revise_documents(
+                        sandbox, directory, old, commit, receipt.draft.as_documents(), model, terms,
+                    )
             if docs is None:
                 if old and not force_rebuild:
                     trace.mode = "rebuild"
@@ -508,10 +510,11 @@ class RepositoryMemoryService:
                 trace.stage = "generate"
                 docs = await generate_documents(model, snapshot, terms, progress=trace.progress)
             trace.stage = "render"
+            draft = VerifiedDraft.at_commit(docs, commit)
             files = await render_documents(repo, docs, commit)
             publication = Publication(
                 repository_id=rid, version=version, base_ref=base, previous=old, commit=commit,
-                draft=Draft(documents=docs), digests={},
+                draft=draft, digests={},
             )
             if (force_rebuild and receipt and old == commit == receipt.commit and receipt.base_ref == base
                     and receipt.draft == publication.draft and await intact(self.store, receipt, index)):

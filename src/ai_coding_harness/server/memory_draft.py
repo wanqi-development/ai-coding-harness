@@ -19,7 +19,7 @@ from ai_coding_harness.tools.memory import (
 from .memory_diagnostics import MemoryRuleError, response_step
 from .memory_overview import build_overview, fit_summaries
 from .memory_requests import ask, fits, parallel
-from .memory_snapshot import MemorySnapshot
+from .memory_snapshot import _SHA, MemorySnapshot
 
 
 class DocumentContent(BaseModel):
@@ -42,6 +42,27 @@ class Document(DocumentContent):
 class Draft(BaseModel):
     model_config = ConfigDict(extra="forbid")
     documents: list[Document] = Field(min_length=4, max_length=40)
+
+
+class VerifiedDocument(Document):
+    """Only the service can attach a verified snapshot to a validated draft."""
+
+    verified_commit: str = Field(pattern=rf"^{_SHA.pattern}$")
+
+
+class VerifiedDraft(Draft):
+    documents: list[VerifiedDocument] = Field(min_length=4, max_length=40)
+
+    @classmethod
+    def at_commit(cls, documents: list[Document], commit: str) -> "VerifiedDraft":
+        return cls(documents=[
+            VerifiedDocument(**doc.model_dump(exclude={"verified_commit"}), verified_commit=commit)
+            for doc in documents
+        ])
+
+    def as_documents(self) -> list[Document]:
+        # The legacy incremental prompt and memory writer accept content fields only.
+        return [Document(**doc.model_dump(exclude={"verified_commit"})) for doc in self.documents]
 
 
 _FOUNDATION = {

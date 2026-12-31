@@ -589,6 +589,8 @@ async def test_default_branch_cache_uses_no_checkout_and_old_receipts_are_readab
     repo.remote.get_repo = default
     namespace = ("repository_memory_publications",)
     previous = await repo.store.aget(namespace, repo.key)
+    for doc in previous.value["draft"]["documents"]:
+        assert doc.pop("verified_commit") == repo.old
     await repo.store.aput(namespace, repo.key, {**previous.value, "covered": {"3": "legacy"}})
     repo.service.workspaces.resolve_repository_base.reset_mock()
     assert await repo.refresh() == {repo.rid: "idle"}
@@ -597,4 +599,6 @@ async def test_default_branch_cache_uses_no_checkout_and_old_receipts_are_readab
     target = repo.commit("new()")
     assert await repo.refresh() == {repo.rid: "ready"}
     assert (await state(repo)).commit_sha == target
-    assert "covered" not in (await repo.store.aget(namespace, repo.key)).value
+    current = (await repo.store.aget(namespace, repo.key)).value
+    assert "covered" not in current
+    assert {doc["verified_commit"] for doc in current["draft"]["documents"]} == {target}

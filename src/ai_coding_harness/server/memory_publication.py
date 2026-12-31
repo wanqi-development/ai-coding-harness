@@ -8,12 +8,12 @@ from hashlib import sha256
 from langgraph.store.base import GetOp, PutOp
 from langgraph.store.postgres.aio import AsyncPostgresStore
 from psycopg_pool import AsyncConnectionPool
-from pydantic import BaseModel
+from pydantic import BaseModel, model_validator
 
 from ai_coding_harness.agent.middleware.repo_memory_pack import document_entries
 from ai_coding_harness.backends.composite import MEMORIES_NAMESPACE
 
-from .memory_draft import Draft
+from .memory_draft import Draft, VerifiedDraft
 
 _RECEIPTS = ("repository_memory_publications",)
 _INDEPENDENT = ("/history/changes.md", "/working/decisions.md")
@@ -25,8 +25,14 @@ class Publication(BaseModel):
     base_ref: str
     previous: str | None
     commit: str
-    draft: Draft
+    draft: VerifiedDraft
     digests: dict[str, str]
+
+    @model_validator(mode="after")
+    def check_commits(self):
+        if any(doc.verified_commit != self.commit for doc in self.draft.documents):
+            raise ValueError("文档验证提交与发布提交不一致。")
+        return self
 
 
 def _digest(value):
@@ -43,7 +49,17 @@ async def read_publication(store, index, rid):
     if not item:
         return None
     # Old receipts included PR coverage. Only the verified snapshot and files matter.
-    result = Publication.model_validate(item.value)
+    data = item.value
+    # Earlier publishers rendered the entire draft at one fixed commit. Never
+    # repair a partially stamped receipt or write back during a read.
+    if isinstance(data, dict) and isinstance(data.get("draft"), dict):
+        docs = data["draft"].get("documents")
+        if isinstance(docs, list) and all(
+            isinstance(doc, dict) and "verified_commit" not in doc for doc in docs
+        ):
+            legacy = Draft.model_validate(data["draft"])
+            data = {**data, "draft": VerifiedDraft.at_commit(legacy.documents, data.get("commit"))}
+    result = Publication.model_validate(data)
     root = index.removesuffix("index.md")
     if (result.repository_id != rid or index not in result.digests
             or any(not key.startswith(root) or ".." in key or key.endswith(_INDEPENDENT)
