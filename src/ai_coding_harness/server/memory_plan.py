@@ -1,0 +1,204 @@
+"""Validate one analysis result and bind draft responses to its numbered documents."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Annotated, Literal
+
+from pydantic import Field
+
+from ai_coding_harness.safety.redact import redact
+
+from .memory_draft import _FOUNDATION, _REQUIRED, Document, _validate_entries
+from .memory_protocol import BatchPayload, PathText, Sources, WireModel, decode_object
+
+Slug = Annotated[str, Field(pattern=r"^[a-z0-9]+(?:-[a-z0-9]+)*$", max_length=64)]
+Summary = Annotated[str, Field(max_length=180, pattern=r"\S")]
+Title = Annotated[str, Field(max_length=120, pattern=r"^[^\n\r`]*[^\s`][^\n\r`]*$")]
+Key = tuple[str, str]
+
+
+class Repository(WireModel):
+    summary: Summary
+    tech_stack: list[Title]
+    entrypoints: list[PathText]
+    source_paths: Sources
+
+
+class Module(WireModel):
+    name: Title
+    summary: Summary
+    dependencies: list[Slug]
+    source_paths: Sources
+
+
+class Write(WireModel):
+    op: Literal["create", "update"]
+    source_paths: Sources
+    title: Title | None = None
+    summary: Summary | None = None
+    modules: list[Slug] = Field(default_factory=list)
+    domain: Slug | None = None
+    call_chain: list[Title] = Field(default_factory=list)
+
+
+class Reuse(WireModel):
+    op: Literal["reuse"]
+
+
+class Delete(WireModel):
+    op: Literal["delete"]
+    reason: Summary
+    evidence: Sources
+
+
+Action = Annotated[Write | Reuse | Delete, Field(discriminator="op")]
+FixedAction = Annotated[Write | Reuse, Field(discriminator="op")]
+
+
+class Foundation(WireModel):
+    profile: FixedAction
+    directory: FixedAction
+    overview: FixedAction
+    modules: FixedAction
+
+
+class Documents(WireModel):
+    foundation: Foundation
+    architecture: dict[Slug, Action]
+    domain: dict[Slug, Action]
+    feature: dict[Slug, Action]
+    contract: dict[Slug, Action]
+    operation: dict[Slug, Action]
+    gaps: Action | None
+    risks: Action | None
+
+    def entries(self):
+        for field, key in _FOUNDATION.items():
+            yield key, getattr(self.foundation, field)
+        for kind in ("architecture", "domain", "feature", "contract", "operation"):
+            for slug, action in getattr(self, kind).items():
+                if kind == "architecture" and slug in {"directory", "overview", "modules"}:
+                    raise ValueError("补充架构占用保留标识。")
+                yield (kind, slug), action
+        for kind in ("gaps", "risks"):
+            action = getattr(self, kind)
+            if action is not None:
+                yield (kind, ""), action
+
+
+class AnalysisPlan(WireModel):
+    action: Literal["submit_plan"]
+    scope: Literal["full", "incremental"]
+    repository: Repository
+    modules: dict[Slug, Module]
+    documents: Documents
+
+
+@dataclass(frozen=True)
+class Target:
+    key: Key
+    spec: Write
+
+
+@dataclass(frozen=True)
+class CheckedPlan:
+    analysis: AnalysisPlan
+    targets: dict[str, Target]
+
+
+def batch_template(targets: dict[str, Target]) -> dict:
+    return {number: {"content": "", "source_paths": []} for number in targets}
+
+
+def _check_text(value, terms):
+    if isinstance(value, str):
+        if redact(value, terms) != value:
+            raise ValueError("规划包含敏感信息。")
+    elif isinstance(value, list):
+        for item in value:
+            _check_text(item, terms)
+    elif isinstance(value, dict):
+        for key, item in value.items():
+            _check_text(key, terms)
+            _check_text(item, terms)
+
+
+def parse_plan(
+    raw: str, *, paths: set[str], previous: list[Document], changes: set[str],
+    terms: tuple[str, ...], require_full: bool = False,
+) -> CheckedPlan:
+    """paths is the allowed snapshot. changes may also contain deleted paths."""
+    data = decode_object(raw)
+    plan = AnalysisPlan.model_validate(data)
+    _check_text(data, terms)
+    if (require_full or not previous) and plan.scope != "full":
+        raise ValueError("本次需要完整规划。")
+    sources = set(plan.repository.source_paths) | set(plan.repository.entrypoints)
+    for module in plan.modules.values():
+        sources.update(module.source_paths)
+        if not set(module.dependencies) <= plan.modules.keys():
+            raise ValueError("模块依赖不存在。")
+    if not sources <= paths:
+        raise ValueError("分析来源不在目标快照中。")
+
+    old = {(doc.kind, doc.slug): doc for doc in previous}
+    if len(old) != len(previous):
+        raise ValueError("原文档清单包含重复标识。")
+    actions = dict(plan.documents.entries())
+    if old.keys() - actions.keys():
+        raise ValueError("已有文档缺少明确处置。")
+    kept = {key for key, action in actions.items() if not isinstance(action, Delete)}
+    if len(kept) > 40:
+        raise ValueError("规划超出文档总数上限。")
+
+    targets = {}
+    for key, action in actions.items():
+        kind, slug = key
+        prior = old.get(key)
+        if action.op == "create" and prior is not None:
+            raise ValueError("新增文档与已有清单冲突。")
+        if action.op != "create" and prior is None:
+            raise ValueError("文档操作与已有清单冲突。")
+        if isinstance(action, Delete):
+            if (not set(action.evidence) <= changes
+                    or set(action.evidence).isdisjoint(prior.source_paths)):
+                raise ValueError("删除缺少变更证据。")
+            continue
+        if isinstance(action, Reuse):
+            if plan.scope == "full" or not set(prior.source_paths) <= paths:
+                raise ValueError("文档不满足复用条件。")
+            domain = prior.domain
+        else:
+            if not set(action.source_paths) <= paths or not set(action.modules) <= plan.modules.keys():
+                raise ValueError("出稿来源或关联模块无效。")
+            if key not in _REQUIRED and slug and not (action.title and action.summary):
+                raise ValueError("动态文档缺少标题或摘要。")
+            domain = action.domain
+            targets[f"D{len(targets) + 1:03}"] = Target(key, action)
+        if kind == "feature":
+            if not domain or ("domain", domain) not in kept:
+                raise ValueError("功能引用了不存在的领域。")
+        elif domain:
+            raise ValueError("仅功能文档可指定所属领域。")
+    return CheckedPlan(plan, targets)
+
+
+def parse_batch(
+    raw: str, *, targets: dict[str, Target], provided_paths: set[str], terms: tuple[str, ...],
+) -> list[Document]:
+    """Pass only the current sub-batch and paths actually supplied, including follow-up reads."""
+    payload = BatchPayload.validate_python(decode_object(raw))
+    if not targets or payload.keys() != targets.keys():
+        raise ValueError("返回编号与当前出稿批次不匹配。")
+    docs = []
+    for number, target in targets.items():
+        kind, slug = target.key
+        spec = target.spec
+        body = payload[number]
+        docs.append(Document(
+            kind=kind, slug=slug, domain=spec.domain or "", title=spec.title or "",
+            summary=spec.summary or "", content=body.content, source_paths=body.source_paths,
+        ))
+    _validate_entries(docs, provided_paths, terms)
+    return docs

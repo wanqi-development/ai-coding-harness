@@ -1,0 +1,196 @@
+"""First-stage wire contract tests, independent of graph scheduling or a live model."""
+
+import json
+
+import pytest
+
+from ai_coding_harness.server.memory_draft import validate_documents
+from ai_coding_harness.server.memory_plan import batch_template, parse_batch, parse_plan
+from ai_coding_harness.server.memory_protocol import parse_read
+
+PATHS = {"src/auth.py", "src/api.py"}
+BODY = {"content": "登录", "source_paths": ["src/auth.py"]}
+
+
+def write():
+    return {"op": "create", "source_paths": ["src/auth.py"]}
+
+
+@pytest.fixture
+def data():
+    dynamic = {**write(), "title": "用户登录", "summary": "登录功能", "modules": ["auth"]}
+    return {
+        "action": "submit_plan", "scope": "full",
+        "repository": {
+            "summary": "认证服务", "tech_stack": ["Python"],
+            "entrypoints": ["src/api.py"], "source_paths": ["src/auth.py"],
+        },
+        "modules": {"auth": {
+            "name": "用户认证", "summary": "授权", "dependencies": [],
+            "source_paths": ["src/auth.py"],
+        }},
+        "documents": {
+            "foundation": {k: write() for k in ("profile", "directory", "overview", "modules")},
+            "architecture": {}, "domain": {"users": dynamic.copy()},
+            "feature": {"login": {**dynamic, "domain": "users", "call_chain": ["auth.login"]}},
+            "contract": {"login-api": dynamic.copy()}, "operation": {},
+            "gaps": write(), "risks": None,
+        },
+    }
+
+
+def check(data, previous=None, changes=None):
+    return parse_plan(json.dumps(data), paths=PATHS, previous=previous or [],
+                      changes=changes or set(), terms=("private-value",))
+
+
+def submit(targets, payload):
+    return parse_batch(payload, targets=targets, provided_paths={"src/auth.py"}, terms=())
+
+
+def generated(data):
+    targets = check(data).targets
+    docs = submit(targets, json.dumps(dict.fromkeys(targets, BODY)))
+    return validate_documents(docs, PATHS, ())
+
+
+def test_full_plan_assigns_identities_even_when_contract_body_has_no_slug(data):
+    docs = generated(data)
+    assert [(d.kind, d.slug) for d in docs] == [
+        ("profile", ""), ("directory", ""), ("architecture", "overview"),
+        ("architecture", "modules"), ("domain", "users"), ("contract", "login-api"),
+        ("gaps", ""), ("feature", "login"),
+    ]
+    assert docs[-1].domain == "users"
+    assert docs[5].title == "用户登录"
+    batch = {"D007": check(data).targets["D007"]}
+    assert batch_template(batch) == {"D007": {"content": "", "source_paths": []}}
+    assert submit(batch, json.dumps({"D007": BODY})) == [docs[5]]
+
+
+@pytest.mark.parametrize("slug", ["", "Bad", "bad/path", "a" * 65, "bad--slug"])
+def test_invalid_contract_key(data, slug):
+    group = data["documents"]["contract"]
+    group[slug] = group.pop("login-api")
+    with pytest.raises(ValueError):
+        check(data)
+
+
+@pytest.mark.parametrize("case", [
+    "invalid_title", "missing", "reserved", "unknown_domain", "unknown_module", "dependency", "secret",
+    "unknown_source", "extra", "too_many", "empty_title", "fixed_delete", "implicit_reuse",
+])
+def test_invalid_plan(data, case):
+    docs = data["documents"]
+    contract = docs["contract"]["login-api"]
+    if case == "invalid_title":
+        contract["title"] = "a`b"
+    elif case == "missing":
+        del docs["foundation"]["profile"]
+    elif case == "reserved":
+        docs["architecture"]["modules"] = contract
+    elif case == "unknown_domain":
+        docs["domain"] = {}
+    elif case == "unknown_module":
+        contract["modules"] = ["other"]
+    elif case == "dependency":
+        data["modules"]["auth"]["dependencies"] = ["missing"]
+    elif case == "secret":
+        contract["summary"] = "private-value"
+    elif case == "unknown_source":
+        contract["source_paths"] = ["missing.py"]
+    elif case == "extra":
+        contract["slug"] = "other"
+    elif case == "too_many":
+        docs["contract"] = {f"api-{i}": contract for i in range(40)}
+    elif case == "empty_title":
+        contract["title"] = " "
+    elif case == "fixed_delete":
+        docs["foundation"]["profile"] = {"op": "delete", "reason": "old", "evidence": ["x"]}
+    else:
+        docs["gaps"] = {"op": "reuse"}
+    with pytest.raises(ValueError):
+        check(data)
+
+
+def test_reuse_delete_update_and_orphaned_reference(data):
+    previous = generated(data)
+    data["scope"] = "incremental"
+    docs = data["documents"]
+    reuse = {"op": "reuse"}
+    delete = {"op": "delete", "reason": "接口移除", "evidence": ["src/auth.py"]}
+    docs["foundation"] = dict.fromkeys(docs["foundation"], reuse)
+    docs["domain"]["users"] = docs["gaps"] = reuse
+    docs["feature"]["login"]["op"] = "update"
+    docs["contract"]["login-api"] = delete
+    with pytest.raises(ValueError, match="变更证据"):
+        check(data, previous, {"src/api.py"})
+    assert [t.key for t in check(data, previous, PATHS).targets.values()] == [("feature", "login")]
+    docs["feature"]["login"] = reuse
+    docs["domain"]["users"] = delete
+    with pytest.raises(ValueError, match="领域"):
+        check(data, previous, PATHS)
+    docs["domain"] = {}
+    with pytest.raises(ValueError, match="处置"):
+        check(data, previous, PATHS)
+
+
+@pytest.mark.parametrize("payload", [
+    "[]", "{}", '{"D002":{}}', '{"D001":{}, "D001":{}}',
+    '{"D001":{"content":"a","content":"b","source_paths":["src/auth.py"]}}',
+    json.dumps({"D001": BODY, "D002": BODY}),
+    json.dumps({"D001": {**BODY, "verified_commit": "a" * 40}}),
+    json.dumps({"D001": {**BODY, "slug": "forged"}}),
+    json.dumps({"D001": {**BODY, "content": " "}}),
+    json.dumps({"D001": {**BODY, "source_paths": ["src/api.py"]}}),
+])
+def test_bad_response(data, payload):
+    with pytest.raises(ValueError):
+        submit({"D001": check(data).targets["D001"]}, payload)
+
+
+def test_full_rebuild_rejects_reuse_and_incremental_scope(data):
+    previous = generated(data)
+    for group in data["documents"].values():
+        if group:
+            for spec in (group.values() if "op" not in group else [group]):
+                spec["op"] = "update"
+    data["documents"]["foundation"]["profile"] = {"op": "reuse"}
+    with pytest.raises(ValueError, match="复用"):
+        check(data, previous)
+    data["scope"] = "incremental"
+    with pytest.raises(ValueError, match="完整规划"):
+        parse_plan(json.dumps(data), paths=PATHS, previous=previous, changes=set(),
+                   terms=(), require_full=True)
+
+
+def test_duplicate_planning_key(data):
+    raw = json.dumps(data).replace('"contract":', '"contract": {}, "contract":')
+    with pytest.raises(ValueError, match="重复键"):
+        parse_plan(raw, paths=PATHS, previous=[], changes=set(), terms=())
+
+
+@pytest.mark.parametrize("request_data", [
+    {"action": "list_directory", "path": "."},
+    {"action": "list_directory", "path": "src"},
+    {"action": "read_file", "path": "src/auth.py", "start_line": 1, "end_line": 2},
+    {"action": "search_code", "query": "login", "limit": 20},
+    {"action": "search_paths", "query": "auth", "limit": 10},
+])
+def test_allowed_actions(request_data):
+    assert parse_read(json.dumps(request_data), PATHS).model_dump() == request_data
+
+
+@pytest.mark.parametrize("request_data", [
+    {"action": "list_directory", "path": "../src"},
+    {"action": "list_directory", "path": "private"},
+    {"action": "read_file", "path": "other.py", "start_line": 1, "end_line": 2},
+    {"action": "read_file", "path": "src/api.py", "start_line": 3, "end_line": 2},
+    {"action": "read_file", "path": "src/api.py", "start_line": True, "end_line": 2},
+    {"action": "search_code", "query": "login", "limit": 101},
+    {"action": "search_paths", "query": "auth", "limit": 10, "commit": "other"},
+    {"action": "shell", "command": "bad"},
+])
+def test_reject_invalid_actions(request_data):
+    with pytest.raises(ValueError):
+        parse_read(json.dumps(request_data), PATHS)
