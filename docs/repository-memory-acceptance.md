@@ -4,14 +4,26 @@
 
 ## 环境
 
-- 使用独立 PostgreSQL 测试库，准备 Git、POSIX shell、Python 3.11 以上版本和项目测试依赖。Windows 需要 Git Bash。测试库名以 `_test` 结尾，测试账号可创建 schema。数据库或真实 Git 测试跳过时不得记为通过。
+- 使用独立 PostgreSQL 测试库，准备 Git、POSIX shell、Python 3.11 以上版本和项目测试依赖。Windows 需要 Git Bash。全量测试使用较短的独立临时路径，避免深层沙箱技能文件超过系统路径上限。测试库名以 `_test` 结尾，测试账号可创建 schema。数据库或真实 Git 测试跳过时不得记为通过。
+- 若通过 `--basetemp` 指定 pytest 临时目录，请为每次运行生成全新路径。pytest 会清空该目录，不要指定项目目录或复用其他进程的测试目录。
 - 在测试连接执行 `SHOW TIME ZONE`，使用 UTC 运行包含审批的联合用例。`test_restart_only_finds_unfinished_checkpoint_approvals` 会检查恢复后的时间是否带 UTC 时区。只配置测试实例，保留业务库和系统时区。
 - pytest 使用 `TEST_DATABASE_URL`。Alembic 从应用设置的 `postgres_async_url` 读取连接，单独设置 `TEST_DATABASE_URL` 无法隔离迁移。只在可丢弃的隔离实例中执行升降级，显式配置测试实例的 `POSTGRES_HOST`、`POSTGRES_PORT`、`POSTGRES_USER`、`POSTGRES_PASSWORD` 和 `POSTGRES_DB`，核对实际目标后再执行。
 - 交互验收用两个已授权的测试仓库和一条目标分支。准备一个有任务的会话和一个未绑定任务的会话，记录工作树 HEAD、当前分支、未提交改动与任务 ID。使用专用测试数据，勿把密钥或真实仓库内容抄入报告。
 
 ## 自动回归
 
-在项目根目录执行下列四组用例。以下命令使用已激活的 Python 虚拟环境、默认超时配置和 Windows PowerShell，前端依赖已安装。每组均检查退出码和跳过项。
+在项目根目录先运行生成图和发布链路专项，再执行全量后端回归。需要复核关联功能时可运行后面的分组命令。以下命令使用已激活的 Python 虚拟环境、默认超时配置和 Windows PowerShell，前端依赖已安装。每组均检查退出码和跳过项。
+
+全量测试中，执行锁和流式缓冲用例还需要 `HARNESS_TEST_REDIS_URL` 指向独立 Redis 测试实例。参考词表用例需要 `HARNESS_TEST_TIKTOKEN_DIR` 指向已验证的本地词表。可在独立环境补跑跳过项，单独记录补跑结果。
+
+```powershell
+$memoryTests = git ls-files 'tests/test_memory_*.py' 'tests/test_repository_memory_*.py' 'tests/test_repo_memory_sync.py' 'tests/test_manual_memory.py'
+python -m pytest -q -rs @memoryTests tests/test_session_persistence.py
+$runDir = Join-Path ([IO.Path]::GetTempPath()) ([IO.Path]::GetRandomFileName())
+python -m pytest -q -rs tests --basetemp=$runDir
+```
+
+关联功能分组命令
 
 ```powershell
 python -m pytest -q -rs tests/test_memory_refresh.py tests/test_memory_reconcile.py tests/test_repo_memory_sync.py tests/test_repository_base.py tests/test_work_task_binding.py tests/test_target_scope.py tests/test_work_task_lifecycle.py
@@ -40,16 +52,18 @@ try {
 
 | 对照组 | 预期结果 |
 | --- | --- |
-| `legacy` | 仅把首次全量总时限设为聊天的 120 秒。模型在 `generate` 阶段收到取消，工具报告超时。状态为 `failed`，无正式 SHA、正文或通知。同轮再调用复用失败结果 |
-| `current` | 首次全量按默认 300 秒执行，聊天仍为 120 秒。模型一次完成，发布的 SHA 对应目标提交。状态为 `ready`，仅发送一次 `memory_changed` |
+| `legacy` | 仅把首次全量总时限设为聊天的 120 秒。模型在 `generate` 阶段收到取消，工具报告超时。状态为 `failed`，无正式 SHA、正文或发布通知。同轮再调用复用失败结果 |
+| `current` | 首次全量按默认 300 秒执行，聊天仍为 120 秒。分析和出稿均在总时限内完成，发布的 SHA 对应目标提交。状态为 `ready`，仅发送一次 `memory_changed` |
 
 两组结束后均确认 `claim_expires_at` 已清空。计时用于验证取消边界，不能据此估计真实模型的生成耗时。
 
 ## 升级与回滚
 
-1. 在确认目标的空白隔离实例运行 `alembic upgrade head` 并以 `alembic current` 核对版本。本次新增迁移 `c847d3e2a651`，上一版为 `b76de94ac102`。运行本版服务前需要该迁移。
-2. 验证 `repository_memory_states.claim_expires_at` 是可空的带时区时间戳。旧记录保留状态、版本及更新时间，到期字段为空时沿用旧回收规则。新领取按原始起点、实际模式总时限及宽限计算，正常结束清空。到期后重新领取，旧执行者不能写入或延长新领取的时限。
-3. 仅在无运行中刷新的可丢弃测试实例执行 `alembic downgrade b76de94ac102`，确认到期列移除，随后重新升级并复核。降级丢弃该列的时间值。早期提交驱动迁移 `ea1f57bd6924` 的历史 PR 和任务关联另由 `tests/test_repository_memory_migration.py` 验证。
+统一生成图复用现有 PostgreSQL 检查点、Store 和业务表，没有新增 Alembic 迁移。`tests/test_repository_memory_migration.py` 在隔离 schema 中验证历史迁移的升级和回退，包括 `claim_expires_at` 与历史 PR 信息。代码回退无需删除该列。
+
+1. 在空白隔离库并发启动两个 Worker 的 Store 和 Checkpointer，确认索引迁移完成，两个实例能互读，运行时池连接保持事务模式。核对所有 Worker 的业务库、Store、Checkpointer 及日志目录配置。业务库与 Store 分离时也要验证回执补确认。不要输出连接串或凭据。
+2. 回退前停止新图调度，等活动刷新完成或失效。保留已发布文件、回执和业务版本。隔离库实测，服务切换前的 `496bd9d` 可读取新图发布的索引和功能详情。早期基线 `5255243` 对文档字段执行严格校验，遇到 `verified_commit` 会拒绝回执。应选择已兼容逐份验证提交的读取版本，避免删除验证信息。
+3. 恢复调度前核对检查点协议和生成依据。不兼容的记录不得用于新尝试。禁止清空整个检查点表，避免影响聊天和审批。
 
 ## 功能验收
 
@@ -66,11 +80,14 @@ try {
 | 手动核验 | Coding 明确指定授权仓库，无任务也可执行。相同 SHA 校验内容未变时不重复通知，文档变化时发布 |
 | 同轮失败 | 同仓后续手动请求包含原失败阶段，强制请求也不重试。下一轮可重新尝试且不继承强制标志。其他仓库不受影响 |
 | 手动优先 | 明确且唯一的手动目标跳过轮首自动检查和本轮隐式初始化，等待主控调用。多仓有歧义时不推断目标或强制重建 |
-| 分组生成 | 检查超过 600 条候选路径、大文件后段中文、二进制过滤及模型窗口约束。多仓模型峰值不超过 3，分组失败取消其余调用并等待结束，旧版和通知不变 |
-| 必备文档 | 小仓和分组全量生成均按 `profile`、`directory`、`overview`、`modules` 字段落位。打乱顺序、漏写或错写 `kind` 和 `slug` 仍写入正确路径。缺少字段、空正文、来源无效或额外文档占用固定路径时拒绝发布 |
-| 中间摘要 | 第 6 条证据和工程总览摘要超过 480 字时，预算允许则保留全文。超预算时只截断摘要，保留来源和标识。摘要末尾含敏感信息时仍拒绝，正式文档长度约束不变 |
-| 模型降级 | 模拟总览连接失败。主模型只调用一次，备用完成总览与三组文档，只发布一次。下一次增量重新判断路由。检查取材遵守主备较小输入预算 |
-| 并行与熔断 | 并行请求保留已成功结果，排队请求在触发降级后直接使用备用。三个主请求连续失败触发共享熔断，备用失败保留旧版，同轮不再生成 |
+| 契约身份 | 运行 `test_memory_delivery.py`。规划给出两个契约 slug，出稿只返回编号、正文及来源，顺序打乱后仍能按路径读到正确正文。下一提交的非法空键应在出稿前被拒绝，旧回执不变 |
+| 必备文档 | 核验 `profile`、`directory`、`overview`、`modules` 四个规划项。缺少必备项、额外身份字段、未知编号、重复键和未提供的来源均不得发布 |
+| 批次隔离 | 并发峰值最多 3。一个出稿批次失败后，独立批次继续，依赖其正文的任务标为受阻。下一轮同目标只补缺失或无效批次 |
+| 中断接续 | 运行 `test_memory_recovery.py` 和 `test_memory_checkpoint.py`。一个批次落盘、另一批次仍执行时中断。新 Worker 和另一授权会话能接续，过期执行者不能写入或清理新成果 |
+| 目标前移 | 用实际 Git 提交验证重新分析。保留有效草稿，失败目标必须处置。若必需的上游正文重写，拒绝复用依赖旧正文的草稿 |
+| 待发布恢复 | 在 Store 写入前注入失败，下一轮恢复完整候选时模型调用为零。最终发布仅通知一次，清理失败不重复发布 |
+| 模型与预算 | 验证分析、出稿独立补读，按较小的主备窗口控制输入，超限和输出截断均不能发布。每个模型对可重试错误最多重试 3 次，后续请求重新核对熔断状态 |
+| 进度与日志 | 核验规划前总量未知，复用、恢复和删除不占出稿分母。检查 `memory_progress` 的失败、受阻和发布状态。按刷新 ID 核对 `repository_memory.log` 及轮转文件，无敏感正文，普通业务日志无重复 |
 | 审批与通知 | 恢复后重新核验仓库绑定，读取最新正文。同一版本不重复通知。独立 Store 已提交且业务确认中断时，下轮核验回执后只补确认 |
 | 面板交互 | 切仓与隐藏时不接受过期结果。跨会话更新后重新激活可见。刷新失败有时效提示，选中文档删除后回到索引 |
 
