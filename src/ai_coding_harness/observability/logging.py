@@ -149,6 +149,34 @@ def _rotating_file(
         return handler, fallback
 
 
+_MEMORY_LOGGER = "ai_coding_harness.server.repository_memory"
+
+
+class _MemoryFile(logging.handlers.RotatingFileHandler):
+    """Serialize rollover and append across workers. Close before releasing the lock."""
+
+    def emit(self, record):
+        try:
+            with open(self.baseFilename + ".lock", "a+b") as lock:
+                if os.name == "nt":
+                    import msvcrt
+
+                    lock.seek(0)
+                    msvcrt.locking(lock.fileno(), msvcrt.LK_LOCK, 1)
+                else:
+                    import fcntl
+
+                    fcntl.flock(lock, fcntl.LOCK_EX)
+                try:
+                    super().emit(record)
+                finally:
+                    if self.stream is not None:
+                        self.stream.close()
+                        self.stream = None
+        except OSError:
+            self.handleError(record)
+
+
 WORKER_LOG_DIR = "workers"
 
 
@@ -182,6 +210,16 @@ def setup_logging(settings: Settings, *, worker_log_id: str | None = None) -> Pa
     root.setLevel(level)
     for handler in list(root.handlers):
         root.removeHandler(handler)
+    memory = _MemoryFile(
+        log_dir / "repository_memory.log", maxBytes=settings.log_max_bytes,
+        backupCount=settings.log_backup_count, encoding="utf-8", delay=True,
+    )
+    memory.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(message)s", datefmt=_DATEFMT))
+    memory.addFilter(lambda record: record.name == _MEMORY_LOGGER)
+    for sink in (console, api_file, agent_file):
+        if sink is not None:
+            sink.addFilter(lambda record: record.name != _MEMORY_LOGGER)
+    root.addHandler(memory)
     root.addHandler(console)
     if api_file is not None:
         root.addHandler(api_file)
