@@ -124,6 +124,16 @@ async def read_snapshot(sandbox, directory, commit: str, model, terms: tuple[str
         PurePosixPath(x).name.lower() not in _MANIFESTS, x,
     ))
     selected = await _select(model, ordered)
+    excerpts = await read_excerpts(sandbox, directory, files, selected, terms)
+    if not excerpts:
+        raise ValueError("未取得有效代码证据。")
+    return MemorySnapshot(commit, tuple(ordered), excerpts)
+
+
+async def read_excerpts(sandbox, directory, files, selected, terms):
+    """Read a program-selected subset of the already filtered tree."""
+    if any(not _SHA.fullmatch(files[path]) for path in selected):
+        raise ValueError("仓库对象标识无效。")
     excerpts = {}
     # Send only validated object IDs to the isolated reader. Keep sandbox responses bounded.
     for start in range(0, len(selected), 8):
@@ -146,9 +156,7 @@ async def read_snapshot(sandbox, directory, commit: str, model, terms: tuple[str
             except UnicodeDecodeError:
                 continue
             excerpts[path] = redact(text, terms)
-    if not excerpts:
-        raise ValueError("未取得有效代码证据。")
-    return MemorySnapshot(commit, tuple(ordered), excerpts)
+    return excerpts
 
 
 async def run_git(sandbox, directory, script):

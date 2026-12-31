@@ -1,0 +1,149 @@
+"""Run the compiled planning graph against immutable, real Git snapshots."""
+
+import json
+
+import pytest
+
+from ai_coding_harness.server.memory_basis import PriorMemory
+from ai_coding_harness.server.memory_diagnostics import MemoryRuleError
+from ai_coding_harness.server.memory_draft import VerifiedDocument
+from ai_coding_harness.server.memory_graph import GenerationContext, build_generation_graph
+from ai_coding_harness.server.memory_plan import Module
+from tests.test_memory_initialization import env, reply  # noqa: F401
+from tests.test_memory_refresh import repo  # noqa: F401
+
+
+def previous(sha):
+    return tuple(
+        VerifiedDocument(kind=kind, slug=slug, source_paths=["app.py"],
+                         verified_commit=sha, content="old draft must stay local")
+        for kind, slug in (("profile", ""), ("directory", ""),
+                           ("architecture", "overview"), ("architecture", "modules"))
+    )
+
+
+def plan(op="create", path="app.py"):
+    item = {"op": op}
+    if op != "reuse":
+        item["source_paths"] = [path]
+    return {
+        "action": "submit_plan", "scope": "incremental" if op == "reuse" else "full",
+        "repository": {"summary": "应用", "entrypoints": [path],
+                       "tech_stack": ["Python"], "source_paths": [path]},
+        "modules": {"app": {"name": "入口", "summary": "应用", "dependencies": [],
+                            "source_paths": [path]}},
+        "documents": {
+            "foundation": {k: item.copy() for k in ("profile", "directory", "modules", "overview")},
+            "architecture": {}, "feature": {}, "domain": {}, "operation": {},
+            "contract": {}, "risks": None, "gaps": None,
+        },
+    }
+
+
+async def run(case, commit, *responses, prior=None, force=False):
+    context = GenerationContext(
+        sandbox=case.runtime.sandbox, directory=case.session.target_binding.checkout_subdir,
+        settings=case.settings, model=case.model, prior=prior or PriorMemory(),
+        terms=("private-example",),
+    )
+    case.model.ainvoke.side_effect = [reply(response) for response in responses]
+    return await build_generation_graph().ainvoke({"commit": commit, "force": force}, context=context)
+
+
+def payload(case, n=-1):
+    return json.loads(case.model.ainvoke.await_args_list[n].args[0][1].content)
+
+
+async def test_first_generation_explores_pinned_commit_and_keeps_graph_state_small(repo):  # noqa: F811
+    for i in range(82):
+        (repo.root / f"lib{i}.py").write_text("foo()", encoding="utf-8")
+    (repo.root / "z.py").write_text("original('private-example')", encoding="utf-8")
+    sha = repo.commit("main()")
+    (repo.root / "z.py").write_text("uncommitted()", encoding="utf-8")
+    request = {"action": "read_file", "path": "z.py", "start_line": 1, "end_line": 1}
+    with pytest.raises(ValueError, match="未提供正文"):
+        await run(repo, sha, plan(path="z.py"))
+    result = await run(repo, sha, {**request, "summary": "核对入口"}, plan(path="z.py"))
+    assert set(result) == {"commit", "force", "plan"}
+    assert list(result["plan"].targets) == ["D001", "D002", "D003", "D004"]
+    assert payload(repo)["context"]["require_full"]
+    history = payload(repo)["history"]
+    assert history[0]["summary"] == "核对入口"
+    assert "original" in str(history) and "private-example" not in str(history)
+    assert "uncommitted" not in str(history) and "original" not in str(result)
+
+
+async def test_same_commit_and_force_rebuild(repo):  # noqa: F811
+    prior = PriorMemory(previous(repo.old))
+    result = await run(repo, repo.old, plan("reuse"), prior=prior)
+    assert not result["plan"].targets
+    assert payload(repo)["context"]["changes"][repo.old]["paths"] == {}
+    with pytest.raises(ValueError, match="完整规划"):
+        await run(repo, repo.old, plan("reuse"), prior=prior, force=True)
+    rebuilt = await run(repo, repo.old, plan("update"), prior=prior, force=True)
+    assert len(rebuilt["plan"].targets) == 4
+    assert "old draft must stay local" not in str(payload(repo))
+
+
+async def test_new_file_rename_and_indirect_impact(repo):  # noqa: F811
+    (repo.root / "db.py").write_text("save()", encoding="utf-8")
+    base = repo.commit("api()")
+    repo.git("mv", "db.py", "storage.py")
+    (repo.root / "new.py").write_text("register()", encoding="utf-8")
+    target = repo.commit("api()")
+    prior = PriorMemory(previous(base), {
+        "api": Module(name="API", summary="接口", source_paths=["app.py"], dependencies=["db"]),
+        "db": Module(name="DB", summary="存储", source_paths=["db.py"], dependencies=[]),
+    }, {("architecture", "overview"): ["api"]})
+    response = plan("reuse")
+    with pytest.raises(ValueError, match="说明依据"):
+        await run(repo, target, response, prior=prior)
+    response["documents"]["foundation"]["overview"] = {
+        "op": "update", "source_paths": ["storage.py", "app.py"],
+    }
+    response["documents"]["contract"]["register"] = {
+        "op": "create", "title": "注册", "summary": "注册接口", "source_paths": ["new.py"],
+    }
+    result = await run(repo, target, response, prior=prior)
+    fixed = payload(repo)["context"]
+    assert fixed["changes"][base]["paths"]["storage.py"]["old_path"] == "db.py"
+    assert fixed["changes"][base]["paths"]["new.py"]["action"] == "add"
+    assert fixed["previous"][2]["affected_modules"] == ["api"]
+    assert [t.key for t in result["plan"].targets.values()] == [
+        ("architecture", "overview"), ("contract", "register"),
+    ]
+
+
+async def test_unrelated_history_requires_reassessment(repo):  # noqa: F811
+    prior = PriorMemory(previous(repo.old))
+    repo.git("switch", "--orphan", "other")
+    target = repo.commit("other()")
+    with pytest.raises(ValueError, match="不能复用"):
+        await run(repo, target, plan("reuse"), prior=prior)
+    result = await run(repo, target, plan("update"), prior=prior)
+    assert not payload(repo)["context"]["changes"][repo.old]["ancestor"]
+    assert result["plan"].analysis.scope == "full"
+
+
+async def test_bad_actions_and_exhausted_budget_stop_without_retry(repo):  # noqa: F811
+    with pytest.raises(ValueError):
+        await run(repo, repo.old, {"action": "shell", "command": "bad"})
+    repo.model.ainvoke.assert_awaited_once()
+    repo.settings.memory_read_rounds = 1
+    request = {"action": "list_directory", "path": "."}
+    with pytest.raises(MemoryRuleError, match="补读轮次"):
+        await run(repo, repo.old, request, request, plan())
+    assert repo.model.ainvoke.await_count == 3
+
+
+async def test_large_change_inventory_keeps_counts_and_per_document_evidence(repo):  # noqa: F811
+    for i in range(180):
+        (repo.root / f"new_module_with_long_name_{i:03}.py").write_text("test()", encoding="utf-8")
+    target = repo.commit("updated()")
+    repo.settings.memory_analysis_input_tokens = 9000
+    result = await run(repo, target, plan("update"), prior=PriorMemory(previous(repo.old)))
+    fixed = payload(repo)["context"]
+    delta = fixed["changes"][repo.old]
+    assert not delta["complete"] and len(delta["paths"]) < delta["count"] == 181
+    assert all(d["changed_sources"] == ["app.py"] for d in fixed["previous"])
+    assert len(result["plan"].targets) == 4
