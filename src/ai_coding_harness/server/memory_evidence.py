@@ -10,6 +10,7 @@ from types import MappingProxyType
 
 from ai_coding_harness.safety.redact import redact
 
+from .memory_progress import record
 from .memory_protocol import Directory, ReadFile, parse_read
 from .memory_snapshot import _MAX_BYTES, _READER, run_git, source_tree
 
@@ -22,6 +23,7 @@ async def follow_up_read(context, reader, action):
             or redact(summary, reader.terms) != summary):
         raise ValueError("补读摘要无效。")
     result = await reader.execute(json.dumps(action, ensure_ascii=False))
+    record("read_result", count=len(result["items"]), incomplete=result.get("incomplete", False))
     paths = sorted({hit["path"] for hit in result["items"] if isinstance(hit, dict)})
     context.append_read(action=action, result=result, summary=summary, paths=paths)
     return paths
@@ -42,6 +44,10 @@ class EvidenceReader:
 
     async def execute(self, raw: str) -> dict:
         action = parse_read(raw, set(self.files))
+        record("explore", action=action.action)
+        return await self._execute(action)
+
+    async def _execute(self, action):
         if isinstance(action, Directory):
             root = PurePosixPath(action.path)
             entries = set()

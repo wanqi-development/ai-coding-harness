@@ -7,9 +7,11 @@ from dataclasses import dataclass, field
 from uuid import uuid4
 
 from langgraph.checkpoint.base import BaseCheckpointSaver, empty_checkpoint
-from pydantic import BaseModel, ConfigDict, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from ai_coding_harness.db.dao.repository_memory import get_memory_state, require_memory_writer
+
+from .memory_progress import record as log_event
 
 
 class CheckpointLost(ValueError):
@@ -20,7 +22,7 @@ class Record(BaseModel):
     model_config = ConfigDict(extra="forbid")
     repository_id: int
     version: int
-    refresh_id: str
+    refresh_id: str = Field(pattern=r"^[0-9a-f]{32}$")
     base_ref: str
     previous: str | None
     signature: str
@@ -92,9 +94,11 @@ class RepositoryCheckpoint:
                 target=target, progress=old.progress if compatible else None,
             )
             await self._write(record)
+            log_event("checkpoint_begin", inherited=bool(record.progress),
+                      previous_refresh_id=old.refresh_id if compatible else "-")
             return record.progress
 
-    async def update(self, transform):
+    async def update(self, transform, *, point="batch"):
         async with self._writer():
             record = await self._read()
             if (not record or record.version != self.version
@@ -102,6 +106,7 @@ class RepositoryCheckpoint:
                 raise CheckpointLost("仓库记忆恢复记录已被替换。")
             record.progress = transform(record.progress)
             await self._write(record)
+            log_event("checkpoint_saved", point=point)
 
     async def cleanup(self, commit: str):
         """Only after publication and its receipt have been acknowledged by the service."""

@@ -14,6 +14,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from ai_coding_harness.safety.redact import redact
 
+from .memory_progress import record
 from .memory_requests import ask, fits, parallel
 
 _SHA = re.compile(r"(?:[0-9a-f]{40}|[0-9a-f]{64})")
@@ -138,6 +139,7 @@ async def read_excerpts(sandbox, directory, files, selected, terms):
     # Send only validated object IDs to the isolated reader. Keep sandbox responses bounded.
     for start in range(0, len(selected), 8):
         batch = selected[start:start + 8]
+        record("read_excerpts", count=len(batch))
         objects = " ".join(files[path] for path in batch)
         output = await run_git(sandbox, directory,
             f"python3 -I -c {shlex.quote(_READER)} {_MAX_BYTES} <<'BLOBS'\n{objects}\nBLOBS"
@@ -176,4 +178,6 @@ async def source_tree(sandbox, directory, commit, terms):
         f'test "$(git cat-file -t {commit})" = commit\n'
         f"git -c core.quotePath=false ls-tree -r {commit}"
     )
-    return _sources(tree, terms)
+    files = _sources(tree, terms)
+    record("source_tree", count=len(files))
+    return files

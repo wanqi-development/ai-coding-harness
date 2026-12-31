@@ -8,6 +8,7 @@ from typing import Literal
 from ai_coding_harness.config import Settings
 
 from .memory_diagnostics import MemoryRuleError, ResponseInfo
+from .memory_progress import record
 from .memory_requests import ask, input_limit, request_tokens
 
 
@@ -61,6 +62,8 @@ class NodeContext:
                     self.data["materials"].pop()
                 self.deferred.append(item.path)
 
+        record("budget", initial_limit=self.initial_limit, limit=self.limit, deferred=len(self.deferred))
+
     @property
     def tokens(self):
         return request_tokens(self.instruction, self.data)
@@ -86,6 +89,8 @@ class NodeContext:
                 if request_tokens(self.instruction, candidate) <= self.limit:
                     break
                 pos = index if group is history else -index - 1
+                if "result" in group[pos] or "excerpt" in group[pos]:
+                    record("compress", source="history" if group is history else "materials")
                 group[pos] = {
                     key: value for key, value in group[pos].items()
                     if key not in {"result", "excerpt"}
@@ -94,10 +99,12 @@ class NodeContext:
             raise MemoryRuleError("事实、证据及最新补读超出节点预算。", "input_budget_exceeded")
         self.data = candidate
         self.read_tokens += cost
+        record("read_budget", rounds=len(history), tokens=self.read_tokens, limit=self.read_limit)
 
     async def invoke(self):
         info = ResponseInfo(step="request")
         response = await ask(self.model, self.instruction, self.data, info=info, cap=self.limit)
+        self.finish = info.finish
         if info.finish in {"length", "max_tokens"}:
             raise MemoryRuleError("模型输出被截断。", "output_truncated")
         return response

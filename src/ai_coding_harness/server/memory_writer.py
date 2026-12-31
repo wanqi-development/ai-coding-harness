@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from ai_coding_harness.tools.memory import profile_fields
 
 from .memory_budget import Evidence, NodeContext
-from .memory_diagnostics import MemoryRuleError
+from .memory_diagnostics import MemoryRuleError, response_step
 from .memory_draft import _REQUIRED, VerifiedDocument, _validate_entries
 from .memory_evidence import EvidenceReader, follow_up_read
 from .memory_plan import CheckedPlan, Key, Reuse, Target, batch_template, parse_batch
@@ -126,11 +126,13 @@ async def write_batch(ctx, commit, plan, batch, upstream) -> tuple[VerifiedDocum
     supplied = {item["path"] for item in context.data["materials"] if "excerpt" in item}
     while True:
         raw = await context.invoke()
-        payload = decode_object(raw)
-        if "action" in payload:
-            supplied.update(await follow_up_read(context, reader, payload))
-            continue
-        docs = parse_batch(raw, targets=targets, provided_paths=supplied, terms=ctx.terms)
-        if any(doc.kind == "profile" and profile_fields(doc.content)[1] for doc in docs):
-            raise ValueError("仓库基本信息格式无效。")
-        return tuple(VerifiedDocument(**doc.model_dump(), verified_commit=commit) for doc in docs)
+        with response_step("parse") as info:
+            info.finish = context.finish
+            payload = decode_object(raw)
+            if "action" in payload:
+                supplied.update(await follow_up_read(context, reader, payload))
+                continue
+            docs = parse_batch(raw, targets=targets, provided_paths=supplied, terms=ctx.terms)
+            if any(doc.kind == "profile" and profile_fields(doc.content)[1] for doc in docs):
+                raise ValueError("仓库基本信息格式无效。")
+            return tuple(VerifiedDocument(**doc.model_dump(), verified_commit=commit) for doc in docs)

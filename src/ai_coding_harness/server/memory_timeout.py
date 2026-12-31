@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from datetime import UTC, datetime, timedelta
+from time import perf_counter
 
 import anthropic
 import httpx
@@ -13,6 +14,8 @@ from langchain.agents.middleware import ModelRequest
 from ai_coding_harness.agent.middleware.fallback import FallbackMiddleware
 from ai_coding_harness.agent.model_errors import model_retry_policy
 from ai_coding_harness.config import Settings
+
+from .memory_progress import record, usage
 
 
 class RefreshBudget:
@@ -53,11 +56,26 @@ class MemoryModel:
     async def ainvoke(self, messages=None, **kwargs):
         request = ModelRequest(model=self.client, messages=messages if messages is not None else [])
 
+        attempts = {"primary": 0, "fallback": 0}
+
         async def send(current):
-            async with asyncio.timeout(self.timeout):
-                if messages is None:
-                    return await current.model.ainvoke(**kwargs)
-                return await current.model.ainvoke(current.messages, **kwargs)
+            route = "primary" if current.model is self.client else "fallback"
+            attempts[route] += 1
+            start = perf_counter()
+            reply = None
+            try:
+                async with asyncio.timeout(self.timeout):
+                    if messages is None:
+                        reply = await current.model.ainvoke(**kwargs)
+                    else:
+                        reply = await current.model.ainvoke(current.messages, **kwargs)
+                    return reply
+            finally:
+                record("model", route=route, attempt=attempts[route],
+                       status="success" if reply is not None else "failed",
+                       duration_ms=int((perf_counter() - start) * 1000),
+                       input_tokens=usage(reply, "input_tokens"), output_tokens=usage(reply, "output_tokens"),
+                       total_tokens=usage(reply, "total_tokens"))
 
         async def attempt(current):
             return await self.retry.awrap_model_call(current, send)
