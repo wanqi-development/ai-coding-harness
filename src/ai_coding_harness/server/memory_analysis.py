@@ -7,6 +7,7 @@ from pathlib import PurePosixPath
 
 from .memory_basis import PlanningBasis, PriorMemory
 from .memory_budget import Evidence, NodeContext
+from .memory_diagnostics import response_step
 from .memory_evidence import EvidenceReader, follow_up_read
 from .memory_increment import change_materials
 from .memory_overview import _sources
@@ -124,7 +125,7 @@ def _validate_sources(plan: CheckedPlan, supplied: set[str]):
 
 
 async def analyze(
-    sandbox, directory, commit, model, settings, terms, *, prior: PriorMemory, force: bool,
+    sandbox, directory, commit, model, settings, terms, *, prior: PriorMemory, force: bool, on_rebuild=None,
 ) -> CheckedPlan:
     reader = await EvidenceReader.open(sandbox, directory, commit, terms)
     if not reader.files:
@@ -132,18 +133,22 @@ async def analyze(
     bases = {doc.verified_commit for doc in prior.documents}
     deltas = await change_materials(sandbox, directory, commit, bases, terms) if bases else {}
     basis = PlanningBasis.build(prior, deltas, set(reader.files), force=force)
+    if on_rebuild and any(not d.complete or not d.ancestor for d in deltas.values()):
+        await on_rebuild()
     context, supplied = await _prepare(reader, basis, model, settings)
     while True:
         raw = await context.invoke()
-        action = decode_object(raw)
-        if action.get("action") == "submit_plan":
-            plan = parse_plan(
-                raw, paths=set(reader.files), previous=list(prior.documents),
-                changes=set().union(*basis.deletion_paths().values()),
-                terms=terms, require_full=basis.require_full,
-            )
-            _validate_sources(plan, supplied)
-            basis.validate_actions(dict(plan.analysis.documents.entries()))
-            return plan
+        with response_step("parse") as info:
+            info.finish = context.finish
+            action = decode_object(raw)
+            if action.get("action") == "submit_plan":
+                plan = parse_plan(
+                    raw, paths=set(reader.files), previous=list(prior.documents),
+                    changes=set().union(*basis.deletion_paths().values()),
+                    terms=terms, require_full=basis.require_full,
+                )
+                _validate_sources(plan, supplied)
+                basis.validate_actions(dict(plan.analysis.documents.entries()))
+                return plan
 
-        supplied.update(await follow_up_read(context, reader, action))
+            supplied.update(await follow_up_read(context, reader, action))

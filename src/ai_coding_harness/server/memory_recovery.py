@@ -160,12 +160,12 @@ async def prepare_generation(ctx, commit, force):
     if plan is None:
         plan = await memory_analysis.analyze(
             ctx.sandbox, ctx.directory, commit, ctx.model, ctx.settings, ctx.terms,
-            prior=prior, force=force,
+            prior=prior, force=force, on_rebuild=ctx.on_rebuild,
         )
     if checkpoint:
         saved = Progress(commit=commit, analysis=plan.analysis, batches=results,
                          seed=None if prior is ctx.prior else Seed.capture(prior))
-        await checkpoint.update(lambda _: saved.model_dump_json())
+        await checkpoint.update(lambda _: saved.model_dump_json(), point="plan")
     return {"prior": prior, "plan": plan, "batches": results}
 
 
@@ -178,4 +178,4 @@ async def save_result(checkpoint, result: BatchResult | None = None):
             saved.batches = merge_batches(saved.batches, {result.batch.numbers[0]: result})
         return saved.model_dump_json()
 
-    await checkpoint.update(update)
+    await checkpoint.update(update, point="candidate" if result is None else "batch")

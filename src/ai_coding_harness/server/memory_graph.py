@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field, replace
 from typing import Annotated, Any, NotRequired, TypedDict
 
@@ -12,11 +13,12 @@ from langgraph.types import Send
 
 from ai_coding_harness.config import Settings
 
-from .memory_basis import PriorMemory
+from .memory_basis import DocumentLink, PriorMemory, publication_links
 from .memory_checkpoint import RepositoryCheckpoint
 from .memory_diagnostics import failure_detail
 from .memory_draft import VerifiedDocument, VerifiedDraft, validate_documents
 from .memory_plan import CheckedPlan, Delete
+from .memory_progress import current, node
 from .memory_recovery import prepare_generation, save_result
 from .memory_schedule import (
     BatchResult,
@@ -26,6 +28,7 @@ from .memory_schedule import (
     upstream_for,
 )
 from .memory_snapshot import source_tree
+from .memory_timeout import is_timeout
 from .memory_writer import WRITERS, Batch, write_batch
 
 
@@ -40,6 +43,7 @@ class GenerationContext:
     terms: tuple[str, ...] = field(default=(), repr=False)
     prior: PriorMemory = field(default_factory=PriorMemory)
     checkpoint: RepositoryCheckpoint | None = None
+    on_rebuild: Callable[[], Awaitable[None]] | None = None
 
 
 class GenerationInput(TypedDict):
@@ -51,6 +55,7 @@ class GenerationOutput(GenerationInput):
     plan: CheckedPlan
     batches: Annotated[dict[str, BatchResult], merge_batches]
     draft: VerifiedDraft | None
+    links: list[DocumentLink]
 
 
 @dataclass(frozen=True)
@@ -67,7 +72,16 @@ class GenerationState(GenerationOutput):
 async def analyze_repository(
     state: GenerationInput, runtime: Runtime[GenerationContext],
 ):
-    return await prepare_generation(runtime.context, state["commit"], state.get("force", False))
+    with node("analysis"):
+        progress = current.get()
+        if progress:
+            progress.send("running")
+        result = await prepare_generation(runtime.context, state["commit"], state.get("force", False))
+        if result["plan"].analysis.scope == "full" and runtime.context.on_rebuild:
+            await runtime.context.on_rebuild()
+        if progress:
+            progress.planned(result["plan"], result["batches"])
+        return result
 
 
 def schedule(state: GenerationState, runtime: Runtime[GenerationContext]):
@@ -92,6 +106,18 @@ def dispatch(state: GenerationState):
 
 
 async def generate_batch(state, runtime: Runtime[GenerationContext]):
+    batch = state["job"].batch
+    with node(batch.writer, batch.numbers[0]):
+        progress = current.get()
+        if progress and not batch.blocked:
+            progress.send("running", size=len(batch.numbers))
+        result = await _write(state, runtime, progress)
+        if progress:
+            progress.batch(result)
+        return {"batches": {batch.numbers[0]: result}}
+
+
+async def _write(state, runtime, progress):
     job = state["job"]
     batch = job.batch
     if batch.blocked:
@@ -107,17 +133,26 @@ async def generate_batch(state, runtime: Runtime[GenerationContext]):
             raise
         # Model providers use different exception types. Isolate failures at the batch boundary.
         except Exception as exc:  # noqa: BLE001
+            if progress:
+                progress.failure(exc)
+                progress.timed_out |= is_timeout(exc)
             result = BatchResult(batch, "failed", error=failure_detail(exc))
     if runtime.context.checkpoint:
         await save_result(runtime.context.checkpoint, result)
-    return {"batches": {batch.numbers[0]: result}}
+    return result
 
 
 async def merge(state: GenerationState, runtime: Runtime[GenerationContext]):
-    ctx = replace(runtime.context, prior=state["prior"])
+    with node("merge"):
+        return await _merge(state, replace(runtime.context, prior=state["prior"]))
+
+
+async def _merge(state, ctx):
     commit, plan, results = state["commit"], state["plan"], state["batches"]
     if any(result.status != "success" for result in results.values()):
         return {"draft": None}
+    if progress := current.get():
+        progress.send("validating")
     available = available_documents(commit, plan, ctx.prior, results)
     expected = [key for key, op in plan.analysis.documents.entries() if not isinstance(op, Delete)]
     if set(expected) != available.keys():
@@ -127,7 +162,10 @@ async def merge(state: GenerationState, runtime: Runtime[GenerationContext]):
     draft = VerifiedDraft(documents=validate_documents(ordered, paths, ctx.terms))
     if ctx.checkpoint:
         await save_result(ctx.checkpoint)
-    return {"draft": draft}
+    links = publication_links(plan, ctx.prior)
+    if progress:
+        progress.send("validated")
+    return {"draft": draft, "links": links}
 
 
 def build_generation_graph():

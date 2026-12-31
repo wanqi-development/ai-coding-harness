@@ -8,12 +8,14 @@ from hashlib import sha256
 from langgraph.store.base import GetOp, PutOp
 from langgraph.store.postgres.aio import AsyncPostgresStore
 from psycopg_pool import AsyncConnectionPool
-from pydantic import BaseModel, model_validator
+from pydantic import BaseModel, Field, model_validator
 
 from ai_coding_harness.agent.middleware.repo_memory_pack import document_entries
 from ai_coding_harness.backends.composite import MEMORIES_NAMESPACE
 
+from .memory_basis import DocumentLink, PriorMemory
 from .memory_draft import Draft, VerifiedDraft
+from .memory_plan import Module
 
 _RECEIPTS = ("repository_memory_publications",)
 _INDEPENDENT = ("/history/changes.md", "/working/decisions.md")
@@ -27,11 +29,24 @@ class Publication(BaseModel):
     commit: str
     draft: VerifiedDraft
     digests: dict[str, str]
+    modules: dict[str, Module] = Field(default_factory=dict)
+    links: list[DocumentLink] = Field(default_factory=list)
+
+    def prior(self):
+        return PriorMemory(
+            tuple(self.draft.documents), self.modules,
+            {link.key: link.modules for link in self.links},
+            body_dependencies={link.key: link.upstream for link in self.links if link.upstream},
+        )
 
     @model_validator(mode="after")
     def check_commits(self):
         if any(doc.verified_commit != self.commit for doc in self.draft.documents):
             raise ValueError("文档验证提交与发布提交不一致。")
+        keys = {(d.kind, d.slug) for d in self.draft.documents}
+        if self.links and (len(self.links) != len(keys) or {link.key for link in self.links} != keys
+                           or any(not set(link.upstream) <= keys for link in self.links)):
+            raise ValueError("发布记录的文档关联不完整。")
         return self
 
 

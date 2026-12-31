@@ -26,6 +26,11 @@ def node(name, batch="-"):
     token = _node.set((name, batch))
     try:
         yield
+    except Exception as exc:
+        if progress := current.get():
+            progress.failure(exc)
+            progress.send("failed")
+        raise
     finally:
         _node.reset(token)
 
@@ -37,7 +42,6 @@ class Progress:
         self.counts = {"total": None, "completed": 0, "failed": 0, "blocked": 0, "restored": 0,
                        "created": 0, "updated": 0, "reused": 0, "deleted": 0}
         self.timed_out = False
-        self.on_rebuild = None
 
     def log(self, event, **fields):
         trace = self.trace

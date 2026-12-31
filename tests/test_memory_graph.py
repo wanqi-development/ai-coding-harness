@@ -79,7 +79,7 @@ async def test_first_generation_explores_pinned_commit_and_keeps_graph_state_sma
     with pytest.raises(ValueError, match="未提供正文"):
         await run(repo, sha, plan(path="z.py"))
     result = await run(repo, sha, {**request, "summary": "核对入口"}, plan(path="z.py"))
-    assert set(result) == {"commit", "force", "plan", "draft", "batches"}
+    assert set(result) == {"commit", "force", "plan", "draft", "batches", "links"}
     assert list(result["plan"].targets) == ["D001", "D002", "D003", "D004"]
     assert payload(repo)["context"]["require_full"]
     history = payload(repo)["history"]

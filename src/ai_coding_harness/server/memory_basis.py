@@ -4,9 +4,11 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 
+from pydantic import BaseModel
+
 from .memory_draft import VerifiedDocument
 from .memory_increment import CommitChanges
-from .memory_plan import Action, Delete, Key, Module, Reuse
+from .memory_plan import Action, Delete, Key, Module, Reuse, Write
 
 
 @dataclass(frozen=True)
@@ -25,6 +27,24 @@ class Impact:
     direct: list[str]
     modules: list[str]
     unavailable: list[str]
+
+
+class DocumentLink(BaseModel):
+    key: Key
+    modules: list[str]
+    upstream: list[Key]
+
+
+def publication_links(plan, prior):
+    links = []
+    for key, op in plan.analysis.documents.entries():
+        if isinstance(op, Write):
+            links.append(DocumentLink(key=key, modules=op.modules,
+                                      upstream=[ref.key for ref in op.requires_body]))
+        elif isinstance(op, Reuse):
+            links.append(DocumentLink(key=key, modules=prior.associations.get(key, []),
+                                      upstream=prior.body_dependencies.get(key, [])))
+    return links
 
 
 def affected_modules(modules: dict[str, Module], changed: set[str]) -> set[str]:
