@@ -11,6 +11,7 @@ from ai_coding_harness.db import dao
 from ai_coding_harness.db.models import RepositoryIdentity
 from ai_coding_harness.server.memory_checkpoint import CheckpointLost, RepositoryCheckpoint
 from tests.postgres_database import postgres_dsn
+from tests.test_memory_initialization import COMMIT, env  # noqa: F401
 from tests.test_repository_memory_state import database  # noqa: F401
 
 SHA = "a" * 40
@@ -82,3 +83,25 @@ async def test_expiry_repository_isolation_and_invalidation(database):  # noqa: 
         switched = await claim(database, saver, branch="develop")
         assert await switched.begin(SHA, "new", force=False) is None
         assert (await other._read()).progress == "second"
+
+
+@pytest.mark.parametrize("broken", [False, True])
+async def test_publish_acknowledgement_cleanup_is_best_effort(env, broken, monkeypatch, caplog):  # noqa: F811
+    async with AsyncPostgresSaver.from_conn_string(postgres_dsn()) as saver:
+        await saver.setup()
+        cp = await claim(env.db, saver, rid=env.rid, user=env.user_id)
+        await cp.begin(COMMIT, "v1", force=False)
+        await finish(cp)
+        env.service.checkpointer = saver
+
+        async def unavailable(thread_id):
+            raise RuntimeError("internal-storage-details")
+
+        if broken:
+            monkeypatch.setattr(saver, "adelete_thread", unavailable)
+        for _ in range(2):
+            assert await env.service.ensure_initialized(env.session, env.runtime, "qa") == "ready"
+        env.model.ainvoke.assert_awaited_once()
+        assert (await cp._read() is not None) == broken
+        assert ("恢复记录清理失败" in caplog.text) == broken
+        assert "internal-storage-details" not in caplog.text

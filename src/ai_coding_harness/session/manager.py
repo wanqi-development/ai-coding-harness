@@ -192,7 +192,7 @@ class SessionManager:
 
         self.workspaces = WorkspaceManager(settings=settings, database=database, store=store, safety=self._safety)
         self.repository_memory = RepositoryMemoryService(
-            database=database, store=store, workspaces=self.workspaces,
+            database=database, store=store, workspaces=self.workspaces, checkpointer=checkpointer,
             model_for=memory_model_for or self._model_for, settings_for=self.settings_for,
             fallback_for=_model_factory(memory_fallback_for or fallback_for), circuit_store=circuit_store,
         )

@@ -19,6 +19,7 @@ from ai_coding_harness.db import dao
 from ai_coding_harness.db.dao.session_repositories import has_repository_access
 from ai_coding_harness.safety.credential_pii import credential_terms
 
+from .memory_checkpoint import RepositoryCheckpoint
 from .memory_diagnostics import failure_detail
 from .memory_draft import VerifiedDraft, generate_documents, render_documents
 from .memory_increment import is_ancestor, revise_documents
@@ -63,6 +64,7 @@ class _RefreshLog:
 
     trigger: str
     published: bool = False
+    acknowledged: bool = False
     started: float = field(default_factory=perf_counter)
     repository_id: int | None = None
     stage: str = "access"
@@ -138,7 +140,9 @@ async def remote_target(client, repo, configured):
 
 
 class RepositoryMemoryService:
-    def __init__(self, *, database, store, workspaces, model_for, settings_for, fallback_for=None, circuit_store=None):
+    def __init__(self, *, database, store, workspaces, model_for, settings_for, fallback_for=None,
+                 circuit_store=None, checkpointer=None):
+        self.checkpointer = checkpointer
         self.database = database
         self.store = store
         self.workspaces = workspaces
@@ -147,6 +151,24 @@ class RepositoryMemoryService:
         self.circuit_store = circuit_store
         self.settings_for = settings_for
         self._defaults = OrderedDict()
+
+    def generation_checkpoint(self, trace):
+        if self.checkpointer is None:
+            return None
+        return RepositoryCheckpoint(
+            self.database, self.checkpointer, trace.repository_id, trace.version, trace.base_ref, trace.base,
+        )
+
+    async def _cleanup_checkpoint(self, trace):
+        checkpoint = self.generation_checkpoint(trace)
+        if checkpoint is None:
+            return
+        try:
+            async with asyncio.timeout(3):
+                await checkpoint.cleanup(trace.target)
+        except Exception:  # noqa: BLE001 - publication is already durable
+            logger.warning("仓库记忆恢复记录清理失败 repository_id=%s version=%s",
+                           trace.repository_id, trace.version)
 
     def _refresh_model(self, role, user_id, settings, slots):
         primary = self.model_for(role, user_id)
@@ -295,6 +317,9 @@ class RepositoryMemoryService:
                                  prior=prior, waiting=prior is not before, budget=budget, model_slots=model_slots),
                     context=contextvars.Context(),
                 )
+            # Cleanup is best effort and must not time out an acknowledged publication.
+            if trace.acknowledged:
+                await self._cleanup_checkpoint(trace)
             if trace.published and on_publish is not None:
                 on_publish(trace.repository_id)
             return status
@@ -548,5 +573,6 @@ class RepositoryMemoryService:
                 async with publication_store(self.store, self.settings_for(session), db) as store:
                     changes = await publish_documents(store, files, index, publication)
         # A cached result, a concurrent initializer or an unchanged manual check can also return ready.
+        trace.acknowledged = True
         trace.published = files is not None or trace.mode == "recovery"
         return changes
