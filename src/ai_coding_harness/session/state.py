@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from typing import TYPE_CHECKING
 
 from langgraph.checkpoint.base import BaseCheckpointSaver
@@ -15,6 +16,23 @@ if TYPE_CHECKING:
 _POOL_MAX_IDLE = 300.0
 
 
+async def _setup_schema(factory, conninfo: str) -> None:
+    # LangGraph migrations include CREATE INDEX CONCURRENTLY. Its single-connection
+    # factory enables autocommit. Close that connection to release the session lock
+    # even on cancellation, before opening the transactional runtime pool.
+    async with factory.from_conn_string(conninfo) as bootstrap:
+        # A blocking lock request keeps a transaction snapshot alive, which
+        # CREATE INDEX CONCURRENTLY in the lock holder can itself wait for.
+        while True:
+            cursor = await bootstrap.conn.execute(
+                "SELECT pg_try_advisory_lock(hashtextextended('ai_coding_harness.langgraph.setup', 0)) AS acquired"
+            )
+            if (await cursor.fetchone())["acquired"]:
+                break
+            await asyncio.sleep(0.1)
+        await bootstrap.setup()
+
+
 async def _open_pool(conninfo: str) -> AsyncConnectionPool:
     """打开一个 psycopg 异步连接池。
 
@@ -23,9 +41,6 @@ async def _open_pool(conninfo: str) -> AsyncConnectionPool:
 
     ``check`` 在每次取用前验活（打一个真实往返）：没有它时，隧道断连后的死连接会被
     原样交给调用方，首个查询即抛 ``OperationalError``，把整轮运行打断。
-
-    注意：若将来 langgraph 升级新增含 ``CREATE INDEX CONCURRENTLY`` 的迁移，
-    ``setup()`` 在非 autocommit 下会失败，届时需临时用 autocommit 连接跑迁移。
     """
     from psycopg_pool import AsyncConnectionPool
 
@@ -43,9 +58,9 @@ async def _open_pool(conninfo: str) -> AsyncConnectionPool:
 async def build_checkpointer(settings: Settings) -> BaseCheckpointSaver:
     from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
 
+    await _setup_schema(AsyncPostgresSaver, settings.postgres_url)
     pool = await _open_pool(settings.postgres_url)
     saver = AsyncPostgresSaver(pool)
-    await saver.setup()
     saver._harness_closeable = pool  # type: ignore[attr-defined]
     return saver
 
@@ -53,9 +68,9 @@ async def build_checkpointer(settings: Settings) -> BaseCheckpointSaver:
 async def build_store(settings: Settings) -> BaseStore:
     from langgraph.store.postgres.aio import AsyncPostgresStore
 
+    await _setup_schema(AsyncPostgresStore, settings.postgres_url)
     pool = await _open_pool(settings.postgres_url)
     store = AsyncPostgresStore(pool)
-    await store.setup()
     store._harness_closeable = pool  # type: ignore[attr-defined]
     return store
 
