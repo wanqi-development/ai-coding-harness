@@ -24,6 +24,7 @@ _DOCUMENT_KINDS = frozenset({
 _RULES = frozenset({
     "unknown_source", "sensitive_summary", "duplicate_slug", "sensitive_slug",
     "evidence_too_large", "summary_not_reduced", "input_budget_exceeded",
+    "read_budget_exceeded", "output_truncated",
     "group_budget_exceeded", "unassigned_kind", "sensitive_document", "missing_slug",
     "unexpected_slug", "duplicate_document", "reserved_slug", "missing_required_document",
     "missing_architecture_overview", "missing_architecture_modules", "unexpected_domain",

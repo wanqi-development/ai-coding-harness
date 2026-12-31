@@ -426,6 +426,12 @@ class Settings(BaseSettings):
 
     # 仓库记忆共用角色路由，客户端、分支检查与各入口的整次预算独立。
     memory_model_timeout_seconds: float = Field(default=300, gt=0, allow_inf_nan=False)
+    memory_analysis_input_tokens: int = Field(default=96_000, gt=0)
+    memory_draft_input_tokens: int = Field(default=64_000, gt=0)
+    memory_analysis_initial_percent: int = Field(default=60, ge=1, le=99)
+    memory_draft_initial_percent: int = Field(default=70, ge=1, le=99)
+    memory_read_rounds: int = Field(default=24, gt=0)
+    memory_read_tokens: int = Field(default=192_000, gt=0)
     memory_branch_timeout_seconds: float = Field(default=15, gt=0, allow_inf_nan=False)
     memory_auto_timeout_seconds: float = Field(default=120, gt=0, allow_inf_nan=False)
     memory_initial_timeout_seconds: float = Field(default=300, gt=0, allow_inf_nan=False)
