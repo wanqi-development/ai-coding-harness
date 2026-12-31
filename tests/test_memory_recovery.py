@@ -2,12 +2,22 @@
 
 import asyncio
 import json
+from unittest.mock import AsyncMock, Mock
+from uuid import uuid4
 
 import pytest
 from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
 
+from ai_coding_harness.db import dao
+from ai_coding_harness.db.dao.session_repositories import (
+    add_binding,
+    has_repository_access,
+    list_bindings,
+)
+from ai_coding_harness.db.models import User
 from ai_coding_harness.server.memory_graph import GenerationContext, build_generation_graph
 from ai_coding_harness.server.memory_recovery import Progress
+from ai_coding_harness.session.context import Session
 from tests.postgres_database import postgres_dsn
 from tests.test_memory_checkpoint import claim, finish
 from tests.test_memory_graph import plan
@@ -75,6 +85,23 @@ async def test_interrupt_between_siblings_and_retry_publication(repo, saver):  #
         with pytest.raises(asyncio.CancelledError):
             await task
     await finish(cp)
+    # A new authorized session for the same repository, with its own model client.
+    async with repo.db.session() as db:
+        user = User(username="second")
+        db.add(user)
+        await db.flush()
+        row = await dao.create_session(db, public_id=uuid4(), user_id=user.id)
+        await add_binding(db, session_id=row.id, platform="gitee", owner="owner", name="repo",
+                          url="https://gitee.com/owner/repo")
+        (binding,) = await list_bindings(db, row.id)
+        session = Session.from_row(row)
+        assert not await has_repository_access(db, session, repo.session.target_binding)
+        assert await has_repository_access(db, session, binding)
+        assert binding.repository_id == repo.rid and user.id != repo.user_id
+        session.repositories = {binding.id: binding}
+        repo.session = session.for_repository(binding.id)
+        repo.user_id = user.id
+        repo.model = Mock(ainvoke=AsyncMock())
     async with AsyncPostgresSaver.from_conn_string(postgres_dsn()) as worker:
         retry = await attempt(repo, worker)
         calls = []
