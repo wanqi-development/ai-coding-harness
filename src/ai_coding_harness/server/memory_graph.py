@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Annotated, Any, NotRequired, TypedDict
 
 from langgraph.errors import GraphBubbleUp, NodeCancelledError
@@ -12,11 +12,12 @@ from langgraph.types import Send
 
 from ai_coding_harness.config import Settings
 
-from .memory_analysis import analyze
 from .memory_basis import PriorMemory
+from .memory_checkpoint import RepositoryCheckpoint
 from .memory_diagnostics import failure_detail
 from .memory_draft import VerifiedDocument, VerifiedDraft, validate_documents
 from .memory_plan import CheckedPlan, Delete
+from .memory_recovery import prepare_generation, save_result
 from .memory_schedule import (
     BatchResult,
     available_documents,
@@ -38,6 +39,7 @@ class GenerationContext:
     settings: Settings
     terms: tuple[str, ...] = field(default=(), repr=False)
     prior: PriorMemory = field(default_factory=PriorMemory)
+    checkpoint: RepositoryCheckpoint | None = None
 
 
 class GenerationInput(TypedDict):
@@ -59,21 +61,17 @@ class Job:
 
 class GenerationState(GenerationOutput):
     wave: list[Job]
+    prior: PriorMemory
 
 
 async def analyze_repository(
     state: GenerationInput, runtime: Runtime[GenerationContext],
-) -> dict[str, CheckedPlan]:
-    ctx = runtime.context
-    plan = await analyze(
-        ctx.sandbox, ctx.directory, state["commit"], ctx.model, ctx.settings, ctx.terms,
-        prior=ctx.prior, force=state.get("force", False),
-    )
-    return {"plan": plan}
+):
+    return await prepare_generation(runtime.context, state["commit"], state.get("force", False))
 
 
 def schedule(state: GenerationState, runtime: Runtime[GenerationContext]):
-    ctx = runtime.context
+    ctx = replace(runtime.context, prior=state["prior"])
     commit, plan, results = state["commit"], state["plan"], state["batches"]
     available = available_documents(commit, plan, ctx.prior, results)
     wave = next_wave(ctx, commit, plan, results, available)
@@ -87,7 +85,8 @@ def dispatch(state: GenerationState):
     if not state["wave"]:
         return "merge"
     return [
-        Send(job.batch.writer, {"commit": state["commit"], "plan": state["plan"], "job": job})
+        Send(job.batch.writer, {"commit": state["commit"], "plan": state["plan"],
+                                "prior": state["prior"], "job": job})
         for job in state["wave"]
     ]
 
@@ -100,7 +99,8 @@ async def generate_batch(state, runtime: Runtime[GenerationContext]):
     else:
         try:
             docs = await write_batch(
-                runtime.context, state["commit"], state["plan"], batch, job.upstream,
+                replace(runtime.context, prior=state["prior"]), state["commit"],
+                state["plan"], batch, job.upstream,
             )
             result = BatchResult(batch, "success", docs)
         except (GraphBubbleUp, NodeCancelledError):
@@ -108,11 +108,13 @@ async def generate_batch(state, runtime: Runtime[GenerationContext]):
         # Model providers use different exception types. Isolate failures at the batch boundary.
         except Exception as exc:  # noqa: BLE001
             result = BatchResult(batch, "failed", error=failure_detail(exc))
+    if runtime.context.checkpoint:
+        await save_result(runtime.context.checkpoint, result)
     return {"batches": {batch.numbers[0]: result}}
 
 
 async def merge(state: GenerationState, runtime: Runtime[GenerationContext]):
-    ctx = runtime.context
+    ctx = replace(runtime.context, prior=state["prior"])
     commit, plan, results = state["commit"], state["plan"], state["batches"]
     if any(result.status != "success" for result in results.values()):
         return {"draft": None}
@@ -122,7 +124,10 @@ async def merge(state: GenerationState, runtime: Runtime[GenerationContext]):
         raise ValueError("出稿结果与最终文档清单不一致。")
     ordered = [available[key] for key in expected]
     paths = await source_tree(ctx.sandbox, ctx.directory, commit, ctx.terms)
-    return {"draft": VerifiedDraft(documents=validate_documents(ordered, paths, ctx.terms))}
+    draft = VerifiedDraft(documents=validate_documents(ordered, paths, ctx.terms))
+    if ctx.checkpoint:
+        await save_result(ctx.checkpoint)
+    return {"draft": draft}
 
 
 def build_generation_graph():

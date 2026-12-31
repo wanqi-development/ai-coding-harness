@@ -70,3 +70,16 @@ def test_failed_unpublished_target_cannot_disappear_unless_forced():
         basis.validate_actions(actions)
     forced = PlanningBasis.build(prior, {A: delta}, set(), force=True)
     forced.validate_actions({("contract", "api"): Write(op="update", source_paths=["api.py"])})
+
+
+def test_inherited_body_cannot_outlive_rewritten_upstream():
+    source, consumer = ("contract", "source"), ("contract", "consumer")
+    prior = PriorMemory((doc("source", A), doc("consumer", A)), body_dependencies={consumer: [source]})
+    delta = CommitChanges(A, B, True, {}, True)
+    basis = PlanningBasis.build(prior, {A: delta}, {"api.py"}, force=False)
+    assert basis.catalog()[1]["requires_body"] == [{"kind": "contract", "slug": "source"}]
+    basis.validate_actions({source: Reuse(op="reuse"), consumer: Reuse(op="reuse")})
+    with pytest.raises(ValueError, match="上游正文"):
+        basis.validate_actions({
+            source: Write(op="update", source_paths=["api.py"]), consumer: Reuse(op="reuse"),
+        })

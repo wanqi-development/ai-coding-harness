@@ -38,6 +38,7 @@ scope 为 full 或 incremental。已有项必须逐份给出操作，沿用已�
 动态文档按类型分组，键是小写英文数字短横线 slug。create/update 附中文 title、summary、source_paths、
 关联模块 modules，feature 还须用 domain 指向有效领域 slug，可附 call_chain 字符串数组。
 只在确实需要上游正文时附 requires_body 数组，例如 [{"kind":"domain","slug":"orders"}]。
+previous 中 requires_body 指向的上游有重写或删除时，依赖其正文的旧稿不能复用。
 无 slug 的文档只填 kind。普通模块或领域引用无需正文，不要创建循环依赖。
 模块 dependencies 引用存在的模块。摘要最多180字，标题最多120字，每项来源1–20条，合计最多40份。
 四项 foundation 不可删除。gaps 和 risks 各为无 slug 单例操作对象，不存在时填 null。

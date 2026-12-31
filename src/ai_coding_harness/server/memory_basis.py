@@ -17,6 +17,7 @@ class PriorMemory:
     modules: dict[str, Module] = field(default_factory=dict)
     associations: dict[Key, list[str]] = field(default_factory=dict)
     failed: frozenset[Key] = frozenset()
+    body_dependencies: dict[Key, list[Key]] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -74,6 +75,11 @@ class PlanningBasis:
                 item.update(title=doc.title, summary=doc.summary,
                             modules=self.prior.associations.get(key, []),
                             affected_modules=impact.modules, changed_sources=impact.direct)
+                if key in self.prior.body_dependencies:
+                    item["requires_body"] = [
+                        {"kind": kind, "slug": slug}
+                        for kind, slug in self.prior.body_dependencies[key]
+                    ]
             item.update(missing_sources=impact.unavailable,
                         failed=not self.require_full and key in self.prior.failed)
             result.append(item)
@@ -103,6 +109,9 @@ class PlanningBasis:
                 if not set(action.evidence) <= deletion_paths[key]:
                     raise ValueError("删除证据与文档验证提交不匹配。")
             elif isinstance(action, Reuse):
+                upstream = self.prior.body_dependencies.get(key, [])
+                if any(not isinstance(actions.get(dep), Reuse) for dep in upstream):
+                    raise ValueError("上游正文已变化，依赖该正文的草稿不能复用。")
                 impact = self.impacts[key]
                 if key in self.prior.failed or not delta.complete or not delta.ancestor:
                     raise ValueError("未完成或变更范围不可靠的文档不能复用。")

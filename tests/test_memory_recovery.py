@@ -1,0 +1,139 @@
+"""Recovery through the compiled graph, real Git commits and PostgreSQL."""
+
+import asyncio
+import json
+
+import pytest
+from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
+
+from ai_coding_harness.server.memory_graph import GenerationContext, build_generation_graph
+from ai_coding_harness.server.memory_recovery import Progress
+from tests.postgres_database import postgres_dsn
+from tests.test_memory_checkpoint import claim, finish
+from tests.test_memory_graph import plan
+from tests.test_memory_initialization import env, reply  # noqa: F401
+from tests.test_memory_refresh import repo  # noqa: F401
+from tests.test_memory_scheduling import body, spec
+
+
+@pytest.fixture
+async def saver():
+    async with AsyncPostgresSaver.from_conn_string(postgres_dsn()) as store:
+        await store.setup()
+        yield store
+
+
+async def attempt(case, saver):
+    return await claim(case.db, saver, rid=case.rid, user=case.user_id)
+
+
+async def generate(case, cp, calls, *, commit=None, fail=False, hang=None, force=False):
+    async def respond(messages, **kwargs):
+        fixed = json.loads(messages[1].content)["context"]
+        if "template" not in fixed:
+            calls.append("analysis")
+            response = plan("reuse" if fixed["previous"] else "create")
+            if fixed["previous"]:
+                assert fixed["failed"] == [["contract", "login"]]
+                assert len(fixed["previous"]) == 4
+                assert {x["verified_commit"] for x in fixed["previous"]} == {case.old}
+            response["documents"]["contract"]["login"] = spec()
+            return reply(response)
+        kind = next(iter(fixed["targets"].values()))["kind"]
+        calls.append(kind)
+        if kind == "contract":
+            if hang:
+                hang.set()
+                await asyncio.Future()
+            if fail:
+                raise RuntimeError("private-provider-details")
+        return reply(body(fixed))
+
+    case.model.ainvoke.side_effect = respond
+    context = GenerationContext(
+        sandbox=case.runtime.sandbox, directory=case.session.target_binding.checkout_subdir,
+        settings=case.settings, model=case.model, checkpoint=cp,
+    )
+    return await build_generation_graph().ainvoke(
+        {"commit": commit or case.old, "force": force}, context=context,
+    )
+
+
+async def test_interrupt_between_siblings_and_retry_publication(repo, saver):  # noqa: F811
+    cp = await attempt(repo, saver)
+    hanging = asyncio.Event()
+    task = asyncio.create_task(generate(repo, cp, [], hang=hanging))
+    try:
+        async with asyncio.timeout(25):
+            await hanging.wait()
+            while not Progress.model_validate_json((await cp._read()).progress).batches:
+                if task.done():
+                    await task
+                await asyncio.sleep(0.05)
+    finally:
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    await finish(cp)
+    async with AsyncPostgresSaver.from_conn_string(postgres_dsn()) as worker:
+        retry = await attempt(repo, worker)
+        calls = []
+        result = await generate(repo, retry, calls)
+        assert calls == ["contract"]
+        assert len(result["draft"].documents) == 5
+        record = await retry._read()
+        assert Progress.model_validate_json(record.progress).complete
+        assert "login()" not in record.progress
+        await finish(retry)
+    calls.clear()
+    publish = await attempt(repo, saver)
+    assert (await generate(repo, publish, calls))["draft"] == result["draft"]
+    assert not calls
+    await finish(publish, repo.old)
+    assert await publish.cleanup(repo.old)
+
+
+async def test_replan_from_failed_wave_and_keep_new_baseline(repo, saver):  # noqa: F811
+    cp = await attempt(repo, saver)
+    result = await generate(repo, cp, [], fail=True)
+    assert result["draft"] is None
+    assert "private-provider-details" not in (await cp._read()).progress
+    await finish(cp)
+    (repo.root / "notes.txt").write_text("new")
+    head = repo.commit("login()")
+    retry = await attempt(repo, saver)
+    calls = []
+    candidate = await generate(repo, retry, calls, commit=head)
+    assert calls == ["analysis", "contract"]
+    assert {d.verified_commit for d in candidate["draft"].documents} == {head}
+    await finish(retry)
+    calls.clear()
+    publish = await attempt(repo, saver)
+    assert (await generate(repo, publish, calls, commit=head))["draft"] == candidate["draft"]
+    assert not calls
+
+
+async def test_recheck_batches_and_discard_incompatible_results(repo, saver):  # noqa: F811
+    cp = await attempt(repo, saver)
+    await generate(repo, cp, [])
+
+    def damage(raw):
+        saved = Progress.model_validate_json(raw)
+        result = next(r for r in saved.batches.values() if r.batch.writer == "contract")
+        result.documents[0].source_paths = ["absent.py"]
+        return saved.model_dump_json()
+
+    await cp.update(damage)
+    await finish(cp)
+    calls = []
+    retry = await attempt(repo, saver)
+    assert (await generate(repo, retry, calls))["draft"]
+    assert calls == ["contract"]
+    await finish(retry)
+    repo.model.model_name = "changed"
+    for force in (False, True):
+        retry = await attempt(repo, saver)
+        calls.clear()
+        assert (await generate(repo, retry, calls, force=force))["draft"]
+        assert sorted(calls) == ["analysis", "contract", "profile"]
+        await finish(retry)
