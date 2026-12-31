@@ -5,6 +5,7 @@ import os
 
 import pytest
 
+from tests.memory_generation import publications
 from tests.test_manual_memory import refresh, unbound
 from tests.test_memory_initialization import env, reply, response  # noqa: F401
 from tests.test_memory_refresh import repo, state, text  # noqa: F401
@@ -48,13 +49,13 @@ async def test_first_publication_crosses_chat_deadline(repo, monkeypatch, legacy
         assert not result["ok"] and result["details"]["timed_out"]
         assert result["details"]["stage"] == "generate" and result["details"]["target_sha"] == repo.old
         assert row.status == "failed" and row.commit_sha is None
-        assert await text(repo) is None and not turn.events.drain()
+        assert await text(repo) is None and not publications(turn)
         assert (await refresh(repo, turn))["details"]["reused"]
     else:
         assert result["ok"] and result["mode"] == "initial" and result["updated"]
         assert row.status == "ready" and row.commit_sha == result["commit_sha"] == repo.old
         assert "Python" in await text(repo)
-        assert [event["repository_id"] for event in turn.events.drain()] == [repo.rid]
+        assert [event["repository_id"] for event in publications(turn)] == [repo.rid]
         assert (await refresh(repo, turn))["reused"]
-        assert not turn.events.drain()
+        assert not publications(turn)
     repo.model.ainvoke.assert_awaited_once()

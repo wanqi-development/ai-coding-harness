@@ -24,6 +24,7 @@ from ai_coding_harness.db.models import PullRequest, WorkTask
 from ai_coding_harness.server import repository_memory
 from ai_coding_harness.tools.gitee_client import GiteeClient
 from ai_coding_harness.tools.github_client import GitHubClient
+from tests.memory_generation import publications
 from tests.postgres_database import postgres_dsn
 from tests.test_manual_memory import refresh as manual_refresh
 from tests.test_manual_memory import unbound
@@ -182,7 +183,7 @@ async def test_same_turn_manual_checks_target_after_automatic_refresh(repo):
     ) == {repo.rid: "ready"}
     same = await manual_refresh(repo, turn)
     assert same["reused"] and same["completed_mode"] == "incremental" and same["commit_sha"] == first
-    assert len(turn.events.drain()) == 1
+    assert len(publications(turn)) == 1
     repo.model.ainvoke.assert_awaited_once()
     second = repo.commit("login_v3()")
     new = await manual_refresh(repo, turn)
@@ -225,10 +226,10 @@ async def test_manual_tool_revises_from_last_publication_and_auto_skips(repo):
     assert (result["previous_sha"], result["commit_sha"]) == (repo.old, sha)
     assert "features/login.md" in result["changes"]["modified"]
     assert "新版登录" in await text(repo, "features/login.md")
-    assert [e["type"] for e in turn.events.drain()] == ["memory_changed"]
+    assert [e["type"] for e in publications(turn)] == ["memory_changed"]
     repo.service.workspaces.resolve_repository_base.assert_awaited_once()
     prompt = json.loads(repo.model.ainvoke.await_args.args[0][1].content)
-    assert (prompt["from"], prompt["to"]) == (repo.old, sha)
+    assert (next(iter(prompt["context"]["changes"])), prompt["context"]["commit"]) == (repo.old, sha)
     assert await repo.refresh() == {repo.rid: "idle"}
     repo.model.ainvoke.assert_awaited_once()
 
@@ -256,7 +257,9 @@ async def test_manual_rebuild_uses_one_fixed_snapshot(repo, case):
     assert result["mode"] == ("forced" if case == "forced" else "rebuild")
     repo.model.ainvoke.assert_awaited_once()
     prompt = json.loads(repo.model.ainvoke.await_args.args[0][1].content)
-    assert prompt["commit"] == sha and "changes" not in prompt
+    assert prompt["context"]["commit"] == sha
+    if case == "large_diff":
+        assert not prompt["context"]["changes"][repo.old]["complete"]
     assert (await state(repo)).commit_sha == sha
     assert (await state(repo)).claim_expires_at is None
 
@@ -324,10 +327,13 @@ async def test_late_numbers_batched_new_updated_deleted_and_reindexed(repo):
     assert await repo.refresh() == {repo.rid: "ready"}
     assert (await state(repo)).commit_sha == second
     prompt = json.loads(repo.model.ainvoke.await_args.args[0][1].content)
-    assert (prompt["from"], prompt["to"]) == (repo.old, second)
-    diff = prompt["changes"]["app.py"]["text"]
+    assert (next(iter(prompt["context"]["changes"])), prompt["context"]["commit"]) == (repo.old, second)
+    diff = next(json.loads(m["excerpt"])["text"] for m in prompt["materials"]
+                if m["summary"] == f"diff {repo.old}" and m["path"] == "app.py")
     assert "-login()" in diff and "+exit()" in diff and "uncommitted" not in diff
     assert await text(repo, "features/login.md") is None
+    detail = await repo.service.read_document(repo.session, repo.db.binding_id, "features/login.md")
+    assert detail.missing and not detail.content
     for path in ("index.md", "domains/users.md"):
         body = await text(repo, path)
         assert "features/logout.md" in body and "features/login.md" not in body
@@ -353,7 +359,8 @@ async def test_missing_prior_object_or_rewritten_history_rebuilds_target(repo, r
     repo.model.ainvoke.return_value = reply(response())
     assert await repo.refresh() == {repo.rid: "ready"}
     data = json.loads(repo.model.ainvoke.await_args.args[0][1].content)
-    assert data["commit"] == sha and data["excerpts"]["app.py"] == "replacement()"
+    assert data["context"]["commit"] == sha
+    assert any(m.get("excerpt") == "replacement()" for m in data["materials"])
     assert await repo.refresh() == {repo.rid: "idle"}
 
 
@@ -527,8 +534,8 @@ async def test_refresh_compares_result_commits_across_git_strategies(repo, strat
     await merge(repo, 7, result)
     assert await repo.refresh() == {repo.rid: "ready"}
     data = json.loads(repo.model.ainvoke.await_args.args[0][1].content)
-    assert data["to"] == result
-    assert set(data["changes"]) == {"other.py", "app.py"}
+    assert data["context"]["commit"] == result
+    assert set(data["context"]["changes"][repo.old]["paths"]) == {"other.py", "app.py"}
 
 
 async def test_remote_advance_during_generation_is_seen_on_next_turn(repo):

@@ -12,6 +12,7 @@ from ai_coding_harness.config import Settings
 from ai_coding_harness.db import dao
 from ai_coding_harness.server import repository_memory
 from ai_coding_harness.server.memory_timeout import RefreshBudget
+from tests.memory_generation import publications
 from tests.test_manual_memory import refresh, tools, unbound
 from tests.test_memory_initialization import COMMIT, env  # noqa: F401
 from tests.turn_context import tool_config
@@ -106,7 +107,7 @@ async def test_user_cancellation_releases_claim_and_propagates(env):  # noqa: F8
     async with env.db.session() as db:
         row = await dao.get_memory_state(db, repository_id=env.rid)
         assert row.status == "failed" and row.claim_expires_at is None
-    assert not turn.events.drain()
+    assert not publications(turn)
 
 
 async def test_model_native_timeout_keeps_verified_old_version(env):  # noqa: F811
@@ -117,7 +118,7 @@ async def test_model_native_timeout_keeps_verified_old_version(env):  # noqa: F8
     assert error["details"]["stage"] == "generate" and error["details"]["target_sha"] == COMMIT
     assert error["details"]["timed_out"] and error["details"]["previous_available"] is True
     assert "旧版" in error["message"] and "private" not in str(error)
-    assert not turn.events.drain()
+    assert not publications(turn)
     assert (await refresh(env, turn))["message"] == error["message"]
     env.model.ainvoke.side_effect = None
     assert (await refresh(env, unbound(env)))["mode"] == "unchanged"

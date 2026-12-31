@@ -10,6 +10,7 @@ from contextlib import nullcontext, suppress
 from dataclasses import dataclass, field
 from pathlib import PurePosixPath
 from time import perf_counter
+from uuid import uuid4
 
 from ai_coding_harness.agent.memory_state import RefreshAttempt
 from ai_coding_harness.agent.middleware.fallback import FallbackMiddleware
@@ -19,10 +20,12 @@ from ai_coding_harness.db import dao
 from ai_coding_harness.db.dao.session_repositories import has_repository_access
 from ai_coding_harness.safety.credential_pii import credential_terms
 
+from .memory_basis import PriorMemory
 from .memory_checkpoint import RepositoryCheckpoint
 from .memory_diagnostics import failure_detail
-from .memory_draft import VerifiedDraft, generate_documents, render_documents
-from .memory_increment import is_ancestor, revise_documents
+from .memory_draft import render_documents
+from .memory_graph import GenerationContext, build_generation_graph
+from .memory_progress import Progress, current
 from .memory_publication import (
     Publication,
     intact,
@@ -31,7 +34,7 @@ from .memory_publication import (
     read_publication,
 )
 from .memory_read import MemoryRead, claim_expired, read_latest
-from .memory_snapshot import _SHA, read_snapshot
+from .memory_snapshot import _SHA
 from .memory_timeout import MemoryModel, RefreshBudget, is_timeout
 
 logger = logging.getLogger(__name__)
@@ -63,6 +66,7 @@ class _RefreshLog:
     """Only emit internal identifiers, validated commits and fixed labels."""
 
     trigger: str
+    refresh_id: str = field(default_factory=lambda: uuid4().hex)
     published: bool = False
     acknowledged: bool = False
     started: float = field(default_factory=perf_counter)
@@ -79,6 +83,8 @@ class _RefreshLog:
 
     def progress(self, stage):
         self.stage = stage
+        if progress := current.get():
+            progress.send("running")
 
     def outcome(self, status):
         if self.reused:
@@ -100,9 +106,9 @@ class _RefreshLog:
         logger.log(
             level,
             "repository_memory repository_id=%s trigger=%s mode=%s status=%s base_commit=%s target_commit=%s "
-            "duration_ms=%d failure_stage=%s%s",
+            "duration_ms=%d failure_stage=%s%s refresh_id=%s",
             self.repository_id, self.trigger, self.mode, status, sha(self.base), sha(self.target),
-            int((perf_counter() - self.started) * 1000), self.stage if failed else "-", self.diagnostic,
+            int((perf_counter() - self.started) * 1000), self.stage if failed else "-", self.diagnostic, self.refresh_id,
         )
 
 
@@ -143,6 +149,7 @@ class RepositoryMemoryService:
     def __init__(self, *, database, store, workspaces, model_for, settings_for, fallback_for=None,
                  circuit_store=None, checkpointer=None):
         self.checkpointer = checkpointer
+        self.generation = build_generation_graph()
         self.database = database
         self.store = store
         self.workspaces = workspaces
@@ -157,6 +164,7 @@ class RepositoryMemoryService:
             return None
         return RepositoryCheckpoint(
             self.database, self.checkpointer, trace.repository_id, trace.version, trace.base_ref, trace.base,
+            refresh_id=trace.refresh_id,
         )
 
     async def _cleanup_checkpoint(self, trace):
@@ -167,8 +175,8 @@ class RepositoryMemoryService:
             async with asyncio.timeout(3):
                 await checkpoint.cleanup(trace.target)
         except Exception:  # noqa: BLE001 - publication is already durable
-            logger.warning("仓库记忆恢复记录清理失败 repository_id=%s version=%s",
-                           trace.repository_id, trace.version)
+            logger.warning("仓库记忆恢复记录清理失败 repository_id=%s version=%s refresh_id=%s target_commit=%s",
+                           trace.repository_id, trace.version, trace.refresh_id, trace.target)
 
     def _refresh_model(self, role, user_id, settings, slots):
         primary = self.model_for(role, user_id)
@@ -296,6 +304,9 @@ class RepositoryMemoryService:
         if started is None:
             started = asyncio.get_running_loop().time()
         status = "failed"
+        progress = Progress(trace, getattr(getattr(turn, "events", None), "memory_progress", None))
+        context = contextvars.Context()
+        context.run(current.set, progress)
         try:
             trace.repository_id = getattr(session.target_binding, "repository_id", None)
             rid = trace.repository_id
@@ -315,7 +326,7 @@ class RepositoryMemoryService:
                 status = await asyncio.create_task(
                     self._update(session, runtime, role, trace, manual=manual, force_rebuild=force_rebuild,
                                  prior=prior, waiting=prior is not before, budget=budget, model_slots=model_slots),
-                    context=contextvars.Context(),
+                    context=context,
                 )
             # Cleanup is best effort and must not time out an acknowledged publication.
             if trace.acknowledged:
@@ -334,6 +345,9 @@ class RepositoryMemoryService:
             raise
         finally:
             attempt = trace.outcome(status)
+            progress.send("published" if trace.published else status)
+            if manual is not None:
+                manual["progress"] = {"refresh_id": trace.refresh_id, **progress.counts}
             # A turn-start skip for an unpublished repository leaves first use available.
             if turn and trace.repository_id and not (status == "idle" and not trace.target):
                 if trace.stage == "queue":
@@ -362,7 +376,7 @@ class RepositoryMemoryService:
 
     async def _update(self, session, runtime, role, trace, *, manual, force_rebuild, prior, waiting, budget, model_slots):
         automatic = trace.trigger == "branch"
-        trace.stage = "access"
+        trace.progress("access")
         binding = session.target_binding
         if not binding or not session.user_id or not session.repo:
             return "unavailable"
@@ -394,11 +408,11 @@ class RepositoryMemoryService:
         if base and state and state.base_ref != base and state.config_user_id != session.user_id:
             trace.previous_available = False
             return "conflict"
-        trace.stage = "resolve_base"
+        trace.progress("resolve_base")
         if trace.trigger == "initial" and state and state.commit_sha and not base:
             base = await self.read_base(session)
         if trace.trigger == "initial" and state and state.commit_sha and base == state.base_ref:
-            trace.stage = "read_index"
+            trace.progress("read_index")
             result = await self.read_index(session, binding.id)
             trace.mode = "cached"
             return result.status
@@ -442,13 +456,13 @@ class RepositoryMemoryService:
                         and state and prior.version == state.version)
         if ((not force_rebuild or (same_attempt and prior.full)) and state and state.status == "ready"
                 and state.base_ref == base and state.commit_sha == commit):
-            trace.stage = "receipt"
+            trace.progress("receipt")
             receipt = await read_publication(self.store, index, rid)
             unchanged = (
                 receipt is not None and receipt.base_ref == base and receipt.commit == commit
                 and receipt.version <= state.version and await intact(self.store, receipt, index)
             )
-        trace.stage = "claim"
+        trace.progress("claim")
         async with self.database.session() as db:
             if not await has_repository_access(db, session, binding, lock=not unchanged):
                 return "unavailable"
@@ -479,7 +493,7 @@ class RepositoryMemoryService:
             )
             trace.version = version
         try:
-            trace.stage = "receipt"
+            trace.progress("receipt")
             receipt = await read_publication(self.store, index, rid)
             if receipt and receipt.version >= version:
                 raise ValueError("仓库记忆发布版本已变化。")
@@ -488,7 +502,7 @@ class RepositoryMemoryService:
                     and await intact(self.store, receipt, index)):
                 # A separate Store transaction may have committed before the business DB.
                 trace.mode = "recovery"
-                trace.stage = "acknowledge"
+                trace.progress("acknowledge")
                 trace.previous_available = None
                 await self._finish(session, trace, version, commit)
                 if manual is not None:
@@ -497,56 +511,60 @@ class RepositoryMemoryService:
 
             directory = PurePosixPath(settings.sandbox_project_dir) / binding.checkout_subdir
             sandbox = runtime.sandbox
-            docs = None
             trace.previous_available = bool(old and receipt and receipt.base_ref == base and receipt.commit == old
                                             and await intact(self.store, receipt, index))
             if not force_rebuild and old == commit and trace.previous_available:
                 trace.mode = "unchanged"
                 await self._finish(session, trace, version, old)
                 return "ready"
-            trace.stage = "fetch"
+            trace.progress("fetch")
             actual = await self.workspaces.resolve_repository_base(session, runtime)
             if actual != (base, commit):
                 raise ValueError("拉取结果与固定目标分支或提交不符。")
             terms = credential_terms(settings, repo)
-            model = None
-            if trace.previous_available and not force_rebuild:
-                trace.stage = "ancestry"
-                if await is_ancestor(sandbox, directory, old, commit):
-                    trace.stage = "revise"
-                    model = self._refresh_model(role, session.user_id, settings, model_slots)
-                    docs = await revise_documents(
-                        sandbox, directory, old, commit, receipt.draft.as_documents(), model, terms,
-                    )
-            if docs is None:
-                if old and not force_rebuild:
+            prior = receipt.prior() if trace.previous_available else PriorMemory()
+
+            async def rebuild():
+                if trace.mode == "incremental":
                     trace.mode = "rebuild"
-                if manual is not None and old and not force_rebuild:
-                    trace.stage = "claim"
-                    budget.switch(settings.memory_rebuild_timeout_seconds)
-                    async with self.database.session() as db:
-                        await dao.reschedule_memory_update(
-                            db, repository_id=rid, version=version, claim_expires_at=budget.claim_expires_at,
-                        )
-                trace.stage = "snapshot"
-                if model is None:
-                    model = self._refresh_model(role, session.user_id, settings, model_slots)
-                snapshot = await read_snapshot(sandbox, directory, commit, model, terms)
-                trace.stage = "generate"
-                docs = await generate_documents(model, snapshot, terms, progress=trace.progress)
-            trace.stage = "render"
-            draft = VerifiedDraft.at_commit(docs, commit)
-            files = await render_documents(repo, docs, commit)
+                    if manual is not None:
+                        trace.progress("claim")
+                        budget.switch(settings.memory_rebuild_timeout_seconds)
+                        async with self.database.session() as db:
+                            await dao.reschedule_memory_update(
+                                db, repository_id=rid, version=version, claim_expires_at=budget.claim_expires_at,
+                            )
+                    trace.progress("generate")
+
+            if old and not trace.previous_available and trace.mode == "incremental":
+                await rebuild()
+            else:
+                trace.progress("revise" if trace.mode == "incremental" else "generate")
+            context = GenerationContext(
+                sandbox=sandbox, directory=str(directory),
+                model=self._refresh_model(role, session.user_id, settings, model_slots),
+                settings=settings, terms=terms, prior=prior, checkpoint=self.generation_checkpoint(trace),
+                on_rebuild=rebuild,
+            )
+            result = await self.generation.ainvoke({"commit": commit, "force": force_rebuild}, context=context)
+            draft = result["draft"]
+            if draft is None:
+                if current.get().timed_out:
+                    raise TimeoutError
+                raise ValueError("仓库记忆出稿未全部通过校验。")
+            trace.progress("render")
+            files = await render_documents(repo, draft.as_documents(), commit)
             publication = Publication(
                 repository_id=rid, version=version, base_ref=base, previous=old, commit=commit,
-                draft=draft, digests={},
+                draft=draft, digests={}, modules=result["plan"].analysis.modules, links=result["links"],
             )
             if (force_rebuild and receipt and old == commit == receipt.commit and receipt.base_ref == base
-                    and receipt.draft == publication.draft and await intact(self.store, receipt, index)):
-                trace.stage = "acknowledge"
+                    and receipt.draft == publication.draft and receipt.modules == publication.modules
+                    and receipt.links == publication.links and await intact(self.store, receipt, index)):
+                trace.progress("acknowledge")
                 await self._finish(session, trace, version, commit)
                 return "ready"
-            trace.stage = "publish"
+            trace.progress("publish")
             trace.previous_available = None  # A partial commit requires receipt reconciliation.
             changes = await self._finish(session, trace, version, commit, files, index, publication)
             if manual is not None:

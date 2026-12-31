@@ -79,6 +79,9 @@ class TurnEvents:
             **({"record_id": record_id} if record_id is not None else {}),
         })
 
+    def memory_progress(self, progress: dict) -> None:
+        self._pending.append({"type": "memory_progress", **progress})
+
     def memory_changed(self, repository_id: int) -> None:
         self._pending.append({"type": "memory_changed", "repository_id": repository_id, "change_id": uuid4().hex})
 

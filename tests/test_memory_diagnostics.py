@@ -20,7 +20,9 @@ from ai_coding_harness.server.memory_draft import (
 from ai_coding_harness.server.memory_increment import Patch
 from ai_coding_harness.server.memory_overview import Overview, build_overview
 from ai_coding_harness.server.memory_requests import ask
+from tests.memory_generation import publications
 from tests.test_manual_memory import refresh, unbound
+from tests.test_memory_graph import plan as generation_plan
 from tests.test_memory_groups import group_response, outline, prepare, snapshot
 from tests.test_memory_initialization import env, reply, response  # noqa: F401
 from tests.test_memory_refresh import repo, state  # noqa: F401
@@ -28,22 +30,21 @@ from tests.test_memory_refresh import repo, state  # noqa: F401
 
 async def test_failed_overview_logs_first_field_without_leaking_response_or_changing_tool(repo, caplog):  # noqa: F811
     prepare(repo)
-    plan = outline()
-    plan["modules"][0]["slug"] = "PRIVATE-MODEL-TEXT"
-    plan["domains"][0]["summary"] = "  "
+    plan = generation_plan()
+    plan["modules"]["PRIVATE-MODEL-TEXT"] = plan["modules"].pop("app")
     repo.model.ainvoke.return_value = AIMessage(
         content=json.dumps(plan), response_metadata={"finish_reason": "stop", "other": "PRIVATE-METADATA"},
     )
     turn = unbound(repo)
     result = await refresh(repo, turn)
-    assert result["code"] == "MEMORY_REFRESH_FAILED" and result["details"]["stage"] == "overview"
-    assert not result["details"]["timed_out"] and not turn.events.drain()
+    assert result["code"] == "MEMORY_REFRESH_FAILED" and result["details"]["stage"] == "generate"
+    assert not result["details"]["timed_out"] and not publications(turn)
     assert (await state(repo)).commit_sha is None
     assert "string_pattern_mismatch" not in str(result)
-    [record] = [r for r in caplog.records if "failure_stage=overview" in r.getMessage()]
+    [record] = [r for r in caplog.records if "failure_stage=generate" in r.getMessage()]
     message = record.getMessage()
-    assert "error_type=ValidationError failure_step=outline" in message
-    assert "field=modules[0].slug reason=string_pattern_mismatch error_count=2 finish_reason=stop" in message
+    assert "error_type=ValidationError failure_step=parse" in message
+    assert "field=modules.<unknown> reason=string_pattern_mismatch error_count=1 finish_reason=stop" in message
     assert not record.exc_info and "PRIVATE" not in message and "app.py" not in message
     assert (await refresh(repo, turn))["details"]["reused"]
     repo.model.ainvoke.assert_awaited_once()

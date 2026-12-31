@@ -11,9 +11,10 @@ from ai_coding_harness.infra.circuit import MemoryCircuitStore
 from ai_coding_harness.server.memory_draft import generate_documents
 from ai_coding_harness.server.memory_requests import _tokens, input_limit
 from ai_coding_harness.server.repository_memory import RepositoryMemoryService
+from tests.memory_generation import publications
 from tests.test_manual_memory import refresh, unbound
 from tests.test_memory_groups import group_response, outline, prepare, snapshot
-from tests.test_memory_initialization import env, reply  # noqa: F401
+from tests.test_memory_initialization import env, reply, response  # noqa: F401
 from tests.test_memory_refresh import EMPTY, initialize, repo, state, text  # noqa: F401
 
 
@@ -44,51 +45,44 @@ async def test_overview_and_writers_retry_primary_before_backup(repo):  # noqa: 
     repo.model.ainvoke.side_effect = ConnectionError
 
     async def generate(messages, config):
-        data = json.loads(messages[1].content)
-        if "materials" in data:
-            return reply(outline())
-        return reply(group_response(data["group"]))
+        fixed = json.loads(messages[1].content)["context"]
+        if "template" in fixed:
+            return repo.client.write(fixed)
+        return repo.client.plan(fixed, EMPTY if fixed["previous"] else response())
 
     backup = client("backup", generate)
+    repo.service.model_for = lambda *_: repo.model
     repo.service.fallback_for = lambda *_: backup
     repo.service.circuit_store = MemoryCircuitStore()
     turn = unbound(repo)
     result = await refresh(repo, turn)
     assert result["ok"] and result["commit_sha"] == sha
-    assert len(turn.events.drain()) == 1
-    assert repo.model.ainvoke.await_count == 12 and backup.ainvoke.await_count == 4
-    # The shared breaker is now open for the next incremental request.
-    backup.ainvoke.side_effect = None
-    backup.ainvoke.return_value = reply(EMPTY)
+    assert len(publications(turn)) == 1
+    assert backup.ainvoke.await_count == 4
+    attempts = repo.model.ainvoke.await_count
+    assert attempts in (12, 16)  # A sibling can enter before the shared breaker opens.
     next_sha = repo.commit("print('new')")
     assert await repo.refresh() == {repo.rid: "ready"}
     assert (await state(repo)).commit_sha == next_sha
-    assert repo.model.ainvoke.await_count == 12 and backup.ainvoke.await_count == 5
-    assert json.loads(backup.ainvoke.await_args.args[0][1].content)["from"] == sha
+    assert repo.model.ainvoke.await_count == attempts and backup.ainvoke.await_count == 5
+    assert sha in json.loads(backup.ainvoke.await_args.args[0][1].content)["context"]["changes"]
 
 
 async def test_failed_backup_drains_siblings_preserves_old_version_and_stops_turn(repo):  # noqa: F811
     await initialize(repo)
     old = await text(repo)
     prepare(repo)
-    entered, cancelled = set(), set()
-    ready = asyncio.Event()
+    completed = set()
 
     async def generate(messages, config):
-        data = json.loads(messages[1].content)
-        if "materials" in data:
-            return reply(outline())
-        group = data["group"]
-        entered.add(group)
-        if len(entered) == 3:
-            ready.set()
-        if group == "business":
-            await ready.wait()
+        fixed = json.loads(messages[1].content)["context"]
+        if "template" not in fixed:
+            return repo.client.plan(fixed, response())
+        kind = next(iter(fixed["targets"].values()))["kind"]
+        if kind == "feature":
             raise ConnectionError
-        try:
-            await asyncio.Event().wait()
-        finally:
-            cancelled.add(group)
+        completed.add(kind)
+        return repo.client.write(fixed)
 
     repo.model = client("primary", generate)
     backup = client("backup", ConnectionError)
@@ -96,11 +90,11 @@ async def test_failed_backup_drains_siblings_preserves_old_version_and_stops_tur
     repo.service.fallback_for = lambda *_: backup
     repo.service.circuit_store = MemoryCircuitStore()
     turn = unbound(repo)
-    result = await asyncio.wait_for(refresh(repo, turn, force_rebuild=True), 15)
-    assert result["details"]["stage"] == "groups" and result["details"]["previous_available"]
-    assert cancelled == {"foundation", "engineering"}
+    result = await refresh(repo, turn, force_rebuild=True)
+    assert result["details"]["stage"] == "generate" and result["details"]["previous_available"]
+    assert completed == {"profile", "domain"}
     assert (await refresh(repo, turn))["details"]["reused"]
-    assert not turn.events.drain() and await text(repo) == old
+    assert not publications(turn) and await text(repo) == old
     row = await state(repo)
     assert row.commit_sha == repo.old and row.claim_expires_at is None
     assert backup.ainvoke.await_count == 4 and repo.model.ainvoke.await_count == 7

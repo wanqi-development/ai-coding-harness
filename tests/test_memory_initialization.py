@@ -33,6 +33,7 @@ from ai_coding_harness.server.memory_snapshot import MemorySnapshot, read_snapsh
 from ai_coding_harness.server.repository_memory import RepositoryMemoryService
 from ai_coding_harness.session.task_context import TaskContext
 from ai_coding_harness.session.workspace import Workspace
+from tests.memory_generation import DocumentClient
 from tests.postgres_database import postgres_dsn
 from tests.test_work_tasks import _database
 
@@ -89,13 +90,14 @@ async def env(tmp_path, monkeypatch):
                             TaskContext(session.db_id, db.binding_id, "/test", operation="verify"))
         workspaces = Mock(resolve_repository_base=AsyncMock(return_value=("main", COMMIT)))
         model = Mock(ainvoke=AsyncMock(return_value=reply(response())))
+        client = DocumentClient(model)
         service = RepositoryMemoryService(
-            database=db, store=store, workspaces=workspaces, model_for=Mock(return_value=model),
+            database=db, store=store, workspaces=workspaces, model_for=Mock(return_value=client),
             settings_for=lambda s: settings,
         )
         yield SimpleNamespace(
             db=db, service=service, settings=settings, store=store, session=session, runtime=runtime,
-            key=key, rid=session.target_binding.repository_id, model=model, user_id=user_id,
+            key=key, rid=session.target_binding.repository_id, model=model, client=client, user_id=user_id,
         )
 
 

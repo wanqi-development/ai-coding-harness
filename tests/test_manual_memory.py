@@ -24,6 +24,7 @@ from ai_coding_harness.session.sandbox_runtime import SandboxRuntime
 from ai_coding_harness.session.task_context import TaskContext
 from ai_coding_harness.session.workspace import Workspace
 from ai_coding_harness.tools.register import build_main_tools
+from tests.memory_generation import publications
 from tests.test_memory_initialization import (
     COMMIT,
     env,  # noqa: F401 - shared PostgreSQL fixture
@@ -70,10 +71,10 @@ async def test_unbound_refresh_reports_changes_and_reverifies_same_commit(env, c
     assert result["duration_ms"] >= 0
     assert (result["status"], result["base_ref"], result["commit_sha"]) == ("ready", "main", COMMIT)
     assert result["updated"] and "features/login.md" in result["changes"]["added"]
-    [notification] = turn.events.drain()
+    [notification] = publications(turn)
     assert notification["type"] == "memory_changed" and notification["repository_id"] == env.rid
     again = await refresh(env, turn)
-    assert not turn.events.drain()
+    assert not publications(turn)
     assert again["status"] == "ready" and not again["updated"]
     assert again["mode"] == "unchanged" and again["previous_sha"] == COMMIT
     assert again["reused"] and again["completed_mode"] == "initial"
@@ -168,23 +169,30 @@ async def test_force_cannot_override_another_users_baseline(env):  # noqa: F811
     env.model.ainvoke.assert_not_awaited()
 
 
-async def test_refresh_reinjects_updated_index_and_drops_deleted_document(env):  # noqa: F811
+async def test_refresh_reinjects_updated_index_and_preserves_inventory(env):  # noqa: F811
     turn = TurnContext(env.session, env.runtime, TurnRequest(message="刷新仓库记忆"))
     assert "Python" in await inject(env, turn)
     turn = TurnContext(env.session, env.runtime, TurnRequest(message="全量重建仓库记忆"))
     draft = response()
     draft["profile"]["content"] = "- **技术栈**：Rust"
-    draft["documents"].pop(0)
     env.model.ainvoke.return_value = reply(draft)
     result = await refresh(env, turn, force_rebuild=True)
     assert result["mode"] == "forced"
     duplicate = await refresh(env, turn, force_rebuild=True)
     assert duplicate["reused"] and duplicate["completed_mode"] == "forced"
-    assert result["changes"]["removed"] == ["features/login.md"]
+    assert not result["changes"]["removed"]
     assert "index.md" in result["changes"]["modified"]
     body = await inject(env, turn)
-    assert "Rust" in body and "features/login.md" not in body
+    assert "Rust" in body and "features/login.md" in body
     assert env.model.ainvoke.await_count == 2
+
+    # A full plan may not silently drop a prior feature even when explicitly forced.
+    draft["documents"].pop(0)
+    env.model.ainvoke.return_value = reply(draft)
+    incomplete = unbound(env)
+    rejected = await refresh(env, incomplete, force_rebuild=True)
+    assert not rejected["ok"] and not publications(incomplete)
+    assert "features/login.md" in (await env.service.read_index(env.session, env.db.binding_id)).content
 
 
 async def test_failure_uses_only_a_trusted_same_branch_version(env):  # noqa: F811
@@ -269,7 +277,7 @@ async def test_concurrent_initialization_manual_and_read_share_one_publication(e
     body, result, index = await asyncio.gather(leader, follower, reader)
     assert "Python" in body and "Python" in index.content
     assert result["reused"] and result["completed_mode"] == "initial"
-    assert len(turn.events.drain()) == 1
+    assert len(publications(turn)) == 1
     env.model.ainvoke.assert_awaited_once()
     env.service.workspaces.resolve_repository_base.assert_awaited_once()
 
@@ -386,7 +394,7 @@ async def test_approval_keeps_full_result_without_content_or_events(env):  # noq
     restored = TurnContinuation.from_details(saved).restore_context(*turn.base_workspace, message="继续")
     assert set(restored.memory_refresh.attempts) == {env.rid}
     assert (await refresh(env, restored, force_rebuild=True))["completed_mode"] == "initial"
-    assert not restored.events.drain()
+    assert not publications(restored)
     env.model.ainvoke.assert_awaited_once()
     state["memory_refresh"][str(env.rid)] = {"stage": "unexpected"}
     invalid = TurnContinuation.from_details(saved).restore_context(*turn.base_workspace, message="继续")

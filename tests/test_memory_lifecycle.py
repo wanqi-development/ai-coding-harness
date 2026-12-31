@@ -10,6 +10,7 @@ from ai_coding_harness.db.dao.session_repositories import (
     repository_index,
 )
 from ai_coding_harness.session.context import Session
+from tests.memory_generation import publications
 from tests.test_manual_memory import refresh, tools, unbound
 from tests.test_memory_initialization import env, reply  # noqa: F401
 from tests.test_memory_refresh import EMPTY, repo  # noqa: F401
@@ -40,7 +41,7 @@ async def test_shared_refresh_lifecycle(repo, panel):  # noqa: F811
         )
 
     def published_once(turn):
-        event, = turn.events.drain()
+        event, = publications(turn)
         assert event["type"] == "memory_changed" and event["repository_id"] == repo.rid
         return event["change_id"]
 
@@ -52,7 +53,7 @@ async def test_shared_refresh_lifecycle(repo, panel):  # noqa: F811
     assert "Python" in await reader.ainvoke({"path": "index"}, config=tool_config(first))
     initial_event = published_once(first)
     assert (await read(shared))["commit_sha"] == repo.old
-    assert (await refresh(repo, first))["reused"] and not first.events.drain()
+    assert (await refresh(repo, first))["reused"] and not publications(first)
     repo.model.ainvoke.assert_awaited_once()
 
     # Advance the target directly, with an unrelated dirty worktree change after the commit.
@@ -65,14 +66,14 @@ async def test_shared_refresh_lifecycle(repo, panel):  # noqa: F811
     assert repeated["details"]["reused"] and repeated["details"]["stage"] == "revise"
     stale = (await panel.get(repo.url)).json()
     assert stale["status"] == "stale" and stale["commit_sha"] == repo.old and "Python" in stale["content"]
-    assert not failed.events.drain() and repo.model.ainvoke.await_count == 2
+    assert not publications(failed) and repo.model.ainvoke.await_count == 2
 
     repo.model.ainvoke.side_effect = None
     repo.model.ainvoke.return_value = reply(EMPTY)
     new = unbound(second)
     assert await automatic(new) == {repo.rid: "ready", untouched.repository_id: "idle"}
     assert published_once(new) != initial_event
-    assert (await refresh(repo, new, session_repo_id=shared.id))["reused"] and not new.events.drain()
+    assert (await refresh(repo, new, session_repo_id=shared.id))["reused"] and not publications(new)
     assert "unpublished_worktree_change" not in repo.model.ainvoke.await_args.args[0][1].content
     assert (await panel.get(repo.url)).json()["commit_sha"] == (await read(shared))["commit_sha"] == target
     assert (await read(untouched))["status"] == "empty"

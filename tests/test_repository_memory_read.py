@@ -77,7 +77,7 @@ async def test_cross_session_same_sha_change_during_detail_read(env, monkeypatch
     assert "Python" in await reader.ainvoke({"path": "index"}, config=config)
     draft = response()
     draft["profile"]["content"] = "- **技术栈**：Rust"
-    draft["documents"].pop(0)
+    draft["documents"][0]["content"] = "新版登录正文"
     env.model.ainvoke.return_value = reply(draft)
     get = env.store.aget
     changed = False
@@ -92,11 +92,11 @@ async def test_cross_session_same_sha_change_during_detail_read(env, monkeypatch
 
     monkeypatch.setattr(env.service, "store", SimpleNamespace(aget=replace_after_read, abatch=env.store.abatch))
     detail = await env.service.read_document(second, key, "features/login.md")
-    assert changed and detail.missing and not detail.content
+    assert changed and not detail.missing and "新版登录正文" in detail.content
     current = await env.service.read_index(second, key)
     assert current.commit_sha == COMMIT and "Rust" in current.content
     assert "Rust" in await reader.ainvoke({"path": "index.md"}, config=config)
-    assert "文档不存在" in await reader.ainvoke({"path": "features/login.md"}, config=config)
+    assert "新版登录正文" in await reader.ainvoke({"path": "features/login.md"}, config=config)
 
 
 async def test_store_outage_and_tampering_never_use_cached_body(env, monkeypatch):  # noqa: F811
