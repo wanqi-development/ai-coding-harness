@@ -276,10 +276,15 @@ async def test_manual_invalid_patch_cannot_fall_back_to_full_generation(repo):
 
 
 @pytest.mark.parametrize("damage", ["missing", "malformed", "modified", "missing_digest"])
-async def test_same_tip_repairs_damaged_publication_before_reporting_current(repo, damage):
+async def test_same_tip_repairs_damaged_publication_before_reporting_current(repo, damage, monkeypatch):
+    stamp = "2026-12-31 13:00"
+    monkeypatch.setattr("ai_coding_harness.tools.memory.now_stamp", lambda: stamp)
     await initialize(repo)
     path = repo.key.replace("index.md", "features/login.md")
     original = await text(repo, "features/login.md")
+    assert f"最后更新：{stamp}" in original
+    expected = original.replace(f"最后更新：{stamp}", "最后更新：2026-12-31 13:01", 1)
+    stamp = "2026-12-31 13:01"
     if damage == "missing":
         await repo.store.adelete(MEMORIES_NAMESPACE, path)
     elif damage == "missing_digest":
@@ -292,7 +297,7 @@ async def test_same_tip_repairs_damaged_publication_before_reporting_current(rep
 
     repo.model.ainvoke.return_value = reply(response())
     assert await repo.refresh() == {repo.rid: "ready"}
-    assert await text(repo, "features/login.md") == original
+    assert await text(repo, "features/login.md") == expected
     assert await repo.refresh() == {repo.rid: "idle"}
     repo.model.ainvoke.assert_awaited_once()
 
