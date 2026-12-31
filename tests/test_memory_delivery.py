@@ -14,6 +14,57 @@ from tests.test_memory_refresh import repo, state, text  # noqa: F401
 from tests.test_memory_scheduling import body, spec
 
 
+async def test_contract_identity_survives_numbered_drafts_and_invalid_replan(repo, saver):  # noqa: F811
+    """Regression: a contract writer supplies bodies without slugs, even out of order."""
+    repo.service.checkpointer = saver
+    repo.service.model_for = lambda *_: repo.model
+    repo.model.model_name = "local"
+    contracts = {"login-api": "登录契约正文", "logout-api": "退出契约正文"}
+    drafted = []
+
+    async def respond(messages, **kwargs):
+        fixed = json.loads(messages[1].content)["context"]
+        if "template" not in fixed:
+            if fixed["previous"]:
+                invalid = plan("reuse")
+                invalid["documents"]["contract"] = {"": spec()}
+                return reply(invalid)
+            initial = plan()
+            initial["documents"]["contract"] = {slug: spec() for slug in contracts}
+            return reply(initial)
+        items = body(fixed)
+        for number, target in fixed["targets"].items():
+            if target["kind"] == "contract":
+                drafted.append(target["slug"])
+                items[number]["content"] = contracts[target["slug"]]
+                assert set(items[number]) == {"content", "source_paths"}
+        return reply(dict(reversed(items.items())))
+
+    repo.model.ainvoke.side_effect = respond
+    first = unbound(repo)
+    published = await refresh(repo, first)
+    assert published["updated"] and sorted(drafted) == sorted(contracts)
+    assert sum(e["type"] == "memory_changed" for e in first.events.drain()) == 1
+    receipt = await read_publication(repo.store, repo.key, repo.rid)
+    assert {d.slug: d.content for d in receipt.draft.documents if d.kind == "contract"} == contracts
+    for slug, content in contracts.items():
+        path = f"contracts/{slug}.md"
+        detail = await repo.service.read_document(repo.session, repo.db.binding_id, path)
+        assert detail.commit_sha == repo.old and content in detail.content
+
+    repo.commit("changed()")
+    repo.model.ainvoke.reset_mock()
+    retry = unbound(repo)
+    rejected = await refresh(repo, retry)
+    assert not rejected["ok"] and rejected["details"]["previous_available"]
+    repo.model.ainvoke.assert_awaited_once()
+    assert all(e["type"] != "memory_changed" for e in retry.events.drain())
+    assert (await state(repo)).commit_sha == repo.old
+    assert await read_publication(repo.store, repo.key, repo.rid) == receipt
+    old = await repo.service.read_document(repo.session, repo.db.binding_id, "contracts/login-api.md")
+    assert old.status == "stale" and contracts["login-api"] in old.content
+
+
 async def test_service_resumes_siblings_then_candidate_then_reuses_receipt(
     repo, saver, caplog, monkeypatch,  # noqa: F811
 ):
