@@ -5,11 +5,9 @@ from __future__ import annotations
 import json
 from pathlib import PurePosixPath
 
-from ai_coding_harness.safety.redact import redact
-
 from .memory_basis import PlanningBasis, PriorMemory
 from .memory_budget import Evidence, NodeContext
-from .memory_evidence import EvidenceReader
+from .memory_evidence import EvidenceReader, follow_up_read
 from .memory_increment import change_materials
 from .memory_overview import _sources
 from .memory_plan import CheckedPlan, _check_text, parse_plan
@@ -39,6 +37,8 @@ require_full 为真必须全量。证据不足先补读，无法判断范围时�
 scope 为 full 或 incremental。已有项必须逐份给出操作，沿用已有标识。新建 create，重写 update。
 动态文档按类型分组，键是小写英文数字短横线 slug。create/update 附中文 title、summary、source_paths、
 关联模块 modules，feature 还须用 domain 指向有效领域 slug，可附 call_chain 字符串数组。
+只在确实需要上游正文时附 requires_body 数组，例如 [{"kind":"domain","slug":"orders"}]。
+无 slug 的文档只填 kind。普通模块或领域引用无需正文，不要创建循环依赖。
 模块 dependencies 引用存在的模块。摘要最多180字，标题最多120字，每项来源1–20条，合计最多40份。
 四项 foundation 不可删除。gaps 和 risks 各为无 slug 单例操作对象，不存在时填 null。
 增量未受影响可用 {"op":"reuse"}。直接或间接命中时须附 reason 说明复用依据。
@@ -145,12 +145,4 @@ async def analyze(
             basis.validate_actions(dict(plan.analysis.documents.entries()))
             return plan
 
-        context.check_read()
-        summary = action.pop("summary", "已检索仓库证据")
-        if (not isinstance(summary, str) or not summary.strip() or len(summary) > 480
-                or redact(summary, terms) != summary):
-            raise ValueError("分析补读摘要无效。")
-        result = await reader.execute(json.dumps(action, ensure_ascii=False))
-        paths = sorted({hit["path"] for hit in result["items"] if isinstance(hit, dict)})
-        context.append_read(action=action, result=result, summary=summary, paths=paths)
-        supplied.update(paths)
+        supplied.update(await follow_up_read(context, reader, action))

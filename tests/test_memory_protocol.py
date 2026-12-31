@@ -164,6 +164,42 @@ def test_full_rebuild_rejects_reuse_and_incremental_scope(data):
                    terms=(), require_full=True)
 
 
+def test_domain_reference_does_not_imply_body_dependency(data):
+    assert not check(data).targets["D006"].dependencies
+    data["documents"]["feature"]["login"]["requires_body"] = [
+        {"kind": "domain", "slug": "users"}, {"kind": "profile"},
+    ]
+    assert check(data).targets["D006"].dependencies == {("domain", "users"), ("profile", "")}
+
+
+@pytest.mark.parametrize("case", ["unknown", "duplicate", "self", "cycle", "deleted"])
+def test_invalid_body_dependency(data, case):
+    docs = data["documents"]
+    domain = {"kind": "domain", "slug": "users"}
+    feature = {"kind": "feature", "slug": "login"}
+    if case == "deleted":
+        previous = generated(data)
+        for section in ("foundation", "domain", "feature"):
+            for spec in docs[section].values():
+                spec["op"] = "update"
+        docs["gaps"] = {"op": "update", "source_paths": ["src/auth.py"]}
+        docs["contract"]["login-api"] = {
+            "op": "delete", "reason": "已弃用", "evidence": ["src/auth.py"],
+        }
+        docs["feature"]["login"]["requires_body"] = [{"kind": "contract", "slug": "login-api"}]
+        with pytest.raises(ValueError, match="正文依赖"):
+            check(data, previous, PATHS)
+        return
+    docs["feature"]["login"]["requires_body"] = {
+        "unknown": [{"kind": "domain", "slug": "other"}], "duplicate": [domain, domain],
+        "self": [feature], "cycle": [domain],
+    }[case]
+    if case == "cycle":
+        docs["domain"]["users"]["requires_body"] = [feature]
+    with pytest.raises(ValueError, match="依赖"):
+        check(data)
+
+
 def test_duplicate_planning_key(data):
     raw = json.dumps(data).replace('"contract":', '"contract": {}, "contract":')
     with pytest.raises(ValueError, match="重复键"):

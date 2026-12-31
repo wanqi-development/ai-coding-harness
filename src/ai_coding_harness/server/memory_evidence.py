@@ -14,6 +14,19 @@ from .memory_protocol import Directory, ReadFile, parse_read
 from .memory_snapshot import _MAX_BYTES, _READER, run_git, source_tree
 
 
+async def follow_up_read(context, reader, action):
+    """Only line reads and code hits contribute actual source evidence."""
+    context.check_read()
+    summary = action.pop("summary", "已检索仓库证据")
+    if (not isinstance(summary, str) or not summary.strip() or len(summary) > 480
+            or redact(summary, reader.terms) != summary):
+        raise ValueError("补读摘要无效。")
+    result = await reader.execute(json.dumps(action, ensure_ascii=False))
+    paths = sorted({hit["path"] for hit in result["items"] if isinstance(hit, dict)})
+    context.append_read(action=action, result=result, summary=summary, paths=paths)
+    return paths
+
+
 class EvidenceReader:
     def __init__(self, sandbox, directory, commit, files, terms):
         self.sandbox = sandbox

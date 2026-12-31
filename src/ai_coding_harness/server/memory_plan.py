@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from graphlib import CycleError, TopologicalSorter
 from typing import Annotated, Literal
 
 from pydantic import Field
@@ -32,6 +33,15 @@ class Module(WireModel):
     source_paths: Sources
 
 
+class BodyReference(WireModel):
+    kind: str = Field(min_length=1, max_length=32)
+    slug: Slug | None = None
+
+    @property
+    def key(self) -> Key:
+        return self.kind, self.slug or ""
+
+
 class Write(WireModel):
     op: Literal["create", "update"]
     source_paths: Sources
@@ -40,6 +50,7 @@ class Write(WireModel):
     modules: list[Slug] = Field(default_factory=list)
     domain: Slug | None = None
     call_chain: list[Title] = Field(default_factory=list)
+    requires_body: list[BodyReference] = Field(default_factory=list, max_length=39)
 
 
 class Reuse(WireModel):
@@ -100,6 +111,10 @@ class AnalysisPlan(WireModel):
 class Target:
     key: Key
     spec: Write
+
+    @property
+    def dependencies(self) -> frozenset[Key]:
+        return frozenset(ref.key for ref in self.spec.requires_body)
 
 
 @dataclass(frozen=True)
@@ -182,6 +197,16 @@ def parse_plan(
                 raise ValueError("功能引用了不存在的领域。")
         elif domain:
             raise ValueError("仅功能文档可指定所属领域。")
+    dependencies = {}
+    for target in targets.values():
+        refs = target.dependencies
+        if not refs <= kept or len(refs) != len(target.spec.requires_body):
+            raise ValueError("正文依赖不存在、已删除或重复。")
+        dependencies[target.key] = refs
+    try:
+        TopologicalSorter(dependencies).prepare()
+    except CycleError as exc:
+        raise ValueError("文档正文存在循环依赖。") from exc
     return CheckedPlan(plan, targets)
 
 
