@@ -75,6 +75,16 @@ async def _active_claim(db: AsyncSession, repository_id: int, version: int) -> R
     return row
 
 
+async def require_memory_writer(
+    db: AsyncSession, *, repository_id: int, version: int, base_ref: str, previous: str | None,
+) -> None:
+    """Lock the live claim before replacing repository recovery state."""
+    row = await _active_claim(db, repository_id, version)
+    if (row.base_ref != base_ref or row.commit_sha != previous
+            or row.claim_expires_at is None or row.claim_expires_at <= _now()):
+        raise ValueError("仓库记忆刷新权或基准已失效。")
+
+
 async def reschedule_memory_update(
     db: AsyncSession, *, repository_id: int, version: int, claim_expires_at: datetime,
 ) -> None:
