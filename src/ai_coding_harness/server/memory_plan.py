@@ -44,6 +44,7 @@ class Write(WireModel):
 
 class Reuse(WireModel):
     op: Literal["reuse"]
+    reason: Summary | None = None
 
 
 class Delete(WireModel):
