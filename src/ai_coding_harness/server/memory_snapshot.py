@@ -153,7 +153,7 @@ async def read_snapshot(sandbox, directory, commit: str, model, terms: tuple[str
 
 async def run_git(sandbox, directory, script):
     result = await sandbox.run(
-        "set -eu\ncd " + shlex.quote(str(directory)) + "\n" + script,
+        "set -eu\nexport GIT_NO_REPLACE_OBJECTS=1 GIT_NO_LAZY_FETCH=1\ncd " + shlex.quote(str(directory)) + "\n" + script,
         timeout=timedelta(seconds=60),
     )
     if result.exit_code:
@@ -165,7 +165,6 @@ async def source_tree(sandbox, directory, commit, terms):
     if not _SHA.fullmatch(commit):
         raise ValueError("仓库快照提交无效。")
     tree = await run_git(sandbox, directory,
-        "export GIT_NO_REPLACE_OBJECTS=1 GIT_NO_LAZY_FETCH=1\n"
         f'test "$(git cat-file -t {commit})" = commit\n'
         f"git -c core.quotePath=false ls-tree -r {commit}"
     )

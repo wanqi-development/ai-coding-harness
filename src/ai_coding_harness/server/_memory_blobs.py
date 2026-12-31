@@ -1,7 +1,8 @@
-"""Runs in the sandbox under isolated Python. Only Git object IDs arrive on stdin."""
+"""Runs in the sandbox under isolated Python. Accept object IDs and bounded literal filters on stdin."""
 
 import base64
 import codecs
+import json
 import re
 import subprocess
 import sys
@@ -71,19 +72,72 @@ def excerpt(stream, size, limit):
                      *(part for _, part in middle), b"\n[... omitted ...]\n", *(part for _, part in tail)])
 
 
+def select_lines(stream, size, request, budget):
+    # Even after a hit, scan the rest for binary data or invalid UTF-8. Buffer
+    # at most one bounded line. Never return partial lines as complete evidence.
+    decoder = codecs.getincrementaldecoder("utf-8")()
+    remaining = size
+    matches = []
+    incomplete = excluded = continued = False
+    number = 1
+    left = budget.copy()
+    while remaining:
+        part = stream.readline(min(remaining, 32769))
+        if not part:
+            raise ValueError("short blob")
+        remaining -= len(part)
+        if b"\0" in part or (number <= 8 and _HEADER.search(part)):
+            excluded = True
+        if excluded:
+            continue
+        try:
+            line = decoder.decode(part, final=not remaining)
+        except UnicodeDecodeError:
+            excluded = True
+            continue
+        selected = (request["action"] == "search_code"
+                    or request["start_line"] <= number <= request["end_line"])
+        partial = bool(remaining and not part.endswith(b"\n"))
+        if selected and (partial or continued):
+            incomplete = True
+        elif selected and (request["action"] == "read_file" or request["query"] in line):
+            if len(part) > left["bytes"] or not left["lines"]:
+                incomplete = True
+            else:
+                left["bytes"] -= len(part)
+                left["lines"] -= 1
+                matches.append([number, line.rstrip("\r\n")])
+        continued = partial
+        number += part.endswith(b"\n")
+    if excluded:
+        return {"lines": [], "excluded": True}
+    budget.update(left)
+    return {"lines": matches, "incomplete": incomplete}
+
+
 def main():
     limit = int(sys.argv[1])
+    selection = None
+    if sys.argv[2:] == ["lines"]:
+        selection = json.loads(base64.b64decode(sys.stdin.buffer.read().strip(), validate=True))
+        objects = [oid.encode("ascii") for oid in selection["objects"]]
+    else:
+        objects = sys.stdin.buffer.read().split()
     with subprocess.Popen(
         ["git", "--no-replace-objects", "cat-file", "--batch"],
         stdin=subprocess.PIPE, stdout=subprocess.PIPE,
     ) as process:
-        for oid in sys.stdin.buffer.read().split():
+        for oid in objects:
             process.stdin.write(oid + b"\n")
             process.stdin.flush()
             actual, kind, size = process.stdout.readline().split()
             if actual != oid or kind != b"blob":
                 raise ValueError("invalid blob")
-            data = excerpt(process.stdout, int(size), limit)
+            if selection:
+                result = select_lines(process.stdout, int(size), selection["request"], selection)
+                data = json.dumps(result, ensure_ascii=False).encode()
+            else:
+                data = excerpt(process.stdout, int(size), limit)
             if process.stdout.read(1) != b"\n":
                 raise ValueError("missing blob terminator")
             print(oid.decode("ascii") + ":" + base64.b64encode(data).decode("ascii"))

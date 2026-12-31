@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+from dataclasses import dataclass
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -73,6 +74,62 @@ async def _changes(sandbox, directory, before, after, terms):
             "text": redact(content.decode("utf-8", errors="replace"), terms),
         }
     return changes
+
+
+@dataclass(frozen=True)
+class CommitChanges:
+    base: str
+    target: str
+    ancestor: bool
+    changes: dict[str, dict]
+    complete: bool
+
+    @property
+    def paths(self):
+        return set(self.changes) | {
+            item["old_path"] for item in self.changes.values() if "old_path" in item
+        }
+
+
+async def change_materials(sandbox, directory, target, bases, terms):
+    """Read each distinct baseline once. Preserve the file inventory even if a diff is too large."""
+    after = await source_tree(sandbox, directory, target, terms)
+    results = {}
+    for base in sorted(set(bases)):
+        if base == target:
+            results[base] = CommitChanges(base, target, True, {}, True)
+            continue
+        if not await is_ancestor(sandbox, directory, base, target):
+            results[base] = CommitChanges(base, target, False, {}, False)
+            continue
+        before = await source_tree(sandbox, directory, base, terms)
+        changed = sorted(p for p in before.keys() | after.keys() if before.get(p) != after.get(p))
+        entries = {
+            p: {"action": "add" if p not in before else "delete" if p not in after else "modify"}
+            for p in changed
+        }
+        snippets = await _changes(sandbox, directory, before, after, terms)
+        if snippets is not None:
+            entries.update(snippets)
+        if before.keys() - after.keys() and after.keys() - before.keys():
+            listing = await run_git(
+                sandbox, directory,
+                "git -c core.quotePath=false diff-tree -r -M --no-commit-id --name-status "
+                f"--no-ext-diff --no-textconv --diff-filter=R {base} {target}",
+            )
+            for row in listing.splitlines():
+                fields = row.split("\t")
+                if len(fields) != 3:
+                    continue
+                _, old, new = fields
+                if (entries.get(old, {}).get("action") == "delete"
+                        and entries.get(new, {}).get("action") == "add"):
+                    prior = entries.pop(old)
+                    entries[new].update(action="rename", old_path=old)
+                    if "text" in prior:
+                        entries[new]["old_text"] = prior["text"]
+        results[base] = CommitChanges(base, target, True, entries, snippets is not None)
+    return results
 
 
 async def revise_documents(sandbox, directory, old, new, previous, model, terms):
