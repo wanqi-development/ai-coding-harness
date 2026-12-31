@@ -14,7 +14,7 @@ from ai_coding_harness.agent.middleware.summarization import (
     HarnessSummarizationMiddleware,
     build_summarization,
 )
-from ai_coding_harness.agent.model_errors import is_retryable_model_error
+from ai_coding_harness.agent.model_errors import model_retry_policy
 from ai_coding_harness.agent.turn_context import current_turn
 from ai_coding_harness.safety.credential_pii import build_credential_middleware, credential_terms
 
@@ -95,6 +95,4 @@ class SummarizationAdapter(MiddlewareProvider):
 class ModelRetryAdapter(MiddlewareProvider):
     @classmethod
     def build(cls, context: MiddlewareContext) -> ModelRetryMiddleware:
-        return ModelRetryMiddleware(
-            max_retries=3, retry_on=is_retryable_model_error, on_failure="error",
-        )
+        return model_retry_policy()

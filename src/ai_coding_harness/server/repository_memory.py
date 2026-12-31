@@ -12,7 +12,7 @@ from pathlib import PurePosixPath
 from time import perf_counter
 
 from ai_coding_harness.agent.memory_state import RefreshAttempt
-from ai_coding_harness.agent.middleware.fallback import ModelRouter
+from ai_coding_harness.agent.middleware.fallback import FallbackMiddleware
 from ai_coding_harness.agent.profiles import ORCHESTRATE_FORM
 from ai_coding_harness.backends.composite import memory_store_key
 from ai_coding_harness.db import dao
@@ -153,10 +153,10 @@ class RepositoryMemoryService:
         fallback = self.fallback_for(role, user_id) if self.fallback_for else None
         router = None
         if fallback is not None:
-            router = ModelRouter(
+            router = FallbackMiddleware(
                 role=role, agent="repository_memory", user_id=user_id, fallback=fallback,
                 circuit=self.circuit_store, circuit_threshold=settings.fallback_circuit_threshold,
-                circuit_cooldown=settings.fallback_circuit_cooldown_seconds, sticky=True,
+                circuit_cooldown=settings.fallback_circuit_cooldown_seconds,
             )
         return MemoryModel(primary, settings.memory_model_timeout_seconds, slots, router=router)
 

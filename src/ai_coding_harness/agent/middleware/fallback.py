@@ -163,6 +163,7 @@ class FallbackMiddleware(ModelFallbackMiddleware, MiddlewareProvider):
         换成跨 worker 共享的那份）。
         """
         super().__init__(fallback)
+        self.fallback = fallback
         self._role = role
         self._agent = agent
         self._router = ModelRouter(
@@ -218,7 +219,8 @@ class ModelRouter:
         skipped = isinstance(cause, _PrimarySkipped)
         if not skipped:
             # Repository requests must not log provider messages containing source text.
-            error = type(cause).__name__ if self._sticky else _error_summary(cause)
+            sensitive = self._sticky or self._agent == "repository_memory"
+            error = type(cause).__name__ if sensitive else _error_summary(cause)
             logger.warning(
                 "%s role=%s primary=%s fallback=%s error=%s",
                 FALLBACK_LOG_TAG, self._role, model_name(model), self._fallback_name,

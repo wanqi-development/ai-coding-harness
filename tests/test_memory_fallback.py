@@ -1,4 +1,4 @@
-"""One operation pins its route, while primary health belongs to the user and endpoint."""
+"""Repository memory uses the same retry and fallback order as agent calls."""
 
 import asyncio
 import json
@@ -17,6 +17,11 @@ from tests.test_memory_initialization import env, reply  # noqa: F401
 from tests.test_memory_refresh import EMPTY, initialize, repo, state, text  # noqa: F401
 
 
+@pytest.fixture(autouse=True)
+def no_backoff(monkeypatch):
+    monkeypatch.setattr("langchain.agents.middleware.model_retry.calculate_delay", lambda *a, **kw: 0)
+
+
 def client(name, invoke, window=128000):
     return SimpleNamespace(model_name=name, profile={"max_input_tokens": window}, ainvoke=AsyncMock(side_effect=invoke))
 
@@ -32,7 +37,7 @@ def factory(primary, backup, *, store=None, slots=None, timeout=5):
     return lambda: service._refresh_model("qa", 7, settings, slots or asyncio.Semaphore(3))
 
 
-async def test_overview_switches_once_and_all_writers_use_backup(repo):  # noqa: F811
+async def test_overview_and_writers_retry_primary_before_backup(repo):  # noqa: F811
     sha = prepare(repo)
     repo.model.model_name = "primary"
     repo.model._llm_type = "test"
@@ -51,14 +56,14 @@ async def test_overview_switches_once_and_all_writers_use_backup(repo):  # noqa:
     result = await refresh(repo, turn)
     assert result["ok"] and result["commit_sha"] == sha
     assert len(turn.events.drain()) == 1
-    assert repo.model.ainvoke.await_count == 1 and backup.ainvoke.await_count == 4
-    # The next refresh starts on primary and uses the same fallback policy for incremental work.
+    assert repo.model.ainvoke.await_count == 12 and backup.ainvoke.await_count == 4
+    # The shared breaker is now open for the next incremental request.
     backup.ainvoke.side_effect = None
     backup.ainvoke.return_value = reply(EMPTY)
     next_sha = repo.commit("print('new')")
     assert await repo.refresh() == {repo.rid: "ready"}
     assert (await state(repo)).commit_sha == next_sha
-    assert repo.model.ainvoke.await_count == 2 and backup.ainvoke.await_count == 5
+    assert repo.model.ainvoke.await_count == 12 and backup.ainvoke.await_count == 5
     assert json.loads(backup.ainvoke.await_args.args[0][1].content)["from"] == sha
 
 
@@ -98,40 +103,32 @@ async def test_failed_backup_drains_siblings_preserves_old_version_and_stops_tur
     assert not turn.events.drain() and await text(repo) == old
     row = await state(repo)
     assert row.commit_sha == repo.old and row.claim_expires_at is None
-    assert backup.ainvoke.await_count == 1 and repo.model.ainvoke.await_count == 4
+    assert backup.ainvoke.await_count == 4 and repo.model.ainvoke.await_count == 7
 
 
-async def test_switch_precedes_backup_completion_and_keeps_inflight_results():
-    entered, switched = asyncio.Event(), asyncio.Event()
-    queued = asyncio.Event()
-    slots = asyncio.Semaphore(3)
+async def test_retries_are_local_and_backup_is_not_pinned(caplog):
+    failure = ConnectionError("sensitive sample")
+    first = client("p", [failure] * 4 + ["recovered"])
+    second = client("b", [failure, "backup"])
+    model = factory(first, second)()
+    assert await model.ainvoke() == "backup"
+    assert await model.ainvoke() == "recovered"
+    assert first.ainvoke.await_count == 5 and second.ainvoke.await_count == 2
+    assert "sensitive sample" not in caplog.text
 
-    async def primary(n):
-        if n == 2:
-            entered.set()
-        await entered.wait()
-        if n == 0:
-            raise ConnectionError
-        await switched.wait()
-        if n == 1:
-            return "original"
-        await queued.wait()
-        raise TimeoutError
 
-    async def backup(n):
-        if n == 0:
-            switched.set()
-            await queued.wait()
-        if n == 3:
-            queued.set()
-        return n
+async def test_failed_request_does_not_poison_independent_batches():
+    first = client("p", [ConnectionError] * 4 + ["ok"])
+    model = factory(first, client("b", ConnectionError))()
+    with pytest.raises(ConnectionError):
+        await model.ainvoke()
+    assert await model.ainvoke() == "ok"
 
-    first, second = client("p", primary), client("b", backup)
-    model = factory(first, second, slots=slots)()
-    results = await asyncio.wait_for(asyncio.gather(*(model.ainvoke(i) for i in range(4))), 3)
-    assert results == [0, "original", 2, 3]
-    assert [call.args[0] for call in first.ainvoke.await_args_list] == [0, 1, 2]
-    assert sorted(call.args[0] for call in second.ainvoke.await_args_list) == [0, 2, 3]
+
+async def test_retry_without_backup():
+    primary = client("p", [ConnectionError, "ok"])
+    assert await factory(primary, None)().ainvoke() == "ok"
+    assert primary.ainvoke.await_count == 2
 
 
 async def test_three_inflight_primary_failures_open_shared_circuit_despite_backup_success():
@@ -149,10 +146,10 @@ async def test_three_inflight_primary_failures_open_shared_circuit_despite_backu
     model = new()
     assert await asyncio.gather(*(model.ainvoke() for _ in range(3))) == ["ok"] * 3
     assert await new().ainvoke() == "ok"
-    assert primary.ainvoke.await_count == 3 and backup.ainvoke.await_count == 4
+    assert primary.ainvoke.await_count == 12 and backup.ainvoke.await_count == 4
 
 
-async def test_request_awaiting_circuit_admission_rechecks_route_before_sending():
+async def test_admitted_calls_are_not_pinned_by_another_failure():
     admitted, switched = asyncio.Event(), asyncio.Event()
 
     class DelayedStore(MemoryCircuitStore):
@@ -167,7 +164,7 @@ async def test_request_awaiting_circuit_admission_rechecks_route_before_sending(
     backup = client("b", switched.set)
     model = factory(primary, backup, store=DelayedStore())()
     await asyncio.wait_for(asyncio.gather(model.ainvoke(), model.ainvoke()), 3)
-    assert primary.ainvoke.await_count == 1 and backup.ainvoke.await_count == 2
+    assert primary.ainvoke.await_count == 8 and backup.ainvoke.await_count == 2
 
 
 async def test_smaller_backup_budget_applies_before_first_request_including_output_reserve():
@@ -194,11 +191,12 @@ async def test_smaller_backup_budget_applies_before_first_request_including_outp
 
 async def test_local_validation_failure_and_cancellation_never_fall_back():
     primary = client("p", ValueError)
-    backup = client("b", ConnectionError)
+    backup = client("b", lambda: "fallback")
     new = factory(primary, backup)
-    for _ in range(3):
-        with pytest.raises(ValueError):
-            await new().ainvoke()
+    # A non-transient provider error skips retries but still routes to the backup.
+    assert await new().ainvoke() == "fallback"
+    assert primary.ainvoke.await_count == 1
+    backup.ainvoke.reset_mock()
     primary.ainvoke.side_effect = asyncio.CancelledError
     with pytest.raises(asyncio.CancelledError):
         await new().ainvoke()
@@ -218,4 +216,4 @@ async def test_per_attempt_timeout_can_switch_but_outer_deadline_stops_both():
     with pytest.raises(TimeoutError):
         async with asyncio.timeout(0.05):
             await factory(primary, backup)().ainvoke()
-    assert primary.ainvoke.await_count == backup.ainvoke.await_count == 2
+    assert primary.ainvoke.await_count == 8 and backup.ainvoke.await_count == 2

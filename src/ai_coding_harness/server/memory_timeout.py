@@ -8,8 +8,10 @@ from datetime import UTC, datetime, timedelta
 import anthropic
 import httpx
 import openai
+from langchain.agents.middleware import ModelRequest
 
-from ai_coding_harness.agent.middleware.fallback import ModelRouter
+from ai_coding_harness.agent.middleware.fallback import FallbackMiddleware
+from ai_coding_harness.agent.model_errors import model_retry_policy
 from ai_coding_harness.config import Settings
 
 
@@ -41,32 +43,30 @@ class RefreshBudget:
 class MemoryModel:
     """Bound each invocation, including streaming and adapters, inside the refresh deadline."""
 
-    def __init__(self, client, timeout: float, slots: asyncio.Semaphore, *, router: ModelRouter | None = None):
+    def __init__(self, client, timeout: float, slots: asyncio.Semaphore, *, router: FallbackMiddleware | None = None):
         self.client = client
         self.timeout = timeout
         self.slots = slots
         self.router = router
-        self._failed = False
+        self.retry = model_retry_policy()
 
-    async def ainvoke(self, *args, **kwargs):
-        async def send(client):
-            # A sibling may already have failed while this call was waiting for a slot or ticket.
-            if self._failed:
-                raise RuntimeError("仓库记忆生成已终止。")
+    async def ainvoke(self, messages=None, **kwargs):
+        request = ModelRequest(model=self.client, messages=messages if messages is not None else [])
+
+        async def send(current):
             async with asyncio.timeout(self.timeout):
-                return await client.ainvoke(*args, **kwargs)
+                if messages is None:
+                    return await current.model.ainvoke(**kwargs)
+                return await current.model.ainvoke(current.messages, **kwargs)
 
-        # Both attempts occupy one slot. RefreshBudget bounds the queue and both calls together.
+        async def attempt(current):
+            return await self.retry.awrap_model_call(current, send)
+
+        # One circuit outcome per exhausted primary, one total refresh deadline.
         async with self.slots:
             if self.router is None:
-                return await send(self.client)
-            try:
-                return await self.router.invoke(
-                    self.client, lambda: send(self.client), lambda: send(self.router.fallback),
-                )
-            except Exception:
-                self._failed = True
-                raise
+                return await attempt(request)
+            return await self.router.awrap_model_call(request, attempt)
 
 
 def is_timeout(error: Exception) -> bool:
