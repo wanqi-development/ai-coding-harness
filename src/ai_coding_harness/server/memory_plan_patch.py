@@ -6,10 +6,21 @@ from copy import deepcopy
 from dataclasses import dataclass
 from typing import Any, Literal
 
-from pydantic import Field
+from pydantic import Field, TypeAdapter, ValidationError
 
+from .memory_plan import Slug
 from .memory_plan_errors import Issue, PlanError
 from .memory_protocol import WireModel
+
+_SLUG = TypeAdapter(Slug)
+
+
+def _valid_slug(key):
+    try:
+        _SLUG.validate_python(key)
+    except ValidationError:
+        return False
+    return True
 
 
 class Patch(WireModel):
@@ -27,6 +38,7 @@ class PatchPlan(WireModel):
 class Permission:
     parts: tuple
     op: str
+    rename: bool = False
 
 
 def permissions(data, issues):
@@ -34,8 +46,11 @@ def permissions(data, issues):
     allowed = {}
     if not isinstance(data, dict):
         return allowed
+    groups = {i.path[:2] for i in issues
+              if i.metrics.get("invalid_key") and i.path[:1] == ("documents",) and len(i.path) == 3}
     for issue in issues:
-        path = issue.path
+        rename = issue.path[:2] in groups
+        path = issue.path[:2] if rename else issue.path
         if not path or "<unknown>" in path or path == ("documents",):
             return {}
         node = data
@@ -55,7 +70,7 @@ def permissions(data, issues):
         else:
             return {}
         pointer = "/" + "/".join(map(str, path))
-        allowed[pointer] = Permission(path, op)
+        allowed[pointer] = Permission(path, op, rename)
     # An invalid action may also have invalid children. Only replace the parent.
     return {p: rule for p, rule in allowed.items()
             if not any("/" + "/".join(map(str, rule.parts[:i])) in allowed for i in range(1, len(rule.parts)))}
@@ -74,6 +89,11 @@ def apply_patch(data, payload, allowed):
         parent = result
         for part in rule.parts[:-1]:
             parent = parent[part]
+        if rule.rename:
+            old = parent[rule.parts[-1]]
+            if (not isinstance(patch.value, dict) or len(old) != len(patch.value)
+                    or any(patch.value.get(k) != v for k, v in old.items() if _valid_slug(k))):
+                raise PlanError("修正标识时不能改写其他文档。", [Issue((), "invalid_patch")])
         if patch.op == "remove":
             del parent[rule.parts[-1]]
         else:

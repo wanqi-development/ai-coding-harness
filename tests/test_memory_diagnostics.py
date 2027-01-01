@@ -47,7 +47,7 @@ async def test_failed_overview_logs_first_field_without_leaking_response_or_chan
     assert "field=modules.<unknown> reason=string_pattern_mismatch error_count=1 finish_reason=stop" in message
     assert not record.exc_info and "PRIVATE" not in message and "app.py" not in message
     assert (await refresh(repo, turn))["details"]["reused"]
-    repo.model.ainvoke.assert_awaited_once()
+    assert repo.model.ainvoke.await_count == 3
 
 
 @pytest.mark.parametrize(("case", "expected"), [

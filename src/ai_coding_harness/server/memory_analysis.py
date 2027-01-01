@@ -13,6 +13,7 @@ from .memory_increment import change_materials
 from .memory_overview import _sources
 from .memory_plan import CheckedPlan, _check_text, parse_plan
 from .memory_plan_errors import Issue, PlanError, document_path
+from .memory_plan_repair import submit
 from .memory_protocol import decode_object
 from .memory_requests import input_limit, request_tokens
 from .memory_snapshot import _MANIFESTS, _MAX_FILES, read_excerpts
@@ -138,23 +139,29 @@ async def analyze(
     if on_rebuild and any(not d.complete or not d.ancestor for d in deltas.values()):
         await on_rebuild()
     context, supplied = await _prepare(reader, basis, model, settings)
+
+    def validate(raw, info):
+        plan = parse_plan(
+            raw, paths=set(reader.files), previous=list(prior.documents),
+            changes=set().union(*basis.deletion_paths().values()),
+            terms=terms, require_full=basis.require_full,
+        )
+        info.step = "evidence"
+        _validate_sources(plan, supplied)
+        info.step = "validate"
+        basis.validate_actions(dict(plan.analysis.documents.entries()))
+        return plan
+
     while True:
         raw = await context.invoke()
-        with response_step("decode") as info:
-            info.finish = context.finish
+        try:
             action = decode_object(raw)
-            if action.get("action") == "submit_plan":
-                info.step = "validate"
-                plan = parse_plan(
-                    raw, paths=set(reader.files), previous=list(prior.documents),
-                    changes=set().union(*basis.deletion_paths().values()),
-                    terms=terms, require_full=basis.require_full,
-                )
-                info.step = "evidence"
-                _validate_sources(plan, supplied)
-                info.step = "validate"
-                basis.validate_actions(dict(plan.analysis.documents.entries()))
-                return plan
-
-            info.step = "explore"
+        except ValueError:
+            # Let the submission loop diagnose malformed or ambiguous JSON.
+            break
+        if action.get("action") == "submit_plan" or "documents" in action:
+            break
+        with response_step("explore") as info:
+            info.finish = context.finish
             supplied.update(await follow_up_read(context, reader, action))
+    return await submit(context, raw, terms, validate)

@@ -1,11 +1,15 @@
 """Planning failures and constrained repair of the original wire document."""
 
+import json
+from copy import deepcopy
+
 import pytest
 from pydantic import ValidationError
 
-from ai_coding_harness.server.memory_plan import AnalysisPlan
+from ai_coding_harness.server.memory_plan import AnalysisPlan, parse_plan
 from ai_coding_harness.server.memory_plan_errors import Issue, PlanError, plan_issues
 from ai_coding_harness.server.memory_plan_patch import apply_patch, permissions
+from ai_coding_harness.server.memory_plan_repair import submit
 from tests.test_memory_graph import plan
 
 
@@ -71,9 +75,87 @@ def test_only_authorized_changes_on_copy():
 def test_unknown_key_never_becomes_a_pointer():
     data = plan()
     data["documents"]["contract"]["private/path"] = {"op": "create"}
-    assert not permissions(data, errors(data))
+    data["documents"]["contract"]["stable"] = {"op": "create", "source_paths": ["app.py"]}
+    allowed = permissions(data, errors(data))
+    assert list(allowed) == ["/documents/contract"]
+    fixed = {"corrected": {"op": "create"}, "stable": data["documents"]["contract"]["stable"]}
+    assert apply_patch(data, patch("/documents/contract", fixed), allowed)["documents"]["contract"] == fixed
+    with pytest.raises(PlanError):
+        apply_patch(data, patch("/documents/contract", {**fixed, "stable": {}}), allowed)
     assert not permissions(data, [Issue((), "invalid_json")])
     with pytest.raises(PlanError):
         apply_patch(data, {"action": "patch_plan", "patches": [
             {"op": "replace", "path": "/documents", "value": {}},
         ]}, {})
+
+
+class Context:
+    instruction = "plan"
+    finish = "stop"
+    tokens = 1
+    limit = 10000
+
+    def __init__(self, *responses):
+        self.responses = iter(responses)
+        self.data = {"context": {}}
+        self.calls = []
+
+    async def invoke(self):
+        self.calls.append(deepcopy(self.data["context"]["correction"]))
+        result = next(self.responses)
+        if isinstance(result, Exception):
+            raise result
+        return json.dumps(result)
+
+
+def validate(raw, info):
+    return parse_plan(raw, paths={"app.py"}, previous=[], changes=set(), terms=("private-value",))
+
+
+def patch(path, value):
+    return {"action": "patch_plan", "patches": [{"op": "replace", "path": path, "value": value}]}
+
+
+async def test_patch_rechecks_semantics_and_preserves_repairs():
+    data = plan()
+    data["repository"]["summary"] = "private-value" * 25
+    data["modules"]["app"]["dependencies"] = ["absent"]
+    ctx = Context(patch("/repository/summary", "fixed"), patch("/modules/app/dependencies", []))
+    result = await submit(ctx, json.dumps(data), ("private-value",), validate)
+    assert result.analysis.repository.summary == "fixed"
+    assert not result.analysis.modules["app"].dependencies
+    assert "private-value" not in str(ctx.calls)
+    assert [c["attempt"] for c in ctx.calls] == [1, 2]
+    assert ctx.calls[1]["allowed"] == {"/modules/app/dependencies": "replace"}
+
+
+@pytest.mark.parametrize("raw", ['{"invalid":', '{"key":1,"key":2}'])
+async def test_ambiguous_submission_requires_full_then_narrows(raw):
+    data = plan()
+    data["repository"]["summary"] = "x" * 181
+    ctx = Context(data, patch("/repository/summary", "ok"))
+    result = await submit(ctx, raw, (), validate)
+    assert result.analysis.repository.summary == "ok"
+    assert [c["mode"] for c in ctx.calls] == ["full", "patch"]
+
+
+async def test_rejected_patch_cannot_expand_permission_or_reset_attempts():
+    data = plan()
+    data["repository"]["source_paths"] = ["absent"]
+    ctx = Context(patch("/scope", "full"), plan())
+    ctx.tokens = ctx.limit + 1
+    with pytest.raises(ValidationError):
+        await submit(ctx, json.dumps(data), (), validate)
+    assert len(ctx.calls) == 2
+    assert all(c["allowed"] == {"/repository/source_paths": "replace"} for c in ctx.calls)
+    assert all(c["original_omitted"] and "original" not in c for c in ctx.calls)
+    assert ctx.calls[1]["patch_error"] == "invalid_patch"
+
+
+async def test_valid_submission_and_provider_error_do_not_retry():
+    ctx = Context(TimeoutError())
+    assert (await submit(ctx, json.dumps(plan()), (), validate)).targets
+    assert not ctx.calls
+    with pytest.raises(TimeoutError):
+        await submit(ctx, "{", (), validate)
+    assert len(ctx.calls) == 1

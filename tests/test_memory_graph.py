@@ -53,6 +53,14 @@ async def run(case, commit, *responses, prior=None, force=False):
     async def respond(messages, **kwargs):
         fixed = json.loads(messages[1].content)["context"]
         if "template" not in fixed:
+            if correction := fixed.get("correction"):
+                if correction["mode"] == "patch":
+                    # Keep the invalid planning decisions unchanged through both retries.
+                    original = correction["original"]
+                    patches = [{"op": op, "path": path, "value": original.get(path)}
+                               for path, op in correction["allowed"].items()]
+                    return reply({"action": "patch_plan", "patches": patches})
+                return reply(responses[-1])
             return reply(next(analysis))
         return reply({
             n: {"content": profile_content() if target["kind"] == "profile" else "正文",

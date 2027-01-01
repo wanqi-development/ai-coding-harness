@@ -62,7 +62,7 @@ async def test_contract_identity_survives_numbered_drafts_and_invalid_replan(rep
     retry = unbound(repo)
     rejected = await refresh(repo, retry)
     assert not rejected["ok"] and rejected["details"]["previous_available"]
-    repo.model.ainvoke.assert_awaited_once()
+    assert repo.model.ainvoke.await_count == 3
     assert all(e["type"] != "memory_changed" for e in retry.events.drain())
     assert (await state(repo)).commit_sha == repo.old
     assert await read_publication(repo.store, repo.key, repo.rid) == receipt

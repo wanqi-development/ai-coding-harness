@@ -86,6 +86,8 @@ def _schema_issue(error, data):
     context = error.get("ctx", {})
     value = error.get("input")
     metrics = {}
+    if error["loc"][-1:] == ("[key]",):
+        metrics["invalid_key"] = True
     if reason in {"string_too_long", "too_long", "string_too_short", "too_short"}:
         bound = "max" if reason.endswith("long") else "min"
         limit = context.get(bound + "_length")
