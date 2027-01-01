@@ -13,6 +13,7 @@ from ai_coding_harness.tools.memory import render_profile
 
 from .memory_diagnostics import MemoryRuleError, ResponseInfo
 from .memory_draft import _FOUNDATION, _REQUIRED, Document, _validate_entries
+from .memory_plan_errors import Issue, PlanError, document_path
 from .memory_protocol import (
     BatchPayload,
     DraftBody,
@@ -102,7 +103,7 @@ class Documents(WireModel):
         for kind in ("architecture", "domain", "feature", "contract", "operation"):
             for slug, action in getattr(self, kind).items():
                 if kind == "architecture" and slug in {"directory", "overview", "modules"}:
-                    raise ValueError("补充架构占用保留标识。")
+                    raise PlanError("补充架构占用保留标识。", [Issue(("documents", kind, slug), "reserved_slug")])
                 yield (kind, slug), action
         for kind in ("gaps", "risks"):
             action = getattr(self, kind)
@@ -147,7 +148,7 @@ def batch_template(targets: dict[str, Target]) -> dict:
 def _check_text(value, terms):
     if isinstance(value, str):
         if redact(value, terms) != value:
-            raise ValueError("规划包含敏感信息。")
+            raise PlanError("规划包含敏感信息。", [Issue((), "sensitive_plan")])
     elif isinstance(value, list):
         for item in value:
             _check_text(item, terms)
@@ -165,65 +166,82 @@ def parse_plan(
     data = decode_object(raw)
     plan = AnalysisPlan.model_validate(data)
     _check_text(data, terms)
+    issues = []
+    messages = []
+
+    def invalid(path, reason, message, **metrics):
+        issues.append(Issue(path, reason, metrics))
+        messages.append(message)
+
     if (require_full or not previous) and plan.scope != "full":
-        raise ValueError("本次需要完整规划。")
-    sources = set(plan.repository.source_paths) | set(plan.repository.entrypoints)
-    for module in plan.modules.values():
-        sources.update(module.source_paths)
+        invalid(("scope",), "full_required", "本次需要完整规划。")
+    for name in ("source_paths", "entrypoints"):
+        if not set(getattr(plan.repository, name)) <= paths:
+            invalid(("repository", name), "unknown_source", "分析来源不在目标快照中。")
+    for slug, module in plan.modules.items():
+        if not set(module.source_paths) <= paths:
+            invalid(("modules", slug, "source_paths"), "unknown_source", "分析来源不在目标快照中。")
         if not set(module.dependencies) <= plan.modules.keys():
-            raise ValueError("模块依赖不存在。")
-    if not sources <= paths:
-        raise ValueError("分析来源不在目标快照中。")
+            invalid(("modules", slug, "dependencies"), "unknown_module", "模块依赖不存在。")
 
     old = {(doc.kind, doc.slug): doc for doc in previous}
     if len(old) != len(previous):
         raise ValueError("原文档清单包含重复标识。")
     actions = dict(plan.documents.entries())
-    if old.keys() - actions.keys():
-        raise ValueError("已有文档缺少明确处置。")
+    for key in sorted(old.keys() - actions.keys()):
+        invalid(document_path(key), "missing_action", "已有文档缺少明确处置。")
     kept = {key for key, action in actions.items() if not isinstance(action, Delete)}
     if len(kept) > 40:
-        raise ValueError("规划超出文档总数上限。")
+        invalid(("documents",), "too_many_documents", "规划超出文档总数上限。",
+                expected_max=40, actual_length=len(kept))
 
     targets = {}
     for key, action in actions.items():
         kind, slug = key
+        path = document_path(key)
         prior = old.get(key)
-        if action.op == "create" and prior is not None:
-            raise ValueError("新增文档与已有清单冲突。")
-        if action.op != "create" and prior is None:
-            raise ValueError("文档操作与已有清单冲突。")
+        if (action.op == "create") != (prior is None):
+            invalid(path, "operation_conflict", "文档操作与已有清单冲突。")
+            continue
         if isinstance(action, Delete):
-            if (not set(action.evidence) <= changes
-                    or set(action.evidence).isdisjoint(prior.source_paths)):
-                raise ValueError("删除缺少变更证据。")
+            if not set(action.evidence) <= changes or set(action.evidence).isdisjoint(prior.source_paths):
+                invalid((*path, "evidence"), "invalid_deletion_evidence", "删除缺少变更证据。")
             continue
         if isinstance(action, Reuse):
             if plan.scope == "full" or not set(prior.source_paths) <= paths:
-                raise ValueError("文档不满足复用条件。")
+                invalid(path, "invalid_reuse", "文档不满足复用条件。")
             domain = prior.domain
         else:
-            if not set(action.source_paths) <= paths or not set(action.modules) <= plan.modules.keys():
-                raise ValueError("出稿来源或关联模块无效。")
-            if key not in _REQUIRED and slug and not (action.title and action.summary):
-                raise ValueError("动态文档缺少标题或摘要。")
+            if not set(action.source_paths) <= paths:
+                invalid((*path, "source_paths"), "unknown_source", "出稿来源无效。")
+            if not set(action.modules) <= plan.modules.keys():
+                invalid((*path, "modules"), "unknown_module", "关联模块无效。")
+            if key not in _REQUIRED and slug:
+                for name in ("title", "summary"):
+                    if not getattr(action, name):
+                        invalid((*path, name), "missing", "动态文档缺少标题或摘要。")
             domain = action.domain
             targets[f"D{len(targets) + 1:03}"] = Target(key, action)
         if kind == "feature":
             if not domain or ("domain", domain) not in kept:
-                raise ValueError("功能引用了不存在的领域。")
+                location = path if isinstance(action, Reuse) else (*path, "domain")
+                invalid(location, "unknown_domain", "功能引用了不存在的领域。")
         elif domain:
-            raise ValueError("仅功能文档可指定所属领域。")
+            invalid((*path, "domain"), "unexpected_domain", "仅功能文档可指定所属领域。")
     dependencies = {}
     for target in targets.values():
         refs = target.dependencies
         if not refs <= kept or len(refs) != len(target.spec.requires_body):
-            raise ValueError("正文依赖不存在、已删除或重复。")
+            invalid((*document_path(target.key), "requires_body"), "invalid_dependency",
+                    "正文依赖不存在、已删除或重复。")
         dependencies[target.key] = refs
     try:
         TopologicalSorter(dependencies).prepare()
     except CycleError as exc:
-        raise ValueError("文档正文存在循环依赖。") from exc
+        for key in dict.fromkeys(exc.args[1]):
+            invalid((*document_path(key), "requires_body"), "dependency_cycle", "文档正文存在循环依赖。")
+    if issues:
+        raise PlanError(" ".join(dict.fromkeys(messages)), issues)
     return CheckedPlan(plan, targets)
 
 

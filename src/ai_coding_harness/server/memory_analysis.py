@@ -7,11 +7,12 @@ from pathlib import PurePosixPath
 
 from .memory_basis import PlanningBasis, PriorMemory
 from .memory_budget import Evidence, NodeContext
-from .memory_diagnostics import MemoryRuleError, response_step
+from .memory_diagnostics import response_step
 from .memory_evidence import EvidenceReader, follow_up_read
 from .memory_increment import change_materials
 from .memory_overview import _sources
 from .memory_plan import CheckedPlan, _check_text, parse_plan
+from .memory_plan_errors import Issue, PlanError, document_path
 from .memory_protocol import decode_object
 from .memory_requests import input_limit, request_tokens
 from .memory_snapshot import _MANIFESTS, _MAX_FILES, read_excerpts
@@ -115,13 +116,14 @@ async def _prepare(reader, basis, model, settings):
 
 def _validate_sources(plan: CheckedPlan, supplied: set[str]):
     repo = plan.analysis.repository
-    paths = set(repo.source_paths) | set(repo.entrypoints)
-    for module in plan.analysis.modules.values():
-        paths.update(module.source_paths)
+    sources = {("repository", "source_paths"): repo.source_paths, ("repository", "entrypoints"): repo.entrypoints}
+    for slug, module in plan.analysis.modules.items():
+        sources["modules", slug, "source_paths"] = module.source_paths
     for target in plan.targets.values():
-        paths.update(target.spec.source_paths)
-    if not paths <= supplied:
-        raise MemoryRuleError("规划引用了未提供正文的目标文件。", "unprovided_source", "source_paths")
+        sources[(*document_path(target.key), "source_paths")] = target.spec.source_paths
+    issues = [Issue(path, "unprovided_source") for path, paths in sources.items() if not set(paths) <= supplied]
+    if issues:
+        raise PlanError("规划引用了未提供正文的目标文件。", issues)
 
 
 async def analyze(
