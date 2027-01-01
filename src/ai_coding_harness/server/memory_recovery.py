@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+from dataclasses import replace
 
 from pydantic import BaseModel, Field, OnErrorOmit
 
@@ -180,11 +181,20 @@ async def prepare_generation(ctx, commit, force):
     return {"prior": prior, "plan": plan, "batches": results}
 
 
-async def save_result(checkpoint, result: BatchResult | None = None):
+async def save_result(checkpoint, result: BatchResult | None = None, *, verified=None):
     def update(raw):
         saved = Progress.model_validate_json(raw)
         if result is None:
             saved.complete = True
+        elif result.status == "failed" and verified and len(verified) < len(result.batch.numbers):
+            # Use the existing checkpoint format. Persist both parts in a single update;
+            # only the successful subset is eligible for normal revalidation on resume.
+            good = tuple(n for n in result.batch.numbers if n in verified)
+            bad = tuple(n for n in result.batch.numbers if n not in verified)
+            saved.batches = merge_batches(saved.batches, {
+                good[0]: BatchResult(replace(result.batch, numbers=good), "success", tuple(verified[n] for n in good)),
+                bad[0]: BatchResult(replace(result.batch, numbers=bad), "failed", error=result.error),
+            })
         else:
             saved.batches = merge_batches(saved.batches, {result.batch.numbers[0]: result})
         return saved.model_dump_json()

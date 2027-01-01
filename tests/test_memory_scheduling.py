@@ -60,7 +60,8 @@ def generate(monkeypatch):
             fixed = data["context"]
             if "template" not in fixed:
                 return AIMessage(content=json.dumps(response))
-            return AIMessage(content=json.dumps(await writer(fixed, data)))
+            result = await writer(fixed, data)
+            return AIMessage(content=result if isinstance(result, str) else json.dumps(result))
 
         model = SimpleNamespace(ainvoke=invoke, max_tokens=max_tokens)
         ctx = GenerationContext(None, ".", model, Settings(_env_file=None),
@@ -125,7 +126,8 @@ async def test_one_bad_sub_batch_blocks_only_its_dependents(generate):
 
     result = await generate(response, write, max_tokens=2000)
     assert result["draft"] is None
-    assert len(calls) == len(set(calls)) == 9
+    assert len(calls) == 11 and len(set(calls)) == 9
+    assert calls.count(("D005",)) == 3
     assert all(len(call) == 1 for call in calls)
     batches = result["batches"]
     assert batches["D005"].status == "failed" and not batches["D005"].documents
@@ -150,6 +152,7 @@ async def test_atomic_batch_rejects_partial_invalid_result_and_preserves_sibling
     assert result["draft"] is None
     assert result["batches"]["D001"].status == "success"
     assert result["batches"]["D005"].status == "failed"
+    assert [doc.slug for doc in result["batches"]["D005"].documents] == ["one"]
     assert result["batches"]["D007"].status == "blocked"
 
 
@@ -288,11 +291,11 @@ async def test_long_chain_and_no_implicit_parallelism(generate):
     ("label", "schema", "extra_forbidden", "D001", "field=content.<unknown>"),
     ("length", "schema", "string_too_long", "D001", "expected_max=300 actual_length=301"),
     ("empty", "schema", "missing", "D001", "field=content.startup"),
-    ("missing", "identity", "missing_number", "D003", "expected_count=4 actual_count=3"),
+    ("missing", "identity", "missing_number", "D003", "expected_count=1 actual_count=0"),
     ("extra", "identity", "unexpected_number", None, "expected_count=4 actual_count=5"),
     ("paths", "schema", "too_long", "D002", "expected_max=20 actual_length=21"),
     ("schema", "schema", "missing", "D004", "field=source_paths"),
-    ("evidence", "evidence", "unknown_source", "D002", "field=documents[1].source_paths"),
+    ("evidence", "evidence", "unknown_source", "D002", "field=documents[0].source_paths"),
 ])
 async def test_writer_diagnostics_identify_the_failing_document(generate, case, step, reason, number, extra):
     async def invalid(fixed, data):

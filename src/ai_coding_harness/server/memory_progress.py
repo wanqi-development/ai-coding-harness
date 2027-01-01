@@ -81,7 +81,9 @@ class Progress:
 
     def batch(self, result):
         key = "completed" if result.status == "success" else result.status
-        self.counts[key] += len(result.batch.numbers)
+        partial = len(result.documents) if result.status == "failed" else 0
+        self.counts["completed"] += partial
+        self.counts[key] += len(result.batch.numbers) - partial
         self.send(result.status, size=len(result.batch.numbers))
 
     def failure(self, exc):

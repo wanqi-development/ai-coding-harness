@@ -122,13 +122,14 @@ async def generate_batch(state, runtime: Runtime[GenerationContext]):
 async def _write(state, runtime, progress):
     job = state["job"]
     batch = job.batch
+    verified = {}
     if batch.blocked:
         result = BatchResult(batch, "blocked")
     else:
         try:
             docs = await write_batch(
                 replace(runtime.context, prior=state["prior"]), state["commit"],
-                state["plan"], batch, job.upstream,
+                state["plan"], batch, job.upstream, verified,
             )
             result = BatchResult(batch, "success", docs)
         except (GraphBubbleUp, NodeCancelledError):
@@ -138,9 +139,9 @@ async def _write(state, runtime, progress):
             if progress:
                 progress.failure(exc)
                 progress.timed_out |= is_timeout(exc)
-            result = BatchResult(batch, "failed", error=failure_detail(exc))
+            result = BatchResult(batch, "failed", tuple(verified.values()), error=failure_detail(exc))
     if runtime.context.checkpoint:
-        await save_result(runtime.context.checkpoint, result)
+        await save_result(runtime.context.checkpoint, result, verified=verified)
     return result
 
 

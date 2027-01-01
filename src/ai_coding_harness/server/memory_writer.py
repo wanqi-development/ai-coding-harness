@@ -4,14 +4,12 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-from ai_coding_harness.tools.memory import MAX_FIELD, inspect_profile
-
 from .memory_budget import Evidence, NodeContext
-from .memory_diagnostics import MemoryRuleError, response_step
+from .memory_correction import draft_with_corrections
+from .memory_diagnostics import MemoryRuleError
 from .memory_draft import _REQUIRED, VerifiedDocument, _validate_entries
-from .memory_evidence import EvidenceReader, follow_up_read
-from .memory_plan import CheckedPlan, Key, Reuse, Target, batch_template, parse_batch
-from .memory_protocol import decode_object
+from .memory_evidence import EvidenceReader
+from .memory_plan import CheckedPlan, Key, Reuse, Target, batch_template
 from .memory_requests import input_limit, output_limit, request_tokens
 from .memory_snapshot import read_excerpts
 
@@ -112,7 +110,7 @@ def fits_batch(ctx, commit, plan, targets, upstream):
     )
 
 
-async def write_batch(ctx, commit, plan, batch, upstream) -> tuple[VerifiedDocument, ...]:
+async def write_batch(ctx, commit, plan, batch, upstream, verified) -> tuple[VerifiedDocument, ...]:
     targets = {number: plan.targets[number] for number in batch.numbers}
     if not fits_batch(ctx, commit, plan, targets, upstream):
         raise MemoryRuleError("单份文档超出出稿预算。", "group_budget_exceeded")
@@ -126,25 +124,4 @@ async def write_batch(ctx, commit, plan, batch, upstream) -> tuple[VerifiedDocum
     materials = [Evidence(path, text, "目标快照") for path, text in excerpts.items()]
     context = NodeContext(ctx.model, ctx.settings, "draft", _instruction(batch.writer), fixed, materials)
     supplied = {item["path"] for item in context.data["materials"] if "excerpt" in item}
-    while True:
-        raw = await context.invoke()
-        with response_step("decode") as info:
-            info.finish = context.finish
-            payload = decode_object(raw)
-            if "action" in payload:
-                info.step = "explore"
-                supplied.update(await follow_up_read(context, reader, payload))
-                continue
-            docs = parse_batch(
-                raw, targets=targets, provided_paths=supplied, terms=ctx.terms,
-                project_url=ctx.project_url, info=info,
-            )
-            info.step = "content"
-            for number, doc in zip(targets, docs, strict=True):
-                if doc.kind == "profile" and (issue := inspect_profile(doc.content)[1]):
-                    info.number = number
-                    raise MemoryRuleError(
-                        "仓库基本信息格式无效。", issue.reason, "content", issue.field,
-                        document_kind="profile", expected=MAX_FIELD, actual=issue.length,
-                    )
-            return tuple(VerifiedDocument(**doc.model_dump(), verified_commit=commit) for doc in docs)
+    return await draft_with_corrections(ctx, context, reader, commit, targets, supplied, verified)

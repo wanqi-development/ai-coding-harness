@@ -257,7 +257,7 @@ async def test_analysis_and_gaps_can_continue_after_excluded_file(repo, bad_sour
         project_url=repo.session.repo.web_url,
     )
     result = await build_generation_graph().ainvoke({"commit": commit}, context=ctx)
-    assert seen == ["analysis", "gaps"]
+    assert seen == ["analysis"] + ["gaps"] * (3 if bad_source else 1)
     if bad_source:
         assert result["draft"] is None
         assert "reason=unknown_source" in result["batches"]["D005"].error
