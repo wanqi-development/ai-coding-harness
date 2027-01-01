@@ -21,6 +21,12 @@ def record(event, **fields):
         progress.log(event, **fields)
 
 
+def record_correction(*, attempt: int, success: bool, started: float):
+    """Log only the outcome of a correction, never its prompt or response."""
+    record("correction", correction_attempt=attempt, correction_status="success" if success else "failed",
+           duration_ms=int((perf_counter() - started) * 1000))
+
+
 @contextmanager
 def node(name, batch="-"):
     token = _node.set((name, batch))

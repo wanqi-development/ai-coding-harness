@@ -78,7 +78,8 @@ def select_lines(stream, size, request, budget):
     decoder = codecs.getincrementaldecoder("utf-8")()
     remaining = size
     matches = []
-    incomplete = excluded = continued = False
+    incomplete = continued = False
+    exclusion = None
     number = 1
     left = budget.copy()
     while remaining:
@@ -86,14 +87,16 @@ def select_lines(stream, size, request, budget):
         if not part:
             raise ValueError("short blob")
         remaining -= len(part)
-        if b"\0" in part or (number <= 8 and _HEADER.search(part)):
-            excluded = True
-        if excluded:
+        if b"\0" in part:
+            exclusion = "binary_file_excluded"
+        elif not exclusion and number <= 8 and _HEADER.search(part):
+            exclusion = "generated_file_excluded"
+        if exclusion:
             continue
         try:
             line = decoder.decode(part, final=not remaining)
         except UnicodeDecodeError:
-            excluded = True
+            exclusion = "invalid_utf8"
             continue
         selected = (request["action"] == "search_code"
                     or request["start_line"] <= number <= request["end_line"])
@@ -109,8 +112,8 @@ def select_lines(stream, size, request, budget):
                 matches.append([number, line.rstrip("\r\n")])
         continued = partial
         number += part.endswith(b"\n")
-    if excluded:
-        return {"lines": [], "excluded": True}
+    if exclusion:
+        return {"lines": [], "excluded": True, "reason": exclusion}
     budget.update(left)
     return {"lines": matches, "incomplete": incomplete}
 

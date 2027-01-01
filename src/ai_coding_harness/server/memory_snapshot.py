@@ -14,6 +14,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from ai_coding_harness.safety.redact import redact
 
+from .memory_diagnostics import MemoryRuleError
 from .memory_progress import record
 from .memory_requests import ask, fits, parallel
 
@@ -167,7 +168,7 @@ async def run_git(sandbox, directory, script):
         timeout=timedelta(seconds=60),
     )
     if result.exit_code:
-        raise ValueError("无法读取仓库提交快照。")
+        raise MemoryRuleError("无法读取仓库提交快照。", "snapshot_read_failed")
     return result.stdout or ""
 
 

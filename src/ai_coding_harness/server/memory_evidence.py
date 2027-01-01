@@ -4,15 +4,18 @@ from __future__ import annotations
 
 import base64
 import json
+import re
 import shlex
 from pathlib import PurePosixPath
+from time import perf_counter
 from types import MappingProxyType
 
 from ai_coding_harness.safety.redact import redact
 
+from .memory_diagnostics import MemoryRuleError
 from .memory_progress import record
 from .memory_protocol import Directory, ReadFile, parse_read
-from .memory_snapshot import _MAX_BYTES, _READER, run_git, source_tree
+from .memory_snapshot import _MAX_BYTES, _PRIVATE, _READER, run_git, source_tree
 
 
 async def follow_up_read(context, reader, action):
@@ -21,7 +24,7 @@ async def follow_up_read(context, reader, action):
     summary = action.pop("summary", "已检索仓库证据")
     if (not isinstance(summary, str) or not summary.strip() or len(summary) > 480
             or redact(summary, reader.terms) != summary):
-        raise ValueError("补读摘要无效。")
+        raise MemoryRuleError("补读摘要无效。", "invalid_read_summary", "summary")
     result = await reader.execute(json.dumps(action, ensure_ascii=False))
     record("read_result", count=len(result["items"]), incomplete=result.get("incomplete", False))
     paths = sorted({hit["path"] for hit in result["items"] if isinstance(hit, dict)})
@@ -44,8 +47,21 @@ class EvidenceReader:
 
     async def execute(self, raw: str) -> dict:
         action = parse_read(raw, set(self.files))
-        record("explore", action=action.action)
-        return await self._execute(action)
+        # Only snapshot-validated relative paths. Never log a query or a rejected model path.
+        path = getattr(action, "path", "-")
+        if (not re.fullmatch(r"[\w./-]{1,240}", path) or _PRIVATE.search(path)
+                or redact(path, self.terms) != path):
+            path = "<redacted>"
+        started = perf_counter()
+        record("explore", action=action.action, path=path)
+        status = "failed"
+        try:
+            result = await self._execute(action)
+            status = "success"
+            return result
+        finally:
+            record("explore_end", action=action.action, status=status,
+                   duration_ms=int((perf_counter() - started) * 1000))
 
     async def _execute(self, action):
         if isinstance(action, Directory):
@@ -62,7 +78,7 @@ class EvidenceReader:
             paths = [action.path]
         else:
             if redact(action.query, self.terms) != action.query:
-                raise ValueError("检索内容包含敏感信息。")
+                raise MemoryRuleError("检索内容包含敏感信息。", "sensitive_query", "query")
             if action.action == "search_paths":
                 return self._paths(sorted(p for p in self.files if action.query in p), action.limit)
             paths = sorted(self.files)
@@ -87,10 +103,13 @@ class EvidenceReader:
             for path, row in zip(batch, output.splitlines(), strict=True):
                 oid, data = row.split(":", 1)
                 if oid != self.files[path]:
-                    raise ValueError("补读对象与固定提交不符。")
+                    raise MemoryRuleError("补读对象与固定提交不符。", "object_mismatch", "path")
                 result = json.loads(base64.b64decode(data, validate=True))
                 if result.get("excluded") and isinstance(action, ReadFile):
-                    raise ValueError("文件无法作为文本证据。")
+                    reason = result.get("reason")
+                    if reason not in ("binary_file_excluded", "generated_file_excluded", "invalid_utf8"):
+                        reason = "file_excluded"
+                    raise MemoryRuleError("文件无法作为文本证据。", reason, "path")
                 incomplete |= result.get("incomplete", False)
                 for number, text in result["lines"]:
                     text = redact(text, self.terms)

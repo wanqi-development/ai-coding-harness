@@ -73,12 +73,12 @@ def parse_read(raw: str, allowed_paths: set[str]) -> ReadAction:
         path = PurePosixPath(request.path)
         if (path.is_absolute() or ".." in path.parts or "\\" in request.path
                 or path.as_posix() != request.path):
-            raise ValueError("无效的仓库相对路径。")
+            raise MemoryRuleError("无效的仓库相对路径。", "invalid_read_path", "path")
         if isinstance(request, Directory):
             if not any(path in PurePosixPath(p).parents for p in allowed_paths):
-                raise ValueError("目录不在允许的快照范围内。")
+                raise MemoryRuleError("目录不在允许的快照范围内。", "directory_unavailable", "path")
         elif request.path not in allowed_paths:
-            raise ValueError("文件不在允许的快照范围内。")
+            raise MemoryRuleError("文件不在允许的快照范围内。", "file_unavailable", "path")
     return request
 
 
