@@ -124,6 +124,14 @@ class ProfileIssue:
     length: int | None = None
 
 
+def render_profile(project_url: str, values: dict[str, str | None]) -> str:
+    """Render only known fields in stable order. The URL always comes from RepoSpec."""
+    fields = {**values, "project_url": project_url}
+    return "\n".join(
+        f"- **{label}**：{fields[key].strip()}" for label, key in _PROFILE_KEYS.items() if fields.get(key)
+    )
+
+
 def inspect_profile(body: str) -> tuple[dict[str, str], ProfileIssue | None]:
     fields: dict[str, str] = {}
     for line in body.splitlines():

@@ -20,6 +20,7 @@ from ai_coding_harness.server.memory_basis import PriorMemory
 from ai_coding_harness.server.memory_draft import VerifiedDocument
 from ai_coding_harness.server.memory_graph import GenerationContext, build_generation_graph
 from ai_coding_harness.server.memory_writer import WRITERS
+from tests.memory_generation import profile_content
 from tests.test_memory_fallback import client, factory
 from tests.test_memory_graph import plan, previous
 
@@ -34,7 +35,7 @@ def spec(path="app.py", **kwargs):
 
 def body(fixed):
     return {
-        n: {"content": "- **技术栈**：Python" if target["kind"] == "profile" else f"正文 {n}",
+        n: {"content": profile_content() if target["kind"] == "profile" else f"正文 {n}",
             "source_paths": target["source_paths"]}
         for n, target in fixed["targets"].items()
     }
@@ -63,7 +64,7 @@ def generate(monkeypatch):
 
         model = SimpleNamespace(ainvoke=invoke, max_tokens=max_tokens)
         ctx = GenerationContext(None, ".", model, Settings(_env_file=None),
-                                prior=prior or PriorMemory())
+                                project_url="https://gitee.com/test/demo", prior=prior or PriorMemory())
         graph = build_generation_graph()
         return await asyncio.wait_for(graph.ainvoke({"commit": SHA}, context=ctx), 10)
 
@@ -284,9 +285,9 @@ async def test_long_chain_and_no_implicit_parallelism(generate):
 
 
 @pytest.mark.parametrize(("case", "step", "reason", "number", "extra"), [
-    ("label", "content", "unknown_profile_label", "D001", "field=content.label"),
-    ("length", "content", "field_too_long", "D001", "expected_max=300 actual_length=301"),
-    ("empty", "content", "missing_profile_fields", "D001", "field=content.profile"),
+    ("label", "schema", "extra_forbidden", "D001", "field=content.<unknown>"),
+    ("length", "schema", "string_too_long", "D001", "expected_max=300 actual_length=301"),
+    ("empty", "schema", "missing", "D001", "field=content.startup"),
     ("missing", "identity", "missing_number", "D003", "expected_count=4 actual_count=3"),
     ("extra", "identity", "unexpected_number", None, "expected_count=4 actual_count=5"),
     ("paths", "schema", "too_long", "D002", "expected_max=20 actual_length=21"),
@@ -297,11 +298,11 @@ async def test_writer_diagnostics_identify_the_failing_document(generate, case, 
     async def invalid(fixed, data):
         result = body(fixed)
         if case == "label":
-            result["D001"]["content"] = "- **PRIVATE**：text"
+            result["D001"]["content"]["PRIVATE"] = "text"
         elif case == "length":
-            result["D001"]["content"] = "- **技术栈**：" + "字" * 301
+            result["D001"]["content"]["tech_stack"] = "字" * 301
         elif case == "empty":
-            result["D001"]["content"] = "PRIVATE"
+            del result["D001"]["content"]["startup"]
         elif case == "missing":
             del result["D003"]
         elif case == "extra":

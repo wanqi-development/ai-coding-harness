@@ -544,7 +544,7 @@ class RepositoryMemoryService:
                 sandbox=sandbox, directory=str(directory),
                 model=self._refresh_model(role, session.user_id, settings, model_slots),
                 settings=settings, terms=terms, prior=prior, checkpoint=self.generation_checkpoint(trace),
-                on_rebuild=rebuild,
+                on_rebuild=rebuild, project_url=repo.web_url,
             )
             result = await self.generation.ainvoke({"commit": commit, "force": force_rebuild}, context=context)
             draft = result["draft"]

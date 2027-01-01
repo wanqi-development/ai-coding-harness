@@ -9,6 +9,7 @@ from ai_coding_harness.server.memory_diagnostics import MemoryRuleError
 from ai_coding_harness.server.memory_draft import VerifiedDocument
 from ai_coding_harness.server.memory_graph import GenerationContext, build_generation_graph
 from ai_coding_harness.server.memory_plan import Module
+from tests.memory_generation import profile_content
 from tests.test_memory_initialization import env, reply  # noqa: F401
 from tests.test_memory_refresh import repo  # noqa: F401
 
@@ -43,7 +44,7 @@ def plan(op="create", path="app.py"):
 async def run(case, commit, *responses, prior=None, force=False):
     context = GenerationContext(
         sandbox=case.runtime.sandbox, directory=case.session.target_binding.checkout_subdir,
-        settings=case.settings, model=case.model, prior=prior or PriorMemory(),
+        settings=case.settings, model=case.model, project_url=case.session.repo.web_url, prior=prior or PriorMemory(),
         terms=("private-example",),
     )
     analysis = iter(responses)
@@ -53,7 +54,7 @@ async def run(case, commit, *responses, prior=None, force=False):
         if "template" not in fixed:
             return reply(next(analysis))
         return reply({
-            n: {"content": "- **技术栈**：Python" if target["kind"] == "profile" else "正文",
+            n: {"content": profile_content() if target["kind"] == "profile" else "正文",
                 "source_paths": target["source_paths"]}
             for n, target in fixed["targets"].items()
         })
@@ -196,7 +197,7 @@ async def test_writer_reads_extra_pinned_evidence_and_merges_deletion(repo):  # 
     repo.model.ainvoke.side_effect = respond
     ctx = GenerationContext(
         repo.runtime.sandbox, repo.session.target_binding.checkout_subdir, repo.model,
-        repo.settings, terms=("private-example",), prior=prior,
+        repo.settings, terms=("private-example",), prior=prior, project_url=repo.session.repo.web_url,
     )
     result = await build_generation_graph().ainvoke({"commit": commit}, context=ctx)
     assert len(seen) == 2 and [m["path"] for m in seen[0]["materials"]] == ["app.py"]
@@ -227,7 +228,7 @@ async def test_analysis_and_gaps_can_continue_after_excluded_file(repo, bad_sour
         assert "EXCLUDED_MARKER" not in str(data) and "uncommitted" not in str(data)
         if "template" in fixed and "D001" in fixed["template"]:
             return reply({
-                n: {"content": "- **技术栈**：Python" if n == "D001" else "正文", "source_paths": ["app.py"]}
+                n: {"content": profile_content() if n == "D001" else "正文", "source_paths": ["app.py"]}
                 for n in fixed["template"]
             })
         if not history:
@@ -248,7 +249,10 @@ async def test_analysis_and_gaps_can_continue_after_excluded_file(repo, bad_sour
         return reply({"D005": {"content": "建表信息待核实", "source_paths": [path if bad_source else "impl.py"]}})
 
     repo.model.ainvoke.side_effect = respond
-    ctx = GenerationContext(repo.runtime.sandbox, repo.session.target_binding.checkout_subdir, repo.model, repo.settings)
+    ctx = GenerationContext(
+        repo.runtime.sandbox, repo.session.target_binding.checkout_subdir, repo.model, repo.settings,
+        project_url=repo.session.repo.web_url,
+    )
     result = await build_generation_graph().ainvoke({"commit": commit}, context=ctx)
     assert seen == ["analysis", "gaps"]
     if bad_source:

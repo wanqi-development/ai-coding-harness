@@ -17,7 +17,10 @@ from .memory_snapshot import read_excerpts
 
 WRITERS = {
     "foundation": (
-        "profile 每行按 - **字段**：值 写技术栈、启动方式、测试 / 构建、已知约定。"
+        "profile 的 content 是固定 JSON 对象，禁止写 Markdown 列表或项目地址。"
+        "tech_stack 技术栈、startup 启动方式、test_build 测试与构建、conventions 已知约定，"
+        "四个键都须返回。每个值为不超过 300 字的非空单行字符串，缺少证据填 null。"
+        "其余编号的 content 仍为 Markdown 字符串。"
         "directory 写语义目录和入口，overview 写系统架构，modules 写模块职责及依赖。"
     ),
     "architecture": "说明架构专题的边界、协作关系和关键实现。",
@@ -28,7 +31,7 @@ WRITERS = {
     "gaps": "说明已检查的范围、缺失信息及待核实事项，不把未发现当成不存在。",
     "risks": "根据证据说明具体风险、触发条件与影响。",
 }
-_INSTRUCTION = """只为本批 template 中的编号写中文 Markdown 正文。每轮只返回一个 JSON 对象。
+_INSTRUCTION = """只为本批 template 中的编号写中文正文，按模板填写对象或 Markdown 字符串。每轮只返回一个 JSON 对象。
 最终严格填充 template，编号不得增删。每项仅含 content 和 source_paths，不添加标题元数据、索引或文件头。
 每份正文至多10000字，引用1至20个实际已读源码路径。目录和路径检索结果不能作为正文证据。
 需要补读时可先返回一个动作，可附 summary 保留关键事实和待核实目标。支持以下格式：
@@ -97,10 +100,9 @@ def _fixed(commit, plan: CheckedPlan, targets: dict[str, Target], upstream, prio
 
 
 def fits_batch(ctx, commit, plan, targets, upstream):
-    output = {
-        number: {"content": "", "source_paths": target.spec.source_paths}
-        for number, target in targets.items()
-    }
+    output = batch_template(targets)
+    for number, target in targets.items():
+        output[number]["source_paths"] = target.spec.source_paths
     if len(targets) * _BODY_TOKENS + request_tokens("", output) > output_limit(ctx.model):
         return False
     writer = writer_for(next(iter(targets.values())).key)
@@ -133,7 +135,10 @@ async def write_batch(ctx, commit, plan, batch, upstream) -> tuple[VerifiedDocum
                 info.step = "explore"
                 supplied.update(await follow_up_read(context, reader, payload))
                 continue
-            docs = parse_batch(raw, targets=targets, provided_paths=supplied, terms=ctx.terms, info=info)
+            docs = parse_batch(
+                raw, targets=targets, provided_paths=supplied, terms=ctx.terms,
+                project_url=ctx.project_url, info=info,
+            )
             info.step = "content"
             for number, doc in zip(targets, docs, strict=True):
                 if doc.kind == "profile" and (issue := inspect_profile(doc.content)[1]):

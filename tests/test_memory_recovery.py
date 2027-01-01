@@ -62,7 +62,7 @@ async def generate(case, cp, calls, *, commit=None, fail=False, hang=None, force
     case.model.ainvoke.side_effect = respond
     context = GenerationContext(
         sandbox=case.runtime.sandbox, directory=case.session.target_binding.checkout_subdir,
-        settings=case.settings, model=case.model, checkpoint=cp,
+        settings=case.settings, model=case.model, checkpoint=cp, project_url=case.session.repo.web_url,
     )
     return await build_generation_graph().ainvoke(
         {"commit": commit or case.old, "force": force}, context=context,

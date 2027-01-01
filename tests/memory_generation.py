@@ -8,6 +8,10 @@ from langchain_core.messages import AIMessage
 from ai_coding_harness.server.memory_draft import _FOUNDATION
 
 
+def profile_content(stack="Python"):
+    return {"tech_stack": stack, "startup": None, "test_build": None, "conventions": None}
+
+
 def publications(turn):
     return [event for event in turn.events.drain() if event["type"] == "memory_changed"]
 
@@ -70,5 +74,8 @@ class DocumentClient:
         items = {}
         for number, target in fixed["targets"].items():
             item = self.docs[target["kind"], target["slug"]]
-            items[number] = {"content": item["content"], "source_paths": item["source_paths"]}
+            content = item["content"]
+            if target["kind"] == "profile":
+                content = profile_content(content.removeprefix("- **技术栈**："))
+            items[number] = {"content": content, "source_paths": item["source_paths"]}
         return AIMessage(content=json.dumps(items))

@@ -6,9 +6,9 @@ import json
 from pathlib import PurePosixPath
 from typing import Annotated, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, model_validator
+from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, field_validator, model_validator
 
-from ai_coding_harness.tools.memory import MAX_DOCUMENT
+from ai_coding_harness.tools.memory import MAX_DOCUMENT, MAX_FIELD
 
 from .memory_diagnostics import MemoryRuleError
 
@@ -87,4 +87,29 @@ class DraftBody(WireModel):
     source_paths: Sources
 
 
-BatchPayload = TypeAdapter(dict[Annotated[str, Field(pattern=r"^D[0-9]{3}$")], DraftBody])
+# Profile values occupy exactly one Markdown field. Reject additional lines
+# (including Unicode line separators) so values cannot inject another label.
+ProfileValue = Annotated[str, Field(min_length=1, max_length=MAX_FIELD, pattern=r"\S")]
+
+
+class ProfileContent(WireModel):
+    tech_stack: ProfileValue | None
+    startup: ProfileValue | None
+    test_build: ProfileValue | None
+    conventions: ProfileValue | None
+
+    @field_validator("*")
+    @classmethod
+    def single_line(cls, value: str | None) -> str | None:
+        if value is not None and value.splitlines() != [value]:
+            raise ValueError("基本信息字段必须为单行文本。")
+        return value
+
+
+class ProfileBody(WireModel):
+    content: ProfileContent
+    source_paths: Sources
+
+
+# The trusted plan, never the returned shape or number alone, selects the body schema.
+BatchPayload = TypeAdapter(dict[Annotated[str, Field(pattern=r"^D[0-9]{3}$")], dict])

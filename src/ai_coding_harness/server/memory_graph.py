@@ -40,6 +40,7 @@ class GenerationContext:
     directory: str
     model: Any
     settings: Settings
+    project_url: str = field(kw_only=True)
     terms: tuple[str, ...] = field(default=(), repr=False)
     prior: PriorMemory = field(default_factory=PriorMemory)
     checkpoint: RepositoryCheckpoint | None = None

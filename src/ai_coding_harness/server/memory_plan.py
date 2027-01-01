@@ -9,10 +9,20 @@ from typing import Annotated, Literal
 from pydantic import Field
 
 from ai_coding_harness.safety.redact import redact
+from ai_coding_harness.tools.memory import render_profile
 
 from .memory_diagnostics import MemoryRuleError, ResponseInfo
 from .memory_draft import _FOUNDATION, _REQUIRED, Document, _validate_entries
-from .memory_protocol import BatchPayload, PathText, Sources, WireModel, decode_object
+from .memory_protocol import (
+    BatchPayload,
+    DraftBody,
+    PathText,
+    ProfileBody,
+    ProfileContent,
+    Sources,
+    WireModel,
+    decode_object,
+)
 
 Slug = Annotated[str, Field(pattern=r"^[a-z0-9]+(?:-[a-z0-9]+)*$", max_length=64)]
 Summary = Annotated[str, Field(max_length=180, pattern=r"\S")]
@@ -125,7 +135,13 @@ class CheckedPlan:
 
 
 def batch_template(targets: dict[str, Target]) -> dict:
-    return {number: {"content": "", "source_paths": []} for number in targets}
+    return {
+        number: {
+            "content": dict.fromkeys(ProfileContent.model_fields) if target.key[0] == "profile" else "",
+            "source_paths": [],
+        }
+        for number, target in targets.items()
+    }
 
 
 def _check_text(value, terms):
@@ -213,7 +229,7 @@ def parse_plan(
 
 def parse_batch(
     raw: str, *, targets: dict[str, Target], provided_paths: set[str], terms: tuple[str, ...],
-    info: ResponseInfo | None = None,
+    project_url: str, info: ResponseInfo | None = None,
 ) -> list[Document]:
     """Pass only the current sub-batch and paths actually supplied, including follow-up reads."""
     info = info or ResponseInfo("schema")
@@ -231,10 +247,15 @@ def parse_batch(
         kind, slug = target.key
         spec = target.spec
         info.number = number
-        body = payload[number]
+        if kind == "profile":
+            body = ProfileBody.model_validate(payload[number])
+            content = render_profile(project_url, body.content.model_dump())
+        else:
+            body = DraftBody.model_validate(payload[number])
+            content = body.content
         docs.append(Document(
             kind=kind, slug=slug, domain=spec.domain or "", title=spec.title or "",
-            summary=spec.summary or "", content=body.content, source_paths=body.source_paths,
+            summary=spec.summary or "", content=content, source_paths=body.source_paths,
         ))
     info.step = "evidence"
     info.number = "-"

@@ -47,6 +47,11 @@ async def test_contract_identity_survives_numbered_drafts_and_invalid_replan(rep
     assert sum(e["type"] == "memory_changed" for e in first.events.drain()) == 1
     receipt = await read_publication(repo.store, repo.key, repo.rid)
     assert {d.slug: d.content for d in receipt.draft.documents if d.kind == "contract"} == contracts
+    profile = next(d for d in receipt.draft.documents if d.kind == "profile")
+    index = await text(repo)
+    for line in (f"- **项目地址**：{repo.session.repo.web_url}", "- **技术栈**：Python"):
+        assert line in profile.content and index.count(line) == 1
+    assert "启动方式" not in profile.content and "None" not in profile.content
     for slug, content in contracts.items():
         path = f"contracts/{slug}.md"
         detail = await repo.service.read_document(repo.session, repo.db.binding_id, path)

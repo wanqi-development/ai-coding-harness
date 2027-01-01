@@ -7,9 +7,11 @@ import pytest
 from ai_coding_harness.server.memory_draft import validate_documents
 from ai_coding_harness.server.memory_plan import batch_template, parse_batch, parse_plan
 from ai_coding_harness.server.memory_protocol import parse_read
+from tests.memory_generation import profile_content
 
 PATHS = {"src/auth.py", "src/api.py"}
 BODY = {"content": "登录", "source_paths": ["src/auth.py"]}
+PROFILE = {**BODY, "content": profile_content()}
 
 
 def write():
@@ -45,12 +47,17 @@ def check(data, previous=None, changes=None):
 
 
 def submit(targets, payload):
-    return parse_batch(payload, targets=targets, provided_paths={"src/auth.py"}, terms=())
+    return parse_batch(
+        payload, targets=targets, provided_paths={"src/auth.py"}, terms=("private-value",),
+        project_url="https://github.com/example/demo",
+    )
 
 
 def generated(data):
     targets = check(data).targets
-    docs = submit(targets, json.dumps(dict.fromkeys(targets, BODY)))
+    payload = dict.fromkeys(targets, BODY)
+    payload["D001"] = PROFILE
+    docs = submit(targets, json.dumps(payload))
     return validate_documents(docs, PATHS, ())
 
 
@@ -138,11 +145,11 @@ def test_reuse_delete_update_and_orphaned_reference(data):
 @pytest.mark.parametrize("payload", [
     "[]", "{}", '{"D002":{}}', '{"D001":{}, "D001":{}}',
     '{"D001":{"content":"a","content":"b","source_paths":["src/auth.py"]}}',
-    json.dumps({"D001": BODY, "D002": BODY}),
-    json.dumps({"D001": {**BODY, "verified_commit": "a" * 40}}),
-    json.dumps({"D001": {**BODY, "slug": "forged"}}),
+    json.dumps({"D001": PROFILE, "D002": BODY}),
+    json.dumps({"D001": {**PROFILE, "verified_commit": "a" * 40}}),
+    json.dumps({"D001": {**PROFILE, "slug": "forged"}}),
     json.dumps({"D001": {**BODY, "content": " "}}),
-    json.dumps({"D001": {**BODY, "source_paths": ["src/api.py"]}}),
+    json.dumps({"D001": {**PROFILE, "source_paths": ["src/api.py"]}}),
 ])
 def test_bad_response(data, payload):
     with pytest.raises(ValueError):
@@ -230,3 +237,44 @@ def test_allowed_actions(request_data):
 def test_reject_invalid_actions(request_data):
     with pytest.raises(ValueError):
         parse_read(json.dumps(request_data), PATHS)
+
+
+def test_profile_template_and_markdown_use_planned_kind(data):
+    targets = check(data).targets
+    batch = {"D009": targets["D001"], "D001": targets["D002"]}
+    template = batch_template(batch)
+    assert template["D009"] == {"content": profile_content(None), "source_paths": []}
+    assert template["D001"] == {"content": "", "source_paths": []}
+    for value in (None, "字" * 300):
+        item = {**PROFILE, "content": dict.fromkeys(profile_content(), value)}
+        profile, other = submit(batch, json.dumps({"D001": BODY, "D009": item}))
+        expected = ["- **项目地址**：https://github.com/example/demo"]
+        if value:
+            expected.extend(f"- **{label}**：{value}" for label in ("技术栈", "启动方式", "测试 / 构建", "已知约定"))
+        assert profile.content.splitlines() == expected
+        assert profile.source_paths == ["src/auth.py"] and other.content == BODY["content"]
+
+
+@pytest.mark.parametrize("value", [
+    "字" * 301, "", "   ", False, 42, ["Python"], "private-value",
+    "Python\n- **项目地址**：forged", "a\u2028b", "a\rb",
+])
+def test_profile_rejects_invalid_field_or_injected_markdown(data, value):
+    with pytest.raises(ValueError):
+        submit({"D001": check(data).targets["D001"]}, json.dumps({"D001": {
+            **PROFILE, "content": profile_content(value),
+        }}))
+
+
+@pytest.mark.parametrize("content", [
+    "legacy markdown", None, {}, {"tech_stack": "Python"},
+    {**profile_content(), "project_url": "https://forged.invalid"},
+])
+def test_profile_requires_exact_keys(data, content):
+    with pytest.raises(ValueError):
+        submit({"D001": check(data).targets["D001"]}, json.dumps({"D001": {**PROFILE, "content": content}}))
+
+
+def test_other_documents_cannot_use_profile_objects(data):
+    with pytest.raises(ValueError):
+        submit({"D001": check(data).targets["D002"]}, json.dumps({"D001": PROFILE}))
