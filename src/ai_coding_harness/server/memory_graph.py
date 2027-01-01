@@ -16,11 +16,12 @@ from ai_coding_harness.tools.memory import normalize_profile_url
 
 from .memory_basis import DocumentLink, PriorMemory, publication_links
 from .memory_checkpoint import RepositoryCheckpoint
+from .memory_correction import DraftProgress
 from .memory_diagnostics import failure_detail
 from .memory_draft import VerifiedDocument, VerifiedDraft, validate_documents
 from .memory_plan import CheckedPlan, Delete
 from .memory_progress import current, node
-from .memory_recovery import prepare_generation, save_result
+from .memory_recovery import prepare_generation, save_partial, save_result
 from .memory_schedule import (
     BatchResult,
     available_documents,
@@ -122,26 +123,39 @@ async def generate_batch(state, runtime: Runtime[GenerationContext]):
 async def _write(state, runtime, progress):
     job = state["job"]
     batch = job.batch
-    verified = {}
+    draft = DraftProgress(batch.numbers[0])
+    checkpoint = runtime.context.checkpoint
+    saving = False
+
+    async def persist():
+        nonlocal saving
+        if checkpoint:
+            saving = True
+            await save_partial(checkpoint, batch, draft)
+            saving = False
+
     if batch.blocked:
         result = BatchResult(batch, "blocked")
     else:
         try:
             docs = await write_batch(
                 replace(runtime.context, prior=state["prior"]), state["commit"],
-                state["plan"], batch, job.upstream, verified,
+                state["plan"], batch, job.upstream, draft, persist,
             )
             result = BatchResult(batch, "success", docs)
         except (GraphBubbleUp, NodeCancelledError):
             raise
         # Model providers use different exception types. Isolate failures at the batch boundary.
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:
+            if saving:
+                raise
+            draft.abort(batch.numbers, exc)
             if progress:
                 progress.failure(exc)
                 progress.timed_out |= is_timeout(exc)
-            result = BatchResult(batch, "failed", tuple(verified.values()), error=failure_detail(exc))
-    if runtime.context.checkpoint:
-        await save_result(runtime.context.checkpoint, result, verified=verified)
+            result = BatchResult(batch, "failed", tuple(draft.verified.values()), error=failure_detail(exc))
+    if checkpoint:
+        await save_result(checkpoint, result, draft=draft)
     return result
 
 

@@ -183,6 +183,16 @@ async def test_exhausted_corrections_save_only_verified_siblings_and_resume(repo
     assert calls == ["analysis", ("D001", "D002", "D003", "D004"), ("D002",), ("D002",)]
     config = {"configurable": {"thread_id": f"repository-memory:{repo.rid}", "checkpoint_ns": ""}}
     raw = (await saver.aget_tuple(config)).checkpoint["channel_values"]["progress"]
+    saved = json.loads(json.loads(raw)["progress"])
+    assert saved["partial"] == {}
+    assert list(saved["outcomes"]) == ["D002"]
+    failure = saved["outcomes"]["D002"]
+    assert (failure["batch"], failure["scope"], failure["attempts"], failure["status"]) == (
+        "D001", "document", 2, "exhausted",
+    )
+    diagnostic = failure["diagnostic"]
+    assert diagnostic["reason"] == "unknown_source" and diagnostic["failure_step"] == "evidence"
+    assert diagnostic["field"].endswith("source_paths")
     assert "verified-on-first-pass" in raw
     assert "rejected-private-body" not in raw + caplog.text + str(failed)
     assert "never-read.py" not in raw + caplog.text

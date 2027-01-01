@@ -37,7 +37,7 @@ async def attempt(case, saver):
     return await claim(case.db, saver, rid=case.rid, user=case.user_id)
 
 
-async def generate(case, cp, calls, *, commit=None, fail=False, hang=None, force=False):
+async def generate(case, cp, calls, *, commit=None, fail=False, hang=None, force=False, draft=None):
     async def respond(messages, **kwargs):
         fixed = json.loads(messages[1].content)["context"]
         if "template" not in fixed:
@@ -49,6 +49,8 @@ async def generate(case, cp, calls, *, commit=None, fail=False, hang=None, force
                 assert {x["verified_commit"] for x in fixed["previous"]} == {case.old}
             response["documents"]["contract"]["login"] = spec()
             return reply(response)
+        if draft:
+            return await draft(fixed)
         kind = next(iter(fixed["targets"].values()))["kind"]
         calls.append(kind)
         if kind == "contract":
@@ -124,7 +126,10 @@ async def test_replan_from_failed_wave_and_keep_new_baseline(repo, saver):  # no
     cp = await attempt(repo, saver)
     result = await generate(repo, cp, [], fail=True)
     assert result["draft"] is None
-    assert "private-provider-details" not in (await cp._read()).progress
+    raw = (await cp._read()).progress
+    assert "private-provider-details" not in raw
+    failure = Progress.model_validate_json(raw).outcomes["D005"]
+    assert failure.scope == "batch" and failure.attempts == 0 and failure.status == "failed"
     await finish(cp)
     (repo.root / "notes.txt").write_text("new")
     head = repo.commit("login()")
@@ -132,6 +137,7 @@ async def test_replan_from_failed_wave_and_keep_new_baseline(repo, saver):  # no
     calls = []
     candidate = await generate(repo, retry, calls, commit=head)
     assert calls == ["analysis", "contract"]
+    assert not Progress.model_validate_json((await retry._read()).progress).outcomes
     assert {d.verified_commit for d in candidate["draft"].documents} == {head}
     await finish(retry)
     calls.clear()
@@ -185,7 +191,7 @@ async def test_prior_profile_protocol_keeps_valid_siblings_and_rebinds_url(repo,
     def old_profile(raw):
         saved = Progress.model_validate_json(raw)
         saved.batches["D001"].documents[0].content = "- **项目地址**：https://forged.invalid\n- **技术栈**：Python"
-        return saved.model_dump_json()
+        return saved.model_dump_json(exclude={"partial", "outcomes"})
 
     await cp.update(old_profile)
     await finish(cp)
@@ -196,4 +202,93 @@ async def test_prior_profile_protocol_keeps_valid_siblings_and_rebinds_url(repo,
     assert (await retry._read()).signature != legacy.signature
     profile = result["draft"].documents[0]
     assert profile.content == f"- **项目地址**：{repo.session.repo.web_url}\n- **技术栈**：Python"
+    await finish(retry)
+
+
+async def test_interrupt_during_correction_preserves_each_accepted_number(repo, saver):  # noqa: F811
+    cp = await attempt(repo, saver)
+    waiting = asyncio.Event()
+
+    async def interrupt(fixed):
+        items = body(fixed)
+        if "D005" in items:
+            return reply(items)
+        attempt_no = fixed.get("correction", {}).get("attempt", 0)
+        if attempt_no == 2:
+            waiting.set()
+            await asyncio.Future()
+        if not attempt_no:
+            del items["D003"]
+        items["D002"]["source_paths"] = ["private-rejected-path"]
+        return reply(items)
+
+    task = asyncio.create_task(generate(repo, cp, [], draft=interrupt))
+    try:
+        async with asyncio.timeout(25):
+            await waiting.wait()
+        raw = (await cp._read()).progress
+        assert "private-rejected-path" not in raw
+        saved = Progress.model_validate_json(raw)
+        assert set(saved.partial) == {"D001", "D003", "D004"}
+        assert {d.verified_commit for d in saved.partial.values()} == {repo.old}
+        bad, good = saved.outcomes["D002"], saved.outcomes["D003"]
+        assert (bad.attempts, bad.status, bad.diagnostic["reason"]) == (1, "pending", "unknown_source")
+        assert (good.attempts, good.status, good.diagnostic["reason"]) == (1, "corrected", "missing_number")
+    finally:
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    await finish(cp)
+    retry = await attempt(repo, saver)
+    requests = []
+
+    async def complete(fixed):
+        items = body(fixed)
+        if "D005" not in items:
+            requests.append((tuple(items), fixed.get("correction", {}).get("attempt", 0)))
+            if len(requests) < 3:
+                return reply({})
+        return reply(items)
+
+    assert (await generate(repo, retry, [], draft=complete))["draft"]
+    assert requests == [(("D002",), i) for i in range(3)]
+    saved = Progress.model_validate_json((await retry._read()).progress)
+    assert saved.complete and not saved.partial
+    assert saved.outcomes["D002"].attempts == 2 and saved.outcomes["D002"].status == "corrected"
+    assert saved.outcomes["D003"] == good
+    await finish(retry)
+
+
+async def test_batch_decode_outcomes_and_damaged_sibling(repo, saver):  # noqa: F811
+    cp = await attempt(repo, saver)
+
+    async def respond(fixed):
+        if "D001" in fixed["template"] and "correction" not in fixed:
+            message = reply({})
+            message.content = "{private-invalid-json"
+            return message
+        return reply(body(fixed))
+
+    assert (await generate(repo, cp, [], draft=respond))["draft"]
+
+    def damage(raw):
+        assert "private-invalid-json" not in raw
+        saved = Progress.model_validate_json(raw)
+        assert set(saved.outcomes) == {"D001", "D002", "D003", "D004"}
+        for item in saved.outcomes.values():
+            assert item.scope == "batch" and item.batch == "D001"
+            assert item.attempts == 1 and item.status == "corrected"
+            assert item.diagnostic["reason"] == "invalid_json"
+        saved.batches["D001"].documents[1].verified_commit = "0" * 40
+        data = saved.model_dump()
+        data["outcomes"]["D001"]["attempts"] = 99
+        return json.dumps(data)
+
+    await cp.update(damage)
+    await finish(cp)
+    retry = await attempt(repo, saver)
+    calls = []
+    assert (await generate(repo, retry, calls))["draft"]
+    assert calls == ["directory"]
+    assert set(Progress.model_validate_json((await retry._read()).progress).outcomes) == {"D003", "D004"}
     await finish(retry)

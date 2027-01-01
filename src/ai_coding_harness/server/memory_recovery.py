@@ -12,6 +12,7 @@ from ai_coding_harness.tools.memory import profile_fields
 
 from . import memory_analysis, memory_writer
 from .memory_basis import PlanningBasis, PriorMemory
+from .memory_correction import DraftProgress, Outcome
 from .memory_draft import VerifiedDocument, _validate_entries
 from .memory_increment import change_materials
 from .memory_plan import AnalysisPlan, Key, Module, Write, parse_plan
@@ -46,6 +47,8 @@ class Progress(BaseModel):
     seed: Seed | None
     analysis: AnalysisPlan
     batches: dict[str, OnErrorOmit[BatchResult]] = Field(default_factory=dict)
+    partial: dict[str, OnErrorOmit[VerifiedDocument]] = Field(default_factory=dict)
+    outcomes: dict[str, OnErrorOmit[Outcome]] = Field(default_factory=dict)
     complete: bool = False
 
 
@@ -75,21 +78,28 @@ def _signature(ctx, *, legacy_profile=False):
     return hashlib.sha256(json.dumps(basis, sort_keys=True).encode()).hexdigest()
 
 
-def _valid_batch(key, result, plan, commit, paths, terms):
-    batch = result.batch
-    if (result.status != "success" or batch.blocked or not batch.numbers
-            or batch.numbers[0] != key or len(batch.numbers) != len(result.documents)):
+def _candidates(saved, plan):
+    for key, result in saved.batches.items():
+        batch = result.batch
+        if (result.status != "success" or batch.blocked or batch.numbers[:1] != (key,)
+                or len(batch.numbers) != len(result.documents)):
+            continue
+        for number, doc in zip(batch.numbers, result.documents, strict=True):
+            yield number, doc, batch.writer
+    for number, doc in saved.partial.items():
+        if number in plan.targets:
+            yield number, doc, memory_writer.writer_for(plan.targets[number].key)
+
+
+def _valid_document(target, doc, writer, commit, paths, terms):
+    if (not target or target.key != (doc.kind, doc.slug)
+            or memory_writer.writer_for(target.key) != writer
+            or doc.verified_commit != commit or doc.title != (target.spec.title or "")
+            or doc.summary != (target.spec.summary or "") or doc.domain != (target.spec.domain or "")
+            or (doc.kind == "profile" and profile_fields(doc.content)[1])):
         return False
-    for number, doc in zip(batch.numbers, result.documents, strict=True):
-        target = plan.targets.get(number)
-        if (not target or target.key != (doc.kind, doc.slug)
-                or memory_writer.writer_for(target.key) != batch.writer
-                or doc.verified_commit != commit or doc.title != (target.spec.title or "")
-                or doc.summary != (target.spec.summary or "") or doc.domain != (target.spec.domain or "")
-                or (doc.kind == "profile" and profile_fields(doc.content)[1])):
-            return False
     try:
-        _validate_entries(result.documents, paths, terms)
+        _validate_entries((doc,), paths, terms)
     except ValueError:
         return False
     return True
@@ -113,15 +123,14 @@ async def _restore(ctx, raw):
     _validate_entries(available.values(), paths, ctx.terms)
     valid = {}
     # Rebuild in dependency order. An invalid upstream invalidates its consumers too.
-    pending = {
-        k: r for k, r in saved.batches.items()
-        if _valid_batch(k, r, plan, saved.commit, paths, ctx.terms)
-    }
+    pending = {}
+    for number, doc, writer in _candidates(saved, plan):
+        if _valid_document(plan.targets.get(number), doc, writer, saved.commit, paths, ctx.terms):
+            if number in pending:
+                raise ValueError("恢复记录包含重复编号。")
+            pending[number] = BatchResult(memory_writer.Batch(writer, (number,)), "success", (doc,))
     while pending:
-        ready = {
-            k for k, r in pending.items()
-            if all(plan.targets[n].dependencies <= available.keys() for n in r.batch.numbers)
-        }
+        ready = {n for n in pending if plan.targets[n].dependencies <= available.keys()}
         if not ready:
             break
         for key in sorted(ready):
@@ -131,7 +140,11 @@ async def _restore(ctx, raw):
                     raise ValueError("恢复记录包含重复文档。")
                 available[doc.kind, doc.slug] = doc
             valid[key] = result
-    return saved.commit, prior, plan, valid, available
+    outcomes = {
+        n: outcome for n, outcome in saved.outcomes.items()
+        if n in plan.targets and (outcome.status == "corrected") == (n in valid)
+    }
+    return saved.commit, prior, plan, valid, available, outcomes
 
 
 def _advance(prior, plan, available):
@@ -153,20 +166,20 @@ def _advance(prior, plan, available):
 
 async def prepare_generation(ctx, commit, force):
     checkpoint = ctx.checkpoint
-    prior, plan, results = ctx.prior, None, {}
+    prior, plan, results, outcomes = ctx.prior, None, {}, {}
     if checkpoint:
         raw = await checkpoint.begin(
             commit, _signature(ctx), force=force, legacy_signature=_signature(ctx, legacy_profile=True),
         )
         if raw:
             try:
-                old, seed, checked, valid, available = await _restore(ctx, raw)
+                old, seed, checked, valid, available, previous = await _restore(ctx, raw)
             except ValueError:
                 # An unreadable snapshot or incompatible plan requires fresh analysis.
                 pass
             else:
                 if old == commit:
-                    prior, plan, results = seed, checked, valid
+                    prior, plan, results, outcomes = seed, checked, valid, previous
                 else:
                     prior = _advance(seed, checked, available)
     if plan is None:
@@ -175,18 +188,39 @@ async def prepare_generation(ctx, commit, force):
             prior=prior, force=force, on_rebuild=ctx.on_rebuild,
         )
     if checkpoint:
-        saved = Progress(commit=commit, analysis=plan.analysis, batches=results,
+        saved = Progress(commit=commit, analysis=plan.analysis, batches=results, outcomes=outcomes,
                          seed=None if prior is ctx.prior else Seed.capture(prior))
         await checkpoint.update(lambda _: saved.model_dump_json(), point="plan")
     return {"prior": prior, "plan": plan, "batches": results}
 
 
-async def save_result(checkpoint, result: BatchResult | None = None, *, verified=None):
+def _update_outcomes(saved, batch, draft):
+    for number in batch.numbers:
+        saved.outcomes.pop(number, None)
+        saved.partial.pop(number, None)
+    saved.outcomes.update(draft.outcomes)
+
+
+async def save_partial(checkpoint, batch, draft: DraftProgress):
+    def update(raw):
+        saved = Progress.model_validate_json(raw)
+        _update_outcomes(saved, batch, draft)
+        saved.partial.update(draft.verified)
+        return saved.model_dump_json()
+
+    await checkpoint.update(update, point="correction")
+
+
+async def save_result(checkpoint, result: BatchResult | None = None, *, draft: DraftProgress | None = None):
     def update(raw):
         saved = Progress.model_validate_json(raw)
         if result is None:
             saved.complete = True
-        elif result.status == "failed" and verified and len(verified) < len(result.batch.numbers):
+            return saved.model_dump_json()
+        assert draft is not None
+        _update_outcomes(saved, result.batch, draft)
+        verified = draft.verified
+        if result.status == "failed" and verified and len(verified) < len(result.batch.numbers):
             # Use the existing checkpoint format. Persist both parts in a single update;
             # only the successful subset is eligible for normal revalidation on resume.
             good = tuple(n for n in result.batch.numbers if n in verified)

@@ -116,7 +116,7 @@ class MemoryRuleError(ValueError):
         self.actual = actual
 
 
-def failure_detail(exc: BaseException) -> str:
+def failure_fields(exc: BaseException) -> dict[str, str | int]:
     """Return only internal labels and indices, even for unexpected exception types."""
     kind = next((cls.__name__ for cls in type(exc).__mro__ if cls.__name__ in _EXCEPTIONS), "Exception")
     info = getattr(exc, "_memory_response", None)
@@ -127,10 +127,10 @@ def failure_detail(exc: BaseException) -> str:
     numbers = info.numbers if isinstance(info, ResponseInfo) else ()
     number = info.number if isinstance(info, ResponseInfo) else "-"
     location, reason, count = "-", "exception", 1
-    metrics = ""
+    metrics = {}
     if isinstance(exc, json.JSONDecodeError):
         reason = "invalid_json"
-        metrics = f" line={exc.lineno} column={exc.colno}"
+        metrics = {"line": exc.lineno, "column": exc.colno}
     if isinstance(exc, ValidationError):
         kind = "ValidationError"
         count = exc.error_count()
@@ -147,7 +147,7 @@ def failure_detail(exc: BaseException) -> str:
                 limit = detail.get("ctx", {}).get("max_length")
                 value = detail.get("input")
                 if type(limit) is int and type(value) in (list, str):
-                    metrics = f" expected_max={limit} actual_length={len(value)}"
+                    metrics = {"expected_max": limit, "actual_length": len(value)}
             if step in {"decode", "validate"} and group == "-":
                 step = "schema"
     elif isinstance(exc, MemoryRuleError):
@@ -159,17 +159,23 @@ def failure_detail(exc: BaseException) -> str:
         location = _location(exc.location)
         if type(exc.expected) is int and type(exc.actual) is int:
             if exc.reason == "field_too_long":
-                metrics = f" expected_max={exc.expected} actual_length={exc.actual}"
+                metrics = {"expected_max": exc.expected, "actual_length": exc.actual}
             else:
-                metrics = f" expected_count={exc.expected} actual_count={exc.actual}"
+                metrics = {"expected_count": exc.expected, "actual_count": exc.actual}
         reason = exc.reason if exc.reason in _RULES else "rule_violation"
         document = exc.document_kind
     if type(document) is not str or document not in _DOCUMENT_KINDS:
         document = "-"
-    context = f" group={group} document_kind={document}" if group != "-" or step == "merge" else ""
+    fields = {
+        "error_type": kind, "failure_step": step, "field": location, "reason": reason,
+        "error_count": count, "finish_reason": finish,
+    }
+    if group != "-" or step == "merge":
+        fields.update(group=group, document_kind=document)
     if number in numbers and re.fullmatch(r"D[0-9]{3}", number):
-        context += f" document={number}"
-    return (
-        f" error_type={kind} failure_step={step} field={location} reason={reason}"
-        f" error_count={count} finish_reason={finish}{context}{metrics}"
-    )
+        fields["document"] = number
+    return fields | metrics
+
+
+def failure_detail(exc: BaseException) -> str:
+    return "".join(f" {key}={value}" for key, value in failure_fields(exc).items())

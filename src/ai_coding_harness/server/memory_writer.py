@@ -110,7 +110,7 @@ def fits_batch(ctx, commit, plan, targets, upstream):
     )
 
 
-async def write_batch(ctx, commit, plan, batch, upstream, verified) -> tuple[VerifiedDocument, ...]:
+async def write_batch(ctx, commit, plan, batch, upstream, progress, save_partial) -> tuple[VerifiedDocument, ...]:
     targets = {number: plan.targets[number] for number in batch.numbers}
     if not fits_batch(ctx, commit, plan, targets, upstream):
         raise MemoryRuleError("单份文档超出出稿预算。", "group_budget_exceeded")
@@ -124,4 +124,4 @@ async def write_batch(ctx, commit, plan, batch, upstream, verified) -> tuple[Ver
     materials = [Evidence(path, text, "目标快照") for path, text in excerpts.items()]
     context = NodeContext(ctx.model, ctx.settings, "draft", _instruction(batch.writer), fixed, materials)
     supplied = {item["path"] for item in context.data["materials"] if "excerpt" in item}
-    return await draft_with_corrections(ctx, context, reader, commit, targets, supplied, verified)
+    return await draft_with_corrections(ctx, context, reader, commit, targets, supplied, progress, save_partial)
