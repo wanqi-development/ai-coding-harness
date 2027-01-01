@@ -74,6 +74,24 @@ flowchart TD
 
 规划中的 `foundation` 必须包含 `profile`、`directory`、`overview` 和 `modules`。前两项为同名类型，后两项分别写入 `architecture/overview.md` 和 `architecture/modules.md`。动态文档以语义 slug 为键，例如 `contract.login-api` 对应 `contracts/login-api.md`。出稿响应只按程序分配的编号提交 `content` 和 `source_paths`，程序按编号还原类型、slug 和领域。规划键非法、编号缺失、重复或返回额外身份字段时不得发布。
 
+出稿时按规划中的文档类型选择协议，编号只用于定位。仅 `profile` 的 `content` 为对象，其他文档仍返回 Markdown 字符串。以下示例假设基本信息分配到 `D001`。
+
+```json
+{
+  "D001": {
+    "content": {
+      "tech_stack": "Java、Spring Boot",
+      "startup": null,
+      "test_build": "mvn test",
+      "conventions": null
+    },
+    "source_paths": ["pom.xml"]
+  }
+}
+```
+
+四个键均须出现，值为 1 至 300 字的非空白单行文本或 `null`。证据不足时填 `null`，渲染时省略对应行。即使四项均为空，也必须提供已读来源。程序从 `RepoSpec.web_url` 获取项目地址，拒绝模型填写项目地址或额外字段。程序按固定顺序生成 Markdown，沿用已有的索引、回执和手动写入格式。
+
 最终最多保留 40 份文档，每份最多 20 条来源。先核验必备文档、身份唯一性、领域引用与来源，再在临时 Store 渲染并核对目录。
 
 ## 模型降级与熔断
@@ -138,6 +156,8 @@ flowchart TD
 
 启动时 Store 和 Checkpointer 分别通过独立的自动提交连接执行 LangGraph 初始化，使用 PostgreSQL 会话级咨询锁串行化多 Worker 的建表和并发索引迁移。初始化结束后关闭该连接，运行时读写继续使用事务连接池。
 
+固定字段协议只改变模型出稿格式。上一版提示词产生的检查点仍可按旧签名匹配，恢复后写入当前签名。匹配时仍要求分支、基准、模型和其他提示词一致，强制重建不继承。复用前重新校验提交、来源和依赖。合并发布时，按当前仓库地址重新渲染旧版基本信息。
+
 每个仓库在 LangGraph PostgreSQL Checkpointer 中使用独立的 `repository-memory:<repository_id>` 线程。每次刷新分配新 `refresh_id`，在仓库行锁内校验版本、分支、基准和期限。检查点分别记录通过校验的规划、各子批次结果和待发布候选状态。模型客户端、授权凭据、源码片段和原始响应不进入恢复记录。
 
 目标未变时重新校验规划、文档及正文依赖，只补未完成或失效批次。目标前移时把有效成果及失败项交给分析节点重新判定。基准、提示、模型或协议不兼容时重新规划。显式强制重建跳过旧成果，仍须逐项处置可信旧清单。发布回执保存逐份验证提交、模块与正文依赖，兼容旧版整批验证回执。
@@ -164,7 +184,7 @@ flowchart TD
 - 在 `LOG_DIR` 下的 `repository_memory.log` 和轮转文件中按 `repository_id`、`target_commit` 查找执行，再按 `refresh_id` 跟踪。继承历史成果时可沿 `previous_refresh_id` 追溯。多 Worker 在同一目录内以锁文件协调写入和轮转，沿用 `LOG_MAX_BYTES` 和 `LOG_BACKUP_COUNT`。
 - `trigger` 区分首次、轮首和手动请求。`duration_ms` 包含排队耗时。先看 `status`、`failure_stage`，再按 `node`、`batch` 和 `event=node_failure` 定位。生成阶段沿用 `generate` 和 `revise`，通过节点名区分分析、各类出稿和合并。
 - `event=model` 记录主备路由、尝试次数、耗时和 Token 用量，未返回的计数为 `unknown`。禁止写入敏感路径、检索原文、凭据、代码、原始响应或原始异常。
-- 出稿失败先看 `failure_step` 和 `reason`。例如 `decode / duplicate_key` 表示 JSON 重复键，`identity / missing_number` 表示缺少编号，`content / field_too_long` 只报告字段、长度和上限。能定位到已规划文档时，`document` 给出出错编号，`batch` 仍是该批首个编号。类型和来源错误分别检查 `schema` 与 `evidence`。
+- 出稿失败先看 `failure_step` 和 `reason`。例如 `decode / duplicate_key` 表示 JSON 重复键，`identity / missing_number` 表示缺少编号，`schema / string_too_long` 对超长 profile 字段只报告字段、长度和上限。能定位到已规划文档时，`document` 给出出错编号，`batch` 仍是该批首个编号。类型和来源错误分别检查 `schema` 与 `evidence`。
 - 按同一个刷新、节点和批次关联 `event=explore`、`event=explore_end` 与 `event=node_failure`。仅对通过快照及日志安全检查的补读路径记录相对路径。被拒绝的请求不打印原路径。在 `event=explore_end` 中按 `generated_file_excluded`、`binary_file_excluded`、`invalid_utf8` 和 `empty_file` 区分不可读取的原因。返回 `unavailable` 时节点可以继续，无需出现 `node_failure`。
 - 手动失败查看 `details.stage`、`timed_out`、`base_ref`、`target_sha`、`previous_available` 和 `reused`。旧版可用性为空表示尚未核实。发布或确认中断时只报告未确认，下一轮先核对回执。
 
