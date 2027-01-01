@@ -13,6 +13,7 @@ from ai_coding_harness.tools.memory import profile_fields
 from . import memory_analysis, memory_writer
 from .memory_basis import PlanningBasis, PriorMemory
 from .memory_correction import DraftProgress, Outcome
+from .memory_diagnostics import PlanFailure
 from .memory_draft import VerifiedDocument, _validate_entries
 from .memory_increment import change_materials
 from .memory_plan import AnalysisPlan, Key, Module, Write, parse_plan
@@ -183,10 +184,17 @@ async def prepare_generation(ctx, commit, force):
                 else:
                     prior = _advance(seed, checked, available)
     if plan is None:
-        plan = await memory_analysis.analyze(
-            ctx.sandbox, ctx.directory, commit, ctx.model, ctx.settings, ctx.terms,
-            prior=prior, force=force, on_rebuild=ctx.on_rebuild,
-        )
+        try:
+            plan = await memory_analysis.analyze(
+                ctx.sandbox, ctx.directory, commit, ctx.model, ctx.settings, ctx.terms,
+                prior=prior, force=force, on_rebuild=ctx.on_rebuild,
+            )
+        except ValueError as exc:
+            failure = getattr(exc, "_plan_failure", None)
+            if checkpoint and isinstance(failure, PlanFailure):
+                # Keep any inherited validated progress on its original commit.
+                await checkpoint.update(lambda raw: raw, point="plan_failure", plan_failure=failure)
+            raise
     if checkpoint:
         saved = Progress(commit=commit, analysis=plan.analysis, batches=results, outcomes=outcomes,
                          seed=None if prior is ctx.prior else Seed.capture(prior))

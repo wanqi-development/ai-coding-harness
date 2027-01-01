@@ -206,3 +206,55 @@ async def test_exhausted_corrections_save_only_verified_siblings_and_resume(repo
     receipt = await read_publication(repo.store, repo.key, repo.rid)
     assert len(receipt.draft.documents) == 4
     assert receipt.draft.documents[2].content == "verified-on-first-pass"
+
+
+async def test_forced_plan_exhaustion_retains_publication_and_safe_failure(repo, saver, caplog):  # noqa: F811
+    caplog.set_level(logging.INFO, logger=repository_memory.__name__)
+    repo.service.checkpointer = saver
+    repo.service.model_for = lambda *_: repo.model
+    repo.model.model_name = "local"
+    corrections = []
+    invalid = "never-persist-this-response" * 10
+
+    async def respond(messages, **kwargs):
+        fixed = json.loads(messages[1].content)["context"]
+        if "template" in fixed:
+            return reply(body(fixed))
+        if not fixed["previous"]:
+            return reply(plan())
+        if "correction" in fixed:
+            correction = fixed["correction"]
+            corrections.append(correction["attempt"])
+            assert correction["allowed"] == {"/documents/foundation/profile/summary": "replace"}
+            return reply({"action": "patch_plan", "patches": [{
+                "op": "replace", "path": "/documents/foundation/profile/summary", "value": invalid,
+            }]})
+        result = plan("update")
+        result["documents"]["foundation"]["profile"]["summary"] = invalid
+        return reply(result)
+
+    repo.model.ainvoke.side_effect = respond
+    assert (await refresh(repo, unbound(repo)))["updated"]
+    original = await read_publication(repo.store, repo.key, repo.rid)
+    old = await text(repo)
+    turn = unbound(repo)
+    failed = await refresh(repo, turn, force_rebuild=True)
+    assert not failed["ok"] and corrections == [1, 2]
+    assert not any(e["type"] == "memory_changed" for e in turn.events.drain())
+    assert await read_publication(repo.store, repo.key, repo.rid) == original
+    assert await text(repo) == old
+    config = {"configurable": {"thread_id": f"repository-memory:{repo.rid}", "checkpoint_ns": ""}}
+    raw = (await saver.aget_tuple(config)).checkpoint["channel_values"]["progress"]
+    assert "never-persist" not in raw + caplog.text + str(failed)
+    saved = json.loads(raw)
+    assert saved["progress"] is None
+    assert saved["plan_failure"] == {
+        "status": "exhausted", "attempts": 2, "errors": [{
+            "field": "documents.foundation.profile.summary", "reason": "string_too_long",
+            "expected_max": 180, "actual_length": len(invalid),
+        }],
+    }
+    for event in ("plan_invalid", "plan_patch_applied", "plan_correction_start",
+                  "plan_correction_end", "plan_correction_exhausted"):
+        assert f"event={event}" in caplog.text
+    assert "field=documents.foundation.profile.summary" in caplog.text

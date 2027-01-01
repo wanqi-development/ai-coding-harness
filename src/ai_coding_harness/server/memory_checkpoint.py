@@ -11,6 +11,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from ai_coding_harness.db.dao.repository_memory import get_memory_state, require_memory_writer
 
+from .memory_diagnostics import PlanFailure
 from .memory_progress import record as log_event
 
 
@@ -28,6 +29,7 @@ class Record(BaseModel):
     signature: str
     target: str
     progress: str | None = None
+    plan_failure: PlanFailure | None = None
 
 
 @dataclass(frozen=True)
@@ -100,13 +102,14 @@ class RepositoryCheckpoint:
                       previous_refresh_id=old.refresh_id if compatible else "-")
             return record.progress
 
-    async def update(self, transform, *, point="batch"):
+    async def update(self, transform, *, point="batch", plan_failure: PlanFailure | None = None):
         async with self._writer():
             record = await self._read()
             if (not record or record.version != self.version
                     or record.refresh_id != self.refresh_id):
                 raise CheckpointLost("仓库记忆恢复记录已被替换。")
             record.progress = transform(record.progress)
+            record.plan_failure = plan_failure
             await self._write(record)
             log_event("checkpoint_saved", point=point)
 

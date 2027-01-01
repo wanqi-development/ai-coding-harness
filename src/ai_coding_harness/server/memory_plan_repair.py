@@ -3,13 +3,15 @@
 from __future__ import annotations
 
 import json
+from time import perf_counter
 
 from ai_coding_harness.safety.redact import redact
 
 from .memory_correction import _original
-from .memory_diagnostics import response_step
+from .memory_diagnostics import PlanFailure, failure_fields, response_step
 from .memory_plan_errors import plan_issues
 from .memory_plan_patch import apply_patch, permissions
+from .memory_progress import record
 from .memory_protocol import decode_object
 
 _LIMIT = 2
@@ -56,12 +58,18 @@ async def submit(context, raw, terms, validate):
     issues = []
     candidate = None
     for attempt in range(_LIMIT + 1):
-        if attempt:
-            raw = await context.invoke()
+        started = perf_counter()
+        success = False
+        mode = "patch" if allowed else "full"
         if not allowed:
             candidate = None
         rejected = bool(allowed)
+        validating = False
         try:
+            if attempt:
+                record("plan_correction_start", correction_attempt=attempt, mode=mode)
+                raw = await context.invoke()
+            validating = True
             with response_step("decode") as info:
                 info.finish = context.finish
                 payload = decode_object(raw)
@@ -69,15 +77,34 @@ async def submit(context, raw, terms, validate):
                     info.step = "correction"
                     candidate = apply_patch(candidate, payload, allowed)
                     rejected = False
+                    record("plan_patch_applied", correction_attempt=attempt, count=len(payload["patches"]))
                 else:
                     candidate = payload
                 info.step = "validate"
-                return validate(json.dumps(candidate, ensure_ascii=False), info)
+                result = validate(json.dumps(candidate, ensure_ascii=False), info)
+                success = True
+                return result
         except ValueError as exc:
+            # Request failures (including output truncation) never consume another repair.
+            if not validating:
+                raise
             if not rejected:
                 issues = plan_issues(exc, candidate, terms)
                 allowed = permissions(candidate, issues)
+            details = [issue.detail() for issue in issues]
+            if rejected:
+                details.append({"field": "$", "reason": "invalid_patch"})
+            step = failure_fields(exc)["failure_step"]
+            for detail in details:
+                record("plan_invalid", correction_attempt=attempt, failure_step=step,
+                       error_count=len(details), **detail)
             if attempt == _LIMIT:
+                exc._plan_failure = PlanFailure(attempts=attempt, status="exhausted", errors=details)
+                record("plan_correction_exhausted", correction_attempt=attempt, error_count=len(details))
                 raise
+        finally:
+            if attempt:
+                record("plan_correction_end", correction_attempt=attempt, mode=mode,
+                       status="success" if success else "failed", duration_ms=int((perf_counter() - started) * 1000))
         _feedback(context, instruction, candidate, raw, allowed, issues, terms, attempt + 1, rejected)
     raise AssertionError("unreachable")

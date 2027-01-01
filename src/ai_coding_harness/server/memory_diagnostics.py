@@ -8,7 +8,7 @@ from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from typing import get_args
 
-from pydantic import ValidationError
+from pydantic import BaseModel, Field, ValidationError
 from pydantic_core import ErrorType
 
 _FIELDS = frozenset({
@@ -116,6 +116,12 @@ class MemoryRuleError(ValueError):
         self.actual = actual
 
 
+class PlanFailure(BaseModel):
+    attempts: int = Field(ge=0, le=2)
+    status: str
+    errors: list[dict[str, str | int | bool]]
+
+
 def failure_fields(exc: BaseException) -> dict[str, str | int]:
     """Return only internal labels and indices, even for unexpected exception types."""
     kind = next((cls.__name__ for cls in type(exc).__mro__ if cls.__name__ in _EXCEPTIONS), "Exception")
@@ -166,6 +172,11 @@ def failure_fields(exc: BaseException) -> dict[str, str | int]:
         document = exc.document_kind
     if type(document) is not str or document not in _DOCUMENT_KINDS:
         document = "-"
+    failure = getattr(exc, "_plan_failure", None)
+    if isinstance(failure, PlanFailure) and failure.errors:
+        first = failure.errors[0]
+        location, reason, count = first["field"], first["reason"], len(failure.errors)
+        metrics = {k: v for k, v in first.items() if k not in {"field", "reason"}}
     fields = {
         "error_type": kind, "failure_step": step, "field": location, "reason": reason,
         "error_count": count, "finish_reason": finish,
