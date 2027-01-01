@@ -150,3 +150,49 @@ async def test_service_resumes_siblings_then_candidate_then_reuses_receipt(
         assert item in log
     for item in ("private-query", "private-client-error", "app.py", "login()", "正文 D"):
         assert item not in log
+
+
+async def test_exhausted_corrections_save_only_verified_siblings_and_resume(repo, saver, caplog):  # noqa: F811
+    caplog.set_level(logging.INFO, logger=repository_memory.__name__)
+    repo.service.checkpointer = saver
+    repo.service.model_for = lambda *_: repo.model
+    repo.model.model_name = "local"
+    calls = []
+
+    async def respond(messages, **kwargs):
+        fixed = json.loads(messages[1].content)["context"]
+        if "template" not in fixed:
+            calls.append("analysis")
+            return reply(plan())
+        calls.append(tuple(fixed["template"]))
+        items = body(fixed)
+        if len(calls) <= 4:
+            items["D002"]["source_paths"] = ["never-read.py"]
+            items["D002"]["content"] = "rejected-private-body"
+        if "D003" in items:
+            items["D003"]["content"] = "verified-on-first-pass"
+        return reply(items)
+
+    repo.model.ainvoke.side_effect = respond
+    initial = unbound(repo)
+    failed = await refresh(repo, initial)
+    assert not failed["ok"] and not await text(repo) and (await state(repo)).commit_sha is None
+    events = initial.events.drain()
+    assert events[-1]["completed"] == 3 and events[-1]["failed"] == 1
+    assert not any(event["type"] == "memory_changed" for event in events)
+    assert calls == ["analysis", ("D001", "D002", "D003", "D004"), ("D002",), ("D002",)]
+    config = {"configurable": {"thread_id": f"repository-memory:{repo.rid}", "checkpoint_ns": ""}}
+    raw = (await saver.aget_tuple(config)).checkpoint["channel_values"]["progress"]
+    assert "verified-on-first-pass" in raw
+    assert "rejected-private-body" not in raw + caplog.text + str(failed)
+    assert "never-read.py" not in raw + caplog.text
+
+    second = unbound(repo)
+    published = await refresh(repo, second)
+    assert published["updated"] and published["progress"]["restored"] == 3
+    assert len(calls) == 5 and calls[-1] == ("D002",)
+    assert await saver.aget_tuple(config) is None
+    assert sum(e["type"] == "memory_changed" for e in second.events.drain()) == 1
+    receipt = await read_publication(repo.store, repo.key, repo.rid)
+    assert len(receipt.draft.documents) == 4
+    assert receipt.draft.documents[2].content == "verified-on-first-pass"
