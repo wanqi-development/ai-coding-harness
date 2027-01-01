@@ -70,7 +70,8 @@ def permissions(data, issues):
         else:
             return {}
         pointer = "/" + "/".join(map(str, path))
-        allowed[pointer] = Permission(path, op, rename)
+        if pointer not in allowed or op == "remove":
+            allowed[pointer] = Permission(path, op, rename)
     # An invalid action may also have invalid children. Only replace the parent.
     return {p: rule for p, rule in allowed.items()
             if not any("/" + "/".join(map(str, rule.parts[:i])) in allowed for i in range(1, len(rule.parts)))}

@@ -62,6 +62,15 @@ class PlanError(MemoryRuleError):
         self.issues = issues
 
 
+def reserved_issues(data):
+    documents = data.get("documents") if isinstance(data, dict) else None
+    group = documents.get("architecture") if isinstance(documents, dict) else None
+    if not isinstance(group, dict):
+        return []
+    return [Issue(("documents", "architecture", name), "reserved_slug")
+            for name in ("directory", "overview", "modules") if name in group]
+
+
 def _wire_path(loc, data):
     path = []
     node = data
@@ -103,6 +112,7 @@ def _schema_issue(error, data):
 def plan_issues(exc, data, terms):
     if isinstance(exc, ValidationError):
         issues = [_schema_issue(error, data) for error in exc.errors(include_url=False)]
+        issues.extend(reserved_issues(data))
     elif isinstance(exc, PlanError):
         issues = exc.issues
     else:

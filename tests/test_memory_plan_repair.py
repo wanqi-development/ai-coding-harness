@@ -159,3 +159,22 @@ async def test_valid_submission_and_provider_error_do_not_retry():
     with pytest.raises(TimeoutError):
         await submit(ctx, "{", (), validate)
     assert len(ctx.calls) == 1
+
+
+@pytest.mark.parametrize("oversize", [True, False])
+async def test_all_reserved_architecture_keys_and_long_chain_in_one_round(oversize):
+    data = plan()
+    docs = data["documents"]
+    docs["architecture"] = {k: deepcopy(docs["foundation"][k]) for k in ("overview", "modules")}
+    docs["domain"]["user"] = {"op": "create", "title": "用户", "summary": "用户", "source_paths": ["app.py"]}
+    docs["feature"]["login"] = {
+        **docs["domain"]["user"], "domain": "user", "call_chain": ["x" * (122 if oversize else 120)],
+    }
+    patches = [{"op": "remove", "path": "/documents/architecture/" + name} for name in ("overview", "modules")]
+    if oversize:
+        patches.append({"op": "replace", "path": "/documents/feature/login/call_chain/0", "value": "登录"})
+    ctx = Context({"action": "patch_plan", "patches": patches})
+    result = await submit(ctx, json.dumps(data), (), validate)
+    assert len(ctx.calls) == 1 and ctx.calls[0]["allowed"] == {p["path"]: p["op"] for p in patches}
+    assert len(result.targets) == 6 and result.analysis.documents.architecture == {}
+    assert result.analysis.documents.foundation.overview.op == "create"

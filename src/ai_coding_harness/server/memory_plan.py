@@ -13,7 +13,7 @@ from ai_coding_harness.tools.memory import render_profile
 
 from .memory_diagnostics import MemoryRuleError, ResponseInfo
 from .memory_draft import _FOUNDATION, _REQUIRED, Document, _validate_entries
-from .memory_plan_errors import Issue, PlanError, document_path
+from .memory_plan_errors import Issue, PlanError, document_path, reserved_issues
 from .memory_protocol import (
     BatchPayload,
     DraftBody,
@@ -102,8 +102,6 @@ class Documents(WireModel):
             yield key, getattr(self.foundation, field)
         for kind in ("architecture", "domain", "feature", "contract", "operation"):
             for slug, action in getattr(self, kind).items():
-                if kind == "architecture" and slug in {"directory", "overview", "modules"}:
-                    raise PlanError("补充架构占用保留标识。", [Issue(("documents", kind, slug), "reserved_slug")])
                 yield (kind, slug), action
         for kind in ("gaps", "risks"):
             action = getattr(self, kind)
@@ -187,6 +185,11 @@ def parse_plan(
     old = {(doc.kind, doc.slug): doc for doc in previous}
     if len(old) != len(previous):
         raise ValueError("原文档清单包含重复标识。")
+    # Duplicate architecture entries must not shadow the authoritative foundation.
+    # Collect all conflicts and continue validating independent actions on the parsed copy.
+    for issue in reserved_issues(data):
+        invalid(issue.path, issue.reason, "补充架构占用保留标识。")
+        del plan.documents.architecture[issue.path[-1]]
     actions = dict(plan.documents.entries())
     for key in sorted(old.keys() - actions.keys()):
         invalid(document_path(key), "missing_action", "已有文档缺少明确处置。")

@@ -98,6 +98,10 @@ async def _prepare(reader, basis, model, settings):
                      for path, text in excerpts.items())
     fixed = {
         "commit": reader.commit, "require_full": basis.require_full,
+        "constraints": {
+            "architecture": "overview 和 modules 只在 foundation 中各处置一次，architecture 禁用这两个键和 directory。",
+            "slug": "最多64字符", "call_chain": "数组每项最多120字，长调用链拆成多个短步骤。",
+        },
         "previous": basis.catalog(), "changes": changes,
         "failed": [] if basis.require_full else sorted([kind, slug] for kind, slug in basis.prior.failed),
         "previous_modules": {} if basis.require_full else {
