@@ -159,7 +159,9 @@ flowchart TD
 - 规划前 `total` 未知。规划后 `completed / total` 只统计本次需出稿且通过校验的数量与本次需出稿总数。已恢复的 `restored`、复用的 `reused` 和删除的 `deleted` 不进入分母。`created`、`updated` 按规划操作统计，`failed` 与 `blocked` 分别计数。
 - 在 `LOG_DIR` 下的 `repository_memory.log` 和轮转文件中按 `repository_id`、`target_commit` 查找执行，再按 `refresh_id` 跟踪。继承历史成果时可沿 `previous_refresh_id` 追溯。多 Worker 在同一目录内以锁文件协调写入和轮转，沿用 `LOG_MAX_BYTES` 和 `LOG_BACKUP_COUNT`。
 - `trigger` 区分首次、轮首和手动请求。`duration_ms` 包含排队耗时。先看 `status`、`failure_stage`，再按 `node`、`batch` 和 `event=node_failure` 定位。生成阶段沿用 `generate` 和 `revise`，通过节点名区分分析、各类出稿和合并。
-- `event=model` 记录主备路由、尝试次数、耗时和 Token 用量，未返回的计数为 `unknown`。检索、补读和压缩只记录操作及统计。错误仅保留受限标签、字段路径和原因，禁止写入敏感路径、检索原文、凭据、代码、原始响应或原始异常。
+- `event=model` 记录主备路由、尝试次数、耗时和 Token 用量，未返回的计数为 `unknown`。禁止写入敏感路径、检索原文、凭据、代码、原始响应或原始异常。
+- 出稿失败先看 `failure_step` 和 `reason`。例如 `decode / duplicate_key` 表示 JSON 重复键，`identity / missing_number` 表示缺少编号，`content / field_too_long` 只报告字段、长度和上限。能定位到已规划文档时，`document` 给出出错编号，`batch` 仍是该批首个编号。类型和来源错误分别检查 `schema` 与 `evidence`。
+- 按同一个刷新、节点和批次关联 `event=explore`、`event=explore_end` 与 `event=node_failure`。仅对通过快照及日志安全检查的补读路径记录相对路径。被拒绝的请求不打印原路径。可用 `generated_file_excluded`、`binary_file_excluded`、`invalid_utf8` 区分不可读取的原因。
 - 手动失败查看 `details.stage`、`timed_out`、`base_ref`、`target_sha`、`previous_available` 和 `reused`。旧版可用性为空表示尚未核实。发布或确认中断时只报告未确认，下一轮先核对回执。
 
 参见[记忆模板](repo-memory-template.md)、[验收清单](repository-memory-acceptance.md)与[工作区设计](task-workspace-design.md)。
