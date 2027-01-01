@@ -415,7 +415,8 @@ async def test_concurrent_auto_and_manual_share_generation_claim(env, monkeypatc
     )
     env.runtime.sandbox.run.side_effect = lambda cmd, **kw: SimpleNamespace(
         exit_code=0, stdout="no" if "merge-base" in cmd else (
-            "100644 blob " + "b" * 40 + "\tapp.py" if "ls-tree" in cmd else "b"*40 + ":YXBw"
+            "100644 blob " + "b" * 40 + "\tapp.py" if "ls-tree" in cmd else
+            "b" * 40 + (":b2s=" if " scan <<'BLOBS'" in cmd else ":YXBw")
         ),
     )
     started, finish = asyncio.Event(), asyncio.Event()

@@ -80,7 +80,8 @@ async def env(tmp_path, monkeypatch):
                 out = "\n".join(f"100644 blob {BLOB}\t{x}" for x in ("app.py", ".env", "credentials.py"))
             elif "cat-file" in cmd:
                 assert f"\n{BLOB}\nBLOBS" in cmd
-                out = BLOB + ":" + base64.b64encode(b"print('hello')").decode()
+                data = b"ok" if " scan <<'BLOBS'" in cmd else b"print('hello')"
+                out = BLOB + ":" + base64.b64encode(data).decode()
             else:
                 raise AssertionError(cmd)
             return SimpleNamespace(stdout=out, exit_code=0)
@@ -236,11 +237,16 @@ async def test_file_selection_is_limited_to_safe_tree_entries():
         [f"100644 blob {BLOB}\tapp{i}.py" for i in range(81)]
         + [f"120000 blob {BLOB}\tlink.py", f"100644 blob {BLOB}\t.env"]
     )
-    run = AsyncMock(return_value=SimpleNamespace(stdout=listing, exit_code=0))
+    run = AsyncMock(side_effect=[
+        SimpleNamespace(stdout=listing, exit_code=0),
+        SimpleNamespace(stdout=f"{BLOB}:b2s=", exit_code=0),
+    ])
     model = Mock(ainvoke=AsyncMock(return_value=reply({"paths": ["link.py"]})))
     with pytest.raises(ValueError, match="不在仓库快照"):
         await read_snapshot(SimpleNamespace(run=run), ".", COMMIT, model, ())
-    run.assert_awaited_once()
+    assert run.await_count == 2
+    # All 81 allowed names share one immutable object. Inspect it only once.
+    assert run.await_args.args[0].endswith(f"\n{BLOB}\nBLOBS")
     prompt = model.ainvoke.await_args.args[0][1].content
     assert ".env" not in prompt and "link.py" not in prompt
 

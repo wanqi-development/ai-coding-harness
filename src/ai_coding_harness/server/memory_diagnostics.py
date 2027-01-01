@@ -26,7 +26,7 @@ _DOCUMENT_KINDS = frozenset({
     "profile", "directory", "architecture", "domain", "feature", "contract", "operation", "gaps", "risks",
 })
 _RULES = frozenset({
-    "binary_file_excluded", "generated_file_excluded", "invalid_utf8", "file_excluded",
+    "binary_file_excluded", "generated_file_excluded", "invalid_utf8", "empty_file", "file_excluded",
     "object_mismatch", "invalid_read_summary", "sensitive_query", "snapshot_read_failed",
     "invalid_read_path", "directory_unavailable", "file_unavailable",
     "duplicate_key", "missing_number", "unexpected_number", "unknown_profile_label",

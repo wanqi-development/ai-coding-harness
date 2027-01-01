@@ -42,6 +42,7 @@ async def test_full_snapshot_keeps_small_files_and_late_utf8_evidence(repo):  # 
                       + "测试材料\n" * 2500 + "末尾 secret-example")
     snapshot = await read_snapshot(repo.runtime.sandbox, repo.session.target_binding.checkout_subdir,
                                    sha, repo.model, ("secret-example",))
+    assert set(snapshot.paths) == set(snapshot.excerpts)
     assert len(snapshot.excerpts) == 28
     assert snapshot.excerpts["module-25.py"] == "小文件" * 800
     large = snapshot.excerpts["app.py"]

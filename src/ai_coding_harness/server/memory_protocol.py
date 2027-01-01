@@ -66,7 +66,7 @@ ReadAction = Annotated[Directory | ReadFile | Search, Field(discriminator="actio
 _READ = TypeAdapter(ReadAction)
 
 
-def parse_read(raw: str, allowed_paths: set[str]) -> ReadAction:
+def parse_read(raw: str, allowed_paths: set[str], *, excluded=()) -> ReadAction:
     """Only resolve against the filtered tree of the pinned commit."""
     request = _READ.validate_python(decode_object(raw))
     if isinstance(request, (Directory, ReadFile)):
@@ -77,7 +77,7 @@ def parse_read(raw: str, allowed_paths: set[str]) -> ReadAction:
         if isinstance(request, Directory):
             if not any(path in PurePosixPath(p).parents for p in allowed_paths):
                 raise MemoryRuleError("目录不在允许的快照范围内。", "directory_unavailable", "path")
-        elif request.path not in allowed_paths:
+        elif request.path not in allowed_paths and request.path not in excluded:
             raise MemoryRuleError("文件不在允许的快照范围内。", "file_unavailable", "path")
     return request
 

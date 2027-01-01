@@ -15,7 +15,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from ai_coding_harness.safety.redact import redact
 
 from .memory_diagnostics import MemoryRuleError
-from .memory_progress import record
+from .memory_progress import current, record
 from .memory_requests import ask, fits, parallel
 
 _SHA = re.compile(r"(?:[0-9a-f]{40}|[0-9a-f]{64})")
@@ -34,6 +34,7 @@ _MANIFESTS = {
     "readme", "readme.md", "package.json", "go.mod", "pyproject.toml", "pom.xml",
     "cargo.toml", "makefile", "dockerfile", "requirements.txt", "gemfile", "composer.json",
 }
+EXCLUSION_REASONS = frozenset({"binary_file_excluded", "generated_file_excluded", "invalid_utf8", "empty_file"})
 _MAX_FILES = 80
 _MAX_BYTES = 32 * 1024
 _READER = Path(__file__).with_name("_memory_blobs.py").read_text(encoding="utf-8")
@@ -172,13 +173,41 @@ async def run_git(sandbox, directory, script):
     return result.stdout or ""
 
 
-async def source_tree(sandbox, directory, commit, terms):
+async def _screen(sandbox, directory, candidates, excluded):
+    progress = current.get()
+    known = progress.blob_status if progress else {}
+    pending = list(dict.fromkeys(oid for oid in candidates.values() if oid not in known))
+    for start in range(0, len(pending), 512):
+        batch = pending[start:start + 512]
+        objects = " ".join(batch)
+        output = await run_git(
+            sandbox, directory,
+            f"python3 -I -c {shlex.quote(_READER)} {_MAX_BYTES} scan <<'BLOBS'\n{objects}\nBLOBS",
+        )
+        for expected, row in zip(batch, output.splitlines(), strict=True):
+            oid, sep, encoded = row.partition(":")
+            if not sep or oid != expected:
+                raise MemoryRuleError("预检对象与固定提交不符。", "object_mismatch", "path")
+            status = base64.b64decode(encoded, validate=True).decode("ascii")
+            if status != "ok" and status not in EXCLUSION_REASONS:
+                raise MemoryRuleError("仓库快照预检返回无效。", "snapshot_read_failed")
+            known[oid] = status
+
+    files = {}
+    for path, oid in candidates.items():
+        if known[oid] == "ok":
+            files[path] = oid
+        elif excluded is not None:
+            excluded[path] = known[oid]
+    record("source_tree", count=len(files), excluded=len(candidates) - len(files), scanned=len(pending))
+    return files
+
+
+async def source_tree(sandbox, directory, commit, terms, excluded=None):
     if not _SHA.fullmatch(commit):
         raise ValueError("仓库快照提交无效。")
     tree = await run_git(sandbox, directory,
         f'test "$(git cat-file -t {commit})" = commit\n'
         f"git -c core.quotePath=false ls-tree -r {commit}"
     )
-    files = _sources(tree, terms)
-    record("source_tree", count=len(files))
-    return files
+    return await _screen(sandbox, directory, _sources(tree, terms), excluded)

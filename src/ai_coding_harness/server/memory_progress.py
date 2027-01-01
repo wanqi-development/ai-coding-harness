@@ -48,6 +48,8 @@ class Progress:
         self.counts = {"total": None, "completed": 0, "failed": 0, "blocked": 0, "restored": 0,
                        "created": 0, "updated": 0, "reused": 0, "deleted": 0}
         self.timed_out = False
+        # Immutable Git object IDs only. Never share file paths or contents across refreshes.
+        self.blob_status: dict[str, str] = {}
 
     def log(self, event, **fields):
         trace = self.trace

@@ -82,14 +82,16 @@ def select_lines(stream, size, request, budget):
     exclusion = None
     number = 1
     left = budget.copy()
+    has_text = False
     while remaining:
         part = stream.readline(min(remaining, 32769))
         if not part:
             raise ValueError("short blob")
+        offset = size - remaining
         remaining -= len(part)
         if b"\0" in part:
             exclusion = "binary_file_excluded"
-        elif not exclusion and number <= 8 and _HEADER.search(part):
+        elif not exclusion and _HEADER.search(part if number <= 8 else part[:max(0, 2048 - offset)]):
             exclusion = "generated_file_excluded"
         if exclusion:
             continue
@@ -97,6 +99,11 @@ def select_lines(stream, size, request, budget):
             line = decoder.decode(part, final=not remaining)
         except UnicodeDecodeError:
             exclusion = "invalid_utf8"
+            continue
+        has_text |= bool(line.strip())
+        if request is None:
+            # Preflight uses the same streaming checks, without returning source.
+            number += part.endswith(b"\n")
             continue
         selected = (request["action"] == "search_code"
                     or request["start_line"] <= number <= request["end_line"])
@@ -112,6 +119,8 @@ def select_lines(stream, size, request, budget):
                 matches.append([number, line.rstrip("\r\n")])
         continued = partial
         number += part.endswith(b"\n")
+    if not has_text and not exclusion:
+        exclusion = "empty_file"
     if exclusion:
         return {"lines": [], "excluded": True, "reason": exclusion}
     budget.update(left)
@@ -136,7 +145,10 @@ def main():
             actual, kind, size = process.stdout.readline().split()
             if actual != oid or kind != b"blob":
                 raise ValueError("invalid blob")
-            if selection:
+            if sys.argv[2:] == ["scan"]:
+                result = select_lines(process.stdout, int(size), None, {})
+                data = result.get("reason", "ok").encode("ascii")
+            elif selection:
                 result = select_lines(process.stdout, int(size), selection["request"], selection)
                 data = json.dumps(result, ensure_ascii=False).encode()
             else:

@@ -15,17 +15,20 @@ from ai_coding_harness.safety.redact import redact
 from .memory_diagnostics import MemoryRuleError
 from .memory_progress import record
 from .memory_protocol import Directory, ReadFile, parse_read
-from .memory_snapshot import _MAX_BYTES, _PRIVATE, _READER, run_git, source_tree
+from .memory_snapshot import _MAX_BYTES, _PRIVATE, _READER, EXCLUSION_REASONS, run_git, source_tree
 
 
 async def follow_up_read(context, reader, action):
     """Only line reads and code hits contribute actual source evidence."""
     context.check_read()
-    summary = action.pop("summary", "已检索仓库证据")
+    summary = action.pop("summary", "已请求仓库材料")
     if (not isinstance(summary, str) or not summary.strip() or len(summary) > 480
             or redact(summary, reader.terms) != summary):
         raise MemoryRuleError("补读摘要无效。", "invalid_read_summary", "summary")
     result = await reader.execute(json.dumps(action, ensure_ascii=False))
+    if result.get("status") == "unavailable":
+        # Compression drops old results. Keep the negative evidence in its summary.
+        summary = f"该文件不可作为证据（{result['reason']}）。{summary}"[:480]
     record("read_result", count=len(result["items"]), incomplete=result.get("incomplete", False))
     paths = sorted({hit["path"] for hit in result["items"] if isinstance(hit, dict)})
     context.append_read(action=action, result=result, summary=summary, paths=paths)
@@ -33,20 +36,22 @@ async def follow_up_read(context, reader, action):
 
 
 class EvidenceReader:
-    def __init__(self, sandbox, directory, commit, files, terms):
+    def __init__(self, sandbox, directory, commit, files, terms, *, excluded=None):
         self.sandbox = sandbox
         self.directory = directory
         self.commit = commit
         self.files = MappingProxyType(files)
+        self.excluded = MappingProxyType(excluded or {})
         self.terms = terms
 
     @classmethod
     async def open(cls, sandbox, directory, commit, terms):
-        files = await source_tree(sandbox, directory, commit, terms)
-        return cls(sandbox, directory, commit, files, terms)
+        excluded = {}
+        files = await source_tree(sandbox, directory, commit, terms, excluded)
+        return cls(sandbox, directory, commit, files, terms, excluded=excluded)
 
     async def execute(self, raw: str) -> dict:
-        action = parse_read(raw, set(self.files))
+        action = parse_read(raw, set(self.files), excluded=self.excluded)
         # Only snapshot-validated relative paths. Never log a query or a rejected model path.
         path = getattr(action, "path", "-")
         if (not re.fullmatch(r"[\w./-]{1,240}", path) or _PRIVATE.search(path)
@@ -54,14 +59,26 @@ class EvidenceReader:
             path = "<redacted>"
         started = perf_counter()
         record("explore", action=action.action, path=path)
-        status = "failed"
+        status, reason = "failed", "-"
         try:
-            result = await self._execute(action)
-            status = "success"
+            if isinstance(action, ReadFile) and action.path in self.excluded:
+                result = self._unavailable(action, self.excluded[action.path])
+            else:
+                result = await self._execute(action)
+            status, reason = result.get("status", "success"), result.get("reason", "-")
             return result
         finally:
-            record("explore_end", action=action.action, status=status,
+            record("explore_end", action=action.action, status=status, reason=reason,
                    duration_ms=int((perf_counter() - started) * 1000))
+
+    def _unavailable(self, action, reason):
+        if reason not in EXCLUSION_REASONS:
+            raise MemoryRuleError("无法核验文件排除原因。", "snapshot_read_failed")
+        return {
+            "action": "read_file", "path": action.path, "status": "unavailable", "reason": reason,
+            "message": "该文件不可用，不能作为证据。请补读其他文件或根据已有证据出稿，可记录信息缺口。",
+            **self._result([], False),
+        }
 
     async def _execute(self, action):
         if isinstance(action, Directory):
@@ -106,10 +123,7 @@ class EvidenceReader:
                     raise MemoryRuleError("补读对象与固定提交不符。", "object_mismatch", "path")
                 result = json.loads(base64.b64decode(data, validate=True))
                 if result.get("excluded") and isinstance(action, ReadFile):
-                    reason = result.get("reason")
-                    if reason not in ("binary_file_excluded", "generated_file_excluded", "invalid_utf8"):
-                        reason = "file_excluded"
-                    raise MemoryRuleError("文件无法作为文本证据。", reason, "path")
+                    return self._unavailable(action, result.get("reason"))
                 incomplete |= result.get("incomplete", False)
                 for number, text in result["lines"]:
                     text = redact(text, self.terms)
