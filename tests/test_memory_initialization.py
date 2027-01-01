@@ -144,8 +144,16 @@ async def test_failure_keeps_old_documents_and_next_turn_retries(env):
     await env.store.aput(MEMORIES_NAMESPACE, env.key, {"content": "manual"})
     broken = response()
     broken["documents"][-1]["source_paths"] = ["lie.py"]
-    env.model.ainvoke.side_effect = [reply(broken), reply(response())]
+    still_invalid = reply({"action": "patch_plan", "patches": [{
+        "op": "replace", "path": "/documents/domain/users/source_paths", "value": ["lie.py"],
+    }]})
+    env.model.ainvoke.side_effect = [reply(broken), still_invalid, still_invalid, reply(response())]
     assert await env.service.ensure_initialized(env.session, env.runtime, "plan") == "unavailable"
+    assert env.model.ainvoke.await_count == 3
+    for attempt, call in enumerate(env.model.ainvoke.await_args_list[1:], 1):
+        correction = json.loads(call.args[0][1].content)["context"]["correction"]
+        assert correction["attempt"] == attempt
+        assert correction["allowed"] == {"/documents/domain/users/source_paths": "replace"}
     assert (await env.store.aget(MEMORIES_NAMESPACE, env.key)).value["content"] == "manual"
     async with env.db.session() as db:
         state = await dao.get_memory_state(db, repository_id=env.rid)
