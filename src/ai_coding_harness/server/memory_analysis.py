@@ -7,7 +7,7 @@ from pathlib import PurePosixPath
 
 from .memory_basis import PlanningBasis, PriorMemory
 from .memory_budget import Evidence, NodeContext
-from .memory_diagnostics import response_step
+from .memory_diagnostics import MemoryRuleError, response_step
 from .memory_evidence import EvidenceReader, follow_up_read
 from .memory_increment import change_materials
 from .memory_overview import _sources
@@ -121,7 +121,7 @@ def _validate_sources(plan: CheckedPlan, supplied: set[str]):
     for target in plan.targets.values():
         paths.update(target.spec.source_paths)
     if not paths <= supplied:
-        raise ValueError("规划引用了未提供正文的目标文件。")
+        raise MemoryRuleError("规划引用了未提供正文的目标文件。", "unprovided_source", "source_paths")
 
 
 async def analyze(
@@ -138,17 +138,21 @@ async def analyze(
     context, supplied = await _prepare(reader, basis, model, settings)
     while True:
         raw = await context.invoke()
-        with response_step("parse") as info:
+        with response_step("decode") as info:
             info.finish = context.finish
             action = decode_object(raw)
             if action.get("action") == "submit_plan":
+                info.step = "validate"
                 plan = parse_plan(
                     raw, paths=set(reader.files), previous=list(prior.documents),
                     changes=set().union(*basis.deletion_paths().values()),
                     terms=terms, require_full=basis.require_full,
                 )
+                info.step = "evidence"
                 _validate_sources(plan, supplied)
+                info.step = "validate"
                 basis.validate_actions(dict(plan.analysis.documents.entries()))
                 return plan
 
+            info.step = "explore"
             supplied.update(await follow_up_read(context, reader, action))

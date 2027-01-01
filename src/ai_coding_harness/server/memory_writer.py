@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-from ai_coding_harness.tools.memory import profile_fields
+from ai_coding_harness.tools.memory import MAX_FIELD, inspect_profile
 
 from .memory_budget import Evidence, NodeContext
 from .memory_diagnostics import MemoryRuleError, response_step
@@ -126,13 +126,20 @@ async def write_batch(ctx, commit, plan, batch, upstream) -> tuple[VerifiedDocum
     supplied = {item["path"] for item in context.data["materials"] if "excerpt" in item}
     while True:
         raw = await context.invoke()
-        with response_step("parse") as info:
+        with response_step("decode") as info:
             info.finish = context.finish
             payload = decode_object(raw)
             if "action" in payload:
+                info.step = "explore"
                 supplied.update(await follow_up_read(context, reader, payload))
                 continue
-            docs = parse_batch(raw, targets=targets, provided_paths=supplied, terms=ctx.terms)
-            if any(doc.kind == "profile" and profile_fields(doc.content)[1] for doc in docs):
-                raise ValueError("仓库基本信息格式无效。")
+            docs = parse_batch(raw, targets=targets, provided_paths=supplied, terms=ctx.terms, info=info)
+            info.step = "content"
+            for number, doc in zip(targets, docs, strict=True):
+                if doc.kind == "profile" and (issue := inspect_profile(doc.content)[1]):
+                    info.number = number
+                    raise MemoryRuleError(
+                        "仓库基本信息格式无效。", issue.reason, "content", issue.field,
+                        document_kind="profile", expected=MAX_FIELD, actual=issue.length,
+                    )
             return tuple(VerifiedDocument(**doc.model_dump(), verified_commit=commit) for doc in docs)

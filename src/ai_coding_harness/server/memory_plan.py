@@ -10,6 +10,7 @@ from pydantic import Field
 
 from ai_coding_harness.safety.redact import redact
 
+from .memory_diagnostics import MemoryRuleError, ResponseInfo
 from .memory_draft import _FOUNDATION, _REQUIRED, Document, _validate_entries
 from .memory_protocol import BatchPayload, PathText, Sources, WireModel, decode_object
 
@@ -212,19 +213,30 @@ def parse_plan(
 
 def parse_batch(
     raw: str, *, targets: dict[str, Target], provided_paths: set[str], terms: tuple[str, ...],
+    info: ResponseInfo | None = None,
 ) -> list[Document]:
     """Pass only the current sub-batch and paths actually supplied, including follow-up reads."""
+    info = info or ResponseInfo("schema")
+    info.numbers = tuple(targets)
+    info.step = "schema"
     payload = BatchPayload.validate_python(decode_object(raw))
     if not targets or payload.keys() != targets.keys():
-        raise ValueError("返回编号与当前出稿批次不匹配。")
+        info.step = "identity"
+        info.number = next((n for n in targets if n not in payload), "-")
+        reason = "missing_number" if info.number != "-" else "unexpected_number"
+        raise MemoryRuleError("返回编号与当前出稿批次不匹配。", reason, "number",
+                              expected=len(targets), actual=len(payload))
     docs = []
     for number, target in targets.items():
         kind, slug = target.key
         spec = target.spec
+        info.number = number
         body = payload[number]
         docs.append(Document(
             kind=kind, slug=slug, domain=spec.domain or "", title=spec.title or "",
             summary=spec.summary or "", content=body.content, source_paths=body.source_paths,
         ))
+    info.step = "evidence"
+    info.number = "-"
     _validate_entries(docs, provided_paths, terms)
     return docs

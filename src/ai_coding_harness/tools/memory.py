@@ -55,7 +55,11 @@ MAX_ARCHITECTURE = 2_000
 MAX_DOCUMENT = 10_000
 MAX_FIELD = 300
 
-BASIC_FIELDS = ("项目地址", "技术栈", "启动方式", "测试 / 构建", "已知约定")
+_PROFILE_KEYS = {
+    "项目地址": "project_url", "技术栈": "tech_stack", "启动方式": "startup",
+    "测试 / 构建": "test_build", "已知约定": "conventions",
+}
+BASIC_FIELDS = tuple(_PROFILE_KEYS)
 SAVE_KINDS = frozenset(
     {
         "profile",
@@ -112,7 +116,15 @@ def _checked(value: object, *, limit: int, what: str) -> tuple[str, str | None]:
     return text, None
 
 
-def profile_fields(body: str) -> tuple[dict[str, str], str | None]:
+@dataclass(frozen=True)
+class ProfileIssue:
+    message: str
+    reason: str
+    field: str
+    length: int | None = None
+
+
+def inspect_profile(body: str) -> tuple[dict[str, str], ProfileIssue | None]:
     fields: dict[str, str] = {}
     for line in body.splitlines():
         match = _PROFILE_FIELD.match(line)
@@ -120,16 +132,24 @@ def profile_fields(body: str) -> tuple[dict[str, str], str | None]:
             continue
         label = match.group("label").strip().replace("测试构建", "测试 / 构建")
         if label not in BASIC_FIELDS:
-            return {}, f"profile 不支持的字段「{label}」。只收：" + "、".join(BASIC_FIELDS)
+            return {}, ProfileIssue(
+                f"profile 不支持的字段「{label}」。只收：" + "、".join(BASIC_FIELDS),
+                "unknown_profile_label", "label",
+            )
         value, issue = _checked(
             match.group("value"), limit=MAX_FIELD, what=f"字段「{label}」"
         )
         if issue:
-            return {}, issue
+            return {}, ProfileIssue(issue, "field_too_long", _PROFILE_KEYS[label], len(match.group("value").strip()))
         fields[label] = value
     if not fields:
-        return {}, "profile 需要至少一个 `- **字段**：值`。"
+        return {}, ProfileIssue("profile 需要至少一个 `- **字段**：值`。", "missing_profile_fields", "profile")
     return fields, None
+
+
+def profile_fields(body: str) -> tuple[dict[str, str], str | None]:
+    fields, issue = inspect_profile(body)
+    return fields, issue.message if issue else None
 
 
 def _clean_list(value: list[str] | None, *, limit: int) -> tuple[str, ...]:

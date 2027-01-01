@@ -281,3 +281,42 @@ async def test_long_chain_and_no_implicit_parallelism(generate):
     result = await generate(response, write)
     assert len(result["draft"].documents) == 40
     assert len(result["batches"]) == 37
+
+
+@pytest.mark.parametrize(("case", "step", "reason", "number", "extra"), [
+    ("label", "content", "unknown_profile_label", "D001", "field=content.label"),
+    ("length", "content", "field_too_long", "D001", "expected_max=300 actual_length=301"),
+    ("empty", "content", "missing_profile_fields", "D001", "field=content.profile"),
+    ("missing", "identity", "missing_number", "D003", "expected_count=4 actual_count=3"),
+    ("extra", "identity", "unexpected_number", None, "expected_count=4 actual_count=5"),
+    ("paths", "schema", "too_long", "D002", "expected_max=20 actual_length=21"),
+    ("schema", "schema", "missing", "D004", "field=source_paths"),
+    ("evidence", "evidence", "unknown_source", "D002", "field=documents[1].source_paths"),
+])
+async def test_writer_diagnostics_identify_the_failing_document(generate, case, step, reason, number, extra):
+    async def invalid(fixed, data):
+        result = body(fixed)
+        if case == "label":
+            result["D001"]["content"] = "- **PRIVATE**：text"
+        elif case == "length":
+            result["D001"]["content"] = "- **技术栈**：" + "字" * 301
+        elif case == "empty":
+            result["D001"]["content"] = "PRIVATE"
+        elif case == "missing":
+            del result["D003"]
+        elif case == "extra":
+            result["D999"] = result["D001"]
+        elif case == "paths":
+            result["D002"]["source_paths"] = ["PRIVATE.py"] * 21
+        elif case == "schema":
+            del result["D004"]["source_paths"]
+        else:
+            result["D002"]["source_paths"] = ["PRIVATE.py"]
+        return result
+
+    result = await generate(plan(), invalid)
+    detail = result["batches"]["D001"].error
+    assert f"failure_step={step} " in detail and f"reason={reason} " in detail
+    assert extra in detail and "PRIVATE" not in detail and "D999" not in detail
+    if number:
+        assert f"document={number}" in detail

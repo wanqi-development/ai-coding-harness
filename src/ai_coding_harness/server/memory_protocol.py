@@ -10,12 +10,14 @@ from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, model_validator
 
 from ai_coding_harness.tools.memory import MAX_DOCUMENT
 
+from .memory_diagnostics import MemoryRuleError
+
 
 def _unique_object(pairs):
     result = {}
     for key, value in pairs:
         if key in result:
-            raise ValueError("JSON 对象包含重复键。")
+            raise MemoryRuleError("JSON 对象包含重复键。", "duplicate_key")
         result[key] = value
     return result
 

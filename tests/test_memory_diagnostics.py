@@ -43,7 +43,7 @@ async def test_failed_overview_logs_first_field_without_leaking_response_or_chan
     assert "string_pattern_mismatch" not in str(result)
     [record] = [r for r in caplog.records if "failure_stage=generate" in r.getMessage()]
     message = record.getMessage()
-    assert "error_type=ValidationError failure_step=parse" in message
+    assert "error_type=ValidationError failure_step=schema" in message
     assert "field=modules.<unknown> reason=string_pattern_mismatch error_count=1 finish_reason=stop" in message
     assert not record.exc_info and "PRIVATE" not in message and "app.py" not in message
     assert (await refresh(repo, turn))["details"]["reused"]
@@ -264,3 +264,18 @@ def test_stored_documents_still_require_all_foundation_identities(key, reason):
     with pytest.raises(ValueError) as caught:
         validate_documents(incomplete, ["app.py"], ())
     assert f"field=documents reason={reason} " in failure_detail(caught.value)
+
+
+@pytest.mark.parametrize(("raw", "reason"), [
+    ('{"PRIVATE": 1, "PRIVATE": 2}', "duplicate_key"),
+    ('{"PRIVATE":', "invalid_json"),
+])
+def test_decode_diagnostics_never_log_unknown_keys(raw, reason):
+    from ai_coding_harness.server.memory_diagnostics import response_step
+    from ai_coding_harness.server.memory_protocol import decode_object
+
+    with pytest.raises(ValueError) as error, response_step("decode"):
+        decode_object(raw)
+    detail = failure_detail(error.value)
+    assert "failure_step=decode" in detail and f"reason={reason} " in detail
+    assert "PRIVATE" not in detail

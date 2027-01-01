@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from typing import get_args
@@ -12,16 +13,21 @@ from pydantic_core import ErrorType
 
 _FIELDS = frozenset({
     "profile", "directory", "overview", "modules", "domains", "engineering", "evidence", "summary", "slug", "source_paths",
+    "tech_stack", "startup", "test_build", "conventions", "project_url", "label", "number",
+    "action", "path", "start_line", "end_line", "query", "limit",
     "documents", "kind", "title", "domain", "content", "paths", "delete", "upsert",
 })
 _ERRORS = frozenset(get_args(ErrorType))
 _FINISH = frozenset({"stop", "length", "max_tokens", "end_turn", "content_filter", "tool_calls"})
 _GROUPS = frozenset({"foundation", "business", "engineering"})
-_STEPS = frozenset({"summarize", "outline", "prepare", "request", "parse", "validate", "merge"})
+_STEPS = frozenset({"summarize", "outline", "prepare", "request", "parse", "validate", "merge",
+                    "decode", "schema", "identity", "content", "evidence", "explore", "correction"})
 _DOCUMENT_KINDS = frozenset({
     "profile", "directory", "architecture", "domain", "feature", "contract", "operation", "gaps", "risks",
 })
 _RULES = frozenset({
+    "duplicate_key", "missing_number", "unexpected_number", "unknown_profile_label",
+    "field_too_long", "missing_profile_fields", "unprovided_source",
     "unknown_source", "sensitive_summary", "duplicate_slug", "sensitive_slug",
     "evidence_too_large", "summary_not_reduced", "input_budget_exceeded",
     "read_budget_exceeded", "output_truncated",
@@ -58,6 +64,8 @@ class ResponseInfo:
     finish: str = "-"
     group: str = "-"
     document_kind: str = "-"
+    numbers: tuple[str, ...] = ()
+    number: str = "-"
 
     def observe(self, reply):
         metadata = getattr(reply, "response_metadata", None)
@@ -96,11 +104,13 @@ def response_step(step, *, group="-"):
 
 
 class MemoryRuleError(ValueError):
-    def __init__(self, message, reason, *location, document_kind="-"):
+    def __init__(self, message, reason, *location, document_kind="-", expected=None, actual=None):
         super().__init__(message)
         self.reason = reason
         self.location = location
         self.document_kind = document_kind
+        self.expected = expected
+        self.actual = actual
 
 
 def failure_detail(exc: BaseException) -> str:
@@ -111,7 +121,13 @@ def failure_detail(exc: BaseException) -> str:
     finish = info.finish if isinstance(info, ResponseInfo) and info.finish in _FINISH else "-"
     group = info.group if isinstance(info, ResponseInfo) and info.group in _GROUPS else "-"
     document = info.document_kind if isinstance(info, ResponseInfo) else "-"
+    numbers = info.numbers if isinstance(info, ResponseInfo) else ()
+    number = info.number if isinstance(info, ResponseInfo) else "-"
     location, reason, count = "-", "exception", 1
+    metrics = ""
+    if isinstance(exc, json.JSONDecodeError):
+        reason = "invalid_json"
+        metrics = f" line={exc.lineno} column={exc.colno}"
     if isinstance(exc, ValidationError):
         kind = "ValidationError"
         count = exc.error_count()
@@ -119,16 +135,38 @@ def failure_detail(exc: BaseException) -> str:
         if errors:
             first = errors[0]
             reason = first["type"] if first["type"] in _ERRORS else "validation_error"
-            location = _location(first["loc"])
+            parts = first["loc"]
+            if parts and parts[0] in numbers:
+                number, *parts = parts
+            location = _location(parts)
+            if reason in {"string_too_long", "too_long"} and numbers:
+                detail = exc.errors(include_url=False)[0]
+                limit = detail.get("ctx", {}).get("max_length")
+                value = detail.get("input")
+                if type(limit) is int and type(value) in (list, str):
+                    metrics = f" expected_max={limit} actual_length={len(value)}"
+            if step in {"decode", "validate"} and group == "-":
+                step = "schema"
     elif isinstance(exc, MemoryRuleError):
         kind = "MemoryRuleError"
+        if len(exc.location) >= 2 and exc.location[0] == "documents":
+            index = exc.location[1]
+            if type(index) is int and 0 <= index < len(numbers):
+                number = numbers[index]
         location = _location(exc.location)
+        if type(exc.expected) is int and type(exc.actual) is int:
+            if exc.reason == "field_too_long":
+                metrics = f" expected_max={exc.expected} actual_length={exc.actual}"
+            else:
+                metrics = f" expected_count={exc.expected} actual_count={exc.actual}"
         reason = exc.reason if exc.reason in _RULES else "rule_violation"
         document = exc.document_kind
     if type(document) is not str or document not in _DOCUMENT_KINDS:
         document = "-"
     context = f" group={group} document_kind={document}" if group != "-" or step == "merge" else ""
+    if number in numbers and re.fullmatch(r"D[0-9]{3}", number):
+        context += f" document={number}"
     return (
         f" error_type={kind} failure_step={step} field={location} reason={reason}"
-        f" error_count={count} finish_reason={finish}{context}"
+        f" error_count={count} finish_reason={finish}{context}{metrics}"
     )
