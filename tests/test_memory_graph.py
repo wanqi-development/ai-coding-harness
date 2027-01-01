@@ -17,7 +17,8 @@ from tests.test_memory_refresh import repo  # noqa: F401
 def previous(sha):
     return tuple(
         VerifiedDocument(kind=kind, slug=slug, source_paths=["app.py"],
-                         verified_commit=sha, content="old draft must stay local")
+                         verified_commit=sha,
+                         content="- **技术栈**：Python" if kind == "profile" else "old draft must stay local")
         for kind, slug in (("profile", ""), ("directory", ""),
                            ("architecture", "overview"), ("architecture", "modules"))
     )
@@ -93,6 +94,8 @@ async def test_same_commit_and_force_rebuild(repo):  # noqa: F811
     prior = PriorMemory(previous(repo.old))
     result = await run(repo, repo.old, plan("reuse"), prior=prior)
     assert not result["plan"].targets
+    assert repo.session.repo.web_url in result["draft"].documents[0].content
+    assert repo.session.repo.web_url not in prior.documents[0].content
     assert payload(repo)["context"]["changes"][repo.old]["paths"] == {}
     with pytest.raises(ValueError, match="完整规划"):
         await run(repo, repo.old, plan("reuse"), prior=prior, force=True)

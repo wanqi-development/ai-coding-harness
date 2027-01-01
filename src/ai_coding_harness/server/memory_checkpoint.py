@@ -79,14 +79,16 @@ class RepositoryCheckpoint:
                                         base_ref=self.base_ref, previous=self.previous)
             yield
 
-    async def begin(self, target: str, signature: str, *, force: bool) -> str | None:
+    async def begin(
+        self, target: str, signature: str, *, force: bool, legacy_signature: str | None = None,
+    ) -> str | None:
         async with self._writer():
             old = await self._read()
             if old and old.version >= self.version:
                 raise CheckpointLost("当前刷新权已被使用。")
             compatible = (
                 old and not force and old.base_ref == self.base_ref
-                and old.previous == self.previous and old.signature == signature
+                and old.previous == self.previous and old.signature in (signature, legacy_signature)
             )
             record = Record(
                 repository_id=self.repository_id, version=self.version, base_ref=self.base_ref,

@@ -160,6 +160,14 @@ def profile_fields(body: str) -> tuple[dict[str, str], str | None]:
     return fields, issue.message if issue else None
 
 
+def normalize_profile_url(body: str, project_url: str) -> str:
+    """Rebind a legacy profile to the trusted repository when reusing a draft."""
+    fields, issue = profile_fields(body)
+    if issue:
+        raise ValueError("仓库基本信息格式无效。")
+    return render_profile(project_url, {_PROFILE_KEYS[label]: value for label, value in fields.items()})
+
+
 def _clean_list(value: list[str] | None, *, limit: int) -> tuple[str, ...]:
     return tuple(str(item).strip() for item in (value or []) if str(item).strip())[:limit]
 

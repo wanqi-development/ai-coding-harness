@@ -48,7 +48,7 @@ class Progress(BaseModel):
     complete: bool = False
 
 
-def _signature(ctx):
+def _signature(ctx, *, legacy_profile=False):
     clients = [ctx.model]
     if isinstance(ctx.model, MemoryModel):
         clients = [ctx.model.client]
@@ -58,9 +58,18 @@ def _signature(ctx):
     for client in clients:
         name = getattr(client, "model_name", None) or getattr(client, "model", None)
         names.append(name if isinstance(name, str) else type(client).__name__)
+    instruction, writers = memory_writer._INSTRUCTION, memory_writer.WRITERS
+    if legacy_profile:
+        # Only the input protocol changed. Saved documents still contain rendered
+        # Markdown and must pass the normal commit, source and dependency checks.
+        instruction = "只为本批 template 中的编号写中文 Markdown 正文。" + instruction.partition("。")[2]
+        writers = {**writers, "foundation": (
+            "profile 每行按 - **字段**：值 写技术栈、启动方式、测试 / 构建、已知约定。"
+            "directory 写语义目录和入口，overview 写系统架构，modules 写模块职责及依赖。"
+        )}
     basis = [
         "repository-generation-v1", names, _SAFETY, memory_analysis._INSTRUCTION,
-        memory_writer._INSTRUCTION, memory_writer.WRITERS, Seed.capture(ctx.prior).model_dump(),
+        instruction, writers, Seed.capture(ctx.prior).model_dump(),
     ]
     return hashlib.sha256(json.dumps(basis, sort_keys=True).encode()).hexdigest()
 
@@ -145,7 +154,9 @@ async def prepare_generation(ctx, commit, force):
     checkpoint = ctx.checkpoint
     prior, plan, results = ctx.prior, None, {}
     if checkpoint:
-        raw = await checkpoint.begin(commit, _signature(ctx), force=force)
+        raw = await checkpoint.begin(
+            commit, _signature(ctx), force=force, legacy_signature=_signature(ctx, legacy_profile=True),
+        )
         if raw:
             try:
                 old, seed, checked, valid, available = await _restore(ctx, raw)

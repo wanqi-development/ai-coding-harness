@@ -164,3 +164,36 @@ async def test_recheck_batches_and_discard_incompatible_results(repo, saver):  #
         assert (await generate(repo, retry, calls, force=force))["draft"]
         assert sorted(calls) == ["analysis", "contract", "profile"]
         await finish(retry)
+
+
+async def test_prior_profile_protocol_keeps_valid_siblings_and_rebinds_url(repo, saver, monkeypatch):  # noqa: F811
+    from ai_coding_harness.server import memory_writer
+
+    cp = await attempt(repo, saver)
+    with monkeypatch.context() as old:
+        old.setattr(memory_writer, "_INSTRUCTION", (
+            "只为本批 template 中的编号写中文 Markdown 正文。每轮只返回一个 JSON 对象。\n"
+            + memory_writer._INSTRUCTION.split("\n", 1)[1]
+        ))
+        old.setitem(memory_writer.WRITERS, "foundation", (
+            "profile 每行按 - **字段**：值 写技术栈、启动方式、测试 / 构建、已知约定。"
+            "directory 写语义目录和入口，overview 写系统架构，modules 写模块职责及依赖。"
+        ))
+        await generate(repo, cp, [], fail=True)
+        legacy = await cp._read()
+
+    def old_profile(raw):
+        saved = Progress.model_validate_json(raw)
+        saved.batches["D001"].documents[0].content = "- **项目地址**：https://forged.invalid\n- **技术栈**：Python"
+        return saved.model_dump_json()
+
+    await cp.update(old_profile)
+    await finish(cp)
+    retry = await attempt(repo, saver)
+    calls = []
+    result = await generate(repo, retry, calls)
+    assert calls == ["contract"]
+    assert (await retry._read()).signature != legacy.signature
+    profile = result["draft"].documents[0]
+    assert profile.content == f"- **项目地址**：{repo.session.repo.web_url}\n- **技术栈**：Python"
+    await finish(retry)

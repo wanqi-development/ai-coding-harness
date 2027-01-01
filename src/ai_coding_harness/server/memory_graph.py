@@ -12,6 +12,7 @@ from langgraph.runtime import Runtime
 from langgraph.types import Send
 
 from ai_coding_harness.config import Settings
+from ai_coding_harness.tools.memory import normalize_profile_url
 
 from .memory_basis import DocumentLink, PriorMemory, publication_links
 from .memory_checkpoint import RepositoryCheckpoint
@@ -158,7 +159,13 @@ async def _merge(state, ctx):
     expected = [key for key, op in plan.analysis.documents.entries() if not isinstance(op, Delete)]
     if set(expected) != available.keys():
         raise ValueError("出稿结果与最终文档清单不一致。")
-    ordered = [available[key] for key in expected]
+    ordered = []
+    for key in expected:
+        doc = available[key]
+        if doc.kind == "profile":
+            content = normalize_profile_url(doc.content, ctx.project_url)
+            doc = doc.model_copy(update={"content": content})
+        ordered.append(doc)
     paths = await source_tree(ctx.sandbox, ctx.directory, commit, ctx.terms)
     draft = VerifiedDraft(documents=validate_documents(ordered, paths, ctx.terms))
     if ctx.checkpoint:
