@@ -5,7 +5,7 @@ import logging
 from unittest.mock import AsyncMock
 
 from ai_coding_harness.server import repository_memory
-from ai_coding_harness.server.memory_publication import read_publication
+from ai_coding_harness.server.memory_publication import intact, read_publication
 from tests.test_manual_memory import refresh, unbound
 from tests.test_memory_graph import plan
 from tests.test_memory_initialization import env, reply  # noqa: F401
@@ -258,3 +258,50 @@ async def test_forced_plan_exhaustion_retains_publication_and_safe_failure(repo,
                   "plan_correction_end", "plan_correction_exhausted"):
         assert f"event={event}" in caplog.text
     assert "field=documents.foundation.profile.summary" in caplog.text
+
+
+async def test_plan_patch_fixes_multiple_errors_before_any_writer(repo, saver, caplog):  # noqa: F811
+    caplog.set_level(logging.INFO, logger=repository_memory.__name__)
+    repo.service.checkpointer = saver
+    repo.service.model_for = lambda *_: repo.model
+    repo.model.model_name = "local"
+    calls = []
+
+    async def respond(messages, **kwargs):
+        fixed = json.loads(messages[1].content)["context"]
+        if "template" in fixed:
+            calls.append("draft")
+            return reply(body(fixed))
+        if "correction" in fixed:
+            calls.append("patch")
+            instruction = fixed["correction"]
+            assert instruction["mode"] == "patch" and instruction["attempt"] == 1
+            assert instruction["allowed"] == {
+                "/documents/contract/user-login/title": "replace",
+                "/documents/contract/user-login/summary": "replace",
+            }
+            return reply({"action": "patch_plan", "patches": [
+                {"op": "replace", "path": "/documents/contract/user-login/title", "value": "登录"},
+                {"op": "replace", "path": "/documents/contract/user-login/summary", "value": "登录契约"},
+            ]})
+        calls.append("plan")
+        initial = plan()
+        initial["documents"]["contract"]["user-login"] = {
+            **spec(), "title": "rejected-title" * 12, "summary": "rejected-summary" * 15,
+        }
+        return reply(initial)
+
+    repo.model.ainvoke.side_effect = respond
+    result = await refresh(repo, unbound(repo), force_rebuild=True)
+    assert result["updated"] and result["progress"]["completed"] == 5
+    assert calls == ["plan", "patch", "draft", "draft"]
+    assert "rejected-" not in caplog.text
+    for name in ("summary", "title"):
+        assert f"field=documents.contract.user-login.{name} reason=string_too_long" in caplog.text
+    publication = await read_publication(repo.store, repo.key, repo.rid)
+    assert await intact(repo.store, publication, repo.key)
+    contract, = [d for d in publication.draft.documents if d.kind == "contract"]
+    assert (contract.title, contract.summary) == ("登录", "登录契约")
+    assert await saver.aget_tuple({"configurable": {
+        "thread_id": f"repository-memory:{repo.rid}", "checkpoint_ns": "",
+    }}) is None
