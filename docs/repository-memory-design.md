@@ -66,7 +66,11 @@ flowchart TD
 
 ## 固定快照与文档身份
 
-程序过滤敏感路径、生成物和非普通文件，优先选择变更文件和项目入口。分析节点初始最多选取 80 个文件，单份摘录最多 32 KiB。节点可在同一提交内浏览目录、检索路径和源码、按行补读。工具响应和探索消息留在节点上下文内。
+程序先排除敏感路径、非普通文件及不允许读取的路径，再按固定提交的 Git 对象分批检查内容。每批最多 512 个不同对象，只传回可读性标志。单次刷新按对象 ID 复用预检结果。生成文件、二进制文件、无效 UTF-8 和空白文件不进入可用源码清单、初始摘录、目录浏览或搜索结果。
+
+直接补读路径已经过安全核验、但内容被排除的文件时，返回 `status=unavailable`、原因、固定提交和空结果。分析及出稿节点可改读其他文件或基于已有证据说明信息缺口。该次请求仍占用轮次和 Token 预算，压缩历史后保留不可用原因，不增加可引用的来源。路径越界、未经核验、沙箱命令失败及对象不匹配仍按错误处理。
+
+取材优先选择变更文件和项目入口。分析节点初始最多选取 80 个文件，单份摘录最多 32 KiB。节点可在同一提交内浏览目录、检索路径和源码、按行补读。工具响应和探索消息留在节点上下文内。
 
 规划中的 `foundation` 必须包含 `profile`、`directory`、`overview` 和 `modules`。前两项为同名类型，后两项分别写入 `architecture/overview.md` 和 `architecture/modules.md`。动态文档以语义 slug 为键，例如 `contract.login-api` 对应 `contracts/login-api.md`。出稿响应只按程序分配的编号提交 `content` 和 `source_paths`，程序按编号还原类型、slug 和领域。规划键非法、编号缺失、重复或返回额外身份字段时不得发布。
 
@@ -161,7 +165,7 @@ flowchart TD
 - `trigger` 区分首次、轮首和手动请求。`duration_ms` 包含排队耗时。先看 `status`、`failure_stage`，再按 `node`、`batch` 和 `event=node_failure` 定位。生成阶段沿用 `generate` 和 `revise`，通过节点名区分分析、各类出稿和合并。
 - `event=model` 记录主备路由、尝试次数、耗时和 Token 用量，未返回的计数为 `unknown`。禁止写入敏感路径、检索原文、凭据、代码、原始响应或原始异常。
 - 出稿失败先看 `failure_step` 和 `reason`。例如 `decode / duplicate_key` 表示 JSON 重复键，`identity / missing_number` 表示缺少编号，`content / field_too_long` 只报告字段、长度和上限。能定位到已规划文档时，`document` 给出出错编号，`batch` 仍是该批首个编号。类型和来源错误分别检查 `schema` 与 `evidence`。
-- 按同一个刷新、节点和批次关联 `event=explore`、`event=explore_end` 与 `event=node_failure`。仅对通过快照及日志安全检查的补读路径记录相对路径。被拒绝的请求不打印原路径。可用 `generated_file_excluded`、`binary_file_excluded`、`invalid_utf8` 区分不可读取的原因。
+- 按同一个刷新、节点和批次关联 `event=explore`、`event=explore_end` 与 `event=node_failure`。仅对通过快照及日志安全检查的补读路径记录相对路径。被拒绝的请求不打印原路径。在 `event=explore_end` 中按 `generated_file_excluded`、`binary_file_excluded`、`invalid_utf8` 和 `empty_file` 区分不可读取的原因。返回 `unavailable` 时节点可以继续，无需出现 `node_failure`。
 - 手动失败查看 `details.stage`、`timed_out`、`base_ref`、`target_sha`、`previous_available` 和 `reused`。旧版可用性为空表示尚未核实。发布或确认中断时只报告未确认，下一轮先核对回执。
 
 参见[记忆模板](repo-memory-template.md)、[验收清单](repository-memory-acceptance.md)与[工作区设计](task-workspace-design.md)。
