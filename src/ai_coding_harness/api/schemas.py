@@ -176,19 +176,20 @@ class MemoryDocumentRef(BaseModel):
 
 
 class MemoryDocumentSnapshot(BaseModel):
-    path: str
-    content: str
+    """Read-only publication metadata. No internal generation number is exposed."""
 
-
-class MemorySnapshot(BaseModel):
-    """仓库记忆主索引与按需文档目录。
-
-    ``content`` 为 ``None`` ＝ 这个仓库**还没写过**记忆 —— 与「写过一个空文件」是两件事，
-    前端据此显示空态而不是一片空白。
-    """
-
+    status: Literal["empty", "initializing", "ready", "refreshing", "stale", "conflict", "unavailable"]
+    notice: str
     path: str
     content: str | None = None
+    base_ref: str | None = None
+    commit_sha: str | None = None
+    refreshed_at: datetime | None = None
+
+
+class MemorySnapshot(MemoryDocumentSnapshot):
+    """Index and catalog from one verified publication."""
+
     documents: list[MemoryDocumentRef] = Field(default_factory=list)
 
 

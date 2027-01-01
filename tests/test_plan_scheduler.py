@@ -38,7 +38,11 @@ def test_transitive_blocking_and_stalled_stage():
     }
     assert not result.stalled
     rows[4]["status"] = rows[5]["status"] = "done"
-    assert schedule(rows, limit=1, max_retries=1, binding=1).stalled
+    local = schedule(rows, limit=1, max_retries=1, binding=1)
+    assert not local.ready and not local.stalled
+    assert schedule(rows, limit=1, max_retries=1, binding=2).ready == ["UI"]
+    rows[3]["status"] = "done"
+    assert schedule(rows, limit=1, max_retries=1, binding=2).stalled
     retry = schedule(rows, limit=1, max_retries=2, binding=1)
     assert retry.retryable == ["A"] and not retry.stalled
 
@@ -48,7 +52,7 @@ def test_transitive_blocking_and_stalled_stage():
 ])
 def test_capacity_and_resource_decisions(enabled, cap, system, effective):
     plan = SimpleNamespace(parallel_execution=enabled, max_parallelism=cap)
-    settings = SimpleNamespace(plan_max_parallelism=system, plan_step_max_retries=1)
+    settings = SimpleNamespace(plan_max_parallelism=system, plan_step_max_failures=2)
     result = _schedule(plan, [step("A", "running"), step("B", read=["A"]), step("C")], settings, 1)
     assert result.limit == effective
     assert result.states["B"] == "waiting_resource"

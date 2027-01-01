@@ -4,15 +4,13 @@ import json
 import logging
 import re
 from collections.abc import Mapping
-from datetime import UTC, datetime
 from typing import Any
 
 from sqlalchemy import select
 from sqlalchemy.dialects.postgresql import insert
 
 from ai_coding_harness.db import Database, dao
-from ai_coding_harness.db.dao import structured_plans as structured
-from ai_coding_harness.db.models import Plan, SessionRecord, SessionRecordDetail
+from ai_coding_harness.db.models import SessionRecord, SessionRecordDetail
 from ai_coding_harness.safety.redact import (
     redact,
 )
@@ -36,11 +34,6 @@ from .common import (
 )
 
 _FENCE = re.compile(r"^```(?:json)?\s*|\s*```$", re.IGNORECASE)
-_CONFIRM_PLAN = re.compile(
-    r"(?:确认实施|开始实施|按方案实施|按方案执行|(?P<resume>继续实施|续跑方案))"
-    r"(?:[ \t]*#(?P<plan_id>[1-9][0-9]{0,17}))?"
-    r"(?:[,，][ \t]*重试步骤[ \t]+[A-Za-z][A-Za-z0-9_-]{0,31})?[。！!]?"
-)
 
 
 def _parse_pr_summaries(text: str) -> dict[int, PrMemorySummary]:
@@ -75,6 +68,11 @@ class TurnRecords:
 
     def __init__(self, *, database: Database) -> None:
         self._db = database
+
+    async def output_snapshot(self, session: Session, run_id: str) -> dict[str, Any] | None:
+        from ai_coding_harness.server.output_snapshot import assistant_record
+
+        return await assistant_record(self._db, session.db_id, run_id)
 
     async def record(
         self,
@@ -166,38 +164,6 @@ class TurnRecords:
             logger.exception("写入本轮累计快照失败：run_id=%s", run_id)
             return None
 
-    async def record_plan_once(self, session: Session, plan: dict[str, Any]) -> None:
-        """把「方案已生成」写进聊天流（``type='plan'``），**同一份方案只写一条**。
-
-        方案发布后会多次更新步骤进度和整体状态；每次改都追加一条记录，
-        聊天流就会变成「方案已更新」的流水。所以按 ``plan_id`` 去重，判据放在库里
-        （``dao.plan_record_exists``）—— 一次新的运行里内存标记从零起步，只靠内存会重复写。
-
-        记录里存**方案全文**：前端那条链接点开就地展开，不必再补一次请求；刷新页面走
-        ``/records`` 拿到的也是同一份内容。
-        """
-        plan_id = int(plan["plan_id"])
-        try:
-            async with self._db.session() as db:
-                if await dao.plan_record_exists(db, session_id=session.db_id, plan_id=plan_id):
-                    return
-        except Exception:
-            logger.exception("查方案记录失败（不影响主流程）")
-            return
-        await self.record(
-            session,
-            type="plan",
-            summary=plan.get("title") or "实施计划",
-            ref_id=plan_id,
-            content=plan.get("content"),
-            extra={
-                "plan_id": plan_id,
-                "status": plan.get("status"),
-                "steps": plan.get("steps") or [],
-                **({"format_version": plan["format_version"]} if "format_version" in plan else {}),
-            },
-        )
-
     async def record_interrupted(
         self,
         session: Session,
@@ -211,7 +177,7 @@ class TurnRecords:
         closing: str | None = None,
         extra: Mapping[str, Any] | None = None,
         usage: dict[str, Any] | None = None,
-        changes: Mapping[str, Any] | None = None,
+        deliveries: list[dict] | None = None,
         elapsed_ms: int | None = None,
     ) -> None:
         """一轮跑到一半断了：把已产出的部分补一条记录，别让它在历史里凭空消失。
@@ -247,10 +213,8 @@ class TurnRecords:
             fields["usage"] = usage
         if elapsed_ms is not None:
             fields["elapsed_ms"] = max(0, int(elapsed_ms))
-        if changes is not None:
-            # 中止前已经建成的 PR 仍要展示改动（2026-10-20：reviewer 触发循环守卫后
-            # 整块「本轮改动」消失，用户以为功能没了）
-            fields["changes"] = changes
+        if deliveries:
+            fields["deliveries"] = deliveries
         if has_todos or progress:
             # 有 parts 时前端按 parts 回放、content 整段被忽略，标记得补进块序列尾部
             fields["parts"] = [
@@ -279,103 +243,14 @@ class TurnRecords:
         except Exception:
             logger.exception("写会话标题失败（不影响主流程）")
 
-    async def plan_snapshot(self, session: Session, *, plan_id: int | None = None) -> dict[str, Any] | None:
-        """读取正在更新的方案，未指定时才取会话最新可见方案。"""
+    async def plan_snapshot(self, session: Session, *, plan_id: int) -> dict[str, Any] | None:
+        """仅按本轮方案编号读取收尾回执所需的快照。"""
         try:
             async with self._db.session() as db:
-                if plan_id is None:
-                    plan = await dao.get_latest_plan(db, session_id=session.db_id)
-                else:
-                    plan = await dao.get_plan(db, session_id=session.db_id, plan_id=plan_id)
-                    if plan is not None and plan.status in {"draft", "closed", "superseded"}:
-                        return None
-                return None if plan is None else await load_plan_payload(db, plan)
+                plan = await dao.get_plan(db, session_id=session.db_id, plan_id=plan_id)
+                if plan is None or plan.status in {"draft", "closed", "superseded"}:
+                    return None
+                return await load_plan_payload(db, plan)
         except Exception:
             logger.exception("读方案失败（不影响主流程）")
             return None
-
-    async def confirm_requested_plan(self, session: Session, message: str) -> int | None:
-        """Only an explicit user message can authorize a published structured plan."""
-        match = _CONFIRM_PLAN.fullmatch(message.strip())
-        if match is None:
-            return None
-        requested = int(match["plan_id"]) if match["plan_id"] else None
-        return await self.confirm_plan_target(session, requested, resume=bool(match["resume"]))
-
-    async def confirm_plan_target(
-        self,
-        session: Session,
-        requested: int | None,
-        *,
-        resume: bool = False,
-    ) -> int | None:
-        """Validate a structured selection against this session and its plan state."""
-        async with self._db.session() as db:
-            if requested is None:
-                candidates = (
-                    await db.scalars(
-                        select(Plan)
-                        .where(
-                            Plan.session_id == session.db_id,
-                            Plan.status.in_(
-                                ("pending", "executing", "failed", structured.AWAITING_CONFIRMATION)
-                            ),
-                        )
-                        .order_by(Plan.id.desc())
-                        .limit(2)
-                    )
-                ).all()
-                if len(candidates) > 1:
-                    ids = "、".join(f"#{candidate.id}" for candidate in candidates)
-                    command = "续跑方案" if resume else "确认实施"
-                    raise ValueError(
-                        f"本会话有多个未结束的方案（例如 {ids}），请回复「{command} #方案编号」。"
-                    )
-                plan = candidates[0] if candidates else None
-            else:
-                plan = await dao.get_plan(db, session_id=session.db_id, plan_id=requested)
-            if plan is None:
-                if requested is not None:
-                    raise ValueError(f"没有找到本会话的方案 #{requested}。")
-                return None
-            # This is a new user turn admitted by the session run lock. Approval resumes
-            # use a separate entry point. Keep running steps so the coder can verify and
-            # finish the existing attempt without discarding its work or evidence.
-            if plan.status == "executing":
-                return plan.id
-            if resume and plan.status == structured.AWAITING_CONFIRMATION:
-                raise ValueError(f"方案 #{plan.id} 正在等待确认，请回复「确认实施 #{plan.id}」。")
-            if getattr(plan, "format_version", 1) != structured.STRUCTURED_FORMAT:
-                if requested is None:
-                    return None
-                if plan.status == "pending":
-                    return plan.id
-                raise ValueError(f"方案 #{plan.id} 当前不可实施，状态为 {plan.status}。")
-            if plan.status == "failed":
-                if resume:
-                    raise ValueError(
-                        f"方案 #{plan.id} 已失败，resume 不会重置失败步骤。"
-                        '若用户已授权按原方案重试，本轮直接重新调用 openWorkTask，保留原目标和授权范围，'
-                        '改传 operation="execute"。'
-                        "绑定成功后方案自动进入 executing，再派 Coder。不要用 updatePlanStatus 代替重试。"
-                        "若需修改方案，请先用 create_plan 修正。未获重试授权时先向用户确认。"
-                    )
-                if not await structured.lock_structured_plan(
-                    db,
-                    session_id=session.db_id,
-                    plan_id=plan.id,
-                    statuses=("failed",),
-                ):
-                    raise ValueError(f"方案 #{plan.id} 状态已变化，请重新核对。")
-                now = datetime.now(UTC).isoformat()
-                for step in await structured.list_plan_steps(db, plan.id):
-                    if step.status == "failed":
-                        structured.reset_failed_step(step, reset_at=now)
-                plan.status = "pending"
-                plan.started_at = plan.finished_at = plan.parallel_validation = None
-                return plan.id
-            if plan.status == "pending":
-                return plan.id
-            if await structured.confirm_plan(db, session_id=session.db_id, plan_id=plan.id):
-                return plan.id
-            raise ValueError(f"方案 #{plan.id} 当前不可确认或续跑，状态为 {plan.status}。")

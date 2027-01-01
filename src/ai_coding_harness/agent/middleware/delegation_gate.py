@@ -40,9 +40,12 @@ from langchain.agents.middleware import AgentMiddleware, ToolCallRequest
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from langgraph.types import Command
 
+from ai_coding_harness.agent.coder_target import CoderTarget, TaskGrant, active_coder_target
 from ai_coding_harness.agent.middleware.base import MiddlewareContext, MiddlewareProvider
-from ai_coding_harness.agent.turn_context import current_plan, current_task
+from ai_coding_harness.agent.turn_context import current_plan, current_task, current_turn
 from ai_coding_harness.core.stream import TASK_TOOL, TODO_TOOL, subagent_name
+from ai_coding_harness.core.tool_errors import tool_error
+from ai_coding_harness.db import Database
 from ai_coding_harness.observability.logging import MAIN_AGENT
 
 logger = logging.getLogger(__name__)
@@ -50,6 +53,13 @@ logger = logging.getLogger(__name__)
 
 class DelegationGateMiddleware(AgentMiddleware, MiddlewareProvider):
     """主控专用：每次 ``task`` 之前都必须有一段新的 ``write_todos``。"""
+
+    def __init__(self, database: Database | None = None):
+        self._database = database
+
+    @classmethod
+    def build(cls, context: MiddlewareContext) -> DelegationGateMiddleware:
+        return cls(context.services.database)
 
     @classmethod
     def should_load(cls, context: MiddlewareContext) -> bool:
@@ -65,37 +75,26 @@ class DelegationGateMiddleware(AgentMiddleware, MiddlewareProvider):
         if name != TASK_TOOL:
             return await handler(request)
 
-        messages = _messages(request.state)
-        if not messages:
-            logger.debug("委派闸门：拿不到消息历史，按直通处理（只应出现在脚本/单测）")
-            return await handler(request)
+        role = subagent_name(call.get("args"))
+        if role == "coder" and (reason := _coder_binding_error()):
+            return ToolMessage(
+                content=reason, name=name, tool_call_id=call.get("id") or "", status="error",
+            )
 
-        if not _todo_updated_since_boundary(messages, str(call.get("id") or "")):
+        messages = _messages(request.state)
+        if messages and not _todo_updated_since_boundary(messages, str(call.get("id") or "")):
             logger.warning(
                 "委派闸门拦下 `task`：这一段还没有新的 `write_todos`，不派子智能体",
                 extra={"agent": MAIN_AGENT},
             )
             return ToolMessage(
-                content=(
-                    "派子智能体之前要先更新 `write_todos`：第一次派发前写一份本轮清单；"
-                    "之后每次子智能体返回、再派下一个之前，先把刚完成的那一步标成 "
-                    "completed、把下一步标成 in_progress。本次 `task` 未执行。"
-                ),
+                content=tool_error("TODO_REQUIRED", "当前委派缺少本阶段最新的待办清单。"),
                 name=name,
                 tool_call_id=call.get("id") or "",
                 status="error",
             )
 
-        role = subagent_name(call.get("args"))
-        state = current_plan()
         if role == "coder":
-            if state is not None and state.awaiting_confirmation_id is not None:
-                return ToolMessage(
-                    content=f"方案 #{state.awaiting_confirmation_id} 等待用户确认，本轮未派发 coder。",
-                    name=name,
-                    tool_call_id=call.get("id") or "",
-                    status="error",
-                )
             current_call_id = str(call.get("id") or "")
             if any(
                 isinstance(message, AIMessage)
@@ -107,29 +106,52 @@ class DelegationGateMiddleware(AgentMiddleware, MiddlewareProvider):
                 for message in messages
             ):
                 return ToolMessage(
-                    content="规划与实施不能在同一次委派中开始，请先等待 planner 返回并核对方案是否已确认。",
+                    content=tool_error("INVALID_TOOL_BATCH", "规划与实施不能在同一次委派中开始。"),
                     name=name,
                     tool_call_id=current_call_id,
                     status="error",
                 )
-            task = current_task()
-            if task is None or task.task_id is None:
-                logger.warning(
-                    "委派闸门拦下 coder：本轮尚未绑定代码任务",
-                    extra={"agent": MAIN_AGENT},
-                )
+            try:
+                turn = current_turn()
+                target = TaskGrant.capture(turn) if turn.opened_task else CoderTarget.capture(turn)
+                if self._database is not None:
+                    await target.verify(self._database, turn.session)
+                    if target != type(target).capture(turn):
+                        raise ValueError("核验期间委派目标已变化。")
+            except ValueError as exc:
                 return ToolMessage(
-                    content=(
-                        "派 coder 前必须先调用 `openWorkTask` 绑定当前代码任务。"
-                        "如果已有未完成任务，本次需求属于新任务时不要继续写代码；"
-                        "先向用户说明需要完成当前任务并合并 PR。"
-                    ),
-                    name=name,
-                    tool_call_id=call.get("id") or "",
-                    status="error",
+                    content=tool_error("TARGET_MISMATCH", str(exc)), name=name, tool_call_id=current_call_id, status="error",
                 )
-
+            token = active_coder_target.set(target)
+            try:
+                return await handler(request)
+            finally:
+                active_coder_target.reset(token)
         return await handler(request)
+
+
+def _coder_binding_error() -> str | None:
+    turn = current_turn()
+    if turn and turn.task_closed:
+        return tool_error("TASK_CLOSED", "任务已结束。")
+    state = current_plan()
+    if state is not None and state.awaiting_confirmation_id is not None:
+        return tool_error("PLAN_CONFIRMATION_REQUIRED", f"方案 #{state.awaiting_confirmation_id} 等待用户确认，本轮未派发 coder。")
+    if turn and turn.opened_task and turn.task_id:
+        opened = turn.opened_task
+        if opened.get("plan_status") in {"pending", "failed"} and (
+            state.confirmed_plan_id != opened.get("plan_id") and not any(
+                row["prepared"] for row in opened["repositories"]
+            )
+        ):
+            return tool_error("PLAN_CONFIRMATION_REQUIRED", "请在用户授权实施后按方案编号打开任务。")
+        return None
+    task = current_task()
+    if task is None or task.task_id is None:
+        return tool_error("TASK_REQUIRED", "当前操作需要绑定代码任务。")
+    if task.operation == "verify":
+        return tool_error("PLAN_READ_ONLY", "当前仅授权 verify 验证，本轮未派发 coder。")
+    return None
 
 
 def _messages(state: Any) -> list[Any]:

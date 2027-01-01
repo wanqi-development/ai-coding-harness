@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import os
 import posixpath
+import re
 import shlex
 from dataclasses import dataclass
 from typing import Literal
@@ -98,8 +99,8 @@ def _skip_prefix(tokens: tuple[str, ...]) -> tuple[str, ...]:
 def _nested_commands(segment: str) -> list[str]:
     tokens = _skip_prefix(_tokens(segment))
     if not tokens:
-        return []
-    if tokens[0] in {"sh", "bash", "zsh", "dash"} and "-c" in tokens[1:]:
+        return [segment]
+    if posixpath.basename(tokens[0]) in {"sh", "bash", "zsh", "dash"} and "-c" in tokens[1:]:
         index = tokens.index("-c", 1)
         if index + 1 < len(tokens):
             return [tokens[index + 1]]
@@ -108,7 +109,7 @@ def _nested_commands(segment: str) -> list[str]:
 
 def _parse_git(segment: str) -> _ParsedGit | None:
     tokens = _skip_prefix(_tokens(segment))
-    if not tokens or posixpath.basename(tokens[0]) != "git":
+    if not tokens or tokens[0] not in {"git", "/usr/bin/git", "/bin/git"}:
         return None
     index = 1
     prefix: list[str] = ["git"]
@@ -207,165 +208,108 @@ def _approval(
     )
 
 
+def _push(args: tuple[str, ...], branch: str | None, protected: set[str]) -> GitPolicyDecision:
+    refs = [arg for arg in args if not arg.startswith("-")]
+    options = [arg for arg in args if arg.startswith("-")]
+    lease = "--force-with-lease" in options
+    if any(opt in {"-f", "--force"} for opt in options) or any(ref.startswith("+") for ref in refs):
+        return _deny("禁止裸强推", action="push", risk="force_push")
+    if (len(refs) != 2 or refs[0] != "origin"
+            or any(opt not in {"--force-with-lease", "--porcelain", "--dry-run", "-n", "-v", "--verbose"}
+                   for opt in options)):
+        return _deny("仅允许向 origin 显式推送一个任务分支，禁止删除、批量推送或设置上游", action="push")
+    source, separator, target = refs[1].partition(":")
+    target = (target if separator else source).removeprefix("refs/heads/")
+    if (not branch or target != branch or _is_protected(target, protected)
+            or source not in {branch, "refs/heads/" + branch, "HEAD"}
+            or any(c in refs[1] for c in "$\x60*?[]{}~\\") or (source == "HEAD" and not separator)):
+        return _deny("推送必须从当前任务分支或 HEAD 指向登记的任务分支", action="push")
+    if lease:
+        return _approval("将强制更新远端任务分支", action="push", risk="force_push", targets=(branch,))
+    return GitPolicyDecision("allow", "push")
+
+
+def _query(action: str, args: tuple[str, ...]) -> bool:
+    if any(arg.startswith(("--output", "--ext-diff", "--textconv", "--open-files-in-pager")) for arg in args):
+        return False
+    if action == "worktree":
+        return args[:1] == ("list",)
+    if action == "branch":
+        if (len(args) == 2 and args[0] in {"--merged", "--no-merged", "--contains", "--no-contains"}
+                and not args[1].startswith("-")):
+            return True
+        return all(arg in {"--show-current", "--list", "-l", "-a", "-r", "-v", "-vv", "--all", "--remotes",
+                           "--merged", "--no-merged", "--contains", "--no-contains"}
+                   or arg.startswith(("--format=", "--sort="))
+                   or ("--list" in args and not arg.startswith("-")) for arg in args)
+    if action == "remote":
+        return not args or args == ("-v",) or args[0] in {"get-url", "show"}
+    if action == "config":
+        return (args in {("--list",), ("-l",)} or
+                (len(args) == 2 and args[0] in {"--get", "--get-all", "--get-regexp"} and not args[1].startswith("-")))
+    if action == "symbolic-ref":
+        return args in {("HEAD",), ("-q", "HEAD"), ("--short", "HEAD"), ("--quiet", "HEAD")}
+    if action == "tag":
+        return not args or (args[0] in {"-l", "--list"} and all(not a.startswith("-") for a in args[1:]))
+    if action == "reflog":
+        return not args or args[0] == "show"
+    return action in {
+        "status", "diff", "log", "show", "rev-parse", "ls-files", "diff-tree",
+        "blame", "ls-tree", "rev-list", "shortlog", "describe", "merge-base",
+        "show-ref", "cat-file", "grep", "name-rev", "for-each-ref", "diff-index", "diff-files",
+        "check-ignore", "check-attr", "version", "whatchanged", "count-objects",
+    }
+
+
 def _evaluate_parsed(
     parsed: _ParsedGit,
     *,
     repo_root: str,
     protected_branches: set[str],
+    branch: str | None,
+    inspection: bool,
 ) -> GitPolicyDecision:
-    argv = parsed.argv
-    action = parsed.subcommand
-    args = parsed.args
-
-    for index, token in enumerate(argv):
-        if token in {"--git-dir", "--work-tree"}:
-            return _deny(
-                f"{token} 指向另一个仓库或工作区，Agent 不允许切换仓库根",
-                action=action,
-                risk="external_repository",
-            )
-        if token.startswith(("--git-dir=", "--work-tree=")):
-            return _deny(
-                f"{token} 指向另一个仓库或工作区，Agent 不允许切换仓库根",
-                action=action,
-                risk="external_repository",
-            )
-        if token == "-C" and index + 1 < len(argv):
-            target = argv[index + 1]
-            if target.startswith("/") and not _path_inside(target, repo_root):
-                return _deny(
-                    f"git -C 指向仓库外路径：{target}",
-                    action=action,
-                    risk="external_repository",
-                )
-
-    if "--no-verify" in args:
+    action, args = parsed.subcommand, parsed.args
+    if action == "push":
+        push = _push(args, branch, protected_branches)
+        if push.level == "deny":
+            return push
+    if not inspection:
+        options = iter(parsed.argv[1 : -1 - len(args)])
+        for opt in options:
+            if opt in {"--no-pager", "--no-optional-locks", "--literal-pathspecs"}:
+                continue
+            if opt == "-C" and next(options, "") in {".", repo_root}:
+                continue
+            return _deny("禁止切换 Git 仓库或覆盖 Git 配置", action=action, risk="external_repository")
+    if any((a.startswith("--no-v") and "--no-verify".startswith(a))
+           or (a == "-n" and action == "commit") for a in args):
         return _deny("不允许绕过仓库 hooks", action=action, risk="hook_bypass")
-
     paths = _path_operands(args)
     for path in paths:
         if not _path_inside(path, repo_root):
-            return _deny(
-                f"Git 目标路径逃出仓库：{path}",
-                action=action,
-                risk="external_path",
-                targets=(path,),
-            )
-
-    if action in {"filter-branch", "filter-repo", "replace"}:
-        return _deny(
-            "整体 Git 历史改写命令只能由用户手工执行",
-            action=action,
-            risk="history_rewrite",
-        )
-    if action == "update-ref":
-        return _deny(
-            "update-ref 可绕过正常 Git 引用更新流程",
-            action=action,
-            risk="reference_rewrite",
-        )
-    if action == "reflog" and any(token in {"delete", "expire"} for token in args):
-        return _deny(
-            "reflog delete/expire 会破坏 Git 恢复路径",
-            action=action,
-            risk="recovery_destruction",
-        )
-    if action == "gc" and any(
-        token == "--prune=now" or token.startswith("--prune=")
-        for token in args
-    ):
-        return _deny(
-            "gc --prune 会主动销毁不可达对象",
-            action=action,
-            risk="recovery_destruction",
-        )
-    if action == "prune":
-        return _deny(
-            "git prune 会销毁不可达对象",
-            action=action,
-            risk="recovery_destruction",
-        )
-
-    if action == "config":
-        if any(token in {"--global", "--system"} for token in args):
-            return _deny(
-                "不允许修改全局或系统 Git 配置",
-                action=action,
-                risk="global_config",
-            )
-        return _approval(
-            "修改仓库 Git 配置会影响后续所有 Git 操作",
-            action=action,
-            risk="repository_config",
-        )
-
+            return _deny("Git 目标路径逃出仓库", action=action, risk="external_path", targets=(path,))
     if action == "push":
-        refs = tuple(token for token in args if not token.startswith("-"))
-        if "--mirror" in args or "--all" in args:
-            return _deny(
-                "镜像或全量远端推送可能批量覆盖/删除 ref",
-                action=action,
-                risk="remote_mirror",
-                targets=refs,
-            )
-        if any("*" in token for token in refs):
-            return _deny(
-                "远端 ref 使用通配符，影响范围不可枚举",
-                action=action,
-                risk="remote_wildcard",
-                targets=refs,
-            )
-        deleting = "--delete" in args or any(
-            token.startswith(":") or token.endswith(":")
-            for token in refs
-        )
-        if deleting:
-            if any(_is_protected(token, protected_branches) for token in refs):
-                return _deny(
-                    "不允许删除默认/受保护分支",
-                    action=action,
-                    risk="protected_branch_delete",
-                    targets=refs,
-                )
-            return _approval(
-                "将删除远端分支或标签",
-                action=action,
-                risk="remote_delete",
-                targets=refs,
-            )
-        if any(token == "--force" or token == "-f" for token in args):
-            return _deny(
-                "裸 force push 被禁止；改写后的任务分支请使用 --force-with-lease",
-                action=action,
-                risk="force_push",
-                targets=refs,
-            )
-        if any(
-            token.startswith("--force-with-lease")
-            or (
-                token.startswith("-")
-                and not token.startswith("--")
-                and "f" in token[1:]
-            )
-            for token in args
-        ):
-            if any(_is_protected(token, protected_branches) for token in refs):
-                return _deny(
-                    "不允许强推默认/受保护分支",
-                    action=action,
-                    risk="protected_branch_force",
-                    targets=refs,
-                )
-            return _approval(
-                "将强制更新远端任务分支",
-                action=action,
-                risk="force_push",
-                targets=refs,
-            )
+        return push
+    if _query(action, args):
         return GitPolicyDecision("allow", action)
+    if action == "checkout" and (args == (".",) or (args[:1] == ("--",) and len(args) > 1)):
+        return _approval("将用索引内容覆盖指定文件", action=action, risk="overwrite_files", targets=paths)
+    if action in {"fetch", "ls-remote"}:
+        if (args[:1] == ("origin",) and len(args) <= 2
+                and all(re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_./-]*", ref) for ref in args[1:])):
+            return GitPolicyDecision("allow", action)
+        return _deny("只允许查询或抓取 origin，禁止指定写入引用", action=action)
+    if action not in {"add", "rm", "mv", "commit", "clean", "reset", "restore", "merge", "cherry-pick",
+                      "revert", "stash", "apply"}:
+        return _deny("任务分支、引用、工作树与远端由系统管理，禁止此 Git 操作", action=action)
+    if action == "stash" and args[:1] not in {("list",), ("show",), ("drop",), ("clear",)}:
+        return _deny("禁止使用 stash 改变工作区或分支", action=action)
+    if action == "apply" and any(a.startswith(("--unsafe", "--directory")) for a in args):
+        return _deny("禁止将补丁定向到其他目录", action=action)
 
     if action == "clean":
-        if _has_force_flag(args):
+        if _has_force_flag(args) or not any(a in {"--dry-run", "-n"} for a in args):
             preview = (f"git clean -ndx {_quote_paths(paths)}".strip(),)
             return _approval(
                 "将删除未跟踪文件"
@@ -379,7 +323,9 @@ def _evaluate_parsed(
 
     if action == "reset":
         destructive = any(
-            token in {"--hard", "--keep", "--merge"} for token in args
+            token.startswith("--") and len(token) > 2 and any(
+                flag.startswith(token) for flag in ("--hard", "--keep", "--merge")
+            ) for token in args
         )
         if destructive:
             return _approval(
@@ -387,34 +333,6 @@ def _evaluate_parsed(
                 action=action,
                 risk="discard_worktree",
                 targets=paths,
-            )
-        return GitPolicyDecision("allow", action)
-
-    if action in {"checkout", "switch"}:
-        force = any(token in {"-f", "--force", "--discard-changes"} for token in args)
-        if force:
-            return _approval(
-                "将强制切换分支并覆盖本地改动",
-                action=action,
-                risk="discard_worktree",
-                targets=paths,
-            )
-        discard_paths = tuple(
-            path
-            for path in paths
-            if (
-                "--" in args
-                or path == "."
-                or path.startswith("./")
-                or "." in posixpath.basename(path)
-            )
-        )
-        if action == "checkout" and discard_paths:
-            return _approval(
-                "将用索引/HEAD 内容覆盖指定文件",
-                action=action,
-                risk="overwrite_files",
-                targets=discard_paths,
             )
         return GitPolicyDecision("allow", action)
 
@@ -426,30 +344,6 @@ def _evaluate_parsed(
             targets=paths,
         )
 
-    if action == "branch" and any(token in {"-D", "--delete", "--force"} for token in args):
-        names = tuple(token for token in args if not token.startswith("-"))
-        if any(_is_protected(token, protected_branches) for token in names):
-            return _deny(
-                "不允许删除默认/受保护分支",
-                action=action,
-                risk="protected_branch_delete",
-                targets=names,
-            )
-        return _approval(
-            "将强制删除本地分支",
-            action=action,
-            risk="branch_delete",
-            targets=names,
-        )
-
-    if action == "tag" and "-d" in args:
-        return _approval(
-            "将删除本地标签",
-            action=action,
-            risk="tag_delete",
-            targets=tuple(token for token in args if not token.startswith("-")),
-        )
-
     if action == "stash" and any(token in {"drop", "clear"} for token in args[:1]):
         return _approval(
             "将丢弃 stash 保存的改动",
@@ -457,29 +351,11 @@ def _evaluate_parsed(
             risk="stash_delete",
         )
 
-    if action in {"rebase"} or (
-        action == "commit" and "--amend" in args
-    ):
+    if action == "commit" and any(a.startswith("--am") for a in args):
         return _approval(
             "将改写当前分支历史",
             action=action,
             risk="history_rewrite",
-        )
-
-    if action == "worktree" and args[:1] == ("remove",) and "--force" in args:
-        return _approval(
-            "将强制删除 worktree",
-            action=action,
-            risk="worktree_delete",
-        )
-
-    if action == "submodule" and args[:1] == ("deinit",) and any(
-        token in {"-f", "--force"} for token in args
-    ):
-        return _approval(
-            "将强制移除子模块工作区",
-            action=action,
-            risk="submodule_delete",
         )
 
     return GitPolicyDecision("allow", action)
@@ -490,7 +366,7 @@ def _quote_paths(paths: tuple[str, ...]) -> str:
 
 
 def _workspace_inspection(parsed: _ParsedGit, root: str, cwd: str) -> bool:
-    """QA may inspect any checkout in this session, including linked worktrees."""
+    """Allow Git inspection within the role's workspace root, including linked worktrees."""
     options = iter(parsed.argv[1 : -1 - len(parsed.args)])
     for option in options:
         if option in {"--no-pager", "--no-optional-locks"}:
@@ -501,18 +377,21 @@ def _workspace_inspection(parsed: _ParsedGit, root: str, cwd: str) -> bool:
         cwd = posixpath.normpath(posixpath.join(cwd, target))
         if not _path_inside(cwd, root):
             return False
-    args = parsed.args
-    if any(arg.startswith(("--output", "--ext-diff", "--textconv", "--open-files-in-pager")) for arg in args):
-        return False
-    if parsed.subcommand == "worktree":
-        return args[:1] == ("list",)
-    if parsed.subcommand == "branch":
-        return all(arg in {"--show-current", "--list", "-a", "-r", "-v", "-vv", "--all"} for arg in args)
-    return parsed.subcommand in {
-        "status", "diff", "log", "show", "rev-parse", "ls-files", "diff-tree",
-        "blame", "ls-tree", "rev-list", "shortlog", "describe", "merge-base",
-        "show-ref", "cat-file", "grep", "name-rev", "for-each-ref",
-    }
+    return _query(parsed.subcommand, parsed.args)
+
+
+def git_actions(command: str) -> set[str]:
+    """Use the policy parser, including chained commands and shell wrappers."""
+    actions = set()
+    pending = list(_segments(command))
+    while pending:
+        segment = pending.pop()
+        for nested in _nested_commands(segment):
+            if nested != segment:
+                pending.extend(_segments(nested))
+            elif parsed := _parse_git(segment):
+                actions.add(parsed.subcommand)
+    return actions
 
 
 def evaluate_git_command(
@@ -522,10 +401,21 @@ def evaluate_git_command(
     protected_branches: tuple[str, ...] = ("main", "master"),
     read_only: bool = False,
     workspace_inspection: bool = False,
+    task_branch: str | None = None,
 ) -> GitPolicyDecision:
     """Classify all Git segments in a shell command by highest risk."""
     protected = {item.strip() for item in protected_branches if item.strip()}
     root = posixpath.normpath(repo_root)
+    if (re.search(r"\bGIT_[A-Za-z0-9_]+\s*=", command)
+            or re.search(r"(?:^|[\s/>'\"])(?:\.git|\.gitconfig)(?:[/\s'\";]|$)", command)
+            or re.search(r"(?:\$\(|\x60)[^)]*\bgit\b|\bgit-[a-z]+\s", command)):
+        return _deny("禁止直接操作 Git 元数据、环境覆盖或嵌入式 Git 命令", action="opaque_command")
+    if "--force-with-lease" in command and (len(_segments(command)) != 1 or not _parse_git(command)):
+        return _deny("带租约推送必须单独执行并重新核验远端", action="push")
+    if "git" in command and re.search(
+        r"(?:^|[\s;&|])(?:pushd|popd|env\s+(?:-C|--chdir)|(?:PATH|HOME|CDPATH|XDG_CONFIG_HOME)=)", command,
+    ):
+        return _deny("禁止临时切换 Git 执行路径或配置目录", action="opaque_cwd", risk="external_repository")
     current_root = root
     best = GitPolicyDecision("allow")
     seen_git = False
@@ -535,9 +425,12 @@ def evaluate_git_command(
         segment = pending.pop(0)
         for nested in _nested_commands(segment):
             if nested != segment:
-                pending.extend(_segments(nested))
+                pending[0:0] = _segments(nested)
                 continue
-            segment_tokens = _skip_prefix(_tokens(segment))
+            tokens = _tokens(segment)
+            if any({".git", ".gitconfig"} & set(token.split("/")) for token in tokens):
+                return _deny("禁止直接操作 Git 元数据", action="metadata")
+            segment_tokens = _skip_prefix(tokens)
             if segment_tokens and segment_tokens[0] == "cd":
                 target = next(
                     (
@@ -547,7 +440,7 @@ def evaluate_git_command(
                     ),
                     "",
                 )
-                if target and any(ch in target for ch in "$`") and "git" in command:
+                if "git" in command and (not target or any(ch in target for ch in "$`*?[]{}~")):
                     return _deny(
                         "无法可靠解析 cd 目标，不能在未知目录执行 Git",
                         action="opaque_cwd",
@@ -568,15 +461,19 @@ def evaluate_git_command(
                 continue
             parsed = _parse_git(segment)
             if parsed is None:
-                if "git " in segment or segment.startswith("git"):
+                if segment_tokens == ("git", "--version"):
+                    continue
+                if re.search(r"\bgit(?:\s|$)", segment) or any(posixpath.basename(t) == "git" for t in segment_tokens):
                     return _deny(
                         "包含无法可靠解析的 Git 命令",
                         action="unknown",
                         risk="opaque_command",
                     )
                 continue
+            if not workspace_inspection and current_root != root and not _query(parsed.subcommand, parsed.args):
+                return _deny("请从已绑定的仓库根执行 Git 写操作", action=parsed.subcommand)
             if workspace_inspection and not _workspace_inspection(parsed, root, current_root):
-                return _deny("QA 只允许在当前会话工作区执行只读 Git 查询", action=parsed.subcommand)
+                return _deny("当前角色只允许在绑定工作区执行只读 Git 查询", action=parsed.subcommand)
             if read_only:
                 allowed = {"status", "diff", "log", "show", "rev-parse", "ls-files", "diff-tree"}
                 # The scheduler owns refs and config. Allow only inspections from the bound cwd.
@@ -591,6 +488,8 @@ def evaluate_git_command(
                 parsed,
                 repo_root=root if workspace_inspection else current_root,
                 protected_branches=protected,
+                branch=task_branch,
+                inspection=workspace_inspection,
             )
             if _LEVEL_ORDER[decision.level] > _LEVEL_ORDER[best.level]:
                 best = decision

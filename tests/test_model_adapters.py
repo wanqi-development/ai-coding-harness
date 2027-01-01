@@ -7,7 +7,7 @@ from langchain_anthropic import ChatAnthropic
 from langchain_core.language_models import BaseChatModel
 
 from ai_coding_harness.agent.chat_model import ReasoningContentChatOpenAI
-from ai_coding_harness.agent.llm import build_fallback, build_model
+from ai_coding_harness.agent.llm import build_fallback, build_memory_model, build_model
 from ai_coding_harness.agent.model_adapters import (
     ModelBuildOptions,
     build_chat_model,
@@ -24,7 +24,9 @@ from ai_coding_harness.config import (
 def test_primary_and_fallback_receive_independent_native_request_timeouts(monkeypatch, override):
     monkeypatch.delenv("MODEL_PRIMARY_TIMEOUT_SECONDS", raising=False)
     monkeypatch.delenv("MODEL_FALLBACK_TIMEOUT_SECONDS", raising=False)
+    monkeypatch.delenv("MEMORY_MODEL_TIMEOUT_SECONDS", raising=False)
     if override:
+        monkeypatch.setenv("MEMORY_MODEL_TIMEOUT_SECONDS", "209.5")
         monkeypatch.setenv("MODEL_PRIMARY_TIMEOUT_SECONDS", "30")
         monkeypatch.setenv("MODEL_FALLBACK_TIMEOUT_SECONDS", "75.5")
     settings = Settings(
@@ -38,13 +40,34 @@ def test_primary_and_fallback_receive_independent_native_request_timeouts(monkey
         },
     )
     primary = build_model(settings, role="qa")
+    memory = build_memory_model(settings, role="qa")
+    assert memory is not primary and memory.model_name == primary.model_name
+    assert memory.request_timeout == (209.5 if override else 300.0)
+    assert memory.max_retries == 0
     fallback = build_fallback(settings, role="qa")
+    memory_backup = build_fallback(settings, role="qa", for_memory=True)
+    assert memory_backup is not fallback and memory_backup.max_retries == 0
+    assert memory_backup.default_request_timeout == memory.request_timeout
     assert isinstance(primary, ReasoningContentChatOpenAI)
     assert isinstance(fallback, ChatAnthropic)
     assert primary.request_timeout == (30.0 if override else 120.0)
     assert fallback.default_request_timeout == (75.5 if override else 120.0)
     assert primary.max_retries == fallback.max_retries == 0
     assert build_model(settings, role="qa", use_sdk_retries=True).max_retries == 3
+
+
+def test_memory_backup_resolves_its_own_unknown_window_and_skips_incomplete_rows():
+    settings = Settings(
+        _env_file=None, fallback_context_window=8192,
+        agent_models={
+            "qa": ModelConfig(model="p", api_key="k", base_url="https://primary.test", context_window=128000),
+            "fallback": ModelConfig(model="small-test-backup", api_key="k", base_url="https://backup.test"),
+        },
+    )
+    assert build_fallback(settings, role="qa", for_memory=True).profile["max_input_tokens"] == 8192
+    for key, url in (("k", ""), ("", "https://backup.test")):
+        settings.agent_models["fallback"] = ModelConfig(model="small-test-backup", api_key=key, base_url=url)
+        assert build_fallback(settings, role="qa", for_memory=True) is None
 
 
 def test_anthropic_seed_declares_native_protocol_and_headers() -> None:

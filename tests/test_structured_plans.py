@@ -32,7 +32,6 @@ from ai_coding_harness.safety.git_approval import APPROVAL_OPTIONS
 from ai_coding_harness.server.interrupts import service as interrupts
 from ai_coding_harness.server.service import HarnessService
 from ai_coding_harness.server.turn.common import load_plan_payload
-from ai_coding_harness.server.turn.records import TurnRecords
 from ai_coding_harness.session.manager import Session
 from ai_coding_harness.session.sandbox_runtime import SandboxRuntime
 from ai_coding_harness.session.workspace import WorkspaceManager
@@ -42,7 +41,7 @@ from tests.interrupt_helpers import submit_choice
 from tests.postgres_database import PostgresTestDatabase, postgres_url
 from tests.session_factory import single_repo_session
 from tests.test_plan_events import FAKE_SETTINGS
-from tests.turn_context import tool_config, turn_context
+from tests.turn_context import bound_context, tool_config, turn_context
 
 
 @pytest.fixture
@@ -62,9 +61,9 @@ async def plans(tmp_path):
         await database.dispose()
 
 
-def _tools(database, session_id, *, reader="planner", bindings=()):
+def _tools(database, session_id, *, reader="planner", bindings=(), user_id=None):
     session = Session(
-        public_id=str(session_id), db_id=session_id,
+        public_id=str(session_id), db_id=session_id, user_id=user_id,
         repositories={b.id: b for b in bindings},
     )
     return {
@@ -111,7 +110,7 @@ async def _create_close_test_plan(database, session_id, status):
     async with database.session() as db:
         if status != "draft":
             await dao.set_plan_status(db, 1, status, session_id=session_id)
-        await dao.add_record(db, session_id=session_id, type="plan", ref_id=1, content="方案卡片")
+            await dao.add_record(db, session_id=session_id, type="plan", ref_id=1, content="方案卡片")
 
 
 @pytest.mark.parametrize(("status", "admitted", "choice", "final_status"), [
@@ -138,7 +137,7 @@ async def test_delete_plan_requires_confirmed_interrupt(plans, status, admitted,
     snapshot = await graph.aget_state(config)
     if choice is None:
         assert not snapshot.interrupts
-        assert "请先结束执行" in result["messages"][-1].text
+        assert json.loads(result["messages"][-1].text)["code"] == "PLAN_CLOSE_BLOCKED"
     else:
         [pending] = snapshot.interrupts
         assert pending.value["kind"] == "plan_delete"
@@ -165,8 +164,9 @@ async def test_delete_plan_requires_confirmed_interrupt(plans, status, admitted,
         step = await db.get(PlanStep, (1, "S1"))
         assert plan.status == final_status and plan.content == "实施细节"
         assert step is not None and step.goal == "保留步骤记录"
-        assert await dao.plan_record_exists(db, session_id=session_id, plan_id=1) == (final_status != "closed")
-    assert [e["plan_id"] for e in events.drain()] == ([1] if final_status == "closed" else [])
+        assert await dao.plan_record_exists(db, session_id=session_id, plan_id=1) == (status != "draft")
+    changes = [e["plan_id"] for e in events.drain() if e["type"] == "plan_changed"]
+    assert changes == ([1] if final_status == "closed" and status != "draft" else [])
     if final_status == "closed":
         assert "已删除" in result["messages"][-1].text
 
@@ -188,7 +188,8 @@ async def test_replacement_requires_consent_for_unchanged_plans(plans, choice):
     builder.add_edge(START, "publish")
     builder.add_edge("publish", END)
     graph = builder.compile(checkpointer=InMemorySaver())
-    config = {"configurable": {"thread_id": "replace-plan"}}
+    events = TurnEvents()
+    config = {"configurable": {"thread_id": "replace-plan", "turn_events": events}}
     first = await graph.ainvoke({"messages": [_call("updatePlanStatus", "publish-new", **args)]}, config)
     assert first.get("__interrupt__"), first["messages"][-1].text
     [pending] = (await graph.aget_state(config)).interrupts
@@ -218,7 +219,10 @@ async def test_replacement_requires_consent_for_unchanged_plans(plans, choice):
         new = await dao.get_plan(db, session_id=sid, plan_id=2)
         row = await interrupts.get_request(db, session_id=sid, interrupt_id=approval_id)
         assert interrupts.response_consumed(row) == (choice == "allow")
+        changes = events.drain()
+        assert [e["plan_id"] for e in changes] == ([1, 2] if choice == "allow" else [])
         if choice == "allow":
+            assert "record_id" not in changes[0] and changes[1]["record_id"]
             assert (old.status, new.status, new.replaces_plan_id) == ("superseded", "awaiting_confirmation", 1)
         else:
             assert (old.status, new.status, new.replaces_plan_id) == ("executing", "draft", None)
@@ -303,7 +307,7 @@ async def test_plan_delete_resumes_through_turn_approval(plans):
         await submit_choice(db, row, "allow")
 
     after = [event async for event in service.resume_interrupt(session, approval["approval_id"], "allow")]
-    assert {"type": "plan_closed", "plan_id": 1} in after
+    assert [e["plan_id"] for e in after if e["type"] == "plan_changed"] == [1]
     usage = [event["usage"] for event in after if event["type"] == "usage"][-1]
     assert usage["model"] == "plan-model"
     assert usage["tool_calls"] == 1 and usage["calls_by_role"] == {"main": (2, 1)}
@@ -312,7 +316,7 @@ async def test_plan_delete_resumes_through_turn_approval(plans):
         assert await dao.plan_status(db, session_id=session_id, plan_id=1) == "closed"
 
 
-async def test_planner_returns_summary_and_preserves_prior_tool_history(plans, caplog):
+async def test_planner_returns_summary_and_preserves_prior_tool_history(plans, caplog, logical_turn_id):
     database, session_id, _ = plans
     tools = _tools(database, session_id)
     draft = "SENTINEL_DRAFT_CONTENT"
@@ -328,8 +332,8 @@ async def test_planner_returns_summary_and_preserves_prior_tool_history(plans, c
         AIMessage(content=child_reply),
     ])
     main = _PlanningModel(replies=[
-        _call("write_todos", "todo", todos=[{"content": "拟定方案", "status": "in_progress"}]),
-        _call("task", "plan", subagent_type="planner", description="制定支付改造方案"),
+        _call("write_todos", "todo", todos=[{"id": "t1", "content": "拟定方案", "status": "in_progress"}]),
+        _call("task", "plan", subagent_type="planner", parent_todo_id="t1", description="制定支付改造方案"),
         AIMessage(content="方案已发布，请确认实施 #1。"),
         AIMessage(content="继续讨论方案。"),
     ])
@@ -432,14 +436,16 @@ async def test_revise_draft_preserves_saved_content_and_rejects_invalid_edits(pl
         assert (step.content_md, step.done_criteria) == ("已保存正文", ["验证"])
 
 
-async def _published_revision_fixture(database, session_id):
-    tools = _tools(database, session_id)
+async def _published_revision_fixture(database, session_id, *, binding_id=None, user_id=None):
+    tools = _tools(database, session_id, user_id=user_id)
     await tools["create_plan"].ainvoke({
         "title": "原方案", "content": "保留约束", "parallel_execution": True,
         "steps": [
-            {"step_id": "S1", "goal": "接口", "write_scope": ["src/api.py"]},
-            {"step_id": "S2", "goal": "更新实现", "depends_on": ["S1"]},
-            {"step_id": "S3", "goal": "后续", "depends_on": ["S2"]},
+            {**step, "session_repo_id": binding_id} if binding_id else step for step in (
+                {"step_id": "S1", "goal": "接口", "write_scope": ["src/api.py"]},
+                {"step_id": "S2", "goal": "更新实现", "depends_on": ["S1"]},
+                {"step_id": "S3", "goal": "后续", "depends_on": ["S2"]},
+            )
         ],
     })
     await tools["create_plan"].ainvoke({
@@ -524,7 +530,7 @@ async def test_revision_only_resets_changed_failure_and_keeps_original_progress(
         "plan_id": 1, "content": "保留原任务", "steps": [{"step_id": "S2", "done_criteria": ["实际接口通过"]}],
     }))
     assert result["plan_id"] == 1 and result["reset_steps"] == ["S2"]
-    assert result["status"] == ("executing" if status == "executing" else "pending")
+    assert result["status"] == ("awaiting_confirmation" if status == "pending" else status)
     async with database.session() as db:
         plan = await dao.get_latest_plan(db, session_id=sid)
         assert plan.id == 1 and plan.replaces_plan_id is None
@@ -552,24 +558,37 @@ async def test_revision_refuses_terminal_plan(plans, status):
     assert "仅可保存本会话" in await tools["create_plan"].ainvoke({"plan_id": 1, "content": "改写"})
 
 
-async def test_revision_resumes_same_plan_through_main_planner_and_coder(plans, monkeypatch):
+async def test_revision_resumes_same_plan_through_main_planner_and_coder(plans, monkeypatch, logical_turn_id):
     database, session_id, _ = plans
-    tools = await _published_revision_fixture(database, session_id)
+    from ai_coding_harness.db.dao.session_repositories import list_bindings
+
+    async with database.session() as db:
+        db.add(User(id=2, username="author"))
+        await db.flush()
+        (await db.get(AgentSession, session_id)).user_id = 2
+        await add_binding(db, session_id=session_id, platform="gitee", owner="team", name="project",
+                          url="https://gitee.com/team/project")
+        binding, = await list_bindings(db, session_id)
+    tools = await _published_revision_fixture(database, session_id, binding_id=binding.id, user_id=2)
     repo = RepoSpec(owner="team", repo="project")
     session = single_repo_session(str(uuid.uuid4()), session_id, repo)
-    records = TurnRecords(database=database)
-    await records.record_plan_once(session, await records.plan_snapshot(session))
     async with database.session() as db:
         [(original_record, _)] = await dao.list_records_with_detail(db, session_id=session_id)
         record_id = original_record.id
     done, _ = await _set_revision_execution_state(database, session_id)
+    session.user_id = 2
+    session.repositories = {binding.id: binding}
+    async with database.session() as db:
+        task = await dao.create_work_task(
+            db, session=session, plan_id=1, session_repo_id=binding.id, title="修订", requirement_summary="修订",
+        )
     planner = _PlanningModel(replies=[
         _call("create_plan", "revise", plan_id=1, steps=[
             {"step_id": "S2", "goal": "兼容现有接口", "content_md": "修订正文 S2",
              "done_criteria": ["兼容测试通过"]},
             {"step_id": "S3", "write_scope": ["tests/"]},
         ]),
-        AIMessage(content="原方案 #1 已恢复 pending，S2 和 S3 已修订。"),
+        AIMessage(content="原方案 #1 仍为 failed，S2 和 S3 已修订。"),
     ])
     coder = _PlanningModel(replies=[
         _call("get_plan", "body", plan_id=1, step_id="S2", key="steps"),
@@ -577,19 +596,19 @@ async def test_revision_resumes_same_plan_through_main_planner_and_coder(plans, 
         AIMessage(content="S2 已按新正文开始执行。"),
     ])
     main = _PlanningModel(replies=[
-        _call("write_todos", "todo", todos=[{"content": "修订方案", "status": "in_progress"}]),
-        _call("task", "plan", subagent_type="planner", description="修订原方案 #1"),
+        _call("write_todos", "todo", todos=[{"id": "t1", "content": "修订方案", "status": "in_progress"}]),
+        _call("task", "plan", subagent_type="planner", parent_todo_id="t1", description="修订原方案 #1"),
         _call("get_plan", "manifest", plan_id=1, key="content"),
-        _call("updatePlanStatus", "start-plan", plan_id=1, action="start"),
-        _call("write_todos", "todo2", todos=[{"content": "续跑方案", "status": "in_progress"}]),
-        _call("task", "code", subagent_type="coder", description="用原方案 #1 在原分支继续 S2"),
+        AIMessage(content="方案已修订，等待用户授权重试。"),
+        _call("write_todos", "todo2", todos=[{"id": "t2", "content": "续跑方案", "status": "in_progress"}]),
+        _call("task", "code", subagent_type="coder", parent_todo_id="t2", description="用原方案 #1 在原分支继续 S2"),
         AIMessage(content="已续跑方案 #1。"),
     ])
     profile = profile_for("coding")
     models = {"planner": planner, "coder": coder}
     graph = build_agent(
         model=main, backend=None, store=None,
-        tools=[_tools(database, session_id, reader="coding")[name] for name in ("get_plan", "updatePlanStatus")],
+        tools=[_tools(database, session_id, reader="coding", user_id=2)[name] for name in ("get_plan",)],
         checkpointer=InMemorySaver(), system_prompt="修订后续跑",
         middleware=graph_middleware("main", main, profile=profile),
         subagents=build_subagents(
@@ -603,7 +622,7 @@ async def test_revision_resumes_same_plan_through_main_planner_and_coder(plans, 
     )
     from ai_coding_harness.session.task_context import TaskContext
 
-    context = turn_context(task=TaskContext(1, 1, "/repo", task_id=1))
+    context = bound_context(TaskContext(session_id, binding.id, "/repo", task_id=1, plan_id=1, operation="resume"))
     context.plan.bind(1)
     context.plan.record_attempt(1, "S2", 4)
     result = await graph.ainvoke({"messages": [HumanMessage("修订受阻的步骤并继续")]}, config={
@@ -612,14 +631,26 @@ async def test_revision_resumes_same_plan_through_main_planner_and_coder(plans, 
     manifest = next(m for m in result["messages"] if isinstance(m, ToolMessage)
                     and m.tool_call_id == "manifest")
     payload = json.loads(manifest.content)
-    assert payload["status"] == "pending" and "steps" not in payload
+    assert payload["status"] == "failed" and "steps" not in payload
     assert json.loads(next(
         m.content for prompt in planner.prompts for m in prompt
         if isinstance(m, ToolMessage) and m.tool_call_id == "revise"
     )) == {
-        "plan_id": 1, "status": "pending", "updated_steps": ["S2", "S3"],
+        "plan_id": 1, "status": "failed", "updated_steps": ["S2", "S3"],
         "reset_steps": ["S2"], "removed_steps": [], "missing": [],
     }
+    from ai_coding_harness.server.turn.work_task_service import open_task
+
+    context = bound_context(TaskContext(session_id, binding.id, "/repo", task_id=task.id, plan_id=1, operation="resume"))
+    context.session = session
+    context.base_workspace = session, context.base_workspace[1]
+    await open_task(None, database, session, {"plan_id": 1}, context)
+    context.plan.bind(1)
+    resumed = await graph.ainvoke({"messages": [HumanMessage("授权重试修订后的方案 #1")]}, config={
+        "configurable": {"thread_id": "resume-original"},
+    }, context=context)
+    receipts = {m.tool_call_id: m.content for m in resumed["messages"] if isinstance(m, ToolMessage)}
+    assert context.opened_task["plan_status"] == "executing"
     body = json.loads(next(
         m.content for prompt in coder.prompts for m in prompt
         if isinstance(m, ToolMessage) and m.tool_call_id == "body"
@@ -630,7 +661,7 @@ async def test_revision_resumes_same_plan_through_main_planner_and_coder(plans, 
     assert "reset_history" not in body["evidence"]
     assert context.plan.plan_id == context.plan.confirmed_plan_id == 1
     assert context.plan.awaiting_confirmation_id is None
-    assert context.plan.attempt_count(1, "S2") == 1
+    assert context.plan.attempt_count(1, "S2") == 1, receipts
     async with database.session() as db:
         plan = await dao.get_latest_plan(db, session_id=session_id)
         assert (plan.id, plan.status, plan.replaces_plan_id) == (1, "executing", None)
@@ -678,7 +709,6 @@ async def test_structured_plan_workflow_on_postgres(plans):
         assert json.loads(saved)["updated_steps"] == [step_id]
     assert "已发布" in await tools["updatePlanStatus"].ainvoke(dict(selected, action="publish"))
     assert json.loads(await tools["get_plan"].ainvoke(dict(selected, key="steps")))["status"] == "awaiting_confirmation"
-    assert "不允许" in await tools["updatePlanStatus"].ainvoke({**selected, "action": "start"})
     assert "未找到本会话已确认" in await _tools(database, session_id, reader="coder")["get_plan"].ainvoke(selected)
     assert "未找到本会话已确认" in await _tools(database, session_id, reader="coder")["get_plan"].ainvoke(dict({
         **selected, "step_id": "S1",
@@ -689,25 +719,17 @@ async def test_structured_plan_workflow_on_postgres(plans):
         }],
     }))
     assert revised["status"] == "awaiting_confirmation"
-    assert "不允许" in await tools["updatePlanStatus"].ainvoke({**selected, "action": "start"})
 
-    server = TurnRecords(database=database)
-    session = SimpleNamespace(db_id=session_id)
-    assert await server.confirm_requested_plan(session, "可以不确认实施吗？") is None
-    assert await server.confirm_requested_plan(session, "方案重置下，然后重新执行") is None
-    with pytest.raises(ValueError, match="等待确认"):
-        await server.confirm_requested_plan(session, f"续跑方案 #{plan_id}")
-    with pytest.raises(ValueError, match="没有找到"):
-        await server.confirm_requested_plan(SimpleNamespace(db_id=other_id), f"确认实施 #{plan_id}")
-    assert await server.confirm_requested_plan(session, f"确认实施 #{plan_id}") == plan_id
+    # This fixture intentionally has no user or repository. Exercise the step API
+    # from a seeded execution. Authenticated transitions are in test_plan_lifecycle.
+    async with database.session() as db:
+        assert await dao.get_plan(db, session_id=other_id, plan_id=plan_id) is None
+        await dao.set_plan_status(db, plan_id, "executing", session_id=session_id)
 
     manifest = await tools["get_plan"].ainvoke(dict(selected, key="steps"))
     assert json.loads(manifest)["ready"] == ["S1"]
     assert "接口正文" not in manifest
     assert "支付侧详细正文" not in manifest
-    assert "已更新为 executing" in await tools["updatePlanStatus"].ainvoke({
-        **selected, "action": "start",
-    })
     assert "前置步骤尚未验收" in await _tools(database, session_id, reader="coder")["get_plan"].ainvoke(dict({**selected, "step_id": "S2"}, key="steps"))
     assert "前置步骤尚未验收" in await tools["recordPlanStep"].ainvoke({
         **selected, "step_id": "S2", "status": "running",
@@ -725,11 +747,7 @@ async def test_structured_plan_workflow_on_postgres(plans):
     step = await tools["get_plan"].ainvoke(dict({**selected, "step_id": "S2"}, key="steps"))
     assert "支付侧详细正文" in step and "src/interfaces/pay.py" in step
     assert "接口正文" not in step
-    assert "还有步骤未验收" in await tools["updatePlanStatus"].ainvoke({
-        **selected, "action": "complete",
-    })
     await tools["recordPlanStep"].ainvoke({**selected, "step_id": "S2", "status": "running"})
-    assert await server.confirm_requested_plan(session, f"续跑方案 #{plan_id}") == plan_id
     async with database.session() as db:
         plan = await dao.get_plan(db, session_id=session_id, plan_id=plan_id)
         assert plan.status == "executing"
@@ -749,7 +767,6 @@ async def test_structured_plan_workflow_on_postgres(plans):
         assert ("plan", f"方案 #{plan_id} 支付确认 [executing]") in await dao.recent_dialogue(
             db, session_id=session_id,
         )
-    await tools["updatePlanStatus"].ainvoke({**selected, "action": "start"})
     detail = json.loads(await _tools(database, session_id, reader="coder")["get_plan"].ainvoke({
         **selected, "step_id": "S2", "key": "steps",
     }))
@@ -760,9 +777,7 @@ async def test_structured_plan_workflow_on_postgres(plans):
     async with database.session() as db:
         resumed = await db.get(PlanStep, (plan_id, "S2"))
         assert [attempt["status"] for attempt in resumed.evidence["attempts"]] == ["done"]
-    assert "已更新为 done" in await tools["updatePlanStatus"].ainvoke({
-        **selected, "action": "complete",
-    })
+        assert await dao.plan_status(db, session_id=session_id, plan_id=plan_id) == "done"
 
 
 async def test_failed_plan_repair_preserves_evidence_and_requires_a_change(plans):
@@ -783,12 +798,6 @@ async def test_failed_plan_repair_preserves_evidence_and_requires_a_change(plans
         second.status, second.evidence = "failed", failed_evidence
         await dao.set_plan_status(db, 1, "failed", session_id=session_id)
 
-    server = TurnRecords(database=database)
-    session = SimpleNamespace(db_id=session_id)
-    assert await server.confirm_requested_plan(session, "方案重置下，然后重新执行") is None
-    with pytest.raises(ValueError, match="先用 create_plan 修正"):
-        await server.confirm_requested_plan(session, "续跑方案 #1")
-    assert "不允许" in await tools["updatePlanStatus"].ainvoke({"plan_id": 1, "action": "start"})
     async with database.session() as db:
         assert await dao.plan_status(db, session_id=session_id, plan_id=1) == "failed"
 
@@ -796,10 +805,9 @@ async def test_failed_plan_repair_preserves_evidence_and_requires_a_change(plans
     result = json.loads(await tools["create_plan"].ainvoke({
         "plan_id": 1, "content": "修改全局正文后重试",
     }))
-    assert result["status"] == "pending" and result["reset_steps"] == ["S2"]
-    assert await server.confirm_requested_plan(session, "确认实施 #1") == 1
+    assert result["status"] == "failed" and result["reset_steps"] == ["S2"]
     manifest = json.loads(await tools["get_plan"].ainvoke(dict({"plan_id": 1}, key="steps")))
-    assert manifest["status"] == "pending"
+    assert manifest["status"] == "failed"
     assert manifest["ready"] == ["S2"]
     async with database.session() as db:
         first, second = await dao.structured_plans.list_plan_steps(db, 1)
@@ -807,9 +815,6 @@ async def test_failed_plan_repair_preserves_evidence_and_requires_a_change(plans
         assert second.status == "pending"
         [reset] = second.evidence["reset_history"]
         assert reset["evidence"] == failed_evidence
-    assert "已更新为 executing" in await tools["updatePlanStatus"].ainvoke({
-        "plan_id": 1, "action": "start",
-    })
 
 
 @pytest.mark.parametrize("graph", [
@@ -895,13 +900,9 @@ async def test_publish_independent_plan_preserves_previous_and_requires_explicit
         assert current.status == "awaiting_confirmation"
         assert current.replaces_plan_id is None
 
-    records = TurnRecords(database=database)
-    session = SimpleNamespace(db_id=session_id)
-    for command in ("确认实施", "续跑方案"):
-        with pytest.raises(ValueError, match="多个未结束的方案"):
-            await records.confirm_requested_plan(session, command)
-    assert await records.confirm_requested_plan(session, "确认实施 #1") == 1
-    assert await records.confirm_requested_plan(session, "确认实施 #2") == 2
+    for pid in (1, 2):
+        ref = json.loads(await tools["getPlanReference"].ainvoke({"plan_id": pid}))
+        assert ref["plan_id"] == pid
 
 
 async def test_step_repository_scope_uses_canonical_identity(plans):
@@ -949,9 +950,8 @@ async def test_step_repository_scope_uses_canonical_identity(plans):
     assert "工作区不匹配" in await tools["recordPlanStep"].ainvoke({
         "plan_id": plan_id, "step_id": "S1", "status": "running",
     })
-    assert await TurnRecords(database=database).confirm_requested_plan(
-        SimpleNamespace(db_id=session_id), f"确认实施 #{plan_id}",
-    ) == plan_id
+    async with database.session() as db:
+        assert await dao.plan_status(db, session_id=session_id, plan_id=plan_id) == "executing"
 
 
 async def test_revision_moves_repository_without_changing_plan_identity(plans):
@@ -975,7 +975,7 @@ async def test_revision_moves_repository_without_changing_plan_identity(plans):
         public_id="s", db_id=session_id,
         repositories={b.id: b for b in (backend, frontend)},
     )
-    settings = Settings(_env_file=None, plan_step_max_retries=7)
+    settings = Settings(_env_file=None, plan_step_max_failures=2)
     tools = {tool.name: tool for tool in build_plan_tools(database, session, settings)}
     created = json.loads(await tools["create_plan"].ainvoke({
         "title": "move", "content": "scope",
@@ -988,11 +988,11 @@ async def test_revision_moves_repository_without_changing_plan_identity(plans):
     revised = json.loads(await tools["create_plan"].ainvoke({
         "plan_id": plan_id, "steps": [{"step_id": "API", "session_repo_id": frontend.id}],
     }))
-    assert (revised["plan_id"], revised["status"]) == (plan_id, "pending")
+    assert (revised["plan_id"], revised["status"]) == (plan_id, "failed")
     assert await targets(plan_id) == (frontend.id,)
     manifest = json.loads(await tools["get_plan"].ainvoke({"plan_id": plan_id, "key": "steps"}))
     assert manifest["steps"][0]["session_repo_id"] == frontend.id
-    assert manifest["max_step_retries"] == 7
+    assert manifest["max_step_retries"] == 1
     from ai_coding_harness.db.models import PlanCheckout
 
     async with database.session() as db:
@@ -1012,6 +1012,11 @@ async def test_prepare_plan_execution_reuses_sandbox_and_pins_repository_and_bas
 
     database, session_id, _ = plans
     async with database.session() as db:
+        from ai_coding_harness.db.models import User
+
+        db.add(User(id=1, username="owner"))
+        await db.flush()
+        (await db.get(AgentSession, session_id)).user_id = 1
         await add_binding(
             db, session_id=session_id, platform="gitee", owner="team", name="project",
             url="https://gitee.com/team/project",
@@ -1025,13 +1030,13 @@ async def test_prepare_plan_execution_reuses_sandbox_and_pins_repository_and_bas
         })
 
     session = Session(
-        public_id="session", db_id=session_id, repositories={binding.id: binding},
+        public_id="session", db_id=session_id, user_id=1, repositories={binding.id: binding},
     )
     sha = "a" * 40
     sandbox = SimpleNamespace(run=AsyncMock(side_effect=[
         SimpleNamespace(exit_code=0, stdout=f"main\n{sha}"),
         SimpleNamespace(exit_code=0),
-        SimpleNamespace(exit_code=0, stdout=f"main\n{sha}"),
+        SimpleNamespace(exit_code=0, stdout=f"main\n{'b' * 40}"),
         SimpleNamespace(exit_code=0),
         SimpleNamespace(exit_code=0, stdout=f"main\n{'b' * 40}"),
     ]))
@@ -1042,20 +1047,37 @@ async def test_prepare_plan_execution_reuses_sandbox_and_pins_repository_and_bas
     with pytest.raises(ValueError, match="方案目标仓库"):
         await workspaces.prepare_plan(session, shared, empty["plan_id"])
     sandbox.run.assert_not_awaited()
+    with pytest.raises(ValueError, match="openWorkTask"):
+        await workspaces.prepare_plan(session, shared, 1)
+    sandbox.run.assert_not_awaited()
+    async with database.session() as db:
+        assert await dao.get_task_by_plan(db, session=session, plan_id=1) is None
+        for pid in (1, 2):
+            await dao.create_work_task(db, session=session, session_repo_id=binding.id, plan_id=pid,
+                                       title="feature", requirement_summary="scope")
     _, first = await workspaces.prepare_plan(session, shared, 1)
     _, second = await workspaces.prepare_plan(session, shared, 2)
     assert first.sandbox is second.sandbox is shared.sandbox
     assert not hasattr(shared, "repo_dir")
     assert first.backend is not second.backend and first.backend is not shared.backend
-    assert first.task.repo_dir.endswith(f"/plans/plan-1/repo-{binding.repository_id}")
-    assert second.task.repo_dir.endswith(f"/plans/plan-2/repo-{binding.repository_id}")
+    assert first.task.repo_dir.endswith(f"/tasks/{first.task.task_id}/{binding.repository_id}")
+    assert second.task.repo_dir.endswith(f"/tasks/{second.task.task_id}/{binding.repository_id}")
     assert first.task.branch != second.task.branch and first.task.base_ref == second.task.base_ref == "main"
     assert first.task.session_repo_id == second.task.session_repo_id == binding.id
     async with database.session() as db:
         assert (await db.get(PlanCheckout, (1, binding.id))).base_commit == sha
-    with pytest.raises(ValueError, match="目标分支.*已变更"):
-        await workspaces.prepare_plan(session, shared, 1, expected_binding=binding.id)
+        assert (await db.get(PlanCheckout, (2, binding.id))).base_commit == "b" * 40
+    fetch = sandbox.run.await_args_list[0].args[0]
+    assert 'fetch --no-write-fetch-head -- origin "+refs/heads/$base:$target"' in fetch
+    assert 'target="refs/remotes/origin/$base"' in fetch
+    assert "base=" + "b" * 40 in sandbox.run.await_args_list[3].args[0]
+    _, resumed = await workspaces.prepare_plan(session, shared, 1, expected_binding=binding.id)
+    assert resumed.task.branch == first.task.branch
     assert sandbox.run.await_count == 5
+    command = sandbox.run.await_args.args[0]
+    assert "fetch" not in command and sha in command
+    async with database.session() as db:
+        assert (await db.get(PlanCheckout, (1, binding.id))).base_commit == sha
 
 
 @pytest.mark.parametrize("multi", [False, True])
@@ -1082,7 +1104,7 @@ async def test_repository_delivery_requires_verified_steps_before_pr(plans, monk
             url="https://gitee.com/team/frontend",
         )
         backend, frontend = await list_bindings(db, session_id)
-    tools = _tools(database, session_id)
+    tools = _tools(database, session_id, bindings=(backend, frontend), user_id=1)
     draft = await tools["create_plan"].ainvoke({
         "title": "前后端变更", "content": "后端契约先交付",
         "steps": [
@@ -1118,20 +1140,23 @@ async def test_repository_delivery_requires_verified_steps_before_pr(plans, monk
     ]))
     workspaces = WorkspaceManager(settings=Settings(_env_file=None), database=database, store=None, safety=None)
     runtime = SandboxRuntime(sandbox=sandbox, backend=object())
+    async with database.session() as db:
+        await dao.create_work_task(db, session=session, session_repo_id=backend.id, plan_id=1,
+                                   title="delivery", requirement_summary="change")
     first_session, first_runtime = await workspaces.prepare_plan(session, runtime, 1)
     assert (first_session.repo.repo, first_runtime.task.session_repo_id) == ("backend", backend.id)
 
+    snapshots = {}
+
     async def deliver(binding, repo_name, step_id):
+        from ai_coding_harness.agent.coder_target import CoderTarget
         from ai_coding_harness.session.task_context import TaskContext
-        branch = f"harness/plan-1-repo-{binding.repository_id}"
+        branch = f"harness/task-{first_runtime.task.task_id}-repo-{binding.repository_id}"
         async with database.session() as db:
-            task = await dao.create_work_task(
-                db, session=session, session_repo_id=binding.id, plan_id=1, title=repo_name, requirement_summary="change",
-                branch=branch, base_ref="main",
-            )
+            task = await dao.get_task_by_plan(db, session=session, plan_id=1)
             await dao.append_task_submission(
                 db, session=session, session_repo_id=binding.id, plan_id=1, task_id=task.id, commit_sha=sha, head_sha=sha,
-                branch=branch, base_ref="main", summary="change", merged_summary="change",
+                branch=branch, base_ref="main", summary="change",
                 changed_files=["src/change.py"], verification=["tests passed"],
             )
         repo = RepoSpec(owner="team", repo=repo_name)
@@ -1139,10 +1164,13 @@ async def test_repository_delivery_requires_verified_steps_before_pr(plans, monk
             "number": 7, "state": "open", "html_url": f"{repo.web_url}/pulls/7",
             "head": {"ref": branch, "sha": sha}, "base": {"ref": "main"}, "title": "change",
         }
+        snapshots[repo_name] = remote
         client = SimpleNamespace(
+            get_pull=AsyncMock(side_effect=lambda **kw: snapshots[kw["repo"]]),
             find_open_pull=AsyncMock(return_value=None), create_pr=AsyncMock(return_value=remote),
         )
         monkeypatch.setattr(git, "build_git_client", lambda *_: client)
+        monkeypatch.setattr(git, "reconcile_git", AsyncMock())
         pr = next(tool for tool in git.build_pr_tools(
             Settings(_env_file=None), repo, database=database, session_id=session_id,
             work_task_ctx=WorkTaskContext(database, session),
@@ -1151,28 +1179,42 @@ async def test_repository_delivery_requires_verified_steps_before_pr(plans, monk
             session_id, binding.id, "/worktree", task_id=task.id, plan_id=1, branch=branch, base_ref="main",
         )
         args = {"task_id": task.id, "title": "change", "body": "tests passed"}
-        context = turn_context(task=bound, session=session)
+        context = turn_context(task=bound, session=session.for_repository(binding.id))
         context.plan.bind(1)
         config = tool_config(context)
+        target = CoderTarget(1, replace(bound, operation="execute"), "sandbox", 0, 0)
+        await target.verify(database, context.session)
         assert "仍有步骤未验收" in await pr.ainvoke(args, config=config)
         client.create_pr.assert_not_awaited()
         async with database.session() as db:
             step = await db.get(PlanStep, (1, step_id))
-            step.status = "done"
+            step.done_criteria = ["test"]
+        record = tools["recordPlanStep"]
+        args_step = {"plan_id": 1, "step_id": step_id}
+        run = json.loads(await record.ainvoke({**args_step, "status": "running"}, config=config))
+        checked = json.loads(await record.ainvoke({
+            **args_step, "status": "done", "execution_token": run["execution_token"],
+            "checks": [{"criterion": 1, "observation": "test passed"}],
+        }, config=config))
+        assert checked["plan_status"] == ("executing" if multi and step_id == "API" else "done")
+        async with database.session() as db:
             stages = await list_repository_stages(db, session_id=session_id, plan_id=1)
             assert next_repository_stage(stages).binding == binding
         assert "PR 已创建" in await pr.ainvoke(args, config=config)
         client.create_pr.assert_awaited_once()
+        with pytest.raises(ValueError, match="关联 PR"):
+            await target.verify(database, context.session)
+        delivered = replace(target, task=replace(target.task, pull_request_id=context.task.pull_request_id))
+        with pytest.raises(ValueError, match="仓库阶段|不在可实施状态"):
+            await delivered.verify(database, context.session)
 
     await deliver(backend, "backend", "API")
     first = json.loads(await tools["getPlanDelivery"].ainvoke({"plan_id": 1}))
     assert first["repositories"][0]["pr"]["number"] == 7
     if not multi:
         assert first["next_session_repo_id"] is None
-        assert "已更新为 done" in await tools["updatePlanStatus"].ainvoke({"plan_id": 1, "action": "complete"})
         return
     assert first["next_session_repo_id"] == frontend.id
-    assert "还有步骤未验收" in await tools["updatePlanStatus"].ainvoke({"plan_id": 1, "action": "complete"})
     async with database.session() as db:
         (await db.get(PlanStep, (1, "UI"))).status = "failed"
     blocked = json.loads(await tools["getPlanDelivery"].ainvoke({"plan_id": 1}))
@@ -1212,7 +1254,7 @@ async def test_record_step_failure_and_retry_control_plan_status_in_parallel_bat
 
     checks = [{"criterion": 1, "observation": "已验收"}]
     old = None
-    for attempt in range(4):
+    for attempt in range(3):
         claim = json.loads(await step("A", "running"))
         assert "冲突" in await step("B", "running")
         if attempt:
@@ -1220,8 +1262,16 @@ async def test_record_step_failure_and_retry_control_plan_status_in_parallel_bat
         old = claim["execution_token"]
         result = json.loads(await step("A", "failed", execution_token=old, failure_reason="测试失败"))
         assert result["plan_status"] == "executing"
-        assert result["retry_available"] == (attempt < 3)
-    assert not json.loads(await step("A", "running"))["retry_available"]
+        assert result["retry_available"] == (attempt < 2)
+    assert json.loads(await step("A", "running"))["code"] == "STEP_BLOCKED"
+    from ai_coding_harness.server.output_run_context import current_logical_run
+
+    token = current_logical_run.set("next-user-message")
+    try:
+        manifest = json.loads(await tools["get_plan"].ainvoke({"plan_id": plan_id, "key": "steps"}))
+        assert "A" in manifest["retryable"]
+    finally:
+        current_logical_run.reset(token)
     for key in ("B", "C"):
         claim = json.loads(await step(key, "running"))
         done = json.loads(await step(key, "done", execution_token=claim["execution_token"], checks=checks))
@@ -1229,7 +1279,7 @@ async def test_record_step_failure_and_retry_control_plan_status_in_parallel_bat
     async with database.session() as db:
         assert await dao.plan_status(db, session_id=session_id, plan_id=plan_id) == "failed"
         retry = await db.get(PlanStep, (plan_id, "A"))
-        assert [item["status"] for item in retry.evidence["attempts"]] == ["failed"] * 4
+        assert [item["status"] for item in retry.evidence["attempts"]] == ["failed"] * 3
         assert (await db.get(PlanStep, (plan_id, "B"))).status == "done"
 
 
@@ -1261,6 +1311,39 @@ async def test_atomic_claim_and_summary(plans):
     directory = await tools["get_plan"].ainvoke({"plan_id": pid, "key": "steps"})
     assert "全局正文" not in directory and "私有步骤" not in directory
     assert json.loads(directory)["ready"] == []
+
+
+@pytest.mark.parametrize("status", ["done", "failed"])
+async def test_step_result_receipt_can_retry_without_reexecuting_or_overwriting(plans, status):
+    database, sid, _ = plans
+    tools = _tools(database, sid)
+    plan = json.loads(await tools["create_plan"].ainvoke({
+        "title": "receipt", "content": "scope",
+        "steps": [{"step_id": "A", "goal": "change", "done_criteria": ["verified"]}],
+    }))
+    pid = plan["plan_id"]
+    async with database.session() as db:
+        await dao.set_plan_status(db, pid, "executing", session_id=sid)
+    record = tools["recordPlanStep"]
+    args = {"plan_id": pid, "step_id": "A"}
+    token = json.loads(await record.ainvoke({**args, "status": "running"}))["execution_token"]
+    receipt = {**args, "status": status, "execution_token": token,
+               "checks": [{"criterion": 1, "observation": "verified"}] if status == "done" else [],
+               "artifacts": ["file.py"], "commit_sha": "b" * 40 if status == "done" else None,
+               "failure_reason": "temporary issue" if status == "failed" else None}
+    first = json.loads(await record.ainvoke(receipt))
+    retry = json.loads(await record.ainvoke(receipt))
+    assert retry["idempotent"] and retry["status"] == first["status"]
+    assert "不能覆盖" in await record.ainvoke({**receipt, "execution_token": "old-token"})
+    assert "不能覆盖" in await record.ainvoke({**receipt, "artifacts": ["other.py"]})
+    async with database.session() as db:
+        step = await db.get(PlanStep, (pid, "A"))
+        assert len(step.evidence["attempts"]) == 1
+        assert step.evidence["attempts"][0]["commit_sha"] == receipt["commit_sha"]
+    if status == "failed":
+        fresh = json.loads(await record.ainvoke({**args, "status": "running"}))["execution_token"]
+        assert fresh != token
+        assert "失效" in await record.ainvoke(receipt)
 
 
 @pytest.mark.parametrize("claim_kind", ["current", "legacy_token", "legacy_no_token"])
@@ -1338,7 +1421,7 @@ async def test_coder_resumes_the_same_attempt_after_interruption(plans, claim_ki
             recovered = json.loads(next(response for response in responses if "execution_token" in response))
             assert recovered["execution_token"] == old_token
 
-        assert recovered["resumed"] is True and recovered["attempts_used"] == 1
+        assert recovered["resumed"] is True and recovered["attempts_used"] == 0
         assert resumed.plan.attempt_count(pid, "A") == 1
         token = recovered["execution_token"]
         repeat = json.loads(await record.ainvoke({**args, "status": "resume"}, config=config))
@@ -1426,14 +1509,13 @@ async def test_replan_after_dependency_edit_and_bound_operation_guards(plans):
             await dao.set_plan_status(db, pid, "executing", session_id=sid)
 
     def config(operation):
-        ctx = turn_context(task=TaskContext(sid, binding.id, "/api", plan_id=1, operation=operation))
+        ctx = turn_context(task=TaskContext(sid, binding.id, "/api", plan_id=1, operation=operation),
+                           session=SimpleNamespace(db_id=sid, user_id=None))
         ctx.plan.bind(1, delivery_only=ctx.task.delivery_only)
         return tool_config(ctx)
 
     run = config("execute")
     verify = config("verify")
-    assert "其他工作区" in await tools["updatePlanStatus"].ainvoke({"plan_id": 2, "action": "fail"}, config=run)
-    assert "仅验证" in await tools["updatePlanStatus"].ainvoke({"plan_id": 1, "action": "fail"}, config=verify)
     record = coder["recordPlanStep"]
     args = {"plan_id": 1, "step_id": "A", "status": "running"}
     token = json.loads(await record.ainvoke(args, config=run))["execution_token"]
@@ -1445,7 +1527,7 @@ async def test_replan_after_dependency_edit_and_bound_operation_guards(plans):
         **args, "status": "failed", "execution_token": token, "failure_reason": "接口已废弃", "requires_replan": True,
     }, config=run))
     assert failed["plan_status"] == "executing" and not failed["retry_available"]
-    assert not json.loads(await record.ainvoke(args, config=run))["retry_available"]
+    assert json.loads(await record.ainvoke(args, config=run))["code"] == "STEP_BLOCKED"
     manifest = json.loads(await coder["get_plan"].ainvoke({"key": "steps"}, config=run))
     assert manifest["ready"] == ["B"] and not manifest["retryable"]
     changed = json.loads(await coder["update_step_definition"].ainvoke({
@@ -1459,3 +1541,50 @@ async def test_replan_after_dependency_edit_and_bound_operation_guards(plans):
         assert (await db.get(PlanStep, (1, "A"))).evidence["reset_history"][0]["evidence"]["requires_replan"]
         assert (await dao.get_plan(db, session_id=sid, plan_id=1)).summary is None
         assert await dao.plan_status(db, session_id=sid, plan_id=2) == "executing"
+
+
+async def test_notifications_follow_committed_visible_changes_only(plans, monkeypatch):
+    database, sid, _ = plans
+    tools = _tools(database, sid)
+    events = TurnEvents()
+    config = {"configurable": {"turn_events": events}}
+    payload = {"title": "支付", "content": "约束", "steps": [
+        {"step_id": "S1", "goal": "接口", "content_md": "实现", "done_criteria": ["通过"]},
+    ]}
+    await tools["create_plan"].ainvoke(payload, config=config)
+    assert not events.drain()
+    publish = {"plan_id": 1, "action": "publish"}
+    with monkeypatch.context() as patch:
+        async def reject(*args, **kwargs):
+            raise RuntimeError("rollback")
+        patch.setattr(dao, "add_record", reject)
+        with pytest.raises(RuntimeError, match="rollback"):
+            await tools["updatePlanStatus"].ainvoke(publish, config=config)
+    assert not events.drain()
+    async with database.session() as db:
+        assert await dao.plan_status(db, session_id=sid, plan_id=1) == "draft"
+    await tools["updatePlanStatus"].ainvoke(publish, config=config)
+    [event] = events.drain()
+    assert event["type"] == "plan_changed" and event["plan_id"] == 1 and event["record_id"]
+    await tools["updatePlanStatus"].ainvoke(publish, config=config)
+    await tools["get_plan"].ainvoke({"plan_id": 1, "key": "steps"}, config=config)
+    assert not events.drain()
+    await tools["create_plan"].ainvoke({"plan_id": 1, "content": "新约束"}, config=config)
+    [update] = events.drain()
+    assert update["plan_id"] == 1 and "record_id" not in update and update["change_id"] != event["change_id"]
+    await tools["create_plan"].ainvoke({"plan_id": 1, "content": "新约束"}, config=config)
+    assert not events.drain()
+    async with database.session() as db:
+        [(row, _)] = await dao.list_records_with_detail(db, session_id=sid)
+        assert row.id == event["record_id"]
+        plan = await dao.get_plan(db, session_id=sid, plan_id=1)
+        plan.status = "closed"
+
+    async def resolve(*args, **kwargs):
+        return SimpleNamespace(db_id=sid)
+
+    monkeypatch.setattr(session_routes, "resolve_session", resolve)
+    request = SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace(database=database)))
+    [card] = (await session_routes.get_records("session", request)).items
+    assert card.id == event["record_id"] and card.content is None
+    assert card.extra == {"plan_id": 1, "status": "closed", "steps": []}

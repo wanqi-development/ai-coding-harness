@@ -8,6 +8,7 @@ const props = defineProps<{
   sessionId: string
   link: ResourceLink
   active: boolean
+  revision: number
 }>()
 const emit = defineEmits<{
   title: [title: string]
@@ -20,6 +21,8 @@ const viewer = ref<HTMLElement | null>(null)
 const moreButton = ref<HTMLButtonElement | null>(null)
 let request: AbortController | null = null
 let scrollArea: Element | null = null
+let loadedRevision = -1
+let readingPosition = 0
 
 const lines = computed(() => resource.value?.content.split('\n') ?? [])
 
@@ -36,7 +39,7 @@ function containsLine(line: number): boolean {
   return line >= first && line < first + lines.value.length
 }
 
-async function load(more = false) {
+async function load(more = false, activating = false) {
   const previous = more ? resource.value : null
   if (more && previous?.next_offset == null) return
   request?.abort()
@@ -44,7 +47,8 @@ async function load(more = false) {
   request = controller
   loading.value = true
   error.value = ''
-  if (!more) resource.value = null
+  const revision = props.revision
+  const position = activating ? readingPosition : scrollArea?.scrollTop ?? readingPosition
   try {
     const page = await getResource(props.sessionId, props.link, {
       offset: previous?.next_offset ?? undefined, version: previous?.version ?? undefined,
@@ -54,10 +58,18 @@ async function load(more = false) {
     resource.value = previous
       ? { ...previous, content: previous.content + page.content, next_offset: page.next_offset }
       : page
+    loadedRevision = revision
     emit('title', page.title)
-    if (!more) void locateLine()
+    if (!more) {
+      await nextTick()
+      if (props.active && request === controller && scrollArea) scrollArea.scrollTop = position
+      if (request === controller) void locateLine()
+    }
   } catch (failure) {
-    if (!controller.signal.aborted) error.value = (failure as Error).message
+    if (!controller.signal.aborted) {
+      if (!more) resource.value = null
+      error.value = (failure as Error).message
+    }
   } finally {
     if (request === controller) {
       loading.value = false
@@ -67,6 +79,7 @@ async function load(more = false) {
 }
 
 watch(() => props.link.line, (line) => {
+  if (!props.active) return
   if (line && resource.value && !containsLine(line) &&
       (resource.value.next_offset !== null || resource.value.first_line > 1)) {
     void load()
@@ -74,7 +87,20 @@ watch(() => props.link.line, (line) => {
     void locateLine()
   }
 })
-watch(() => props.active, (active) => { if (active) void locateLine() })
+watch(() => [props.active, props.revision] as const, ([active], old) => {
+  if (!active) {
+    if (old?.[0]) readingPosition = scrollArea?.scrollTop ?? 0
+    request?.abort()
+    return
+  }
+  if (!old?.[0]) {
+    void nextTick(() => {
+      if (props.active && scrollArea) scrollArea.scrollTop = readingPosition
+    })
+  }
+  if (loadedRevision !== props.revision || props.link.kind === 'memory') void load(false, !old?.[0])
+  else void locateLine()
+}, { immediate: true })
 function loadNearBottom() {
   if (!props.active || loading.value || error.value || !moreButton.value || !scrollArea) return
   if (moreButton.value.getBoundingClientRect().top <= scrollArea.getBoundingClientRect().bottom) {
@@ -89,7 +115,6 @@ onBeforeUnmount(() => {
   request?.abort()
   scrollArea?.removeEventListener('scroll', loadNearBottom)
 })
-void load()
 </script>
 
 <template>

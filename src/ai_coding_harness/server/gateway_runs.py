@@ -75,6 +75,9 @@ class GatewayRunHub:
     async def has_run(self, session_id: str, run_id: str) -> bool:
         return await self._buffer.exists(run_buffer_key(session_id, run_id))
 
+    async def snapshot(self, session_id: str, execution_id: str) -> dict[str, Any] | None:
+        return await self._buffer.snapshot(run_buffer_key(session_id, execution_id))
+
     async def cancel(self, session_id: str) -> bool:
         if execution_id := await self._active_execution(session_id):
             await self._buffer.request_cancel(run_buffer_key(session_id, execution_id))

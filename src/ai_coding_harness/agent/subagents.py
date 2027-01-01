@@ -27,7 +27,7 @@ _ROLES: dict[str, dict[str, str]] = {
         "prompt": CODER_PROMPT,
     },
     "reviewer": {
-        "description": "对本地 diff / PR diff 做只读审查，用 save_review 持久化版本化结论；PR 阶段再评论到 PR。",
+        "description": "对本地 diff / PR diff 做只读审查，用 save_review 持久化版本化结论，由主控按用户授权回评。",
         "prompt": REVIEWER_PROMPT,
     },
 }
@@ -40,7 +40,6 @@ def build_subagents(
     tools_by_role: Mapping[str, list[BaseTool]],
     model_for: Callable[[str], BaseChatModel],
     middleware_for: Callable[[str, BaseChatModel], list[AgentMiddleware]],
-    review_only: bool = False,
 ) -> list[SubAgent]:
     """Build the enabled roles and give each one its own middleware instances."""
     specs: list[SubAgent] = []
@@ -49,7 +48,7 @@ def build_subagents(
             continue
         model = model_for(role)
         prompt = spec["prompt"]
-        if review_only and role == "reviewer":
+        if role == "reviewer":
             prompt = f"""{prompt}
 
 {REVIEW_TARGET_PROMPT}"""

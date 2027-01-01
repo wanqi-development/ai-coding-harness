@@ -27,6 +27,7 @@ uv run --locked python -m ai_coding_harness.worker_main
 - `harness:active-job:<session>` 保存 Worker 消费心跳，用于延迟重领仍活跃的任务。
 - `harness:chat:<execution_id>` 和 `harness:resume:<execution_id>` 用于投递去重。
 - `harness:output:{<session>}:<execution_id>:frames` 保存单次执行的输出事件，由第一条事件创建，末尾以 `done` 结束。`RUN_BUFFER_TTL_SECONDS` 和 `RUN_BUFFER_MAX_FRAMES` 限制可回放范围。
+- `harness:output:{<session>}:<execution_id>:snapshot` 保存当前恢复快照及其最后覆盖帧号 `last_seq`。写帧的同一 Lua 脚本同步更新快照和帧号，不为每帧另建快照。相邻模型文本按最多 8KB 合并，工具及子树边界保留，待办和用量等状态保留最新值。快照 TTL 与输出流一致，每次写入时刷新。
 - `harness:output:{<session>}::latest` 索引最近写出事件的执行，`harness:output:{<session>}:<execution_id>:cancel` 传递取消信号。
 - `harness:run:<session>:lock` 保存 Redis 会话执行租约。每次获取使用独立的所有权凭证，续期和释放会原子校验该凭证。
 
@@ -39,10 +40,26 @@ Worker 每 30 秒续一次 job heartbeat。进程崩溃后，pending message 在
 2. Worker 先获取 Redis 会话执行租约，再核对 PostgreSQL 中的会话、逻辑轮次、执行 ID 和任务类型。通过校验后，将 `queuing` 或 `queued` 条件更新为 `running`。前一种情况覆盖 Redis 已接收任务、Gateway 尚未收到确认的窗口。Worker 随后重载运行配置并加载会话。
 3. Watchdog 每隔 TTL 的四分之一续期。`RUN_LOCK_TTL_SECONDS` 默认 120 秒，对应 30 秒续期间隔。临时连接故障可在距上次成功获取或续期请求起点的四分之三 TTL 内重试。确认丢锁或超过该期限时，Worker 停止执行并保留队列消息待重领。消费心跳用于控制 Redis Stream 的重领时机，执行租约用于保证会话互斥。
 4. Worker 提交数据库终态后发送 `done`，释放执行租约，再 ACK。重领时，终态消息直接确认。对于失去执行者的 `running` 记录，Worker 重领和 Gateway 扫描都需先获取同一把租约，再按数据库状态收尾为 `interrupted`，避免重放可能已经执行的工具。Gateway 扫描跳过仍有持有者的会话，记录状态已变化时条件更新也会跳过。
-5. SSE 订阅使用 `execution_id` 和 `after`。任务排队时，Gateway 可依据数据库状态等待首帧。输出超出 Redis 保留窗口后，前端重新加载已持久化的会话记录。
+5. SSE 订阅使用 `execution_id` 和 `after`。任务排队时，Gateway 可依据数据库状态等待首帧。刷新时先获取快照和 `last_seq`，再从下一帧续读。输出超出 Redis 保留窗口后重新获取快照并替换当前消息，再续传后续帧。
 6. 任一 Gateway 可按执行 ID 写入 Redis 取消信号。持有任务的 Worker 收到信号后停止执行，提交 `cancelled` 并写出带取消标记的 `done` 帧，再 ACK 队列消息。断开的客户端可通过另一台 Gateway 按原执行 ID 和游标续读。
 
 新聊天响应通过 `X-Run-ID` 标识逻辑轮次，通过 `X-Execution-ID` 标识单次执行。执行审计按单次执行记录，QA 可按逻辑轮次聚合。
+
+## SSE 快照恢复
+
+前端刷新、重新打开活动会话和审批恢复时，先请求 `GET /chat/{session_id}/snapshot?execution_id=...`。响应包含 `run_id`、`execution_id`、`last_seq`、`record`、`events`、`status` 和 `done`。接口按会话权限及执行所属关系校验访问，并禁止缓存响应。
+
+`record` 是审批恢复前已经持久化的基础消息，`events` 是本次执行截至 `last_seq` 的展示投影。前端以二者替换同一 `run_id` 的消息，再用 `after=last_seq` 建立 SSE 订阅，并将消费游标初始化为该帧号。消息仍按逻辑轮次合并，每次审批恢复分配新的 `execution_id`，帧号从新的执行重新开始。
+
+- 普通断线和未收到 `done` 的 EOF 按最后成功应用的帧号持续重试，退避上限为 5 秒。重复帧跳过，成功解析并应用后才推进游标。
+- `stream_expired`、HTTP 410、序号缺口或损坏帧触发重新获取快照。旧快照及尚未渲染的分片会一起清除，避免新旧内容重复。
+- Redis 临时连接故障使用 `stream_unavailable` 或 HTTP 503，前端继续重试。切换会话、退出登录或取消订阅会停止请求和等待。
+- 完成、取消或审批暂停的快照直接收尾，无需再次连接 SSE。暂停快照仅有 PG 消息时，前端补查待处理中断并显示审批入口。
+- 旧 Worker 生成的输出、缺帧标记或快照已过期时，可能没有完整的 Redis 快照。此时返回 PG 消息和 `last_seq=null`。前端每 2 秒重新查询快照，直到获得完整游标或执行终态，不把 Redis 当前尾号附到 PG 周期快照上。
+
+Redis Stream 仍默认只保留 2000 帧。恢复快照独立于这个裁剪窗口，保存当前执行的恢复内容，内存随输出内容增长，需要监控 Redis 容量。PG 继续周期保存和最终落库，保存节奏不变。直播队列故障会尽力标记恢复快照不完整，停止直播后 Agent 继续执行和落库。
+
+本次 SSE 改造无需新增数据库迁移。Gateway、Worker 和前端应使用配套版本发布。发布前已开始且没有完整 Redis 投影的执行会走 PG 兼容路径，历史消息无需批量转换。
 
 ## 扩容
 

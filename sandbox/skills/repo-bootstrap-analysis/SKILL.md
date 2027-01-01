@@ -16,7 +16,7 @@ description: >
 
 - 工作区根目录：`/ai_coding`
 - 项目目录：`/ai_coding/project`（目标仓库 clone 在此）
-- 结论去向：单独分析时写进回复；制定方案时将相关事实用于方案，并按下面的规则写回仓库记忆。
+- 结论去向：单独分析时写进回复；制定方案时将相关事实用于方案。
 - 中间目录：`/ai_coding/tmp`（分析过程产生的临时文件放这里）
 - Shell 命令通过 `execute` 无交互执行。当前角色没有 `execute` 时，用 `ls`、`glob`、`grep` 和 `read_file` 等只读工具完成同样的取证。
 
@@ -117,11 +117,9 @@ ls pyproject.toml requirements.txt setup.py package.json tsconfig.json \
 ### 6. 输出结论
 
 单独分析时，按下方「输出格式」把结论写进回复。制定方案时，将与需求有关的事实用于方案，最终回执遵循 Plan 或 planner 的方案交付规则。
-独立 Plan 或 planner 首次制定方案且仓库记忆为空时，分析完成后、设计方案前用 `save_repo_memory`
-写回已查实的仓库事实；由 coding 收尾时，主控在收尾阶段写回。主索引通过 `profile`、`directory`
-和 `architecture`（`slug="overview"`）保存基本信息、目录与模块和压缩架构。复杂功能用 `kind="feature"` 写入 `features/<slug>.md`，并提供主要领域 `domain`。
-已确认缺失的能力写 `working/gaps.md`；只有存在代码证据的潜在
-安全、数据、并发或兼容性后果才写 `working/risks.md`。
+仓库记忆由系统在首次使用时按配置的 PR 目标分支初始化，合并后自动刷新。
+索引缺失、过期或与当前分支不符时，直接核验代码，注明依据和不确定项。
+不要从任务工作区生成共享记忆，也不要在方案制定或编码收尾时写回。
 
 ## 输出格式
 
@@ -168,6 +166,6 @@ ls pyproject.toml requirements.txt setup.py package.json tsconfig.json \
 ## 红线规则
 
 - **只读**：不改 `/ai_coding/project` 下任何内容，不执行 git 写命令、不装依赖。
-- 中间文件只写本轮授权的 `/ai_coding/tmp`；仓库记忆通过 `save_repo_memory` 写入。
+- 中间文件只写本轮授权的 `/ai_coding/tmp`。共享记忆只读。
 - 命令失败/不确定时，如实报告，不要臆造启动命令。
 - 分析结果要基于实际读到的文件，不要凭空推断。

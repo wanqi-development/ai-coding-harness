@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from graphlib import CycleError, TopologicalSorter
+from uuid import uuid4
 
 from sqlalchemy import case, func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -80,14 +81,23 @@ async def missing_step_details(db: AsyncSession, plan_id: int) -> list[str]:
     return list(rows.scalars())
 
 
+def failure_scope() -> str:
+    from ai_coding_harness.agent.turn_context import current_turn
+    from ai_coding_harness.server.output_run_context import current_logical_run
+
+    turn = current_turn()
+    return current_logical_run.get() or (turn.retry_scope if turn else "")
+
+
 async def step_index(db: AsyncSession, plan_id: int) -> list[dict]:
-    attempts = PlanStep.evidence["attempts"]
+    run = failure_scope()
     rows = await db.execute(
         select(
             PlanStep.step_id, PlanStep.goal, PlanStep.depends_on, PlanStep.write_scope,
             PlanStep.status, PlanStep.session_repo_id, PlanStep.read_scope,
             case(
-                (func.jsonb_typeof(attempts) == "array", func.jsonb_array_length(attempts)), else_=0,
+                (PlanStep.evidence["failure_run"].astext == run, PlanStep.evidence["failures"].as_integer()),
+                else_=0,
             ).label("attempt_count"),
             (PlanStep.evidence["requires_replan"].astext == "true").label("requires_replan"),
         )
@@ -112,7 +122,7 @@ async def upstream_results(
     )
     return {
         step_id: {key: value for key, value in (evidence or {}).items()
-                  if key in ("checks", "artifacts", "summary", "integration")}
+                  if key in ("checks", "artifacts", "summary", "integration", "commit_sha")}
         for step_id, evidence in rows
     }
 
@@ -124,22 +134,6 @@ async def progress(db: AsyncSession, plan_id: int) -> dict[str, int]:
     return {"total": sum(counts.values()), **{k: counts.get(k, 0) for k in ("pending", "running", "done", "failed")}}
 
 
-async def confirm_plan(
-    db: AsyncSession, *, session_id: int, plan_id: int
-) -> bool:
-    result = await db.execute(
-        update(Plan)
-        .where(
-            Plan.id == plan_id,
-            Plan.session_id == session_id,
-            Plan.format_version == STRUCTURED_FORMAT,
-            Plan.status == AWAITING_CONFIRMATION,
-        )
-        .values(status="pending", updated_at=_now())
-    )
-    return bool(result.rowcount)
-
-
 def reset_failed_step(step: PlanStep, *, reset_at: str) -> None:
     """Open a fresh attempt while retaining evidence from the previous attempts."""
     evidence = dict(step.evidence or {})
@@ -147,7 +141,32 @@ def reset_failed_step(step: PlanStep, *, reset_at: str) -> None:
     history.append({"reset_at": reset_at, "evidence": evidence})
     step.execution_token = None
     step.status = "pending"
-    step.evidence = {"reset_history": history}
+    step.evidence = {
+        "reset_history": history,
+        **{key: evidence[key] for key in ("failure_run", "failures") if key in evidence},
+    }
+
+
+def start_attempt(plan: Plan, step: PlanStep, *, task_id: int | None, run_id: str | None) -> int:
+    """Caller owns the plan lock and has checked eligibility against the current graph."""
+    if plan.status in {"pending", "failed"}:
+        now = _now()
+        if plan.status == "failed":
+            plan.parallel_validation = None
+        plan.status, plan.started_at, plan.finished_at = "executing", now, None
+        if step.status == "failed":
+            reset_failed_step(step, reset_at=now.isoformat())
+    evidence = dict(step.evidence or {})
+    previous = evidence.get("attempts")
+    attempts = list(previous) if isinstance(previous, list) else []
+    number = len(attempts) + 1
+    attempts.append({"attempt": number, "status": "running"})
+    if task_id is not None:
+        evidence["claim"] = {"task_id": task_id, "run_id": run_id}
+    step.evidence = {**evidence, "attempts": attempts}
+    step.execution_token = uuid4().hex
+    step.status = "running"
+    return number
 
 
 def plan_document(plan: Plan, steps: Sequence[PlanStep]) -> str:
@@ -165,14 +184,24 @@ def plan_document(plan: Plan, steps: Sequence[PlanStep]) -> str:
     fence = "`" * 3
     sections = [
         f"# {plan.title or '实施方案'} (#{plan.id})",
+        *([plan.summary] if plan.summary else []),
         plan.content,
         *(["允许按依赖与写入范围并行执行。"] if plan.parallel_execution else []),
+        *([f"并行上限：{plan.max_parallelism}"] if plan.max_parallelism else []),
         "\n".join([f"{fence}mermaid", *diagram, fence]),
     ]
     for step in steps:
         criteria = "\n".join(f"- {item}" for item in step.done_criteria)
+        status = {"running": "执行中", "done": "已完成", "failed": "失败", "pending": "待执行"}.get(step.status, step.status)
+        details = [f"状态：{status}"]
+        if step.session_repo_id:
+            details.append(f"仓库 #{step.session_repo_id}")
+        if step.read_scope:
+            details.append("读取范围：" + "、".join(step.read_scope))
+        if step.write_scope:
+            details.append("修改范围：" + "、".join(step.write_scope))
         sections.append(
-            f"### {step.step_id} {step.goal}\n\n{step.content_md or ''}"
+            f"### {step.step_id} {step.goal}\n\n{' · '.join(details)}\n\n{step.content_md or ''}"
             f"\n\n**验收标准**\n\n{criteria}"
         )
         if step.evidence:

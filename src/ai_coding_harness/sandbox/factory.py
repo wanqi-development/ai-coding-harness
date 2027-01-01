@@ -9,4 +9,4 @@ from ai_coding_harness.sandbox.provider import SandboxProvider
 
 
 def build_sandbox_provider(settings: Settings, *, persistent_projects: bool = True) -> Any:
-    return SandboxProvider(settings)
+    return SandboxProvider(settings, persistent_projects=persistent_projects)

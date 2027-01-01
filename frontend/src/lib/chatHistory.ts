@@ -1,9 +1,15 @@
 import { getAssistantSnapshot, getRecords, type RecordItem } from './api.ts'
 
+import { planLink } from './panelChanges.ts'
+
 export type ChatRecord = RecordItem & { type: 'user' | 'assistant' }
 
-function chatRecords(record: RecordItem): ChatRecord[] {
+export function chatRecords(record: RecordItem): ChatRecord[] {
   const { type, extra } = record
+  if (type === 'plan' && Number.isSafeInteger(extra?.plan_id) && extra.plan_id > 0) {
+    return [{ ...record, type: 'assistant', run_id: null, content: planLink(extra.plan_id),
+      extra: { plan_id: extra.plan_id } }]
+  }
   if (type !== 'user' && type !== 'assistant') return []
 
   // 旧消息可能把卡片嵌在 parts 内，不能让它们被回放成普通文本。

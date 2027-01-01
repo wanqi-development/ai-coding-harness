@@ -34,9 +34,7 @@ from ai_coding_harness.config import (
     DEFAULT_TURN_TOOL_CALL_WARNING,
     Settings,
 )
-from ai_coding_harness.observability.execution_audit import current_recorder
 from ai_coding_harness.observability.logging import MAIN_AGENT
-from ai_coding_harness.observability.tool_audit_policy import tool_failure_evidence
 from ai_coding_harness.safety.redact import redact
 from ai_coding_harness.tools.context import get_redact_terms
 
@@ -171,17 +169,33 @@ class LoopGuardMiddleware(AgentMiddleware, MiddlewareProvider):
         call = request.tool_call
         name = str(call.get("name") or "")
         args = call.get("args")
+        if name == "get_user_preferences" and self._repeats > 0:
+            if state.aborted is not None:
+                raise state.aborted
+            key = args.get("key") if isinstance(args, Mapping) else None
+            if not context.preferences.can_read(key):
+                # Changing guessed keys does not constitute progress.
+                count = state.note_call(name, {"mode": "no_progress"}, self._agent, call_id=call.get("id"))
+                if count > self._repeats:
+                    raise state.abort(name, count)
+                if count == self._repeats:
+                    return ToolMessage(
+                        content=f"本轮已有 {count} 次偏好查询未获得新章节。停止查询，继续处理用户请求。",
+                        name=name, tool_call_id=call.get("id") or "", status="error",
+                    )
+            return await handler(request)
         command = args.get("command") if name == "execute" and isinstance(args, Mapping) else None
         directory = ""
         backend = None
         if isinstance(command, str):
             from ai_coding_harness.session.workspace import default_repo_dir
 
-            backend = context.runtime.backend
-            if context.task:
-                directory = context.task.repo_dir
+            call_turn = getattr(request.runtime, "context", None) or context
+            backend = call_turn.runtime.backend
+            if call_turn.task:
+                directory = call_turn.task.repo_dir
             elif self._settings:
-                directory = default_repo_dir(self._settings, context.session)
+                directory = default_repo_dir(self._settings, call_turn.session)
         validation = isinstance(command, str) and is_validation_command(command, directory)
         version = ""
         if self._repeats > 0 and validation and backend and directory:

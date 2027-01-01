@@ -10,6 +10,7 @@ from typing import Any
 from ai_coding_harness.core.stream import (
     RUN_EVENT_KIND,
     TASK_TOOL,
+    TODO_EVENT_KIND,
     ToolNames,
     V3Translator,
     call_id_of,
@@ -94,6 +95,7 @@ class TurnStreamCollector:
         allow_todos: bool,
         show_progress: bool,
         saved: Mapping[str, Any] | None = None,
+        run_id: str = "",
     ) -> None:
         saved = saved or {}
         self._terms = terms
@@ -104,14 +106,22 @@ class TurnStreamCollector:
         self._run_events = list(saved.get("run_events", []))
         self.run_log = AgentRunLog()
         self.run_log.merge_usage(saved.get("usage", {}), restore_delegate=True)
-        self._translator = V3Translator(allow_todos=allow_todos)
+        self._translator = V3Translator(allow_todos=allow_todos, run_id=run_id)
         for part in saved.get("parts", []):
             if part["kind"] == "text":
                 self._translator.parts.add_text(part["content"])
+            elif part["kind"] == "progress_text":
+                self._progress.append(part["content"])
             elif part["kind"] == "todos":
                 self._translator.parts.set_todos(part["items"])
+        self._translator.restore(saved.get("todo_state") or {})
         self._names = ToolNames()
         self._delegated: dict[str, str] = {}
+
+    def workspace_notice(self, message: str) -> str:
+        safe = redact(message, self._terms)
+        self._progress.append(safe)
+        return safe
 
     def feed(self, event: dict) -> Iterator[dict | StreamSignal | ToolFinished]:
         method = method_of(event)
@@ -121,7 +131,10 @@ class TurnStreamCollector:
             yield from self._on_tool(event)
         elif method == "custom":
             payload = payload_of(event)
-            if isinstance(payload, dict) and payload.get("kind") == RUN_EVENT_KIND:
+            if isinstance(payload, dict) and payload.get("kind") == TODO_EVENT_KIND:
+                for part in self._translator.feed(event):
+                    yield {"type": "todos", "items": _redacted_todos(part["items"], self._terms)}
+            elif isinstance(payload, dict) and payload.get("kind") == RUN_EVENT_KIND:
                 safe_run = redact_run_payload(payload, self._terms)
                 if not (
                     safe_run.get("node_kind") == "model"
@@ -211,6 +224,9 @@ class TurnStreamCollector:
             self.close_draft()
         self._draft.clear()
         self._text = redact(self._text, self._terms)
+
+    def todo_checkpoint(self) -> dict:
+        return self._translator.checkpoint(terms=self._terms)
 
     def snapshot(self, *, include_draft: bool = False) -> TurnStreamResult:
         return TurnStreamResult(

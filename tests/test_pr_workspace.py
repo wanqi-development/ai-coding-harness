@@ -56,7 +56,7 @@ def test_pull_refs_prefers_branches_and_falls_back_to_shas() -> None:
 async def test_sync_reports_dirty_worktree_without_binding_task() -> None:
     class _Sandbox:
         async def run(self, command, *, timeout):
-            assert "git checkout -B" in command
+            assert "git merge --ff-only" in command and "git checkout -B" not in command
             return SimpleNamespace(
                 exit_code=42,
                 stdout="__HARNESS_WORKTREE_DIRTY__\n",
@@ -158,9 +158,43 @@ async def test_sync_workspace_branch_relationships(tmp_path: Path, relation: str
     expected_head = remote_head if relation == "behind" else local_before
     assert git(workspace, "rev-parse", "HEAD").strip() == expected_head
     assert git(origin, "rev-parse", "HEAD").strip() == remote_head
-    if relation in {"ahead", "behind"}:
+    if relation in {"ahead", "behind", "dirty_ahead"}:
         assert result.ok, result.message
         assert result.local_head_sha == expected_head
+        if relation == "dirty_ahead":
+            assert result.preserved
+            assert (workspace / "local.txt").read_text(encoding="utf-8") == "uncommitted"
     else:
         assert not result.ok
         assert ("分叉" if relation == "diverged" else "未提交") in result.message
+
+
+@requires_git
+def test_external_checkout_only_clones_for_first_initialization(tmp_path):
+    git_sh = Path(GIT).resolve().parent.parent / "bin" / "sh.exe"
+    shell = str(git_sh) if git_sh.is_file() else shutil.which("sh")
+    if not shell:
+        pytest.skip("POSIX shell required")
+    origin = make_origin(tmp_path)
+    head = git(origin, "rev-parse", "feature/x").strip()
+    checkout = tmp_path / "tasks" / "12" / "7"
+
+    def sync(existing):
+        command = sync_command(repo_url=origin.as_posix(), repo_dir=checkout.as_posix(),
+                               head_ref="feature/x", head_sha=head, require_existing=existing)
+        return subprocess.run([shell, "-s"], input=command, text=True, capture_output=True,
+                              cwd=tmp_path, check=False)
+
+    first = sync(False)
+    assert first.returncode == 0, first.stderr
+    (checkout / "draft").write_text("untracked")
+    assert sync(True).returncode == 0
+    preserved = checkout.rename(tmp_path / "preserved")
+    missing = sync(True)
+    assert missing.returncode != 0 and "__HARNESS_WORKSPACE_MISSING__" in missing.stdout
+    assert not checkout.exists()
+    assert (preserved / "draft").read_text() == "untracked"
+    checkout.mkdir()
+    (checkout / "unknown").write_text("keep")
+    assert sync(False).returncode != 0
+    assert (checkout / "unknown").read_text() == "keep"

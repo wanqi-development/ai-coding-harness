@@ -13,6 +13,7 @@ from ai_coding_harness.db.models import (
     Plan,
     ProviderModel,
     PullRequest,
+    RepositoryMemoryState,
     Review,
     ReviewFinding,
     SessionRecord,
@@ -21,6 +22,7 @@ from ai_coding_harness.db.models import (
     User,
     UserIdentity,
     WorkTask,
+    WorkTaskRepository,
 )
 
 __all__ = [
@@ -36,6 +38,7 @@ __all__ = [
     "Plan",
     "ProviderModel",
     "PullRequest",
+    "RepositoryMemoryState",
     "Review",
     "ReviewFinding",
     "SessionRecord",
@@ -44,4 +47,5 @@ __all__ = [
     "User",
     "UserIdentity",
     "WorkTask",
+    "WorkTaskRepository",
 ]

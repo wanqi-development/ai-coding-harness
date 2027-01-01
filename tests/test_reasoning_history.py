@@ -9,7 +9,7 @@ from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 
 from ai_coding_harness.agent.middleware import ReasoningHistoryMiddleware
 from ai_coding_harness.agent.middleware.summarization import (
-    HarnessSummarizationMiddleware,
+    build_summarization,
 )
 from ai_coding_harness.agent.reasoning_history import strip_reasoning_history
 
@@ -134,28 +134,26 @@ async def test_untouched_history_is_passed_through_without_a_copy(
     assert seen[0].messages is messages
 
 
-async def test_summary_request_gets_reasoning_free_messages(
-    monkeypatch: Any,
-) -> None:
+async def test_summary_request_gets_reasoning_free_messages() -> None:
+    import json
+
+    from tests.test_summarization import _backend, _model, _settings
+    from tests.test_summary_input import RecordingSummaryModel
+
     assistant, tool, human = _mixed_history()
-    seen: list[list[Any]] = []
-
-    async def fake_summary(self: Any, messages: list[Any]) -> str:
-        seen.append(messages)
-        return "summary"
-
-    monkeypatch.setattr(
-        "ai_coding_harness.agent.middleware.summarization."
-        "SummarizationMiddleware._acreate_summary",
-        fake_summary,
-    )
-    middleware = object.__new__(HarnessSummarizationMiddleware)
-
+    model = RecordingSummaryModel()
+    middleware = build_summarization(_model(), _backend(), _settings())
+    middleware._lc_helper._summary_model = model
     result = await middleware._acreate_summary([assistant, tool, human])
-
-    assert result == "summary"
-    assert "reasoning" not in seen[0][0].additional_kwargs
-    assert seen[0][0].additional_kwargs == {"trace": "keep-me"}
+    assert result == "Working Context 1"
+    payload = json.loads(model.calls[0][0][1].text)
+    source = payload["Source Fragment"]
+    assert '"type": "reasoning"' not in source
+    assert '"type": "thinking"' not in source
+    assert "structured thought" not in source
+    assert "检查完成了。" in source
+    assert "call_1" in source
+    assert assistant.additional_kwargs["trace"] == "keep-me"
 
 
 async def test_new_checkpoint_excludes_reasoning_but_keeps_assistant_answer() -> None:

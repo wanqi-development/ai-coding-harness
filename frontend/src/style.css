@@ -2016,40 +2016,7 @@ button.resource-tab { padding: var(--s-1) var(--s-2); cursor: pointer; }
   flex: 0 0 auto;
 }
 
-/* ---- 这一轮改了什么（只有建成 PR 的轮次才有）-----------------------------------
-   消息下只留一个**显眼**的角标；点它打开右栏的「本轮改动」内嵌页（文件列表 + 左右 diff）。
-   2026-10-21 用户口径：原先是 11px 灰字 + 消息内联 diff，太小且不好找。 */
-.msg-changes {
-  margin-top: 6px;
-}
-.msg-changes-badge {
-  display: inline-flex;
-  align-items: center;
-  gap: 7px;
-  padding: 4px 10px;
-  border: 1px solid var(--border);
-  border-radius: var(--r-sm);
-  background: var(--accent-soft);
-  font: inherit;
-  font-size: 13px;
-  font-weight: 500;
-  color: var(--text);
-  cursor: pointer;
-  font-variant-numeric: tabular-nums;
-}
-.msg-changes-badge:hover,
-.msg-changes-badge.open {
-  border-color: var(--accent);
-  color: var(--accent);
-}
-.msg-changes-dot {
-  width: 7px;
-  height: 7px;
-  border-radius: 999px;
-  background: var(--accent);
-}
-
-/* ---- 右栏内嵌页：本轮改动 ------------------------------------------------------ */
+/* ---- 右栏内嵌页：PR 改动 ------------------------------------------------------ */
 .changes-page {
   display: flex;
   flex-direction: column;

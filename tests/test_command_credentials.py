@@ -13,7 +13,9 @@ from langchain_core.messages import AIMessage
 from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
 from langgraph.graph import START, MessagesState, StateGraph
 from langgraph.prebuilt import ToolNode
+from langgraph.types import Command
 
+from ai_coding_harness.agent.middleware import boundary
 from ai_coding_harness.api.routes import command_environment, repository_catalog, sessions
 from ai_coding_harness.api.routes import interrupts as interrupt_routes
 from ai_coding_harness.backends.composite import build_composite_backend
@@ -24,6 +26,8 @@ from ai_coding_harness.db.dao.session_repositories import list_bindings
 from ai_coding_harness.db.models import User
 from ai_coding_harness.infra.temporary_credentials import TemporaryCredentials
 from ai_coding_harness.observability.logging import _TraceIdFilter
+from ai_coding_harness.safety import git_approval
+from ai_coding_harness.safety.policy import policy_for
 from ai_coding_harness.sandbox.types import CommandResult
 from ai_coding_harness.server.agent_worker import AgentWorker
 from ai_coding_harness.server.gateway_runs import GatewayRunHub
@@ -41,6 +45,7 @@ from ai_coding_harness.session.workspace import Workspace
 from ai_coding_harness.tools.command_execute import build_execute_tool
 from ai_coding_harness.tools.work_task import WorkTaskContext, build_work_task_tools
 from tests.fake_redis import FakeRedis
+from tests.interrupt_helpers import submit_choice
 from tests.memory_run_store import MemoryRunBuffer, MemoryRunLock
 from tests.postgres_database import PostgresTestDatabase, postgres_dsn, postgres_url
 from tests.test_distributed_runs import _Redis as StreamRedis
@@ -87,9 +92,9 @@ class SharedRedis(FakeRedis):
 @pytest.mark.asyncio
 @pytest.mark.parametrize("mode", [
     "command", "task", "expired", "task-expired-while-paused", "consumed-before-restart", "request-timeout",
-    "all-optional-omitted", "mixed-optional-omitted", "required-omitted",
+    "all-optional-omitted", "mixed-optional-omitted", "required-omitted", "git-then-env",
 ])
-async def test_credentials_are_submitted_once_and_restored_by_replacement_worker(tmp_path, caplog, mode):
+async def test_credentials_are_submitted_once_and_restored_by_replacement_worker(tmp_path, caplog, mode, monkeypatch):
     settings = Settings(
         _env_file=None, command_env_encryption_key="ab" * 32, verify_repo_access=False,
         database_url=postgres_url(),
@@ -205,6 +210,9 @@ async def test_credentials_are_submitted_once_and_restored_by_replacement_worker
                 db, session=session, session_repo_id=binding.id, plan_id=17, branch="feature/test", base_ref="main",
                 title="test", requirement_summary="test",
             )
+            # The replacement worker resumes an already prepared task checkout.
+            task.repositories[0].base_commit = "a" * 40
+            task.repositories[0].prepared = True
             task_id = task.id
 
         restore_config = {"configurable": {"thread_id": session.public_id}}
@@ -214,6 +222,19 @@ async def test_credentials_are_submitted_once_and_restored_by_replacement_worker
             task=TaskContext(session.db_id, binding.id, opening_cwd, task_id=task_id), session=session,
         )
         input_config = restore_config
+        git_then_env = mode == "git-then-env"
+        wrapper = None
+        if git_then_env:
+            monkeypatch.setattr(boundary.TaskGit, "bound", lambda *_: SimpleNamespace(check=AsyncMock()))
+            monkeypatch.setattr(boundary, "reconcile_git", AsyncMock(return_value={"latest_commit_sha": "a" * 40}))
+            monkeypatch.setattr(git_approval, "_snapshot", AsyncMock(return_value={}))
+            fingerprint = AsyncMock(return_value="unchanged")
+            monkeypatch.setattr(git_approval, "workspace_fingerprint", fingerprint)
+            monkeypatch.setattr(boundary, "workspace_fingerprint", fingerprint)
+            wrapper = boundary.BoundaryMiddleware(
+                policy_for("coder"),
+                approval=git_approval.GitApprovalContext(database, session.db_id, opening_cwd, backend),
+            ).awrap_tool_call
 
         def graph(target=binding):
             cwd = opening_cwd if target.id == binding.id else "/worktree/api"
@@ -223,7 +244,7 @@ async def test_credentials_are_submitted_once_and_restored_by_replacement_worker
                 session_id=session.db_id, user_id=1, session_repo_id=target.id,
                 cwd=cwd, temporary_credentials=store,
             )
-            return StateGraph(MessagesState).add_node("tools", ToolNode([tool])).add_edge(
+            return StateGraph(MessagesState).add_node("tools", ToolNode([tool], awrap_tool_call=wrapper)).add_edge(
                 START, "tools",
             ).compile(checkpointer=checkpointer)
 
@@ -242,13 +263,29 @@ async def test_credentials_are_submitted_once_and_restored_by_replacement_worker
             requested_hints["OPTIONAL_REGION"] = {"optional": True}
         request = AIMessage(content="", tool_calls=[{
             "name": "execute", "id": "call-1", "args": {
-                "command": "pytest", "required_env": names,
+                "command": "git reset --hard" if git_then_env else "pytest", "required_env": names,
                 "env_hints": {**requested_hints, "CONFIG_TOKEN": hint, "UNDECLARED": hint},
             },
         }])
         original_graph = graph()
         await original_graph.ainvoke({"messages": [request]}, input_config, context=initial_context)
         pending, = (await original_graph.aget_state(restore_config)).interrupts
+        if git_then_env:
+            assert pending.value["kind"] == "git_approval"
+            git_id = pending.value["approval_id"]
+            approvals = ApprovalStore(settings=settings, database=database, manager=manager)
+            await approvals.bind_interrupt(session, git_id, pending.id, message="run tests", intent="coding")
+            async with database.session() as db:
+                git_row = await interrupts.get_request(db, session_id=session.db_id, interrupt_id=git_id)
+                await submit_choice(db, git_row, "allow")
+            decision = await approvals.begin_resume(session, git_id, "allow")
+            await original_graph.ainvoke(Command(resume={pending.id: decision}), input_config, context=initial_context)
+            await approvals.finish_resume(session, git_id)
+            async with database.session() as db:
+                git_row = await interrupts.get_request(db, session_id=session.db_id, interrupt_id=git_id)
+                assert git_row.status == "completed" and git_row.consumed_at
+                consumed_at = git_row.consumed_at
+            pending, = (await original_graph.aget_state(restore_config)).interrupts
         assert pending.value["kind"] == "command_environment"
         approval_id = pending.value["approval_id"]
         sandbox.run.assert_not_awaited()
@@ -269,15 +306,10 @@ async def test_credentials_are_submitted_once_and_restored_by_replacement_worker
             target for target in (primary, binding) if target.id == runtime.task.session_repo_id
         ))
         approvals = ApprovalStore(settings=settings, database=database, manager=manager)
-        if mode == "consumed-before-restart":
-            continuation = {"runtime_state": {
-                "work_task_id": task_id, "execution_plan_id": 17, "execution_session_repo_id": binding.id,
-            }}
-        else:
-            continuation = {"task_context": TaskContext(
-                session.db_id, binding.id, opening_cwd, task_id=task_id, plan_id=17,
-                branch="feature/test", base_ref="main", operation="execute",
-            ).checkpoint()}
+        continuation = {"task_context": TaskContext(
+            session.db_id, binding.id, opening_cwd, task_id=task_id, plan_id=17,
+            branch="feature/test", base_ref="main", operation="execute",
+        ).checkpoint()}
         payload = await approvals.bind_interrupt(
             session, approval_id, pending.id, message="run tests", intent="coding", state=continuation,
         )
@@ -445,6 +477,11 @@ async def test_credentials_are_submitted_once_and_restored_by_replacement_worker
             await hub.shutdown()
             return
         sandbox.run.assert_awaited_once()
+        if git_then_env:
+            assert sandbox.run.await_args.args[0] == "git reset --hard"
+            async with database.session() as db:
+                git_row = await interrupts.get_request(db, session_id=session.db_id, interrupt_id=git_id)
+                assert git_row.status == "completed" and git_row.consumed_at == consumed_at
         assert sandbox.run.await_args.kwargs["cwd"] == opening_cwd
         assert sandbox.run.await_args.kwargs["envs"] == {
             **submitted, "CONFIG_TOKEN": scoped_secret, "SHARED_FLAG": shared_secret,
@@ -468,15 +505,19 @@ async def test_credentials_are_submitted_once_and_restored_by_replacement_worker
             again = request.model_copy(update={"tool_calls": [{
                 "name": "execute", "id": "call-2", "args": {"command": "pytest", "required_env": ["TEST_TOKEN", "CONFIG_TOKEN", "SHARED_FLAG"]},
             }]})
-            await graph().ainvoke({"messages": [again]}, input_config, context=initial_context)
+            other_graph = graph()
+            await other_graph.ainvoke({"messages": [again]}, input_config, context=initial_context)
             sandbox.run.assert_awaited_once()
             assert sandbox.run.await_args.kwargs["envs"]["TEST_TOKEN"] == secret
             # Even using the same task ID, the other repository must request its own TEST_TOKEN.
             other = again.model_copy(update={"tool_calls": [{
                 **again.tool_calls[0], "id": "call-other-repository",
             }]})
-            other_graph = graph(primary)
-            await other_graph.ainvoke({"messages": [other]}, input_config, context=initial_context)
+            other_context = turn_context(
+                task=TaskContext(session.db_id, primary.id, "/worktree/api", task_id=task_id),
+                session=session.for_repository(primary.id),
+            )
+            await other_graph.ainvoke({"messages": [other]}, input_config, context=other_context)
             sandbox.run.assert_awaited_once()
             other_interrupt, = (await other_graph.aget_state(restore_config)).interrupts
             other_payload = other_interrupt.value
@@ -486,6 +527,9 @@ async def test_credentials_are_submitted_once_and_restored_by_replacement_worker
                 )
                 assert interrupts.details_for(other_request)["missing_env"] == ["TEST_TOKEN"]
                 assert not interrupts.details_for(other_request)["task_available"]
+                # Settle the independent credential probe and plan before closing the task.
+                await interrupts.finish_request(db, row=other_request, failed=True)
+                (await db.get(Plan, 17)).status = "done"
             redis.advance(settings.task_credential_ttl_seconds)
             assert await redis.get(task_key) is None
             await temp.update_task(task_key, {"TEST_TOKEN": secret})
@@ -493,12 +537,12 @@ async def test_credentials_are_submitted_once_and_restored_by_replacement_worker
                 database, session,
                 temporary_credentials=temp,
             ))
-            update_task = next(tool for tool in task_tools if tool.name == "updateWorkTask")
+            update_task = next(tool for tool in task_tools if tool.name == "closeWorkTask")
             active = turn_context(task=restored_tasks[-1], session=session)
             closed = await update_task.ainvoke(
-                {"task_id": task_id, "status": "closed"}, config=tool_config(active),
+                {"task_id": task_id, "reason": "用户确认关闭"}, config=tool_config(active),
             )
-            assert json.loads(closed)["status"] == "closed"
+            assert json.loads(closed).get("status") == "closed", closed
         assert await redis.get(task_key) is None
 
         # A repeated stream delivery after the command is consumed cannot execute it again.

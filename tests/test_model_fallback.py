@@ -40,11 +40,13 @@ from ai_coding_harness.agent.middleware import fallback as fallback_module
 from ai_coding_harness.agent.middleware.execution_audit import ExecutionModelAuditMiddleware
 from ai_coding_harness.agent.middleware.fallback import (
     CIRCUIT_LOG_TAG,
+    ModelRouter,
     _circuit_key,
     _error_summary,
     reset_circuits,
 )
 from ai_coding_harness.agent.middleware.logging import LoggingMiddleware
+from ai_coding_harness.agent.middleware.todo_binding import TodoBindingMiddleware
 from ai_coding_harness.agent.model_errors import is_retryable_model_error
 from ai_coding_harness.agent.profiles import ORCHESTRATE_FORM
 from ai_coding_harness.agent.subagents import build_subagents
@@ -96,6 +98,46 @@ def _retry() -> ModelRetryMiddleware:
     return ModelRetryMiddleware(
         max_retries=3, retry_on=is_retryable_model_error, on_failure="error", initial_delay=0,
     )
+
+
+async def test_direct_calls_share_chat_circuit_but_pin_only_the_current_operation(caplog):
+    primary, fallback = _model("primary"), _model("backup")
+    now = 0
+    store = MemoryCircuitStore(lambda: now)
+    options = {
+        "role": "qa", "fallback": fallback, "user_id": 17, "circuit": store,
+        "circuit_threshold": 2, "circuit_cooldown": 60,
+    }
+    chat = FallbackMiddleware(agent=MAIN_AGENT, **options)
+
+    def router():
+        return ModelRouter(agent="memory", sticky=True, **options)
+
+    async def handler(request):
+        if request.model is primary:
+            raise ConnectionError
+        return _ok("backup")
+
+    assert (await chat.awrap_model_call(_request(primary), handler)).result
+    failure = _rate_limited("private material")
+    failure.body = {"message": "private material"}
+    invoke = AsyncMock(side_effect=[failure, "primary"])
+    backup = AsyncMock(return_value="backup")
+    current = router()
+    assert await current.invoke(primary, invoke, backup) == "backup"
+    assert "private material" not in caplog.text
+    # The chat failure and memory failure together open the circuit for both clients.
+    chat_handler = AsyncMock(return_value=_ok("backup"))
+    await chat.awrap_model_call(_request(primary), chat_handler)
+    assert chat_handler.await_count == 1 and chat_handler.await_args.args[0].model is fallback
+    other = router()
+    assert await other.invoke(primary, invoke, backup) == "backup"
+    now += 61
+    assert await other.invoke(primary, invoke, backup) == "backup"
+    assert await current.invoke(primary, invoke, backup) == "backup"
+    assert invoke.await_count == 1
+    assert await router().invoke(primary, invoke, backup) == "primary"
+    assert invoke.await_count == 2 and backup.await_count == 4
 
 
 class TestFallbackMiddleware:
@@ -840,7 +882,9 @@ class TestWiring:
         model = _model("glm-5.3-flash")
         stack = graph_middleware(MAIN_AGENT, model)
 
-        assert isinstance(stack[-6], HistoryRepairMiddleware)
+        assert not any(isinstance(item, FallbackMiddleware) for item in stack)
+        assert isinstance(stack[-7], HistoryRepairMiddleware)
+        assert isinstance(stack[-6], TodoBindingMiddleware)
         assert isinstance(stack[-5], ReasoningHistoryMiddleware)
         assert isinstance(stack[-4], StreamUsageMiddleware)
         assert isinstance(stack[-3], ExecutionModelAuditMiddleware)

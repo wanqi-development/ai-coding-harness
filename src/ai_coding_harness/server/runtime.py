@@ -8,7 +8,7 @@ from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import dataclass
 from typing import Any, Generic, TypeVar
 
-from ai_coding_harness.agent.llm import build_fallback, build_model
+from ai_coding_harness.agent.llm import build_fallback, build_memory_model, build_model
 from ai_coding_harness.agent.tokens.persistence import open_shadow_calibration
 from ai_coding_harness.auth.service import AuthService
 from ai_coding_harness.auth.user_service import UserAdminService
@@ -84,6 +84,10 @@ async def open_runtime(
         manager = SessionManager(
             settings=settings,
             model_for=lambda role, user_id: build_model(settings, role=role, user_id=user_id),
+            memory_model_for=lambda role, user_id: build_memory_model(settings, role=role, user_id=user_id),
+            memory_fallback_for=lambda role, user_id: build_fallback(
+                settings, role=role, user_id=user_id, for_memory=True,
+            ),
             fallback_for=lambda role, user_id: build_fallback(settings, role=role, user_id=user_id),
             skill_model_for=lambda role, user_id: build_model(
                 settings, role=role, user_id=user_id, use_sdk_retries=True

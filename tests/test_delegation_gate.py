@@ -9,18 +9,25 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
+from types import SimpleNamespace
 from typing import Any
+from unittest.mock import AsyncMock
 
 import pytest
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from langchain_core.runnables.config import var_child_runnable_config
 from langgraph.prebuilt.tool_node import ToolCallRequest
 
+from ai_coding_harness.agent.coder_target import active_coder_target
 from ai_coding_harness.agent.middleware import (
     DelegationGateMiddleware,
     LoopGuardMiddleware,
 )
-from tests.turn_context import tool_config, turn_context
+from ai_coding_harness.agent.middleware.boundary import BoundaryMiddleware
+from ai_coding_harness.safety.policy import policy_for
+from ai_coding_harness.session.task_context import TaskContext
+from tests.turn_context import bound_context, tool_config, turn_context
 
 
 @pytest.fixture
@@ -98,7 +105,7 @@ async def _run(
 async def test_coder_waits_for_planning_and_confirmation(use_state, waiting):
     coder = {"name": "task", "args": {"subagent_type": "coder"}, "id": "coder"}
     calls = [coder]
-    context = turn_context()
+    context = turn_context(task=TaskContext(1, 1, "/repo", task_id=16, operation="execute"))
     if waiting:
         context.plan.awaiting_confirmation_id = 42
     else:
@@ -115,6 +122,75 @@ async def test_coder_waits_for_planning_and_confirmation(use_state, waiting):
     assert ("#42 等待用户确认" if waiting else "规划与实施不能在同一次委派") in result.content
 
 
+@pytest.mark.parametrize("messages_available", [True, False])
+@pytest.mark.parametrize("condition", ["unbound", "verify", "closed", "unconfirmed", "execute", "repair", "deliver"])
+async def test_coder_delegation_uses_verified_turn_binding(use_state, messages_available, condition):
+    task = None if condition == "unbound" else TaskContext(
+        1, 1, "/repo", task_id=16,
+        operation=condition if condition in {"verify", "repair", "deliver"} else "execute",
+    )
+    context = bound_context(task)
+    context.task_closed = condition == "closed"
+    if condition == "unconfirmed":
+        context.plan.awaiting_confirmation_id = 42
+    var_child_runnable_config.set(tool_config(context))
+    call = {"name": "task", "args": {"subagent_type": "coder"}, "id": "coder"}
+    request = ToolCallRequest(
+        tool_call=call, tool=None, runtime=None,
+        state={"messages": [_human(), _todo(), AIMessage(content="", tool_calls=[call])]} if messages_available else None,
+    )
+    handler = _Handler()
+    result = await DelegationGateMiddleware().awrap_tool_call(request, handler)
+    allowed = condition in {"execute", "repair", "deliver"}
+    assert handler.calls == int(allowed)
+    assert (result.status != "error") == allowed
+
+
+@pytest.mark.parametrize("change", [
+    "backend", "generation", "sandbox", "credentials", "branch", "directory", "repository", "plan", "progress", "review",
+])
+async def test_coder_tools_stay_on_delegated_target(use_state, change):
+    task = TaskContext(
+        1, 1, "/repo", task_id=16, plan_id=4, operation="repair", review_id=7,
+        submission_id=8, reviewed_sha="a" * 40, progress_sha="b" * 40,
+    )
+    context = bound_context(task)
+    context.plan.bind(4, delivery_only=True)
+    var_child_runnable_config.set(tool_config(context))
+    request = _request("task", None)
+    request.tool_call["args"] = {"subagent_type": "coder"}
+    tool = _Handler()
+
+    async def delegate(_):
+        assert active_coder_target.get().task.task_id == 16
+        workspace = context.workspace
+        if change == "generation":
+            workspace.sandbox.generation += 1
+        elif change == "sandbox":
+            workspace.sandbox.id = "replacement"
+        elif change == "credentials":
+            context.base_workspace[1].credential_version += 1
+        elif change == "backend":
+            context.runtime = replace(workspace, backend=object())
+        elif change == "repository":
+            context.session.target_binding.id = 2
+        elif change == "plan":
+            context.plan.bind(4)
+        else:
+            changes = {
+                "branch": {"branch": "other"}, "directory": {"repo_dir": "/other"},
+                "progress": {"progress_sha": "c" * 40}, "review": {"review_id": 10},
+            }
+            context.runtime = replace(workspace, task=replace(task, **changes[change]))
+        return await BoundaryMiddleware(policy_for("coder")).awrap_tool_call(_request("read_file", None), tool)
+
+    result = await DelegationGateMiddleware().awrap_tool_call(request, delegate)
+    allowed = change in {"backend", "progress", "review"}
+    assert tool.calls == int(allowed)
+    assert (result.status != "error") == allowed
+    assert active_coder_target.get() is None
+
+
 class TestFirstDelegation:
     async def test_task_before_any_todo_is_refused(self):
         messages = [_human(), _task_call("current")]
@@ -123,7 +199,7 @@ class TestFirstDelegation:
 
         assert handler.calls == 0, "没写清单就不能真的派子智能体"
         assert isinstance(out, ToolMessage) and out.status == "error"
-        assert "write_todos" in out.content and "task" in out.content
+        assert "TODO_REQUIRED" in out.content and "write_todos" not in out.content
 
     async def test_a_todo_after_the_human_message_opens_the_gate(self):
         messages = [_human(), _todo(), _task_call("current")]
@@ -263,3 +339,35 @@ class TestOrdering:
         messages.insert(1, _todo())
         out = await gate.awrap_tool_call(_request("task", messages), pass_through)
         assert isinstance(out, ToolMessage) and out.status != "error"
+
+
+@pytest.mark.parametrize("description", ["仅提交已有改动", "实施方案并提交推送", "按报告 #8 修复现有版本"])
+async def test_coder_dispatch_uses_description_and_does_not_mutate_plan(use_state, description):
+    task = TaskContext(1, 1, "/repo/tasks/16/7", task_id=16, plan_id=4,
+                       branch="harness/task-16-repo-7", operation="deliver")
+    turn = bound_context(task)
+    session = turn.session
+    session.target_binding.repository_id = 7
+    session.repo = SimpleNamespace(web_url="https://gitee.com/owner/repo")
+    session.get_repository = {1: session.target_binding}.__getitem__
+    session.for_repository = {1: session}.__getitem__
+    run = AsyncMock(return_value=SimpleNamespace(exit_code=0))
+    turn.workspace.sandbox.run = run
+    turn.bind_workspace(session, turn.workspace.with_task(task, {"base_commit": "a" * 40}))
+    turn.plan.bind(4, delivery_only=True)
+    var_child_runnable_config.set(tool_config(turn))
+    request = _request("task", None)
+    request.tool_call["args"] = {"subagent_type": "coder", "description": description}
+    before = turn.plan.checkpoint()
+    handler = _Handler()
+
+    async def delegate(call):
+        assert call.tool_call["args"] == {"subagent_type": "coder", "description": description}
+        write = _request("edit_file", None)
+        write.tool_call["args"] = {"file_path": task.repo_dir + "/README.md"}
+        return await BoundaryMiddleware(policy_for("coder", project_root_override="/repo")).awrap_tool_call(write, handler)
+
+    result = await DelegationGateMiddleware().awrap_tool_call(request, delegate)
+    assert result.status != "error" and handler.calls == 1
+    run.assert_awaited_once()
+    assert turn.plan.checkpoint() == before

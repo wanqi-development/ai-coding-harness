@@ -194,7 +194,7 @@ async def get_repo_diff(
     head: str = Query(..., description="改动后那一支（PR 的 head）"),
     path: str = Query(..., description="仓库内相对路径"),
 ) -> RepoDiff:
-    """聊天里那条「改动的文件」点开某个文件时看的东西。
+    """PR 资源详情中选定文件的差异。
 
     与代码面板同一条路：**只碰宿主机上的裸仓缓存，不碰沙箱**（沙箱被回收之后照样能看，
     这正是把 diff 放本地算的理由）。正文先脱敏再回（令牌/口令不该出现在聊天里），

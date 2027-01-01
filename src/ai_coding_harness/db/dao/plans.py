@@ -10,7 +10,6 @@ from ai_coding_harness.db.models import Plan
 from ._common import _now
 
 
-
 # ---------------------------------------------------------------------------
 # plans
 # ---------------------------------------------------------------------------
@@ -87,7 +86,7 @@ async def set_plan_status(
         values["started_at"] = _now()
     elif status in ("done", "failed"):
         values["finished_at"] = _now()
-    stmt = update(Plan).where(Plan.id == plan_id)
+    stmt = update(Plan).where(Plan.id == plan_id, Plan.status != "closed")
     if session_id is not None:
         stmt = stmt.where(Plan.session_id == session_id)
     result = await db.execute(stmt.values(**values))

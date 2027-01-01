@@ -8,21 +8,16 @@ from typing import Any
 
 from ai_coding_harness.config import Settings
 from ai_coding_harness.db import Database, dao
-from ai_coding_harness.infra import repo_cache
 from ai_coding_harness.server.intent import detect_intent
 from ai_coding_harness.session.manager import Session, SessionManager
 
-from .turn import changes as turn_changes
 from .turn import intent as turn_intent
 from .turn import records as turn_records
 from .turn import usage as turn_usage
 from .turn.approvals import ApprovalStore
-from .turn.changes import TurnChanges
 from .turn.chat import ChatTurn
 from .turn.clarify import TurnClarifications
 from .turn.common import (
-    _CHANGES_MAX_FILES,
-    _PLAN_TOOLS,
     _TITLE_MAX,
     _USAGE_FRAME_MIN_GAP,
     CANCELLED_BY_USER,
@@ -31,7 +26,6 @@ from .turn.common import (
     WORKSPACE_ERROR_MESSAGE,
     _main_model,
     _main_window,
-    _pr_refs,
     _ratio,
     _redacted_parts,
     _redacted_todos,
@@ -65,7 +59,6 @@ class HarnessService:
             settings=settings,
             manager=manager,
             approvals=self._approval_store,
-            changes=TurnChanges(settings=settings, manager=manager),
             clarifications=self._clarifications,
             records=records,
             usage=TurnUsage(settings=settings),
@@ -115,15 +108,14 @@ class HarnessService:
     async def pending_interrupt(self, session: Session) -> dict[str, Any] | None:
         return await self._approval_store.pending(session)
 
+    async def output_snapshot(self, session: Session, run_id: str) -> dict[str, Any] | None:
+        return await self._records.output_snapshot(session, run_id)
+
     async def pending_clarification(self, session: Session) -> dict[str, Any] | None:
         return await self._clarifications.pending_clarification(session)
 
     async def invalidate_model_cache(self, user_id: int) -> None:
         self._intents.invalidate_model_cache(user_id)
-
-    async def capture_restart_recovery(self, session: Any) -> str | None:
-        """Save the active workspace before graceful shutdown."""
-        return await self._manager.capture_restart_recovery(session)
 
 
 __all__ = [
@@ -131,14 +123,11 @@ __all__ = [
     "INTERRUPTED_EMPTY",
     "INTERRUPTED_PARTIAL",
     "WORKSPACE_ERROR_MESSAGE",
-    "_CHANGES_MAX_FILES",
-    "_PLAN_TOOLS",
     "_TITLE_MAX",
     "_USAGE_FRAME_MIN_GAP",
     "HarnessService",
     "_main_model",
     "_main_window",
-    "_pr_refs",
     "_ratio",
     "_redacted_parts",
     "_redacted_todos",
@@ -146,8 +135,6 @@ __all__ = [
     "dao",
     "detect_intent",
     "plan_payload",
-    "repo_cache",
-    "turn_changes",
     "turn_intent",
     "turn_records",
     "turn_usage",

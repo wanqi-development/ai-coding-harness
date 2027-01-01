@@ -5,258 +5,35 @@ from unittest.mock import AsyncMock
 from uuid import uuid4
 
 import pytest
-from langchain_core.messages import AIMessage
-from langchain_core.runnables import RunnableConfig
-from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.graph import START, MessagesState, StateGraph
-from langgraph.prebuilt import ToolNode
-from langgraph.types import Command
 
-from ai_coding_harness.agent.profiles import QA_FORM
-from ai_coding_harness.agent.turn_context import TurnRequest, current_turn
+from ai_coding_harness.agent.turn_context import current_turn
 from ai_coding_harness.config import Settings
 from ai_coding_harness.db import dao
 from ai_coding_harness.db.dao.session_repositories import (
     add_binding,
     list_bindings,
-    repository_index,
 )
-from ai_coding_harness.db.models import Plan, PlanCheckout, PlanRepository, PlanStep, User, WorkTask
-from ai_coding_harness.server.intent import SOURCE_LLM, IntentDecision
-from ai_coding_harness.server.turn.chat import ChatTurn
+from ai_coding_harness.db.models import Plan, PlanCheckout, PlanRepository, PlanStep, User
 from ai_coding_harness.server.turn.records import TurnRecords
-from ai_coding_harness.server.turn.resume import ResumeTurn
-from ai_coding_harness.server.turn.runner import TurnExecutor
-from ai_coding_harness.server.turn.usage import TurnUsage
 from ai_coding_harness.session.manager import Session, SessionManager
 from ai_coding_harness.session.sandbox_runtime import SandboxRuntime
 from ai_coding_harness.session.workspace import Workspace, WorkspaceManager
-from ai_coding_harness.tools.handoff import HandoffContext, build_handoff_tools
-from ai_coding_harness.tools.work_task import WorkTaskContext, build_work_task_tools
+from ai_coding_harness.tools.work_task import WorkTaskContext
 from tests.postgres_database import PostgresTestDatabase, postgres_url
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("delivery", "qa_handoff", "by_task"), [(True, False, False), (False, False, False), (True, True, False), (True, False, True)],
-    ids=["short-reply-plan-79", "new-session-pr-39", "qa-handoff-plan-79", "explicit-task-plan-79"],
-)
-async def test_target_is_bound_inside_executor_ignoring_old_task_9(tmp_path, monkeypatch, delivery, qa_handoff, by_task):
-    settings = Settings(
-        _env_file=None, database_url=postgres_url(),
-    )
-    database = PostgresTestDatabase(settings)
-    await database.prepare()
-    sha = "a" * 40
-    try:
-        async with database.session() as db:
-            db.add(User(id=1, username="owner"))
-            await db.flush()
-            old = await dao.create_session(db, public_id=uuid4(), user_id=1)
-            child = await dao.create_session(db, public_id=uuid4(), user_id=1)
-            for row in (old, child):
-                await add_binding(
-                    db, session_id=row.id, platform="gitee", owner="team", name="backend",
-                    url="https://gitee.com/team/backend",
-                )
-            db.add(WorkTask(
-                id=9, user_id=1, session_id=old.id, git_platform="gitee", owner="team",
-                repo="backend", requirement_summary="old unrelated task", status="active",
-            ))
-            source = old if delivery else child
-            if delivery:
-                await add_binding(
-                    db, session_id=source.id, platform="gitee", owner="team", name="frontend",
-                    url="https://gitee.com/team/frontend",
-                )
-                binding = (await list_bindings(db, source.id))[1]
-                db.add(Plan(id=79, session_id=source.id,
-                            content="frontend", format_version=2, status="failed"))
-                await db.flush()
-                db.add(PlanStep(
-                    plan_id=79, step_id="UI", position=1, goal="UI", status="done",
-                    depends_on=[], write_scope=[], done_criteria=[], session_repo_id=binding.id,
-                ))
-                db.add(PlanRepository(plan_id=79, session_repo_id=binding.id, position=1))
-                db.add(PlanCheckout(
-                    plan_id=79, session_repo_id=binding.id, base_ref="master", base_commit=sha,
-                ))
-                owner = Session(str(source.public_id), source.id, user_id=1, repositories={binding.id: binding})
-                task = await dao.create_work_task(
-                    db, session=owner, session_repo_id=binding.id, plan_id=79, title="frontend", requirement_summary="existing",
-                    base_ref="master", branch=f"harness/plan-79-repo-{binding.repository_id}",
-                )
-                expected_task_id = task.id
-            else:
-                binding, = await list_bindings(db, source.id)
-                db.add(WorkTask(
-                    id=10, user_id=1, session_id=source.id, session_repo_id=binding.id, git_platform="gitee", owner="team",
-                    repo="backend", requirement_summary="different task in the current session", status="active",
-                ))
-                expected_task_id = None
-            repositories = repository_index(await list_bindings(db, source.id))
-
-        session = Session(
-            public_id=str(source.public_id), db_id=source.id, user_id=1,
-            repositories=repositories,
-        )
-        sandbox = SimpleNamespace(run=AsyncMock(side_effect=(
-            [SimpleNamespace(exit_code=0, stdout=f"master\n{sha}"), SimpleNamespace(exit_code=0)]
-            if delivery else [SimpleNamespace(exit_code=0, stdout=f"__HARNESS_SYNCED__ {sha}", stderr="")]
-        )))
-        manager = object.__new__(SessionManager)
-        manager._db, manager._settings = database, settings
-        manager.workspaces = WorkspaceManager(settings=settings, database=database, store=None, safety=None)
-        manager.ensure_runtime = AsyncMock(return_value=SandboxRuntime(sandbox=sandbox, backend=object()))
-        client = SimpleNamespace(get_pull=AsyncMock(return_value={
-            "number": 39, "state": "open", "title": "resume",
-            "head": {"ref": "feature/approval", "sha": sha}, "base": {"ref": "master"},
-        }))
-        monkeypatch.setattr("ai_coding_harness.tools.git.build_git_client", lambda *_: client)
-        previous = "方案 #79 已完成，A：继续验收，B：先暂停。" if delivery else "PR #39 待续接"
-        message = "选 A" if delivery else "继续处理 39 号 PR 上的合并冲突"
-        intents = SimpleNamespace(
-            load_context=AsyncMock(return_value=TurnRequest(
-                dialogue=[{"role": "assistant", "content": previous}],
-            )),
-            detect=AsyncMock(return_value=(
-                IntentDecision("qa", "clarify", "结合对话确认", needs_clarification=True)
-                if qa_handoff else IntentDecision("coding", SOURCE_LLM, "coding")
-            )),
-            choose_task_target=AsyncMock(side_effect=AssertionError("extra model call")),
-        )
-        saver = InMemorySaver()
-        assemblies = []
-
-        def get_agent(runtime, scoped_session, profile):
-            assemblies.append((runtime, scoped_session))
-            if qa_handoff and profile.form == QA_FORM:
-                handoff_tools = build_handoff_tools(HandoffContext(manager, settings, QA_FORM))
-
-                def choose_handoff(state, config: RunnableConfig):
-                    assert current_turn().task is None
-                    return {"messages": [AIMessage(content="", tool_calls=[{
-                        "id": "target-form", "name": "handoffTask",
-                        "args": {"target_intent": "coding", "reason": "用户选择验收方案 #79"},
-                    }])]}
-
-                def report_handoff(state):
-                    assert "已交给「coding」形态完成" in state["messages"][-1].content
-                    assert "bound" in state["messages"][-1].content
-                    return {"messages": [AIMessage(content="bound")]}
-
-                return (
-                    StateGraph(MessagesState).add_node("select", choose_handoff)
-                    .add_node("tools", ToolNode(handoff_tools)).add_node("report", report_handoff)
-                    .add_edge(START, "select").add_edge("select", "tools").add_edge("tools", "report")
-                    .compile(checkpointer=saver)
-                )
-            tools = build_work_task_tools(WorkTaskContext(database, scoped_session, bind_worktree=True))
-
-            def select_tool(state, config: RunnableConfig):
-                assert current_turn().task is None
-                assert current_turn().workspace is None
-                assert message in state["messages"][-1].content
-                assert previous == current_turn().request.dialogue[-1]["content"]
-                args = {"requirement_summary": "continue", "relation": "same", "session_repo_id": binding.id}
-                args.update({"plan_id": 79, "operation": "verify"} if delivery else {"pr_number": 39})
-                if by_task:
-                    args = {"requirement_summary": "continue", "relation": "same",
-                            "task_id": expected_task_id, "operation": "deliver"}
-                return {"messages": [AIMessage(content="", tool_calls=[{
-                    "id": "chosen-target", "name": "openWorkTask", "args": args,
-                }])]}
-
-            def report(state, config: RunnableConfig):
-                turn = current_turn()
-                assert turn.runtime is runtime
-                assert turn.task.task_id not in (None, 9)
-                payload = turn.workspace.task_payload()
-                assert turn.task.session_repo_id == payload["session_repo_id"] == binding.id
-                assert runtime.sandbox is sandbox
-                assert payload["branch"] == runtime.task.branch
-                assert payload["base_ref"] == runtime.task.base_ref
-                if delivery:
-                    assert scoped_session.repo.repo == "frontend"
-                    assert runtime.task.repo_dir.endswith(f"/plans/plan-79/repo-{binding.repository_id}")
-                    assert turn.task.task_id == expected_task_id
-                else:
-                    assert turn.task.task_id != 10
-                    assert runtime.task.repo_dir.endswith(f"/pulls/repo-{binding.repository_id}/pr-39")
-                    assert turn.task.pr_number == 39
-                    assert payload["session_id"] == child.id
-                assert '"task_id"' in state["messages"][-1].content
-                assert runtime.task.repo_dir in state["messages"][-1].content
-                return {"messages": [AIMessage(content="bound")]}
-
-            return (
-                StateGraph(MessagesState).add_node("select", select_tool)
-                .add_node("tools", ToolNode(tools)).add_node("report", report)
-                .add_edge(START, "select").add_edge("select", "tools").add_edge("tools", "report")
-                .compile(checkpointer=saver)
-            )
-
-        manager.get_agent = get_agent
-        records = TurnRecords(database=database)
-        clarifications = SimpleNamespace(clear=AsyncMock())
-        executor = TurnExecutor(
-            settings=settings, manager=manager, approvals=None,
-            changes=SimpleNamespace(for_round=AsyncMock(return_value=None)),
-            clarifications=clarifications, records=records, usage=TurnUsage(settings=settings), database=database,
-        )
-        turn = ChatTurn(settings=settings, database=database, manager=manager, intents=intents,
-                        clarifications=clarifications, records=records, executor=executor)
-        frames = [frame async for frame in turn.chat(session, message)]
-        assert any(frame["type"] == "ai" and frame["content"] == "bound" for frame in frames), frames
-        assert frames[-1] == {"type": "done"}
-        assert [runtime.task.session_repo_id if isinstance(runtime, Workspace) else None for runtime, _ in assemblies] == (
-            [None, None, binding.id, binding.id] if qa_handoff else [None, binding.id]
-        )
-        if not delivery:
-            flow = ResumeTurn(settings=settings, database=database, manager=manager,
-                                approvals=None, records=records, executor=executor)
-            current = assemblies[-1][0].task
-            execution = current.checkpoint()
-            assert execution["pr_number"] == 39
-            sandbox.run.side_effect = None
-            sandbox.run.return_value = SimpleNamespace(exit_code=0, stdout=f"__HARNESS_SYNCED__ {sha}", stderr="")
-            _, reopened = await flow._restore_workspace(session, assemblies[0][0], execution)
-            assert reopened.task.task_id == current.task_id
-            assert reopened.task.repo_dir == current.repo_dir
-            assert reopened.sandbox is sandbox
-            async with database.session() as db:
-                original = await db.get(WorkTask, current.task_id)
-                original.branch = "different-branch"
-            with pytest.raises(ValueError, match="PR 工作区"):
-                await flow._restore_workspace(session, assemblies[0][0], execution)
-            async with database.session() as db:
-                original = await db.get(WorkTask, current.task_id)
-                original.status = "cancelled"
-            with pytest.raises(ValueError, match="PR 工作区"):
-                await flow._restore_workspace(session, assemblies[0][0], execution)
-            async with database.session() as db:
-                active = await dao.list_repository_tasks(db, session=session, session_repo_id=binding.id)
-                assert [task.id for task in active] == [10]
-        intents.detect.assert_awaited_once()
-        intents.choose_task_target.assert_not_awaited()
-        async with database.session() as db:
-            assert (await db.get(WorkTask, 9)).status == "active"
-            if delivery:
-                assert (await db.get(Plan, 79)).status == "failed"
-    finally:
-        await database.dispose()
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(("initial_status", "operation", "checkout_ok", "already_bound"), [
     ("failed", "execute", True, False),
     ("pending", "resume", True, False),
+    ("pending", "execute", True, False),
     ("failed", "execute", False, False),
     ("failed", "execute", True, True),
     ("pending", "execute", True, True),
-], ids=["retry-failed", "resume-already-reset", "preserve-pending-on-bind-failure",
+], ids=["retry-failed", "resume-already-reset", "first-claim", "preserve-failed-on-bind-failure",
         "retry-same-bound-task", "start-repaired-bound-plan"])
-async def test_bound_plan_can_claim_steps_without_separate_start(initial_status, operation, checkout_ok, already_bound):
+async def test_plan_open_allows_checkout_but_only_claim_starts_execution(initial_status, operation, checkout_ok, already_bound):
     import json
 
     from ai_coding_harness.server.turn.task_target import WorkTarget, bind_work_target
@@ -294,31 +71,30 @@ async def test_bound_plan_can_claim_steps_without_separate_start(initial_status,
             ])
             original = await dao.create_work_task(
                 db, session=session, session_repo_id=binding.id, plan_id=84, title="Acceptance",
-                requirement_summary="existing", base_ref="main", branch=f"harness/plan-84-repo-{binding.repository_id}",
+                requirement_summary="existing", base_ref="main", branch="",
             )
             task_id = original.id
+            original.repositories[0].branch = f"harness/task-{task_id}-repo-{binding.repository_id}"
 
-        sandbox = SimpleNamespace(run=AsyncMock(side_effect=[
-            SimpleNamespace(exit_code=0, stdout=f"main\n{sha}"),
-            SimpleNamespace(exit_code=0 if checkout_ok else 1),
-        ]))
+        # PlanCheckout already pins the base. Only worktree validation calls the sandbox.
+        sandbox = SimpleNamespace(run=AsyncMock(return_value=SimpleNamespace(exit_code=0 if checkout_ok else 1)))
         runtime = SandboxRuntime(sandbox=sandbox, backend=object())
         manager = SimpleNamespace(workspaces=WorkspaceManager(
             settings=settings, database=database, store=None, safety=None,
         ))
         records = TurnRecords(database=database)
-        target = WorkTarget(task_id=task_id, operation=operation, requirement="retry acceptance")
+        target = WorkTarget(task_id=task_id, operation=operation)
         if already_bound:
             from ai_coding_harness.session.task_context import TaskContext
 
             runtime = Workspace(sandbox, runtime.backend, TaskContext(
-                session.db_id, binding.id, "/project/plans/plan-84/repo-2", task_id=task_id,
-                plan_id=84, operation="execute", branch=original.branch, base_ref="main",
+                session.db_id, binding.id, f"/ai_coding/project/tasks/{task_id}/{binding.repository_id}", task_id=task_id,
+                plan_id=84, operation="execute", branch=original.repositories[0].branch, base_ref="main",
             ))
             session = session.for_repository(binding.id)
-            target = WorkTarget(plan_id=84, operation=operation, requirement="retry acceptance")
+            target = WorkTarget(task_id=task_id, operation=operation)
         if initial_status == "failed":
-            with pytest.raises(ValueError, match='openWorkTask.*operation="execute"'):
+            with pytest.raises(ValueError, match="未处于执行状态"):
                 await bind_work_target(
                     manager, database, records, session, runtime, target.model_copy(update={"operation": "resume"}),
                 )
@@ -326,37 +102,63 @@ async def test_bound_plan_can_claim_steps_without_separate_start(initial_status,
                 assert (await db.get(Plan, 84)).status == "failed"
                 assert (await db.get(PlanStep, (84, "Acceptance"))).evidence == bygone
             sandbox.run.assert_not_awaited()
+        with pytest.raises(ValueError, match="未处于执行状态"):
+            await bind_work_target(manager, database, records, session, runtime, target)
+        from ai_coding_harness.server.turn.work_task_service import open_task
+
+        turn = turn_context(session=session)
+        await open_task(manager, database, session, {"plan_id": 84}, turn)
+        assert turn.plan.confirmed_plan_id == 84
+        target = target.model_copy(update={"plan_id": 84})
         if checkout_ok:
-            scoped, workspace = await bind_work_target(manager, database, records, session, runtime, target)
+            if operation == "execute" and not already_bound:
+                from ai_coding_harness.agent.coder_target import TaskGrant
+                from ai_coding_harness.server.turn.binding_service import WorkspaceBindingService
+
+                sandbox.id, sandbox.generation = "sandbox", 1
+                turn.base_workspace = session, runtime
+                service = WorkspaceBindingService(manager=manager, database=database, records=records)
+                grant = TaskGrant.capture(turn)
+                await grant.verify(database, session)
+                key = await service.step_repository(turn, 84, "Acceptance")
+                resource = await service.prepare(turn, key)
+                scoped, workspace = turn.resources[resource]
+                assert grant == TaskGrant.capture(turn)
+            else:
+                scoped, workspace = await bind_work_target(manager, database, records, session, runtime, target)
             assert workspace.task.task_id == task_id and workspace.task.operation == operation
-            assert workspace.task_payload()["plan_status"] == "executing"
+            assert workspace.task_payload()["plan_status"] == initial_status
             if already_bound:
                 assert workspace.task.repo_dir == runtime.task.repo_dir
-                sandbox.run.assert_not_awaited()
-            # A new transaction must see the restart before any Coder tool has run.
+                sandbox.run.assert_awaited_once()
+            # Preparing a checkout never claims a step.
             async with database.session() as db:
                 plan = await db.get(Plan, 84)
-                assert plan.status == "executing" and plan.started_at and plan.finished_at is None
+                assert plan.status == initial_status and plan.started_at is None
                 step = await db.get(PlanStep, (84, "Acceptance"))
-                assert step.status == "pending" and step.execution_token is None
-                assert len(step.evidence["reset_history"]) == 1
+                assert step.status == initial_status and step.execution_token is None
+                if initial_status == "failed":
+                    assert step.evidence == bygone
             graph_context = turn_context(task=workspace.task, session=scoped)
-            graph_context.plan.bind(84)
+            graph_context.plan = turn.plan
+            graph_context.opened_task = turn.opened_task
+            graph_context.task_id = task_id
             coder = {tool.name: tool for tool in build_plan_tools(database, scoped, settings, reader="coder")}
             claim = json.loads(await coder["recordPlanStep"].ainvoke(
                 {"plan_id": 84, "step_id": "Acceptance", "status": "running"}, config=tool_config(graph_context),
             ))
             assert claim["status"] == "running" and claim["execution_token"]
         else:
-            with pytest.raises(ValueError, match="验证方案 worktree"):
+            with pytest.raises(ValueError, match="禁止自动重建"):
                 await bind_work_target(manager, database, records, session, runtime, target)
 
         async with database.session() as db:
             plan = await db.get(Plan, 84)
             step = await db.get(PlanStep, (84, "Acceptance"))
-            assert (plan.status, bool(plan.started_at)) == (("executing", True) if checkout_ok else ("pending", False))
-            assert (step.status, bool(step.execution_token)) == (("running", True) if checkout_ok else ("pending", False))
-            assert step.evidence["reset_history"][0]["evidence"] == bygone
+            assert (plan.status, bool(plan.started_at)) == (("executing", True) if checkout_ok else (initial_status, False))
+            assert (step.status, bool(step.execution_token)) == (("running", True) if checkout_ok else (initial_status, False))
+            if checkout_ok or initial_status == "pending":
+                assert step.evidence["reset_history"][0]["evidence"] == bygone
             done = await db.get(PlanStep, (84, "Build"))
             assert done.status == "done" and done.evidence == complete
     finally:
@@ -393,23 +195,26 @@ async def test_direct_repository_target_scopes_runtime_without_mutating_session(
             public_id=str(row.public_id), db_id=row.id, user_id=row.user_id,
             repositories={backend.id: backend, frontend.id: frontend},
         )
-        sandbox = SimpleNamespace(run=AsyncMock(return_value=SimpleNamespace(exit_code=0)))
+        response = json.dumps({"branch": "main", "sha": "a" * 40, "revision": "b" * 32})
+        sandbox = SimpleNamespace(run=AsyncMock(return_value=SimpleNamespace(exit_code=0, stdout=response)))
         runtime = SandboxRuntime(sandbox=sandbox, backend=object())
         manager = object.__new__(SessionManager)
         manager._db = database
         manager._settings = Settings(_env_file=None)
         manager.workspaces = WorkspaceManager(settings=manager._settings, database=database, store=None, safety=None)
-        with pytest.raises(ValueError, match="请选择"):
-            WorkTarget(requirement="检查")
+        with pytest.raises(ValueError, match="只读"):
+            await bind_work_target(manager, database, None, session, runtime, WorkTarget())
         with pytest.raises(ValueError, match="未绑定"):
             await manager.workspaces.prepare_repository(session, runtime, binding_id=frontend.id + 1)
         sandbox.run.assert_not_awaited()
 
-        target = WorkTarget(requirement="检查", session_repo_id=frontend.id)
+        target = WorkTarget(session_repo_id=frontend.id)
         selected_session, selected_runtime = await bind_work_target(
             manager, database, None, session, runtime, target,
         )
-        assert selected_runtime.task == TaskContext(session.db_id, frontend.id, selected_runtime.task.repo_dir)
+        assert selected_runtime.task == TaskContext(
+            session.db_id, frontend.id, selected_runtime.task.repo_dir, operation="verify",
+        )
         assert TaskContext(**json.loads(json.dumps(asdict(selected_runtime.task)))) == selected_runtime.task
         assert selected_session.repo.repo == "frontend"
         assert selected_runtime.task.session_repo_id == frontend.id
@@ -432,100 +237,6 @@ async def test_direct_repository_target_scopes_runtime_without_mutating_session(
         ]
         async with database.session() as db:
             assert not await dao.list_repository_tasks(db, session=session, session_repo_id=frontend.id)
-    finally:
-        await database.dispose()
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("multi", [False, True], ids=["explicit-single", "explicit-second"])
-async def test_plain_task_is_bound_once_and_reopened_by_exact_id(tmp_path, multi):
-    import json
-    from dataclasses import replace
-
-    from ai_coding_harness.server.turn.task_target import WorkTarget, bind_work_target
-
-    settings = Settings(_env_file=None, database_url=postgres_url())
-    database = PostgresTestDatabase(settings)
-    await database.prepare()
-    try:
-        async with database.session() as db:
-            db.add(User(id=1, username="owner"))
-            await db.flush()
-            row = await dao.create_session(db, public_id=uuid4(), user_id=1)
-            await add_binding(
-                db, session_id=row.id, platform="gitee", owner="team", name="backend", url="https://gitee.com/team/backend",
-            )
-            if multi:
-                await add_binding(
-                    db, session_id=row.id, platform="gitee", owner="team", name="frontend",
-                    url="https://gitee.com/team/frontend",
-                )
-            bindings = await list_bindings(db, row.id)
-        binding = bindings[-1]
-        session = Session(
-            str(row.public_id), row.id,
-            user_id=1, repositories=repository_index(bindings),
-        )
-        manager = SimpleNamespace(workspaces=WorkspaceManager(
-            settings=settings, database=database, store=None, safety=None,
-        ))
-        sandbox = SimpleNamespace(run=AsyncMock(return_value=SimpleNamespace(exit_code=0)))
-        runtime = SandboxRuntime(sandbox=sandbox, backend=object())
-        saver = InMemorySaver()
-        config = {"configurable": {"thread_id": session.public_id}}
-
-        def graph(scoped):
-            tools = build_work_task_tools(WorkTaskContext(
-                database, scoped, bind_worktree=True,
-            ))
-            return (StateGraph(MessagesState).add_node("tools", ToolNode(tools))
-                    .add_edge(START, "tools").compile(checkpointer=saver))
-
-        args = {"requirement_summary": "implement", "relation": "new", "title": "example", "base_ref": "main"}
-        if not multi:
-            [open_task] = [item for item in build_work_task_tools(
-                WorkTaskContext(database, session, bind_worktree=True),
-            ) if item.name == "openWorkTask"]
-            assert "请明确指定" in await open_task.ainvoke(args)
-            sandbox.run.assert_not_awaited()
-        args["session_repo_id"] = binding.id
-        call = AIMessage(content="", tool_calls=[{"name": "openWorkTask", "args": args, "id": "open"}])
-        agent = graph(session)
-        await agent.ainvoke({"messages": [call]}, config)
-        pending, = (await agent.aget_state(config)).interrupts
-        scoped, workspace = await bind_work_target(
-            manager, database, None, session, runtime, WorkTarget.model_validate(pending.value),
-        )
-        assert workspace.task.task_id and workspace.task.session_repo_id == binding.id
-        assert workspace.task_payload()["title"] == "example" and workspace.task.base_ref == "main"
-        result = {**workspace.task_payload(), "worktree": workspace.task.repo_dir}
-        replay = await graph(scoped).ainvoke(Command(resume={pending.id: result}), config)
-        assert json.loads(replay["messages"][-1].content) == result
-        async with database.session() as db:
-            task, = await dao.list_repository_tasks(db, session=session, session_repo_id=binding.id)
-            assert task.id == workspace.task.task_id
-            task.current_summary = "updated"
-        flow = ResumeTurn(settings=settings, database=database, manager=manager,
-                            approvals=None, records=None, executor=None)
-        execution = workspace.task.checkpoint()
-        _, restored = await flow._restore_workspace(session, runtime, execution)
-        assert restored.task == workspace.task
-        assert restored.task_payload()["current_summary"] == "updated"
-        _, resumed = await bind_work_target(
-            manager, database, None, session, runtime,
-            WorkTarget(session_repo_id=binding.id, relation="same", requirement="continue"),
-        )
-        assert resumed.task.task_id == task.id
-        with pytest.raises(ValueError, match="工作区"):
-            await flow._restore_workspace(replace(session, db_id=session.db_id + 1), runtime, execution)
-        with pytest.raises(ValueError, match="工作区"):
-            await flow._restore_workspace(session, runtime, {**execution, "session_repo_id": binding.id + 1})
-        async with database.session() as db:
-            (await db.get(WorkTask, task.id)).status = "cancelled"
-        with pytest.raises(ValueError, match="工作区"):
-            await flow._restore_workspace(session, runtime, execution)
-        async with database.session() as db:
-            assert not await dao.list_repository_tasks(db, session=session, session_repo_id=binding.id)
     finally:
         await database.dispose()
 

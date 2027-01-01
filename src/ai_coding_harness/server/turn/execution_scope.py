@@ -46,11 +46,14 @@ class TurnExecutionScope:
             }
             raise
         finally:
-            if not execution.paused and context.pr.review_snapshot_dirs:
-                try:
-                    await cleanup_pr_review_snapshots(context.runtime.backend, context.pr)
-                except Exception:
-                    logger.exception("回收 PR 审查快照失败")
+            if not execution.paused:
+                for state in (context.pr, *context.repository_pr.values()):
+                    if not state.review_snapshot_dirs:
+                        continue
+                    try:
+                        await cleanup_pr_review_snapshots(context.runtime.backend, state)
+                    except Exception:
+                        logger.exception("回收 PR 审查快照失败")
             context.execution_audit = None
             if (stop := context.guard.aborted) is not None:
                 execution.status = ExecutionStatus.INTERRUPTED
@@ -74,7 +77,9 @@ class TurnExecutionScope:
                 started = await transition(
                     db, execution_id=execution_id, session_id=session.db_id,
                     expected=(ExecutionStatus.RUNNING,), status=ExecutionStatus.RUNNING,
-                    project=project, intent=execution.intent, task_id=task_id,
+                    project=project, intent=execution.intent,
+                    # A retried worker may already have opened a document task before it stopped.
+                    **({"task_id": task_id} if task_id is not None else {}),
                 )
         except Exception:
             logger.warning("Could not update execution record %s", execution_id, exc_info=True)

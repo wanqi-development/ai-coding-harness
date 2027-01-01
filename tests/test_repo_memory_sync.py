@@ -102,21 +102,30 @@ class TestSync:
         assert "最近 PR：[#9]" in backend.files[path]
         assert "[#4](https://gitee.com/owner/repo/pulls/4)　｜　**状态**：已关闭" in backend.files[path]
 
+    async def test_late_lower_number_is_not_hidden_by_the_history_header(self) -> None:
+        backend = _Backend(MEMORY.replace("#1]", "#9]").replace("/pulls/1)", "/pulls/9)"))
+        result = await sync_repo_memory(
+            backend, PATH, owner="owner", repo="repo",
+            pulls=(_pull(4, title="较早合并", state="merged"),),
+            now="2026-10-22 12:00",
+        )
+        assert result.new_prs == ("4",)
+
     async def test_refreshing_an_older_pull_keeps_the_latest_memory_header(self) -> None:
         path, index = "/owner/repo/history/changes.md", "/owner/repo/index.md"
         original = MEMORY.replace("最近 PR：[#1]", "最近 PR：[#9]").replace("/pulls/1)\n\n## 一", "/pulls/9)\n\n## 一")
         backend = _MultiBackend({path: original, index: original})
         result = await sync_repo_memory(
-            backend, path, index_path=index, owner="owner", repo="repo",
+            backend, path, owner="owner", repo="repo",
             pulls=(_pull(1, title="旧功能", state="merged"),),
             now="2026-10-22 12:00", partial=True,
         )
         assert result.restated == ("1",)
-        for text in backend.files.values():
-            assert "最近 PR：[#9](https://gitee.com/owner/repo/pulls/9)" in text
-            assert "**状态**：已合并" in text
+        assert "最近 PR：[#9](https://gitee.com/owner/repo/pulls/9)" in backend.files[path]
+        assert "**状态**：已合并" in backend.files[path]
+        assert backend.files[index] == original
 
-    async def test_history_and_index_are_updated_separately(self) -> None:
+    async def test_history_does_not_publish_the_index(self) -> None:
         history = MEMORY
         index = """# 仓库记忆：owner/repo
 
@@ -140,7 +149,6 @@ class TestSync:
         result = await sync_repo_memory(
             backend,
             "/owner/repo/history/changes.md",
-            index_path="/owner/repo/index.md",
             owner="owner",
             repo="repo",
             pulls=(
@@ -153,7 +161,7 @@ class TestSync:
         assert result.changed is True
         assert "#2" in backend.files["/owner/repo/history/changes.md"]
         assert "增加导出接口" not in backend.files["/owner/repo/index.md"]
-        assert "最近 PR：[#2]" in backend.files["/owner/repo/index.md"]
+        assert backend.files["/owner/repo/index.md"] == index
 
     async def test_new_prs_use_one_batch_summary_and_are_written(self) -> None:
         backend = _Backend(MEMORY)

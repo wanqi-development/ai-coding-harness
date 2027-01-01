@@ -407,10 +407,14 @@ class Settings(BaseSettings):
     )
     # JSON policy overrides keyed by "default", agent role, or main-agent form.
     context_compaction_policies: str = os.getenv("CONTEXT_COMPACTION_POLICIES", "{}")
-    # 摘要调用读取的历史消息上限。原文另行归档，最近消息的保留范围按当次可用输入预算计算。
+    # 每次摘要请求的总输入预算，包含角色提示词、原任务和已有 Working Context。长历史分段处理。
     context_summary_input_tokens: int = int(
         os.getenv("CONTEXT_SUMMARY_INPUT_TOKENS", "40000")
     )
+    # 摘要生成上限，与 summary_tokens 的收益估算含义独立。
+    context_summary_output_tokens: int = Field(default=8_192, gt=0)
+    # 单次压缩中，同一层最多同时进行的摘要请求数。
+    context_summary_concurrency: int = Field(default=2, ge=1, le=16)
     # 单轮输入合计超过这条线记一条 WARNING（只告警，不改变执行）。
     turn_cost_warn_tokens: int = int(
         os.getenv("TURN_COST_WARN_TOKENS", "3000000")
@@ -419,6 +423,21 @@ class Settings(BaseSettings):
     # 主模型和备用模型分别传入 LangChain 客户端的请求超时。
     model_primary_timeout_seconds: float = Field(default=120.0, gt=0, allow_inf_nan=False)
     model_fallback_timeout_seconds: float = Field(default=120.0, gt=0, allow_inf_nan=False)
+
+    # 仓库记忆共用角色路由，客户端、分支检查与各入口的整次预算独立。
+    memory_model_timeout_seconds: float = Field(default=300, gt=0, allow_inf_nan=False)
+    memory_analysis_input_tokens: int = Field(default=96_000, gt=0)
+    memory_draft_input_tokens: int = Field(default=64_000, gt=0)
+    memory_analysis_initial_percent: int = Field(default=60, ge=1, le=99)
+    memory_draft_initial_percent: int = Field(default=70, ge=1, le=99)
+    memory_read_rounds: int = Field(default=24, gt=0)
+    memory_read_tokens: int = Field(default=192_000, gt=0)
+    memory_branch_timeout_seconds: float = Field(default=15, gt=0, allow_inf_nan=False)
+    memory_auto_timeout_seconds: float = Field(default=120, gt=0, allow_inf_nan=False)
+    memory_initial_timeout_seconds: float = Field(default=300, gt=0, allow_inf_nan=False)
+    memory_manual_timeout_seconds: float = Field(default=180, gt=0, allow_inf_nan=False)
+    memory_rebuild_timeout_seconds: float = Field(default=600, gt=0, allow_inf_nan=False)
+    memory_claim_grace_seconds: float = Field(default=60, ge=0, allow_inf_nan=False)
 
     # 兜底（2026-10-15 起**只有**「兜底模型」那一行这一个来源，``FALLBACK_PROVIDER`` 作废）：
     # 主模型在中间件重试后仍然失败时切换；那一行留空 = 关掉兜底。
@@ -539,8 +558,8 @@ class Settings(BaseSettings):
     turn_tool_call_warning: int = Field(default=DEFAULT_TURN_TOOL_CALL_WARNING, ge=0)
     #: 单个方案同时领取的步骤上限，默认串行。
     plan_max_parallelism: int = Field(default=1, ge=1)
-    #: 每个方案步骤首次失败后的自动重试上限。
-    plan_step_max_retries: int = Field(default=3, ge=0)
+    #: 每条用户消息中每个步骤最多失败三次，首次失败计入。
+    plan_step_max_failures: int = Field(default=3, ge=1, le=3)
 
     max_handoffs: int = int(os.getenv("MAX_HANDOFFS", "1"))
     # handoffTask 把内层结果交回外层时的正文上限（字符）。内层是完整的一轮智能体运行，
@@ -621,7 +640,7 @@ class Settings(BaseSettings):
     sandbox_volume_enabled: bool = True
     sandbox_volume_prefix: str = "ai-coding-ws"
     sandbox_volume_delete_on_termination: bool = False
-    # 卷后端：pvc（本地命名卷 / K8s PVC）| host（NFS 等共享路径）| ossfs | none
+    # 卷后端：pvc（本地命名卷 / K8s PVC）| host（NFS 等共享路径）| ossfs
     sandbox_volume_backend: str = "pvc"
     # host 后端：共享存储挂载根（如 NFS 挂载点），每会话用其子目录
     sandbox_volume_host_path: str = ""
@@ -782,11 +801,7 @@ class Settings(BaseSettings):
         )
 
     def default_branch_for(self, platform: Platform) -> str:
-        """该平台常见的默认基准分支：Gitee 多为 ``master``、GitHub 多为 ``main``。
-
-        目前只作为**口径**存在（实际 base 一直由模型给工具的入参决定），放在这里是为了
-        将来要读它时只有一个出处。
-        """
+        """读取平台基准分支配置。留空时由调用方探测仓库的远程默认分支。"""
         return (
             self.github_base_branch
             if platform is Platform.GITHUB

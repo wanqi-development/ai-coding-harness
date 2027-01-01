@@ -6,9 +6,11 @@ from dataclasses import dataclass, field, replace
 
 from ai_coding_harness.config import Settings
 from ai_coding_harness.core.codeplatform import Platform, RepoSpec, parse_repo_url
+from ai_coding_harness.core.tool_errors import BindingError
 from ai_coding_harness.db import Database
 from ai_coding_harness.db.dao.session_repositories import (
     RepositoryBinding,
+    has_repository_access,
     list_bindings,
     repository_index,
 )
@@ -72,6 +74,15 @@ class Session:
             public_id=str(row.public_id), db_id=row.id, user_id=row.user_id,
             status=row.status, title=row.title,
         )
+
+
+async def require_repository_access(database: Database, session: Session, binding: RepositoryBinding) -> None:
+    """Authorize a request-local binding without touching a physical checkout."""
+    if not session.user_id or (session.runtime_settings and session.runtime_settings.user_id != session.user_id):
+        raise BindingError("SESSION_MISMATCH", "无法核验当前会话的用户身份。")
+    async with database.session() as db:
+        if not await has_repository_access(db, session, binding):
+            raise BindingError("REPOSITORY_MISMATCH", "会话仓库身份或权限已变化。")
 
 
 def git_credentials_for(session: Session, platform: Platform) -> tuple[str, str]:

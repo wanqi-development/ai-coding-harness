@@ -51,6 +51,7 @@ def _bootstrap():
 
     class _Settings:
         agent_output_style_file = paths.OUTPUT_STYLE_FILE
+        sandbox_project_dir = paths.SANDBOX_PROJECT_DIR
 
     config = types.ModuleType("ai_coding_harness.config")
     config.Settings = _Settings  # type: ignore[attr-defined]
@@ -127,11 +128,11 @@ def _scan(forms: dict[str, str], profiles, policy) -> list[str]:
                 if step in text:
                     flag("C4 越界写命令", name, f"拿到写仓库的命令「{step}」")
 
-        # 5. 两种规划形态均使用带证据的分析记忆写入规则。
-        if name in ("主控/plan", "子/planner"):
-            required = ("`save_repo_memory", "经过代码验证", "`source_paths`", "`verified_commit`")
-            if any(rule not in text for rule in required):
-                flag("C5 规划记忆", name, "没写清分析记忆的工具与证据要求")
+        # 5. 对话不得直接写入记忆，手动核验仅由 Coding 主控发起。
+        if "save_repo_memory" in text:
+            flag("C5 仓库记忆", name, "仍要求模型直接写入仓库记忆")
+        if ("refreshRepositoryMemory" in text) != is_orchestrate:
+            flag("C5 仓库记忆", name, "手动刷新工具与角色权限不一致")
 
         # 6. 提示词里的「可写」必须与 policy 的实际写根一致
         identity = name.split("/", 1)[1]

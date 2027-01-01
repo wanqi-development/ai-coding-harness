@@ -10,7 +10,7 @@ import logging
 import time
 from collections.abc import Mapping
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 
 from langchain.tools import ToolRuntime
 from langchain_core.messages import AIMessage
@@ -19,11 +19,13 @@ from langchain_core.runnables.config import var_child_runnable_config
 from langchain_core.tools import BaseTool, tool
 from langgraph.errors import GraphInterrupt
 from langgraph.types import Command, interrupt
+from pydantic import BaseModel, Field
 
-from ai_coding_harness.agent.profiles import TASK_TYPES, IntentKind, profile_for
+from ai_coding_harness.agent.profiles import QA_FORM, TASK_TYPES, IntentKind, profile_for
 from ai_coding_harness.agent.turn_context import TurnContext, current_turn
 from ai_coding_harness.core.stream import (
     RUN_EVENT_KIND,
+    TODO_EVENT_KIND,
     ToolNames,
     V3Translator,
     call_id_of,
@@ -36,6 +38,7 @@ from ai_coding_harness.core.stream import (
     run_id_of,
 )
 from ai_coding_harness.observability.run_log import AgentRunLog
+from ai_coding_harness.server.output_run_context import current_logical_run
 from ai_coding_harness.tools.context import (
     get_configurable,
     get_redact_terms,
@@ -119,28 +122,43 @@ def _inner_input(
     )
     if notes:
         parts.append(f"交接补充：{notes}")
+    parts.append(
+        "接手约束\n"
+        "核对用户目标、证据、方案/任务/PR 编号、仓库、授权范围、禁止操作和待确认事项。"
+        "交接说明是上下文，任务状态和权限以真实绑定及工具回执为准，交接不新增实施或交付授权。"
+        "支持、选 A 等回答只补充原问题。独立新 Bug 修复须先规划，已授权任务范围内回归可续接。"
+        "只查原因或先别改时完成诊断后报告，不派发仓库修改。"
+        "当前职责内能完成就直接处理，完成后收尾，不因来源形态或缺少信息反复交接。"
+    )
     return "\n\n".join(parts)
+
+
+class HandoffArgs(BaseModel):
+    reason: str = Field(description="请求转交的原因和用户明确的目标")
+    target_intent: Literal["qa", "plan", "coding"] | None = Field(None, description="目标形态")
+    notes: str = Field("", description="上下文、证据、授权范围和限制")
 
 
 def build_handoff_tools(ctx: HandoffContext) -> list[BaseTool]:
     """构建能力交接工具（绑定当前会话与当前形态）。"""
 
-    @tool
+    @tool(args_schema=HandoffArgs)
     async def handoffTask(
         reason: str,
         target_intent: IntentKind | None = None,
         notes: str = "",
         runtime: ToolRuntime = None,  # type: ignore[assignment]
     ) -> str:
-        """把这一轮请求交给更合适的能力形态去做（自己做不了时才用）。
+        """把当前请求交给职责匹配的能力形态，保留原目标和授权范围。
 
-        只有当这件事**确实**不在当前形态的能力范围内时才调它（比如手上没有写权限、
-        没有建 PR 的工具）。能自己做就自己做，不要拿它当「把活推出去」的捷径。
+        QA 处理现有代码分析、平台执行诊断和问答，Plan 处理新需求澄清及独立新 Bug
+        修复规划，Coding 处理项目故障诊断、已确认任务实施和交付。职责匹配且工具
+        可用时自己完成。任务类型仍不明确时先核对，功能细节不足的新需求由 Plan 澄清。
 
         Args:
             target_intent: 根据对话已经确认的目标意图。
             reason: 为什么交给目标形态，说明用户已明确的请求。
-            notes: 交给对方接手的补充说明：已查清的情况、要改的文件、注意事项。
+            notes: 用户目标、证据、方案/任务/PR 编号、仓库与分支、授权范围、禁止操作及待确认项，不含凭证。
         """
         turn_context = getattr(runtime, "context", None) or current_turn()
         if not isinstance(turn_context, TurnContext):
@@ -157,7 +175,7 @@ def build_handoff_tools(ctx: HandoffContext) -> list[BaseTool]:
         if resuming:
             ordinal = pending["ordinal"]
         else:
-            if target.form == ctx.form and not target.review_only:
+            if target.form == ctx.form:
                 return SAME_FORM
             ordinal = handoff.reserve(ctx.settings.max_handoffs)
             if ordinal is None:
@@ -266,8 +284,11 @@ def build_handoff_tools(ctx: HandoffContext) -> list[BaseTool]:
             target_intent,
             thread,
         )
+        paused = False
         result: Any = None
-        trace = V3Translator()
+        trace = V3Translator(run_id=current_logical_run.get() or "")
+        if pending:
+            trace.restore(pending.get("todo_state") or {})
         model_runs: dict[tuple[str, ...], str] = {}
         trace_seq = 0
         try:
@@ -332,6 +353,10 @@ def build_handoff_tools(ctx: HandoffContext) -> list[BaseTool]:
                                 agent=agent,
                                 status="done",
                             )
+                    elif method == "custom" and (payload_of(event) or {}).get("kind") == TODO_EVENT_KIND:
+                        for part in trace.feed(event):
+                            emit("todos", "delta", run_id=handoff_run, parent_run_id=outer_run,
+                                 data={"items": part.get("items") or []})
                     elif method == "tools":
                         kind = event_name(event)
                         call_id = call_id_of(event) or f"{handoff_run}:tool:{trace_seq}"
@@ -361,12 +386,22 @@ def build_handoff_tools(ctx: HandoffContext) -> list[BaseTool]:
                 interrupts = await stream.interrupts() if callable(getattr(stream, "interrupts", None)) else []
                 if interrupts:
                     item = interrupts[0]
+                    # Only the first interrupt reaches the outer graph. The other
+                    # tools may stay paused across a worker restart without replay.
+                    workspaces = {}
+                    for pause in interrupts:
+                        if isinstance(pause.value, dict) and (approval_id := pause.value.get("approval_id")):
+                            checkpoint = turn_context.approval_checkpoint(approval_id)
+                            if checkpoint is not None:
+                                workspaces[approval_id] = checkpoint
                     handoff.approval = {
+                        "workspaces": workspaces,
                         "tool_call_id": tool_call_id,
                         "ordinal": ordinal,
                         "intent": target_intent,
                         "payload": item.value,
                         "interrupt_id": item.id,
+                        "todo_state": trace.checkpoint(terms=get_redact_terms()),
                         "previous": ([*pending.get("previous", []), pending["payload"]] if resume_input is not None else []),
                     }
                     # Restore the outer graph context before propagating its interrupt.
@@ -377,6 +412,7 @@ def build_handoff_tools(ctx: HandoffContext) -> list[BaseTool]:
                 snapshot = await inner.aget_state(config)
                 result = snapshot.values
         except GraphInterrupt:
+            paused = True
             raise
         except Exception as exc:
             emit(
@@ -399,6 +435,9 @@ def build_handoff_tools(ctx: HandoffContext) -> list[BaseTool]:
                 status="done",
             )
         finally:
+            # The interrupted inner graph needs its workspace until the approval snapshot is saved.
+            if ctx.form == QA_FORM and not paused:
+                turn_context.restore_qa_view()
             if token is not None:
                 var_child_runnable_config.reset(token)
             usage = run_log.usage_snapshot()

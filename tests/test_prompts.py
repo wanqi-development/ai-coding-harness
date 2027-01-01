@@ -19,6 +19,15 @@ from ai_coding_harness.constants import paths
 CODING_PROMPT = build_main_prompt("https://gitee.com/o/r.git")
 
 
+def test_coder_commits_each_step_and_review_fix_and_checks_remaining_changes():
+    for text in ("方案每完成一个步骤", "Review 每完成一项实际修复", "再回写 done、commit_sha",
+                 "问题编号与 commit SHA", "git status --short", "不使用 `git add .`",
+                 "系统负责创建任务分支并登记初始基线", "续跑任务不重新创建分支"):
+        assert text in CODER_PROMPT
+    assert "禁止为补记重复提交或推送" in CODING_PROMPT
+    assert "同一模块的几条问题一起改完" not in CODER_PROMPT
+
+
 def test_skill_creator_reuses_the_sandbox_rules_from_coder() -> None:
     prompt = build_main_prompt(
         "https://gitee.com/o/r.git", form=SKILL_CREATOR_FORM, session_id="test-session"
@@ -60,16 +69,25 @@ class TestQa:
         assert "`git add`" in QA_AGENT_PROMPT
         assert "`git commit`" in QA_AGENT_PROMPT
 
-    def test_it_can_write_verified_analysis_memory(self) -> None:
-        assert "QA 可用文档级 `save_repo_memory`" in QA_AGENT_PROMPT
-        assert "包括 `gaps` 和 `risks`" in QA_AGENT_PROMPT
-        assert "不能写 `decision`" in QA_AGENT_PROMPT
-        assert "写回不归问答轮" not in QA_AGENT_PROMPT
-        assert "这一轮唯一的一处写入" not in QA_AGENT_PROMPT
+    def test_qa_only_reads_published_memory(self) -> None:
+        assert "仓库记忆只读" in QA_AGENT_PROMPT
+        assert "save_repo_memory" not in QA_AGENT_PROMPT
+        assert "明确要求刷新时交接" in QA_AGENT_PROMPT
 
-    def test_requirement_discussion_belongs_to_this_form(self) -> None:
-        assert "需求澄清" in QA_AGENT_PROMPT
-        assert "按以下步骤澄清" in QA_AGENT_PROMPT
+    def test_requirement_discussion_is_forwarded_to_plan(self) -> None:
+        assert 'handoffTask(target_intent="plan")' in QA_AGENT_PROMPT
+        assert "新需求澄清和独立新 Bug 修复规划交 Plan" in QA_AGENT_PROMPT
+        assert "## 需求澄清" not in QA_AGENT_PROMPT
+        assert "不要求用户复述特定口令" in QA_AGENT_PROMPT
+
+    def test_platform_diagnostics_stay_in_qa_and_project_faults_go_to_coding(self) -> None:
+        boundary = QA_AGENT_PROMPT.split("## 能力边界", 1)[1].split("\n## ", 1)[0]
+        assert "目标业务项目接口 500、运行异常或构建失败的定位" in boundary
+        assert 'handoffTask(target_intent="coding")' in boundary
+        assert "平台 Agent 为什么没调用工具、没领取步骤、中断或 Token 使用" in boundary
+        retrieval = QA_AGENT_PROMPT.split("## 检索纪律", 1)[1].split("\n## ", 1)[0]
+        assert "只在临时副本验证" in retrieval
+        assert "不构建、不启动服务、不跑测试" not in retrieval
 
 
 class TestPlan:
@@ -82,13 +100,25 @@ class TestPlan:
         for obsolete in ("storePlan", "updatePlanSteps", "handoffTask", "委派 `planner`"):
             assert obsolete not in PLAN_AGENT_PROMPT
 
-    def test_planning_forms_write_verified_memory_and_describe_their_own_work(self) -> None:
+    def test_planning_forms_read_published_memory_and_preserve_readonly_scope(self) -> None:
         for prompt in (PLAN_AGENT_PROMPT, PLANNER_PROMPT):
-            assert "`save_repo_memory(kind=...)`" in prompt
+            assert "save_repo_memory" not in prompt
+            assert "仓库记忆只读" in prompt
             assert "仓库文件" in prompt and "只读" in prompt
-            assert re.search(r"\b(?:coding|coder|reviewer)\b|主控|子智能体", prompt, re.IGNORECASE) is None
+            assert re.search(r"\b(?:coding|coder|reviewer)\b", prompt, re.IGNORECASE) is None
+            assert "handoffTask" not in prompt
         assert "最终回复直接写简短摘要" in PLANNER_PROMPT
         assert "本轮仓库只读" in PLAN_AGENT_PROMPT
+
+    def test_planning_forms_clarify_requirements_without_execution_consent(self) -> None:
+        for prompt in (PLAN_AGENT_PROMPT, PLANNER_PROMPT):
+            section = prompt.split("## 需求澄清\n", 1)[1].split("\n## ", 1)[0]
+            assert "新需求、补充或变更需求、独立新 Bug 的修复规划" in section
+            assert "一次最多提出三个" in section
+            assert "不自动获得实施授权" in section
+            assert "用户确认方案并授权实施前保持仓库只读" in section
+        assert "直接与用户对话" in PLAN_AGENT_PROMPT
+        assert "待确认事项交回主控统一向用户询问" in PLANNER_PROMPT
 
     def test_plan_revision_keeps_identity_and_respects_replacement_consent(self) -> None:
         for prompt in (PLAN_AGENT_PROMPT, PLANNER_PROMPT):
@@ -122,15 +152,13 @@ class TestPlan:
             assert "失败步骤回到 pending" in section
             assert "revisePlan" not in before + section + after
 
-    def test_first_plan_saves_verified_repo_memory_before_design(self) -> None:
+    def test_first_plan_uses_platform_memory_without_duplicate_initialization(self) -> None:
         for prompt in (PLAN_AGENT_PROMPT, PLANNER_PROMPT):
             method = prompt.split("## 工作流程\n", 1)[1]
             memory_step = method.split("\n2. ", 1)[0]
-            assert "主索引缺失或没有已验证的仓库事实" in memory_step
-            assert memory_step.index("`repo-bootstrap-analysis`") < memory_step.index(
-                "`save_repo_memory(kind=...)`"
-            )
-            assert all(f"`{kind}`" in memory_step for kind in ("profile", "directory", "architecture"))
+            assert "系统首次使用时初始化" in memory_step
+            assert "直接按需核验代码" in memory_step
+            assert "save_repo_memory" not in memory_step
 
 
 class TestCoding:
@@ -150,32 +178,29 @@ class TestCoding:
 
     def test_code_task_and_submissions_are_durable(self) -> None:
         assert "openWorkTask" in CODING_PROMPT
-        assert "recordTaskSubmission" in CODING_PROMPT
-        assert "合并本次和此前提交的内容" in CODING_PROMPT
+        assert "recordTaskSubmission" not in CODING_PROMPT
+        assert "系统自动登记 Git 提交及推送" in CODING_PROMPT
 
     def test_pr_creation_follows_delivery_intent_and_review_status(self) -> None:
         assert "默认停在待验收" in CODING_PROMPT
         assert "`create_pr(task_id=..., title=..., body=...)`" in CODING_PROMPT
 
-    def test_memory_writeback_is_limited_to_code_changing_forms(self) -> None:
-        assert "save_repo_memory" in CODING_PROMPT
-        assert "经过代码验证、值得复用的仓库事实" in PLAN_AGENT_PROMPT
+    def test_only_coding_can_request_a_refresh(self) -> None:
+        assert "refreshRepositoryMemory" in CODING_PROMPT
+        assert "force_rebuild=true" in CODING_PROMPT
+        assert "优先增量更新" in CODING_PROMPT
+        for prompt in (QA_AGENT_PROMPT, PLAN_AGENT_PROMPT, CODER_PROMPT, PLANNER_PROMPT, REVIEWER_PROMPT):
+            assert "refreshRepositoryMemory" not in prompt
 
     def test_confirmed_failed_plan_restarts_without_a_second_confirmation(self) -> None:
         duties = CODING_PROMPT.split("## 你的职责\n", 1)[1].split("\n## ", 1)[0]
         implementation = duties.split("- **处理实施阻塞**", 1)[0]
-        assert "`openWorkTask`" in implementation
-        assert '`operation="execute"`' in implementation
-        assert "重置失败步骤，沿用原编号" in implementation
-        assert "允许，继续" in implementation
-        assert "本轮改用 execute" in implementation
-        assert "自动进入 executing，再派 Coder" in implementation
-
+        assert 'openWorkTask(target={"plan_id":' in implementation
+        assert "updatePlanStatus" not in implementation and "首次领取步骤" in implementation
+        assert "startTaskWork" not in implementation and "保留已完成步骤" in implementation
         from ai_coding_harness.tools.work_task import OpenWorkTaskArgs
 
-        operation = OpenWorkTaskArgs.model_json_schema()["properties"]["operation"]["description"]
-        assert "重试 failed 方案用 execute" in operation
-        assert "resume 仅续跑未失败的方案" in operation
+        assert set(OpenWorkTaskArgs.model_json_schema()["properties"]) == {"target"}
 
     def test_coding_passes_the_plan_reference_and_reads_only_content(self) -> None:
         assert '`get_plan(plan_id, key="content")`' in CODING_PROMPT
@@ -188,9 +213,9 @@ class TestCoding:
         assert "confirmRevisedPlan" not in duties
         assert "用 `create_plan` 按原编号修正" in blockers
         assert "修正后仍为 executing" in blockers
-        assert "修正回到 pending 后" in blockers
-        assert "沿用原编号和已有授权" in blockers
-        assert "从实施入口绑定原工作区" in blockers
+        assert "等用户确认新版本" in blockers
+        assert "等用户授权重试" in blockers
+        assert "startTaskWork" not in blockers
         assert "resetPlanStatus" not in blockers
         assert "**环境前置条件缺失**" in blockers and "等用户选择" in blockers
 
@@ -203,6 +228,8 @@ class TestReviewer:
         assert "先看 diff" in REVIEWER_PROMPT
         assert "不改代码" in REVIEWER_PROMPT
         assert "由主控按授权决定是否发布评论" in REVIEWER_PROMPT
+        assert "prepare_local_review" in REVIEWER_PROMPT
+        assert "base_sha、head_sha" in REVIEWER_PROMPT
         assert "save_review" in REVIEWER_PROMPT
         assert '`stage="local"`' in REVIEWER_PROMPT
         assert '`stage="pr"`' in REVIEWER_PROMPT
@@ -215,11 +242,13 @@ class TestQA:
     def test_qa_locates_existing_workspaces_and_can_write_analysis_memory(self) -> None:
         assert "openWorkTask" not in QA_AGENT_PROMPT
         assert "listPlanRepositories" in QA_AGENT_PROMPT
-        assert "plans/plan-<plan_id>/repo-<repository_id>" in QA_AGENT_PROMPT
-        assert "pulls/repo-<repository_id>/pr-<pr_number>" in QA_AGENT_PROMPT
+        assert "plans/plan-" not in QA_AGENT_PROMPT and "pulls/repo-" not in QA_AGENT_PROMPT
+        for rule in ("getWorkTask", "tasks/<task_id>/<repository_id>", "不默认选择最近", "先询问用户",
+                     "active、merged、closed", "不以基础副本替代", "未跟踪", "HEAD", "分次读取"):
+            assert rule in QA_AGENT_PROMPT
         assert "不要凭默认分支缺少文件推断改动丢失" in QA_AGENT_PROMPT
         assert 'handoffTask(target_intent="coding")' in QA_AGENT_PROMPT
-        assert "QA 可用文档级 `save_repo_memory`" in QA_AGENT_PROMPT
+        assert "仓库记忆只读" in QA_AGENT_PROMPT
         assert "写回不归问答轮" not in QA_AGENT_PROMPT
 
 
@@ -248,7 +277,10 @@ class TestCoder:
         assert "工作流程 C：纯文档直做" in CODER_PROMPT
         assert "不调用 `get_plan`" in CODER_PROMPT
         assert "不得修改源码、测试、配置、依赖或构建文件" in CODER_PROMPT
-        assert "`docs/<主题>` 分支" in CODER_PROMPT
+        assert "文档任务沿用系统登记的工作区和任务分支" in CODER_PROMPT
+        assert "/tasks/<task_id>/<repository_id>" in CODER_PROMPT
+        for obsolete in ("docs/<主题>", "不存在就 clone", "先 fetch 更新该远端分支"):
+            assert obsolete not in CODER_PROMPT
 
     def test_git_only_operations_have_an_authorized_direct_path(self) -> None:
         assert "其它仓库操作" in CODER_PROMPT
@@ -284,11 +316,39 @@ class TestIntentDirectives:
     def test_orchestrator_points_misrouted_readonly_work_to_qa(self) -> None:
         assert '`handoffTask(target_intent="qa")` 交给 QA' in MAIN_AGENT_PROMPT
 
+    def test_coding_diagnoses_project_faults_without_requiring_a_new_code_task(self) -> None:
+        duties = MAIN_AGENT_PROMPT.split("## 你的职责\n", 1)[1]
+        diagnosis = duties.split("- **确认实施条件**", 1)[0]
+        assert "单次诊断无需新建代码任务" in diagnosis
+        assert "诊断后报告，不派 Coder 修改" in diagnosis
+        assert 'prepareTaskRepository' not in diagnosis
+        assert "验证不代表已授权实施" in diagnosis
+        assert "独立新 Bug" in diagnosis and "交给 Plan 制定修复方案" in diagnosis
+        assert "原任务目标及验收范围内的回归缺陷" in diagnosis
+
+    def test_coding_routes_new_scope_to_plan_and_retains_authorized_regressions(self) -> None:
+        duties = MAIN_AGENT_PROMPT.split("## 你的职责\n", 1)[1]
+        assert 'handoffTask(target_intent="plan")' in duties
+        assert "新增业务行为或改变验收标准时，先修订并取得确认" in duties
+        assert "新功能和独立新 Bug 必须绑定已确认方案" in duties
+        assert "需求讨论、仓库问答或通用解释用" not in duties
+        assert "不设置诊断模式、执行模式或模式切换状态" in MAIN_AGENT_PROMPT
+
+    def test_review_repair_reuses_the_task_workspace_even_after_pr_creation(self) -> None:
+        assert '修复审查问题时另传 review_id' not in MAIN_AGENT_PROMPT
+        assert "由系统根据 task_id 复用任务已有工作区" in MAIN_AGENT_PROMPT
+        assert "PR 关联不改变任务的工作区归属" in MAIN_AGENT_PROMPT
+        assert "真实 PR 继续按 PR 编号绑定" not in MAIN_AGENT_PROMPT
+        for prompt in (MAIN_AGENT_PROMPT, CODER_PROMPT):
+            assert "仍存在、已解决、实现变化、不适用、无法确认" in prompt
+            assert "不强制完整重审" in prompt
+            assert "新版全量审查" in prompt
+
     def test_memory_rules_are_split_between_stable_rules_and_turn_payload(self) -> None:
-        assert "save_repo_memory(kind=...)" in CODING_PROMPT
-        assert 'kind="gaps"' in CODING_PROMPT
-        assert 'kind="risks"' in CODING_PROMPT
-        assert 'kind="feature"' in CODING_PROMPT
+        assert "save_repo_memory" not in CODING_PROMPT
+        assert "多仓且用户未指明目标" in CODING_PROMPT
+        assert "无需创建或打开 WorkTask" in CODING_PROMPT
+        assert "不把任务分支" in CODING_PROMPT
 
 
 class TestCapabilityExit:
@@ -296,6 +356,15 @@ class TestCapabilityExit:
         for prompt in (QA_AGENT_PROMPT, MAIN_AGENT_PROMPT):
             assert "handoffTask" in prompt
             assert "先确认真的缺能力" in prompt
+
+    def test_handoff_carries_target_evidence_and_authorization_without_ping_pong(self) -> None:
+        for prompt in (QA_AGENT_PROMPT, MAIN_AGENT_PROMPT):
+            section = prompt.split("## 按职责交接", 1)[1].split("\n## ", 1)[0]
+            for field in ("用户目标", "证据", "方案/任务/PR 编号", "授权范围", "待确认事项"):
+                assert field in section
+            assert "交接不新增写入或交付授权" in section
+            assert "不再次交接同一请求" in section
+            assert "回答需求选项不等于授权实施" in section
 
 
 class TestReadDiscipline:

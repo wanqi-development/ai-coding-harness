@@ -66,6 +66,12 @@ async def test_branch_prefix_and_archive_without_a_successor(tmp_path):
             assert await unfinished_session_tasks(db, session_id=child.id, user_id=1) == []
             assert not await dao.list_repository_tasks(db, session=branched, session_repo_id=child_binding.id)
             assert await dao.get_task_by_id(db, session=branched, task_id=task.id) is None
+            # A valid foreign key to a different session must not confer task access.
+            task.repositories[0].session_repo_id = child_binding.id
+            await db.flush()
+            assert await dao.get_task_by_id(db, session=original, task_id=task.id) is None
+            assert await dao.get_task_by_id(db, session=branched, task_id=task.id) is None
+            assert await unfinished_session_tasks(db, session_id=source.id, user_id=1) == []
             assert child.workspace_id is not None and child.workspace_id != source.workspace_id
             assert child.sandbox_id is None
             assert [item.name for item in await list_bindings(db, child.id)] == ["backend", "frontend"]
@@ -115,7 +121,7 @@ async def test_archive_handoff_persists_plan_and_workspace():
             plan = Plan(session_id=source.id, content="delivery", status="executing")
             db.add(plan)
             await db.flush()
-            scope = dict(plan_id=plan.id, session_repo_id=original.id)
+            scope = {"plan_id": plan.id, "session_repo_id": original.id}
             db.add_all([
                 PlanRepository(**scope, position=1),
                 PlanCheckout(**scope, base_ref="main", base_commit="a" * 40),
@@ -125,6 +131,10 @@ async def test_archive_handoff_persists_plan_and_workspace():
             task = await dao.create_work_task(
                 db, session=Session.from_row(source), title="task", requirement_summary="work",
                 branch="feature/task", **scope,
+            )
+            await dao.append_task_submission(
+                db, session=Session.from_row(source), task_id=task.id, **scope, branch="feature/task",
+                base_ref="main", commit_sha="b" * 40, head_sha="", summary="change",
             )
             await dao.add_record(db, session_id=source.id, type="assistant", content="progress",
                                  extra={"completed_checkpoint_id": "cp"})
@@ -139,7 +149,9 @@ async def test_archive_handoff_persists_plan_and_workspace():
             binding, = await list_bindings(db, child_id)
             assert binding.id != original.id and binding.repository_id == original.repository_id
             resumed, = await unfinished_session_tasks(db, session_id=child_id, user_id=1)
-            assert (resumed.id, resumed.session_repo_id, resumed.branch) == (task_id, binding.id, "feature/task")
+            assert (resumed.id, resumed.repositories[0].session_repo_id, resumed.repositories[0].branch) == (task_id, binding.id, "feature/task")
+            receipt, = await dao.submissions_for(db, task_id)
+            assert (receipt.session_repo_id, receipt.commit_sha) == (binding.id, "b" * 40)
             assert (await db.get(Plan, plan_id)).session_id == child_id
             for model in (PlanRepository, PlanCheckout, PlanStep):
                 assert await db.scalar(select(model.session_repo_id).where(model.plan_id == plan_id)) == binding.id

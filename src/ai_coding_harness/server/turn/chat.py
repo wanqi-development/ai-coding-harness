@@ -1,10 +1,13 @@
 """Prepare a new chat turn and delegate graph execution."""
 
+import asyncio
 import logging
 import time
+from collections import OrderedDict
 from collections.abc import AsyncIterator
 from typing import Any
 
+from ai_coding_harness.agent.memory_state import manual_memory_target
 from ai_coding_harness.agent.profiles import profile_for
 from ai_coding_harness.agent.turn_context import TurnAccounting, TurnContext
 from ai_coding_harness.config import Settings
@@ -19,6 +22,7 @@ from ai_coding_harness.server.intent import (
     SOURCE_CLARIFY_CHOICE,
     IntentDecision,
 )
+from ai_coding_harness.server.output_run_context import current_logical_run
 from ai_coding_harness.server.session_branch import inherited_checkpoint_messages
 from ai_coding_harness.session.manager import (
     Session,
@@ -33,6 +37,7 @@ from .common import (
     WORKSPACE_ERROR_MESSAGE,
 )
 from .intent import TurnIntent
+from .pull_sync import TurnPullSync, sync_result
 from .records import TurnRecords
 from .runner import TurnExecutor
 
@@ -58,6 +63,23 @@ class ChatTurn:
         self._clarifications = clarifications
         self._records = records
         self._executor = executor
+        self._pull_sync = TurnPullSync(database, manager)
+        self._runs = OrderedDict()
+
+    def _claim_turn(self, session) -> bool:
+        if not getattr(session, "user_id", None) or not getattr(session, "repositories", None):
+            return False
+        if getattr(session, "runtime_settings", None) and session.runtime_settings.user_id != session.user_id:
+            return False
+        logical_id = current_logical_run.get()
+        if logical_id:
+            key = (session.db_id, logical_id)
+            if key in self._runs:
+                return False
+            self._runs[key] = None
+            if len(self._runs) > 1024:
+                self._runs.popitem(last=False)
+        return True
 
     async def chat(
             self,
@@ -101,7 +123,7 @@ class ChatTurn:
         else:
             await self._clarifications.clear(session)
         user_id = getattr(session, "user_id", None)
-        request = await self._intents.load_context(session)
+        request = await self._intents.load_context(session, terms=terms)
         request.dialogue = [
             {**item, "content": redact_credentials(item["content"], detector)} for item in request.dialogue
         ]
@@ -154,6 +176,28 @@ class ChatTurn:
             yield {"type": "done"}
             return
         context = TurnContext(session, runtime, request, accounting)
+        if intent == "coding":
+            context.memory_refresh.manual_target = manual_memory_target(message, session.repositories.values())
+        if intent in {"coding", "plan", "qa"} and self._claim_turn(session):
+            async def refresh_memory():
+                return await self._manager.repository_memory.refresh_changed(
+                    session, runtime, profile_for(intent).form, turn=context, on_publish=context.events.memory_changed,
+                )
+
+            pulls, memory = await asyncio.gather(self._pull_sync.run(session), refresh_memory(), return_exceptions=True)
+            repositories = {b.repository_id for b in session.repositories.values()}
+            if isinstance(pulls, dict):
+                context.pull_sync = pulls
+            else:
+                context.pull_sync = {rid: sync_result("unavailable") for rid in repositories}
+                logger.warning("本轮 PR 核验不可用")
+            for notification in context.events.drain():
+                yield notification
+            if not isinstance(memory, dict):
+                for rid in repositories:
+                    if rid != context.memory_refresh.manual_target:
+                        context.memory_refresh.unavailable(rid)
+                logger.warning("本轮仓库记忆检查不可用")
         paused = False
         try:
             agent = self._manager.get_agent(runtime, session, profile_for(intent))

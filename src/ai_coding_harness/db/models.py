@@ -570,6 +570,8 @@ class PullRequest(Base):
     remote_updated_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True), nullable=True, comment="平台记录更新时间"
     )
+    merged_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    merge_commit_sha: Mapped[str | None] = mapped_column(Text)
     last_synced_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),
         nullable=False,
@@ -591,48 +593,30 @@ class PullRequest(Base):
 
 
 class WorkTask(Base):
-    """A user-visible coding task spanning one or more coder submissions.
-
-    The main agent owns the task lifecycle and cumulative summary. Coder writes
-    immutable ``TaskSubmission`` rows after each commit/push.
-    """
+    """One requirement shared by all its repository checkouts."""
 
     __tablename__ = "work_tasks"
     __table_args__ = (
-        Index(
-            "work_tasks_user_repo_status_idx",
-            "user_id",
-            "git_platform",
-            "owner",
-            "repo",
-            "status",
-        ),
-        Index("work_tasks_pr_idx", "pull_request_id"),
-        Index("work_tasks_plan_repo_idx", "plan_id", "git_platform", "owner", "repo"),
-        {"comment": "代码任务：主控维护的累计需求、分支和交付状态"},
+        UniqueConstraint("plan_id", name="work_tasks_plan_uq"),
+        CheckConstraint("status IN ('active', 'merged', 'closed')", name="work_tasks_status_ck"),
+        CheckConstraint("(status = 'active') = (finished_at IS NULL)", name="work_tasks_finished_ck"),
     )
 
+    repositories: Mapped[list[WorkTaskRepository]] = relationship(
+        back_populates="task", cascade="all, delete-orphan", order_by="WorkTaskRepository.session_repo_id",
+    )
     id: Mapped[int] = mapped_column(
         _AUTO_BIGINT, primary_key=True, autoincrement=True, comment="主键"
     )
-    user_id: Mapped[int | None] = mapped_column(
-        BigInteger,
-        ForeignKey("users.id", ondelete="SET NULL"),
-        comment="所属用户；没有归属的历史任务保留为 NULL",
+    user_id: Mapped[int] = mapped_column(
+        BigInteger, ForeignKey("users.id", ondelete="RESTRICT"), nullable=False, comment="所属用户",
     )
-    git_platform: Mapped[str] = mapped_column(Text, nullable=False, comment="代码平台")
     plan_id: Mapped[int | None] = mapped_column(
         BigInteger, ForeignKey("plans.id", ondelete="RESTRICT"), nullable=True,
     )
-    session_id: Mapped[int | None] = mapped_column(
-        BigInteger, ForeignKey("sessions.id", ondelete="SET NULL"), index=True,
+    session_id: Mapped[int] = mapped_column(
+        BigInteger, ForeignKey("sessions.id", ondelete="RESTRICT"), nullable=False, index=True,
     )
-    session_repo_id: Mapped[int | None] = mapped_column(
-        BigInteger, ForeignKey("session_repositories.id", ondelete="SET NULL"), index=True,
-        comment="创建任务的会话仓库；无法定位的历史任务保留为 NULL",
-    )
-    owner: Mapped[str] = mapped_column(Text, nullable=False, comment="仓库 owner")
-    repo: Mapped[str] = mapped_column(Text, nullable=False, comment="仓库名")
     title: Mapped[str] = mapped_column(
         Text, nullable=False, server_default="", comment="任务标题"
     )
@@ -649,8 +633,47 @@ class WorkTask(Base):
         Text,
         nullable=False,
         server_default="active",
-        comment="active / pr_open / merged / closed / cancelled",
+        comment="active / merged / closed",
     )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now(), comment="创建时间"
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        server_default=func.now(),
+        onupdate=func.now(),
+        comment="更新时间",
+    )
+    finished_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True, comment="结束时间"
+    )
+
+
+class WorkTaskRepository(Base):
+    """A repository scoped view of one task. The composite key is also used by submissions."""
+
+    __tablename__ = "work_task_repositories"
+    __table_args__ = (
+        UniqueConstraint("pull_request_id", name="work_task_pull_uq"),
+        CheckConstraint("workspace_version = 1 OR (workspace_version = 0 AND NOT prepared)",
+                        name="work_task_repository_version_ck"),
+        CheckConstraint(
+            "NOT prepared OR (branch ~ '[^[:space:]]' AND base_ref ~ '[^[:space:]]' "
+            "AND base_commit ~ '[^[:space:]]')", name="work_task_repositories_prepared_ck",
+        ),
+    )
+
+    task_id: Mapped[int] = mapped_column(ForeignKey("work_tasks.id", ondelete="CASCADE"), primary_key=True)
+    session_repo_id: Mapped[int] = mapped_column(ForeignKey("session_repositories.id"), primary_key=True)
+    identity: Mapped[RepositoryIdentity] = relationship(
+        secondary="session_repositories", viewonly=True, uselist=False, lazy="joined", innerjoin=True,
+    )
+    pull: Mapped[PullRequest | None] = relationship(lazy="selectin")
+    task: Mapped[WorkTask] = relationship(back_populates="repositories", lazy="joined", innerjoin=True)
+    workspace_version: Mapped[int] = mapped_column(Integer, server_default="1")
+    prepared: Mapped[bool] = mapped_column(Boolean, server_default=sa_false())
+    base_commit: Mapped[str] = mapped_column(Text, server_default="")
     branch: Mapped[str] = mapped_column(
         Text, nullable=False, server_default="", comment="任务工作分支"
     )
@@ -679,9 +702,6 @@ class WorkTask(Base):
         onupdate=func.now(),
         comment="更新时间",
     )
-    finished_at: Mapped[datetime | None] = mapped_column(
-        DateTime(timezone=True), nullable=True, comment="结束时间"
-    )
 
 
 class TaskSubmission(Base):
@@ -690,9 +710,13 @@ class TaskSubmission(Base):
     __tablename__ = "task_submissions"
     __table_args__ = (
         UniqueConstraint(
-            "task_id",
+            "task_id", "session_repo_id",
             "commit_sha",
             name="task_submissions_task_commit_uq",
+        ),
+        ForeignKeyConstraint(
+            ["task_id", "session_repo_id"], ["work_task_repositories.task_id", "work_task_repositories.session_repo_id"],
+            ondelete="CASCADE", onupdate="CASCADE", name="submission_repository_fk",
         ),
         Index("task_submissions_task_created_idx", "task_id", "created_at"),
         {"comment": "代码任务提交：coder 每次 commit/push 的不可变记录"},
@@ -707,6 +731,7 @@ class TaskSubmission(Base):
         nullable=False,
         comment="所属任务",
     )
+    session_repo_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
     commit_sha: Mapped[str] = mapped_column(
         Text, nullable=False, comment="本地提交 SHA"
     )
@@ -758,6 +783,9 @@ class Review(Base):
     """代码版本化审查记录；PR 只是发布渠道，不是 Review 的前置条件。"""
 
     __tablename__ = "reviews"
+    submission_id: Mapped[int | None] = mapped_column(
+        BigInteger, ForeignKey("task_submissions.id", name="reviews_submission_fk", ondelete="SET NULL"), nullable=True,
+    )
     __table_args__ = (
         Index("reviews_session_created_idx", "session_id", "created_at"),
         Index("reviews_pull_idx", "pull_request_id"),
@@ -1378,6 +1406,47 @@ class RepositoryIdentity(Base):
     platform: Mapped[str] = mapped_column(Text, nullable=False)
     owner_key: Mapped[str] = mapped_column(Text, nullable=False)
     name_key: Mapped[str] = mapped_column(Text, nullable=False)
+
+
+class RepositoryMemoryState(Base):
+    """One shared publication per repository, independent of sessions and WorkTasks."""
+
+    __tablename__ = "repository_memory_states"
+    __table_args__ = (
+        CheckConstraint("base_ref ~ '[^[:space:]]' AND version >= 0", name="repo_memory_base_ck"),
+        CheckConstraint(
+            "status IN ('pending','initializing','ready','refreshing','failed')",
+            name="repo_memory_status_ck",
+        ),
+        CheckConstraint(
+            "(commit_sha IS NULL AND initialized_at IS NULL AND refreshed_at IS NULL "
+            "AND status IN ('pending','initializing','failed')) OR "
+            "(commit_sha IS NOT NULL AND commit_sha ~ '^([0-9a-f]{40}|[0-9a-f]{64})$' "
+            "AND initialized_at IS NOT NULL AND refreshed_at IS NOT NULL "
+            "AND status IN ('ready','refreshing','failed'))",
+            name="repo_memory_publication_ck",
+        ),
+    )
+
+    repository_id: Mapped[int] = mapped_column(
+        BigInteger, ForeignKey("repository_identities.id", ondelete="CASCADE"),
+        primary_key=True, autoincrement=False,
+    )
+    config_user_id: Mapped[int | None] = mapped_column(
+        BigInteger, ForeignKey("users.id", ondelete="SET NULL"),
+    )
+    base_ref: Mapped[str] = mapped_column(Text)
+    commit_sha: Mapped[str | None] = mapped_column(Text)
+    status: Mapped[str] = mapped_column(Text, server_default="pending")
+    version: Mapped[int] = mapped_column(BigInteger, server_default="0")
+    initialized_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    refreshed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    claim_expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    last_error: Mapped[str | None] = mapped_column(Text)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), onupdate=func.now(),
+    )
 
 
 class RegisteredRepository(Base):

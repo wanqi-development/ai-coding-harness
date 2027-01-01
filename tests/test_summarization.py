@@ -310,7 +310,7 @@ class TestPlacement:
     def test_a_subagent_gets_one_built_from_its_own_model(self, monkeypatch):
         seen: dict[str, Any] = {}
 
-        def make_summary(model, backend, settings, *, agent, form):
+        def make_summary(model, backend, settings, *, agent, form, **kwargs):
             seen[agent] = model
             return build_summarization(model, backend, settings, agent=agent, form=form)
 
@@ -336,16 +336,15 @@ class TestPlacement:
 
 
 class TestSummaryPrompt:
-    def test_the_must_keep_section_is_before_the_messages(self):
-        middleware = build_summarization(_model(), _backend(), _settings())
+    @pytest.mark.parametrize("role", ["main", "coder", "planner", "reviewer"])
+    def test_roles_use_packaged_working_context_prompts(self, role):
+        middleware = build_summarization(_model(), _backend(), _settings(), agent=role)
         prompt = middleware._lc_helper.summary_prompt
-
-        assert "必须保留（MUST KEEP）" in prompt
-        assert "SESSION INTENT" in prompt, "默认摘要结构不能丢"
-        assert "tool_call_id" in prompt
-        assert "必须打码" in prompt
-        assert prompt.index("必须保留") < prompt.index("<messages>")
-        assert "MESSAGES" in prompt.format(messages="MESSAGES")
+        assert ("Main Agent" if role == "main" else role.title()) + " Context Compaction" in prompt
+        assert "Working Context" in prompt
+        assert "Next Actions" in prompt
+        assert "持久化" in prompt
+        assert "原始" in prompt
 
 
 @pytest.mark.parametrize(
@@ -532,8 +531,8 @@ async def test_restored_accounting_prevents_legacy_checkpoint_recheck(monkeypatc
     execute.assert_not_awaited()
 
 
-@pytest.mark.parametrize("agent", [MAIN_AGENT, "coder"])
-async def test_only_emergency_inside_turn_and_for_subagents(monkeypatch, logical_run, agent):
+@pytest.mark.parametrize("agent", [MAIN_AGENT])
+async def test_only_emergency_inside_main_turn(monkeypatch, logical_run, agent):
     middleware = build_summarization(_model(window=18_500), _backend(), _settings(), agent=agent)
     state = {COMPACTION_STATE_KEY: {"checked_run_id": "run-1"}} if agent == MAIN_AGENT else {}
     execute = AsyncMock(side_effect=RuntimeError("unavailable"))

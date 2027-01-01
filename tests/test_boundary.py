@@ -52,7 +52,6 @@ class TestPolicyTable:
             (
                 ORCHESTRATE_FORM,
                 (
-                    "/ai_coding/project",
                     "/ai_coding/tmp",
                     "/ai_coding/review",
                 ),
@@ -207,6 +206,17 @@ class TestVerificationCommands:
         policy = policy_for("coder")
         assert policy.check_tool("execute", {"command": "git commit -m x"}) is None
         assert policy.check_tool("execute", {"command": "npm install"}) is None
+
+    @pytest.mark.parametrize("command", ["git add -A", "git commit -m fix", "git push origin feature/x",
+                                         "sed -i s/a/b/ app.py", "echo changed > app.py", "touch app.py"])
+    def test_orchestrator_cannot_write_repository_through_execute(self, command):
+        policy = policy_for(ORCHESTRATE_FORM, project_root_override="/repo")
+        assert not policy.writes_project
+        assert policy.check_tool("execute", {"command": command}) is not None
+
+    @pytest.mark.parametrize("command", ["git status --short", "git diff", "pytest -q", "npm test", "mvn test"])
+    def test_orchestrator_keeps_diagnostic_commands(self, command):
+        assert policy_for(ORCHESTRATE_FORM, project_root_override="/repo").check_tool("execute", {"command": command}) is None
 
 
 class TestProtectedPaths:
@@ -492,6 +502,71 @@ class TestHideTools:
         )
         assert seen[0] is original
 
+    async def test_one_middleware_refreshes_tool_visibility_after_binding(self):
+        from types import SimpleNamespace
+
+        from ai_coding_harness.agent.turn_context import TurnContext, TurnRequest
+        from ai_coding_harness.session.task_context import TaskContext
+        from ai_coding_harness.session.workspace import Workspace
+
+        session = SimpleNamespace(db_id=1, public_id="session", target_binding=None)
+        backend = SimpleNamespace()
+        turn = TurnContext(session, SimpleNamespace(backend=backend, sandbox=None), TurnRequest())
+        middleware = BoundaryMiddleware(
+            policy_for("coder"), settings=Settings(), policy_role="coder",
+        )
+
+        async def inspect(context):
+            original = _model_request([{"name": "write_file"}])
+            original = original.override(runtime=SimpleNamespace(context=context))
+            seen = []
+
+            async def handler(request):
+                seen.extend(request.tools)
+                return request
+
+            await middleware.awrap_model_call(original, handler)
+            return [tool["name"] for tool in seen]
+
+        assert await inspect(turn) == ["write_file"]
+        scoped = SimpleNamespace(db_id=1, public_id="session", target_binding=object())
+        task = TaskContext(1, 7, "/ai_coding/project/repos/repo-7", task_id=19)
+        turn.bind_workspace(scoped, Workspace(None, backend, task))
+        assert await inspect(turn) == ["write_file"]
+
+    async def test_one_middleware_rechecks_file_write_against_current_workspace(self):
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock
+
+        from ai_coding_harness.agent.turn_context import TurnContext, TurnRequest
+        from ai_coding_harness.session.task_context import TaskContext
+        from ai_coding_harness.session.workspace import Workspace
+
+        session = SimpleNamespace(db_id=1, public_id="session", target_binding=None)
+        backend = SimpleNamespace()
+        turn = TurnContext(session, SimpleNamespace(backend=backend, sandbox=None), TurnRequest())
+        middleware = BoundaryMiddleware(
+            policy_for("coder"), settings=Settings(), policy_role="coder",
+        )
+        request = ToolCallRequest(
+            tool_call={"name": "write_file", "args": {"file_path": "/ai_coding/project/tasks/19/7/new.py"}, "id": "call-1"},
+            tool=None, state=None, runtime=SimpleNamespace(context=turn),
+        )
+
+        async def handler(_request):
+            return ToolMessage(content="written", name="write_file", tool_call_id="call-1")
+
+        assert (await middleware.awrap_tool_call(request, handler)).status == "error"
+        binding = SimpleNamespace(id=7, repository_id=7)
+        scoped = SimpleNamespace(
+            db_id=1, public_id="session", target_binding=binding, get_repository=lambda _: binding,
+            for_repository=lambda _: SimpleNamespace(repo=SimpleNamespace(web_url="https://example.com/team/repo")),
+        )
+        sandbox = SimpleNamespace(run=AsyncMock(return_value=SimpleNamespace(exit_code=0)))
+        task = TaskContext(1, 7, "/ai_coding/project/tasks/19/7", task_id=19, branch="harness/task-19-repo-7")
+        turn.bind_workspace(scoped, Workspace(sandbox, backend, task, {"base_commit": "a" * 40}))
+        assert (await middleware.awrap_tool_call(request, handler)).status != "error"
+
 
 @pytest.mark.parametrize("args", [{"plan_id": 79}, {"task_id": 9}, {"session_repo_id": 2}, {"relation": "new"}])
 async def test_workspace_binding_blocks_parallel_execution(args):
@@ -509,7 +584,20 @@ async def test_workspace_binding_blocks_parallel_execution(args):
 
     outcome = await BoundaryMiddleware(policy_for("coder")).awrap_tool_call(request, handler)
     assert outcome.status == "error"
-    assert "openWorkTask" in outcome.content
+    assert "INVALID_TOOL_BATCH" in outcome.content and "openWorkTask" not in outcome.content
+
+
+async def test_structured_business_failure_preserves_framework_error_status():
+    from ai_coding_harness.core.tool_errors import tool_error
+
+    call = {"name": "updatePlanStatus", "args": {"plan_id": 1, "action": "start"}, "id": "status"}
+    request = ToolCallRequest(tool_call=call, tool=None, state={}, runtime=None)
+
+    async def handler(_request):
+        return ToolMessage(content=tool_error("TASK_REQUIRED", "缺少任务。"), name=call["name"], tool_call_id=call["id"])
+
+    outcome = await BoundaryMiddleware(policy_for("coding")).awrap_tool_call(request, handler)
+    assert outcome.status == "error" and "TASK_REQUIRED" in outcome.content
 
 
 class TestBlockCalls:
@@ -592,7 +680,7 @@ class TestGlobalFloor:
         ],
     )
     async def test_floor_rules_are_enforced_at_the_middleware(self, command):
-        """最宽的那个形态（可写 project/tmp/review）也拦得住 —— 与角色无关。"""
+        """主控命令同时受全局危险命令规则约束。"""
         middleware = BoundaryMiddleware(policy_for(ORCHESTRATE_FORM), CommandSafety())
         out = await _through_tool_boundary(middleware, "execute", {"command": command})
         assert isinstance(out, ToolMessage) and out.status == "error"
@@ -678,9 +766,9 @@ async def test_binding_failure_does_not_disable_qa_inspection(monkeypatch):
 
     from ai_coding_harness.agent.middleware import boundary
 
-    monkeypatch.setattr(boundary, "current_turn", lambda: SimpleNamespace(binding_failed=True))
+    monkeypatch.setattr(boundary, "current_turn", lambda: SimpleNamespace(task_closed=False))
     args = {"command": "git -C repos/repo-2 status"}
-    for role, blocked in ((QA_FORM, False), (ORCHESTRATE_FORM, True)):
+    for role, blocked in ((QA_FORM, False), (ORCHESTRATE_FORM, False)):
         result = await _through_tool_boundary(BoundaryMiddleware(policy_for(role)), "execute", args)
         assert (result.status == "error") is blocked
 
@@ -694,3 +782,29 @@ class TestPolicyObject:
         assert isinstance(policy, AgentPolicy)
         with pytest.raises(FrozenInstanceError):
             policy.name = "别改"  # type: ignore[misc]
+
+
+@pytest.mark.parametrize("command", [
+    "git fetch origin",
+    "git branch feature/new",
+    "git worktree add /tmp/new",
+    "git update-ref refs/heads/topic HEAD",
+    "git -C /ai_coding/project/repo fetch origin",
+    "sh -c 'git branch feature/new'",
+])
+async def test_orchestrator_git_writes_require_coder(command):
+    result = await _through_tool_boundary(
+        BoundaryMiddleware(policy_for(ORCHESTRATE_FORM)), "execute", {"command": command},
+    )
+    assert result.status == "error"
+
+
+@pytest.mark.parametrize("command", [
+    "git branch --show-current", "git worktree list --porcelain", "git blame src/file.py",
+    "git -C /ai_coding/project/repo status --short", "cd /tmp/verify && pytest -q",
+])
+async def test_orchestrator_preserves_inspection_and_temporary_verification(command):
+    result = await _through_tool_boundary(
+        BoundaryMiddleware(policy_for(ORCHESTRATE_FORM)), "execute", {"command": command},
+    )
+    assert result.status != "error", result.content

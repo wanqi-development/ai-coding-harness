@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import copy
 import uuid
 from collections import deque
 from dataclasses import dataclass, field
@@ -19,6 +20,9 @@ class _MemoryRun:
     done: bool = False
     cancel: bool = False
     changed: asyncio.Event = field(default_factory=asyncio.Event)
+    snapshot_frames: list[dict[str, Any]] = field(default_factory=list)
+    base: dict[str, Any] | None = None
+    snapshot_complete: bool = True
 
 
 class MemoryRunBuffer:
@@ -62,8 +66,23 @@ class MemoryRunBuffer:
             raise RunCursorExpired(key)
         run.seq += 1
         run.frames.append(frame)
+        run.snapshot_frames.append(copy.deepcopy(frame))
+        if frame.get("type") == "stream_reset":
+            run.snapshot_complete = False
         run.changed.set()
         return run.seq
+
+    async def seed_snapshot(self, key: str, record: dict[str, Any] | None) -> None:
+        if key not in self._runs:
+            session_id, execution_id = key.split(":", 1)
+            await self.open(session_id, execution_id=execution_id)
+            self._runs[key].base = copy.deepcopy(record)
+
+    async def snapshot(self, key: str) -> dict[str, Any] | None:
+        run = self._runs.get(self._resolve(key))
+        if run is None or not run.snapshot_complete:
+            return None
+        return copy.deepcopy({"last_seq": run.seq, "record": run.base, "events": run.snapshot_frames})
 
     @staticmethod
     def _read(run: _MemoryRun, key: str, after: int) -> list[tuple[int, dict[str, Any]]]:

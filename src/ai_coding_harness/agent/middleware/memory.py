@@ -1,38 +1,30 @@
 """仓库记忆加载 / 注入中间件。
 
-中间件负责两件事：
-
-1. ``abefore_agent`` 读取并必要时迁移仓库记忆主索引；
-2. ``awrap_model_call`` 按形态 / 角色决定注入索引还是不注入。
+模型调用前，按当前绑定按需初始化，按形态和角色选择主索引内容。
 
 详情文档不默认注入：功能流程、时序图、接口和历史由智能体通过记忆工具按需读取。
 注入只作用于本次模型调用，不写进对话历史与 checkpoint。没写过记忆的仓库不凭空造残篇。
 
-指定 PR 的查询和记忆增量更新由 ``server/pull_tracking.py`` 负责。
+目标分支记忆由 RepositoryMemoryService 统一发布。
 """
 
 from __future__ import annotations
 
-import logging
 from collections.abc import Awaitable, Callable
-from typing import Any
 
 from deepagents.backends.protocol import BackendProtocol
 from langchain.agents.middleware import AgentMiddleware, ModelRequest, ModelResponse
 from langchain_core.messages import SystemMessage
 
-from ai_coding_harness.agent.middleware.context_inject import now_stamp
 from ai_coding_harness.agent.middleware.memory_sections import DIGEST_KEYS, digest
-from ai_coding_harness.agent.middleware.repo_memory_pack import ensure_memory_pack
 from ai_coding_harness.agent.profiles import (
     QA_FORM,
 )
+from ai_coding_harness.agent.turn_context import TurnContext, current_turn
 from ai_coding_harness.backends.composite import memory_path
 from ai_coding_harness.config import Settings
 from ai_coding_harness.core.codeplatform import platform_label
 from ai_coding_harness.tools.git import RepoSpec
-
-logger = logging.getLogger(__name__)
 
 #: 注入块的标题。模型靠它认出「记忆已经在上下文里了，别再读一遍」，``prompts.py``
 #: 里那几处措辞认的也是「仓库记忆」这四个字。
@@ -64,11 +56,7 @@ def _digest_block(path: str, text: str) -> str:
 
 
 class MemoryMiddleware(AgentMiddleware):
-    """只负责读仓库记忆并注入系统提示。
-
-    PR 状态拦截已经移到 ``server/turn/runner.py`` 的意图后函数闸门：分类前先拿状态，
-    判定完立刻决定放行还是停下，模型不会先拿到任务、再在中间件里被拦。
-    """
+    """只读注入可信版本的仓库记忆。"""
 
     def __init__(
         self,
@@ -80,7 +68,14 @@ class MemoryMiddleware(AgentMiddleware):
         platform: object = None,
         sections: tuple[str, ...] | None = None,
         persist_migration: bool = True,
+        dynamic: bool = False,
+        prefix: str = "/memories/",
+        settings: Settings | None = None,
+        service=None,
+        model_role: str = "orchestrate",
     ) -> None:
+        self._service = service
+        self._model_role = model_role
         self._backend = backend
         self._path = path
         self._owner = owner
@@ -93,34 +88,32 @@ class MemoryMiddleware(AgentMiddleware):
         #: 注入哪些节：``None`` ＝ 全文；空元组 ＝ **不注入**（reviewer）；
         #: 其余 ＝ 只注入这几节（见 ``memory_sections.digest``）。
         self._sections = sections
-        self._persist_migration = persist_migration
-        #: 本轮要注入的记忆块；``abefore_agent`` 每轮覆盖一次，``None`` ＝ 没得注入。
-        self._memory: str | None = None
+        self._persist_migration = persist_migration and not dynamic
+        self._dynamic = dynamic
+        self._prefix = prefix
+        self._settings = settings
 
-    async def abefore_agent(self, state: Any, runtime: Any) -> dict[str, Any] | None:
-        """读一次盘上的记忆，留给 ``awrap_model_call`` 注入。"""
-        if self._sections == ():
-            self._memory = None
-            return None
-        text, _changed = await ensure_memory_pack(
-            self._backend,
-            index_path=self._path,
-            owner=self._owner,
-            repo=self._repo,
-            now=now_stamp(),
-            persist=self._persist_migration,
-        )
-        self._memory = self._block(text)
-        return None
-
-    def _block(self, text: str | None) -> str | None:
+    def _block(self, text: str | None, *, path: str | None = None) -> str | None:
         """按 ``sections`` 决定注入全文、节选，还是不注入。"""
         if text is None:
             return None
         if self._sections is None:
-            return _memory_block(self._path, text)
+            return _memory_block(path or self._path, text)
         part = digest(text, self._sections)
-        return None if not part else _digest_block(self._path, part)
+        return None if not part else _digest_block(path or self._path, part)
+
+    async def _bound_memory(self, turn: TurnContext, key: int) -> str | None:
+        if not self._service:
+            return None
+        result = await self._service.conversation_index(turn, key, self._model_role)
+        rid = turn.base_workspace[0].get_repository(key).repository_id
+        attempt = turn.memory_refresh.attempts.get(rid)
+        if result.content is None:
+            return result.model_text(attempt=attempt)
+        block = self._block(result.content, path=result.path)
+        if not block:
+            return "没有可用的仓库记忆，请直接核验代码。"
+        return result.model_text(attempt=attempt, block=block)
 
     async def awrap_model_call(
         self,
@@ -128,10 +121,25 @@ class MemoryMiddleware(AgentMiddleware):
         handler: Callable[[ModelRequest], Awaitable[ModelResponse]],
     ) -> ModelResponse:
         """把记忆块追加到本次模型调用的系统消息，不写进对话历史或 checkpoint。"""
-        if self._memory is None:
+        memory = None
+        if self._dynamic:
+            turn = getattr(request.runtime, "context", None)
+            if not isinstance(turn, TurnContext):
+                turn = current_turn()
+            if isinstance(turn, TurnContext) and self._sections != ():
+                if turn.workspace is not None and turn.session.target_binding is not None:
+                    memory = await self._bound_memory(turn, turn.session.target_binding.id)
+                elif turn.resources:
+                    # A base clone and a task worktree share the same session binding.
+                    sections = []
+                    for key in dict.fromkeys(key for _, key in turn.resources):
+                        if block := await self._bound_memory(turn, key):
+                            sections.append(f"## 仓库 {key}\n{block}")
+                    memory = "\n\n".join(sections) or None
+        if memory is None:
             return await handler(request)
         base = request.system_message
-        parts = (base.text if base else "", self._memory)
+        parts = (base.text if base else "", memory)
         text = "\n\n".join(part for part in parts if part)
         return await handler(request.override(system_message=SystemMessage(content=text)))
 
@@ -160,6 +168,10 @@ def build_memory_middleware(
     form: str | None = None,
     role: str | None = None,
     persist_migration: bool = True,
+    *,
+    dynamic: bool = False,
+    service=None,
+    model_role: str = "orchestrate",
 ) -> MemoryMiddleware:
     """为已绑定工作区的智能体创建仓库记忆中间件，按形态和角色选择记忆章节。"""
     path = memory_path(
@@ -174,4 +186,8 @@ def build_memory_middleware(
         platform=repo,
         sections=sections,
         persist_migration=persist_migration and role != "planner",
+        prefix=settings.memories_prefix,
+        settings=settings,
+        dynamic=dynamic,
+        service=service, model_role=model_role,
     )

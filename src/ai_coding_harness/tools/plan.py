@@ -21,6 +21,7 @@ from pydantic import BaseModel, Field
 from ai_coding_harness.agent.turn_context import current_plan, current_task, current_turn
 from ai_coding_harness.config import Settings
 from ai_coding_harness.core.interrupts import InterruptKind
+from ai_coding_harness.core.tool_errors import invalid_arguments, tool_error
 from ai_coding_harness.db import Database, dao
 from ai_coding_harness.db.dao import structured_plans as structured
 from ai_coding_harness.db.dao.plan_conflicts import count_overlapping_plans
@@ -69,29 +70,30 @@ def build_plan_tools(
     ) -> str:
         """查看方案正文，或在有权限时查看步骤清单与单步详情。"""
         if key == "steps" and reader == "coding":
-            return "Coding 主控只能查询方案概要，步骤由 Coder 或 Planner 读取。"
+            return tool_error("PLAN_READ_BLOCKED", "Coding 主控只能查询方案概要，步骤由 Coder 或 Planner 读取。")
         if step_id is not None and key != "steps":
-            return "只有 key=steps 时才能指定 step_id。"
+            return tool_error("PLAN_READ_BLOCKED", "只有 key=steps 时才能指定 step_id。")
 
         state = current_plan()
         bound = current_task()
-        execution_plan_id = bound.plan_id if bound else None
+        turn = current_turn()
+        execution_plan_id = bound.plan_id if bound else (turn.opened_task.get("plan_id") if turn else None)
         if reader == "coder" and state and state.confirmed_plan_id is not None:
             if execution_plan_id not in (None, state.confirmed_plan_id):
-                return "工作区与本轮确认的方案不一致。"
+                return tool_error("PLAN_READ_BLOCKED", "工作区与本轮确认的方案不一致。")
             execution_plan_id = state.confirmed_plan_id
         if reader == "coder" and execution_plan_id is not None:
             if plan_id not in (None, execution_plan_id):
-                return "只能查询本轮绑定方案的步骤。"
+                return tool_error("PLAN_READ_BLOCKED", "只能查询本轮绑定方案的步骤。")
             plan_id = execution_plan_id
         async with database.session() as db:
             plan = (await dao.get_latest_plan(db, session_id=session.db_id, include_drafts=reader == "planner")
                     if plan_id is None else
                     await dao.get_plan(db, session_id=session.db_id, plan_id=plan_id))
             if plan is None:
-                return "未找到本会话的方案。"
+                return tool_error("PLAN_NOT_FOUND", "未找到本会话的方案。")
             if reader == "coder" and plan.status not in {"pending", "executing", "done", "failed"}:
-                return "未找到本会话已确认且可执行的分步方案。"
+                return tool_error("PLAN_READ_BLOCKED", "未找到本会话已确认且可执行的分步方案。")
             if key == "content":
                 if state is not None and reader == "coding":
                     state.plan_id = plan.id
@@ -113,13 +115,13 @@ def build_plan_tools(
                 return await format_manifest(db, plan, settings=settings)
             step = await db.get(PlanStep, (plan.id, step_id))
             if step is None:
-                return "未找到指定步骤。"
+                return tool_error("STEP_NOT_FOUND", "未找到指定步骤。")
             binding = bound.session_repo_id if bound else None
             if reader == "coder" and binding is not None and step.session_repo_id not in (None, binding):
-                return "该步骤不属于本轮绑定的仓库。"
+                return tool_error("PLAN_READ_BLOCKED", "该步骤不属于本轮绑定的仓库。")
             upstream = await structured.upstream_results(db, plan.id, step.depends_on)
             if reader == "coder" and (missing := sorted(set(step.depends_on) - upstream.keys())):
-                return f"前置步骤尚未验收：{', '.join(missing)}。"
+                return tool_error("PLAN_READ_BLOCKED", f"前置步骤尚未验收：{', '.join(missing)}。")
             overlap = await count_overlapping_plans(
                 db, plan_id=plan.id, session_id=session.db_id, paths=step.write_scope,
                 session_repo_id=step.session_repo_id,
@@ -151,17 +153,11 @@ def build_plan_tools(
             reference = await dao.get_plan_reference(
                 db, session_id=session.db_id, plan_id=plan_id,
             )
-        state = current_plan()
-        if (
-            state is not None and reference
-            and reference["status"] == structured.AWAITING_CONFIRMATION
-        ):
-            state.awaiting_confirmation_id = int(reference["plan_id"])
         return json.dumps(reference, ensure_ascii=False)
 
     @tool(args_schema=DeletePlanArgs)
     async def deletePlan(plan_id: int, runtime: ToolRuntime = None) -> str:  # type: ignore[assignment]
-        """删除方案（**软删**：状态改为 closed；方案行保留，聊天进度入口同步移除）。
+        """删除方案（**软删**：状态改为 closed；方案行保留，原链接保留并显示删除状态）。
 
         用户明确要求关闭指定方案时调用。工具暂停运行并请求用户确认，确认后才关闭。
 
@@ -171,7 +167,7 @@ def build_plan_tools(
         async with database.session() as db:
             plan = await dao.get_plan(db, session_id=session.db_id, plan_id=plan_id)
             if plan is None:
-                return f"未找到方案 {plan_id}（或它不属于本会话）。"
+                return tool_error("PLAN_NOT_FOUND", f"未找到方案 {plan_id}（或它不属于本会话）。")
             if plan.status == "closed":
                 return f"方案 {plan_id} 之前已经删过（closed）。"
             if plan.status == "superseded":
@@ -180,11 +176,11 @@ def build_plan_tools(
             if get_configurable("allow_stopped_plan_close") is True:
                 allowed.add("executing")
             if plan.status not in allowed:
-                return "当前方案状态不允许关闭，请先结束执行。"
+                return tool_error("PLAN_CLOSE_BLOCKED", "当前方案状态不允许关闭。")
             thread_id = get_configurable("thread_id")
             call_id = getattr(runtime, "tool_call_id", None)
             if not thread_id or not call_id:
-                return "关闭方案需要用户确认，请在会话中发起关闭。"
+                return tool_error("PLAN_CLOSE_BLOCKED", "关闭方案需要用户确认。")
             reason = "关闭后将移除聊天进度卡片，保留方案正文和步骤记录。"
             approval = await interrupts.create_request(
                 db, session_id=session.db_id, kind=InterruptKind.PLAN_CLOSE, thread_id=thread_id,
@@ -202,26 +198,28 @@ def build_plan_tools(
 
         response = interrupt(payload)
         if response != {"approval_id": payload["approval_id"], "choice": "allow"}:
-            return f"方案 {plan_id} 已保留，关闭未确认。"
+            return tool_error("PLAN_CLOSE_BLOCKED", f"方案 {plan_id} 已保留，关闭未确认。")
 
         async with database.session() as db:
             # PostgreSQL also locks the plan row.
             if not await interrupts.consume_decision(db, row=approval, decision="allow"):
-                return "关闭确认已失效，请重新发起。"
+                return tool_error("PLAN_CLOSE_BLOCKED", "关闭确认已失效。")
             plan = await dao.get_plan(db, session_id=session.db_id, plan_id=plan_id, for_update=True)
             if (
                 plan is None or plan.status != interrupts.details_for(approval)["_plan_status"]
                 or plan.updated_at.isoformat() != interrupts.details_for(approval)["_plan_updated_at"]
             ):
-                return "方案状态已变化，请重新发起关闭确认。"
-            await dao.set_plan_status(db, plan_id, "closed", session_id=session.db_id)
-            await dao.delete_plan_record(db, session_id=session.db_id, plan_id=plan_id)
+                return tool_error("PLAN_CLOSE_BLOCKED", "方案状态已变化。")
+            visible = plan.status != "draft"
+            changed = await dao.set_plan_status(db, plan_id, "closed", session_id=session.db_id)
         context = current_turn()
         events = context.events if context else get_configurable("turn_events")
-        if events is not None:
-            events.plan_closed(plan_id)
+        if visible and changed and events is not None:
+            events.plan_changed(plan_id)
         return f"方案 {plan_id} 已删除（状态改为 closed）。"
 
+    for item in (get_plan, getPlanReference, deletePlan):
+        item.handle_validation_error = invalid_arguments
     return [
         get_plan, getPlanReference, deletePlan,
         *build_structured_plan_tools(database, session, settings, can_publish=reader == "planner", can_adjust=reader == "coder"),

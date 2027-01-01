@@ -3,14 +3,18 @@
 - ``pvc``   ：本地 Docker 命名卷（单机）或 K8s PVC（集群，配 RWX）
 - ``host``  ：宿主机 / NFS 共享路径挂载（Docker 集群）
 - ``ossfs`` ：阿里云 OSS（对象存储）
-- ``none``  ：不挂卷
+- 业务工作区必须使用持久卷
 """
 
 from __future__ import annotations
 
+import hashlib
+from datetime import timedelta
+
 from opensandbox.models.sandboxes import OSSFS, PVC, Host, Volume
 
 from ai_coding_harness.config import Settings
+from ai_coding_harness.constants.paths import SANDBOX_PROJECT_DIR
 
 
 def _access_modes(raw: str) -> list[str] | None:
@@ -92,14 +96,15 @@ def _build_volume(
         )
 
     raise ValueError(
-        f"未知的 sandbox_volume_backend：{settings.sandbox_volume_backend!r}（应为 pvc / host / ossfs / none）"
+        f"未知的 sandbox_volume_backend：{settings.sandbox_volume_backend!r}（应为 pvc / host / ossfs）"
     )
 
 
-def build_workspace_volume(settings: Settings, session_id: str) -> Volume | None:
-    """按 ``sandbox_volume_backend`` 构造会话级工作区卷（挂到 project 目录）。"""
-    if settings.sandbox_volume_backend.strip().lower() == "none":
-        return None
+def build_workspace_volume(settings: Settings, session_id: str) -> Volume:
+    if not session_id or not settings.sandbox_volume_enabled or settings.sandbox_volume_backend.strip().lower() == "none":
+        raise ValueError("业务工作区必须启用持久化卷")
+    if settings.sandbox_project_dir != SANDBOX_PROJECT_DIR or settings.sandbox_volume_delete_on_termination:
+        raise ValueError("工作区必须持久挂载到 /ai_coding/project 并在沙箱销毁后保留")
     return _build_volume(
         settings,
         name="workspace",
@@ -126,3 +131,51 @@ def build_maven_cache_volume(settings: Settings, session_id: str) -> Volume | No
     )
 
 
+
+
+class WorkspaceMountError(RuntimeError):
+    """A reachable sandbox must not fall back to a different workspace."""
+
+
+async def verify_workspace_mount(client, settings: Settings, workspace_id: str, *, creating: bool) -> None:
+    """Verify a dedicated writable Linux mount and its persistent workspace identity."""
+    volume = build_workspace_volume(settings, workspace_id)
+    # Never include storage credentials in the marker or the shell command.
+    if volume.pvc:
+        source = ("pvc", volume.pvc.claim_name)
+    elif volume.host:
+        source = ("host", volume.host.path)
+    else:
+        source = ("ossfs", volume.ossfs.endpoint, volume.ossfs.bucket, volume.sub_path)
+    identity = hashlib.sha256(repr((workspace_id, source)).encode()).hexdigest()
+    root = SANDBOX_PROJECT_DIR
+    try:
+        result = await client.run("cat /proc/self/mountinfo", timeout=timedelta(seconds=10))
+        records = [line.split() for line in result.stdout.splitlines()]
+        if any(len(fields) > 4 and fields[4].startswith(root + "/") for fields in records):
+            raise WorkspaceMountError("工作区下存在覆盖持久卷的独立挂载")
+        mounts = [fields for fields in records if fields[4:5] == [root]]
+        if not result.ok or len(mounts) != 1:
+            raise WorkspaceMountError("工作区缺少唯一的独立挂载点")
+        mount = mounts[0]
+        # Docker exposes its volume name in the bind root. Kubernetes may expose only "/".
+        docker_volume = "/volumes/" in mount[3] and mount[3].endswith("/_data")
+        if volume.pvc and docker_volume and mount[3].split("/")[-2] != volume.pvc.claim_name:
+            raise WorkspaceMountError("Docker 实际挂载卷与请求不一致")
+        if "rw" not in mount[5].split(",") or mount[mount.index("-") + 1] in {
+            "tmpfs", "ramfs", "overlay", "rootfs",
+        }:
+            raise WorkspaceMountError("工作区未挂载可写持久卷")
+        # Only a fresh provider creation with a verified volume request may claim an unmarked mount.
+        marker = f"{root}/.harness-workspace-id"
+        command = f"set -eu\n[ ! -L {root} ]\n[ -d {root} ]\n[ ! -L {marker} ]\n"
+        if creating:
+            command += f'if [ ! -e {marker} ]; then (set -C; echo {identity} > {marker}); fi\n'
+        command += f'[ -f {marker} ] && [ "$(cat {marker})" = {identity} ]'
+        checked = await client.run(command, timeout=timedelta(seconds=10))
+        if not checked.ok:
+            raise WorkspaceMountError("工作区卷标识缺失或与当前工作区不一致")
+    except WorkspaceMountError:
+        raise
+    except Exception as exc:
+        raise WorkspaceMountError("无法核验工作区持久卷") from exc

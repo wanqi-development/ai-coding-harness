@@ -336,8 +336,8 @@ def policy_for(
 # 一回事」。
 _ROOTS: dict[str, tuple[tuple[str, ...], frozenset[str]]] = {
     # 主控（多智能体形态）：写码一律派 coder，主控不给 edit_file / write_file；
-    # project / tmp / review 三个写根留给 execute（git 操作、临时产物）与审查原文。
-    "orchestrate": (("project", "tmp", "review"), frozenset({"edit_file", "write_file"})),
+    # execute 只用于主控诊断和验证，仓库与 Git 写操作由 coder 执行。
+    "orchestrate": (("tmp", "review"), frozenset({"edit_file", "write_file"})),
     # 规划能力的代码访问通过只读工具完成。
     "planning": ((), frozenset({"edit_file", "write_file", "execute"})),
     # 问答：产出只进回复，**一个文件都不落**（与 planner 同形：写根置空 + 撤掉写工具）。
@@ -672,3 +672,28 @@ def write_targets(tool_name: str, args: Mapping[str, Any]) -> list[str] | None:
         command = args.get("command")
         return command_write_targets(command) if isinstance(command, str) else []
     return None
+
+
+def qa_task_command(command: str) -> tuple[str, str, list[str]]:
+    """Parse one read. Never pass the supplied command to a shell."""
+    denied = "任务工作区只允许单次读取文件或查询 Git 状态、差异和历史。修改请交给 Coding。"
+    if re.search(r"[\x00-\x1f;&|<>$()\\\x60]", command):
+        raise ValueError(denied)
+    words = shlex.split(command)
+    if len(words) == 2 and words[0] in {"ls", "cat"}:
+        return words[1], "ls" if words[0] == "ls" else "read_file", []
+    if len(words) < 4 or words[:2] != ["git", "-C"]:
+        raise ValueError(denied)
+    directory, verb, *args = words[2:]
+    options = {
+        "status": {"--short", "-s", "--branch", "-b", "-sb", "--porcelain", "--untracked-files=all"},
+        "diff": {"--stat", "--name-only", "--name-status", "--cached", "--staged", "HEAD"},
+        "log": {"--oneline", "--stat", "--name-only", "--no-merges"},
+    }
+    if verb not in options or len(args) > 12:
+        raise ValueError(denied)
+    for arg in args:
+        if arg in options[verb] or (verb == "log" and re.fullmatch(r"-(?:n)?[1-9]\d?", arg)):
+            continue
+        raise ValueError(denied)
+    return directory, "git", [verb, *args]

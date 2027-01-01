@@ -12,6 +12,7 @@ from langchain_core.runnables.config import var_child_runnable_config
 from ai_coding_harness.config import Settings
 from ai_coding_harness.session.context import Session
 from ai_coding_harness.session.sandbox_runtime import SandboxRuntime
+from ai_coding_harness.session.task_context import TaskContext
 from ai_coding_harness.tools import git as git_mod
 from ai_coding_harness.tools import plan as plan_mod
 from ai_coding_harness.tools.git import GiteeRepo, build_pr_tools
@@ -100,15 +101,10 @@ class TestPlanCrud:
             calls.append(("set_status", plan_id, status, session_id))
             return True
 
-        async def fake_delete_record(db, *, session_id, plan_id):
-            calls.append(("delete_record", plan_id, session_id))
-            return 1
-
         for attr, fn in (
             ("get_plan", fake_get_plan),
             ("get_latest_plan", fake_get_latest),
             ("set_plan_status", fake_set_status),
-            ("delete_plan_record", fake_delete_record),
         ):
             monkeypatch.setattr(plan_mod.dao, attr, fn)
         tool = next(t for t in build_plan_tools(self._Db(), _session(), Settings(_env_file=None)) if t.name == name)
@@ -120,7 +116,7 @@ class TestPlanCrud:
         )
 
         assert "需要用户确认" in msg
-        assert not [c for c in calls if c[0] in ("set_status", "delete_record")]
+        assert not [c for c in calls if c[0] == "set_status"]
 
     async def test_deleting_twice_says_so(self, monkeypatch):
         msg, calls = await self._call(
@@ -136,7 +132,7 @@ class TestPlanCrud:
         )
 
         assert "已被新方案替代" in msg
-        assert not [c for c in calls if c[0] in ("set_status", "delete_record")]
+        assert not [c for c in calls if c[0] == "set_status"]
 
     async def test_a_missing_plan_reports_not_found(self, monkeypatch):
         msg, _ = await self._call(monkeypatch, "deletePlan", plan=None, plan_id=7)
@@ -193,14 +189,14 @@ class TestRoundStateCapture:
                 return {"number": 88, "html_url": "https://example/pr/88"}
 
         monkeypatch.setattr(git_mod, "build_git_client", lambda *_a, **_kw: _Client())
-        context = turn_context()
+        context = turn_context(session=_session(), task=TaskContext(1, 1, "/repo", task_id=1))
         token = var_child_runnable_config.set(tool_config(context))
         try:
             tool = next(
                 t
                 for t in build_pr_tools(
                     Settings(_env_file=None),
-                    GiteeRepo(owner="owner", repo="repo", token="t"),
+                    GiteeRepo(owner="owner", repo="repo", token="t"), session_id=1,
                 )
                 if t.name == "create_pr"
             )
@@ -223,14 +219,14 @@ class TestRoundStateCapture:
                 return {"number": 99, "html_url": "https://example/pr/99"}
 
         monkeypatch.setattr(git_mod, "build_git_client", lambda *_a, **_kw: _Client())
-        context = turn_context()
+        context = turn_context(session=_session(), task=TaskContext(1, 1, "/repo", task_id=1))
         token = var_child_runnable_config.set(tool_config(context))
         try:
             tool = next(
                 t
                 for t in build_pr_tools(
                     Settings(_env_file=None),
-                    GiteeRepo(owner="owner", repo="repo", token="t"),
+                    GiteeRepo(owner="owner", repo="repo", token="t"), session_id=1,
                 )
                 if t.name == "create_pr"
             )
@@ -264,11 +260,14 @@ class TestRoundStateCapture:
 
         async def fake_upsert(db, **kwargs):
             seen.update(kwargs)
-            return _plan(id=1)
+            return _plan(id=1, state=kwargs["state"], remote_updated_at=None)
 
         monkeypatch.setattr(git_mod, "build_git_client", lambda *_a, **_kw: _Client())
         monkeypatch.setattr(git_mod.dao, "upsert_pull_request", fake_upsert)
-        context = turn_context()
+        context = turn_context(
+            session=single_repo_session("s", 7, GiteeRepo(owner="owner", repo="repo")),
+            task=TaskContext(7, 1, "/repo", task_id=1, plan_id=57),
+        )
         context.plan.plan_id = 57
         token = var_child_runnable_config.set(tool_config(context))
         try:
@@ -316,8 +315,10 @@ def test_coder_only_writes_progress_and_restricted_step_definitions():
         session=_session(),
     )
     assert [t.name for t in tools] == [
+        "getExecutionEnvironment",
         "get_plan",
         "recordPlanStep",
         "update_step_definition",
         "list_pr_comments",
+        "read_repo_memory",
     ]

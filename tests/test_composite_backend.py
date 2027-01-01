@@ -27,7 +27,6 @@ from ai_coding_harness.backends.composite import (
     build_composite_backend,
     memory_path,
     memory_store_key,
-    read_memory,
 )
 
 THREAD = "3da409ae-1111-2222-3333-444455556666"
@@ -47,37 +46,16 @@ def _build(store: InMemoryStore):
     return build_composite_backend(sandbox_stand_in, store)
 
 
-class TestTheRepoMemoryIsReadableBack:
-    """右栏「记忆」标签怎么读仓库记忆 —— 这条是 2026-10-11 那个 bug 的回归。
-
-    当时的形状：``read_memory`` 拿 ``memory_path()``（**带** ``/memories`` 前缀）去 ``aget``，
-    而复合后端命中路由前缀后**先剥掉前缀**才交给子后端 —— 于是 store 里存的 key 是
-    ``/owner/repo.md``，按带前缀的 key 查永远是「没有记忆」，面板对已经有记忆的仓库显示
-    「还没写过」。当时的测试还把错误假设抄成了断言（两边用同一个表达式，必然相等）。
-    现在改成**经复合后端写、用 read_memory 读**，口径对不上就会红。
-    """
-
-    def test_it_reads_what_the_composite_wrote(self):
-        store = InMemoryStore()
-        backend = _build(store)
-
-        asyncio.run(backend.awrite(memory_path("gitee", MEM_OWNER, MEM_REPO), MEMORY))
-
-        assert (
-            memory_store_key("gitee", MEM_OWNER, MEM_REPO)
-            == f"/gitee/{MEM_OWNER}/{MEM_REPO}/index.md"
-        )
-        assert (
-            store.get(MEMORIES_NAMESPACE, memory_store_key("gitee", MEM_OWNER, MEM_REPO))
-            is not None
-        )
-        assert asyncio.run(read_memory(store, "gitee", MEM_OWNER, MEM_REPO)) == MEMORY
-
-    def test_a_repo_without_memory_reads_as_none(self):
-        assert (
-            asyncio.run(read_memory(InMemoryStore(), "gitee", "nobody", "nothing"))
-            is None
-        )
+def test_generic_file_tools_cannot_read_or_change_the_shared_memory_store():
+    store = InMemoryStore()
+    key = memory_store_key("gitee", MEM_OWNER, MEM_REPO)
+    store.put(MEMORIES_NAMESPACE, key, {"content": MEMORY})
+    backend = _build(store)
+    path = memory_path("gitee", MEM_OWNER, MEM_REPO)
+    assert asyncio.run(backend.aread(path)).file_data is None
+    asyncio.run(backend.awrite(path, "untrusted"))
+    assert store.get(MEMORIES_NAMESPACE, key).value["content"] == MEMORY
+    assert key == f"/gitee/{MEM_OWNER}/{MEM_REPO}/index.md"
 
 
 class TestTheTwoOverflowPrefixesArePersistent:

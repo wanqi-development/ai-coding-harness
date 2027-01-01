@@ -21,6 +21,7 @@ from ai_coding_harness.server.output_run_context import (
     current_execution_id,
     current_execution_outcome,
     current_logical_run,
+    current_notice_writer,
 )
 from ai_coding_harness.server.run_frame_writer import QueuedRunOutput, RunFrameWriter
 from ai_coding_harness.server.run_queue import AgentJob, ChatJob, ResumeJob
@@ -55,7 +56,6 @@ class _Local:
     cancel_requested: bool = False
     done: bool = False
     watcher: asyncio.Task | None = None
-    session: Any = None
 
 
 class WorkerRunHub:
@@ -101,7 +101,7 @@ class WorkerRunHub:
             execution_id = job.execution_id
         finally:
             self._starting.discard(session_id)
-        run = _Local(execution_id=execution_id, session=session)
+        run = _Local(execution_id=execution_id)
         self._runs[session_id] = run
         run.task = asyncio.create_task(self._pump(session, job, run, finalize), name=f"run:{session_id}")
         if self.execution_lock.cross_process:
@@ -134,6 +134,7 @@ class WorkerRunHub:
         )
 
         output = QueuedRunOutput(writer)
+        notice_token = current_notice_writer.set(output.notice)
         execution_token = current_execution_id.set(run.execution_id)
         run_token = current_logical_run.set(job.run_id)
         outcome = ExecutionOutcome()
@@ -146,6 +147,17 @@ class WorkerRunHub:
                     run.cancel_requested |= await self._buffer.cancel_requested(output_key)
             if run.cancel_requested:
                 raise asyncio.CancelledError
+            if isinstance(job, ResumeJob):
+                snapshot_reader = getattr(self._service, "output_snapshot", None)
+                if snapshot_reader is not None:
+                    try:
+                        async with asyncio.timeout(5):
+                            base = await snapshot_reader(session, job.run_id)
+                            await self._buffer.seed_snapshot(output_key, base)
+                    except Exception:
+                        logger.warning("无法初始化恢复快照，保留数据库输出：%s", output_key, exc_info=True)
+                        await output.abort()
+                        await writer.invalidate_snapshot()
             if isinstance(job, ResumeJob):
                 frames = self._service.resume_interrupt(session, job.interrupt_id, job.decision)
             else:
@@ -180,6 +192,7 @@ class WorkerRunHub:
             outcome.status = ExecutionStatus.FAILED
             output.offer({"type": "error", "error": RUN_ERROR_MESSAGE})
         finally:
+            current_notice_writer.reset(notice_token)
             current_logical_run.reset(run_token)
             current_execution_id.reset(execution_token)
             current_execution_outcome.reset(outcome_token)
@@ -257,10 +270,7 @@ class WorkerRunHub:
     async def shutdown(self) -> None:
         """进程退出前收掉所有在跑的轮次，别让它们在后端已经拆池子时还去写库。"""
         tasks: list[asyncio.Task] = []
-        sessions: list[Any] = []
         for run in list(self._runs.values()):
-            if run.session is not None:
-                sessions.append(run.session)
             if run.watcher is not None and not run.watcher.done():
                 run.watcher.cancel()
                 tasks.append(run.watcher)
@@ -270,7 +280,3 @@ class WorkerRunHub:
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
         self._runs.clear()
-        capture = getattr(self._service, "capture_restart_recovery", None)
-        if capture is not None:
-            for session in sessions:
-                await capture(session)

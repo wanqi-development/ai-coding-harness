@@ -23,7 +23,7 @@ from deepagents.backends.sandbox import BaseSandbox
 
 from ai_coding_harness.safety.command_redaction import redact_command_text, redact_command_values
 from ai_coding_harness.safety.permissions import CommandSafety
-from ai_coding_harness.sandbox.proxy import OpenSandboxProxy
+from ai_coding_harness.sandbox.proxy import CommandOutcomeUnknown
 from ai_coding_harness.sandbox.types import CommandResult
 
 
@@ -63,7 +63,10 @@ class OpenSandboxBackend(BaseSandbox):
             reason = self._safety.check(command)
             if reason is not None:
                 return ExecuteResponse(output=reason, exit_code=1)
-        cwd = self._cwd if cwd is None else cwd
+        if cwd is None:
+            from ai_coding_harness.agent.turn_context import directory_for_sandbox
+
+            cwd = directory_for_sandbox(self._sandbox) or self._cwd
         options: dict[str, Any] = {"timeout": timedelta(seconds=timeout) if timeout is not None else None}
         if cwd is not None:
             options["cwd"] = cwd
@@ -72,11 +75,11 @@ class OpenSandboxBackend(BaseSandbox):
             return ExecuteResponse(output=_combined_output(result), exit_code=result.exit_code)
 
         with redact_command_values(envs.values()):
-            if isinstance(self._sandbox, OpenSandboxProxy):
-                options["allow_replay"] = False
             try:
                 result = await self._sandbox.run(command, envs=envs, **options)
-            except Exception as exc:
+            except (TimeoutError, CommandOutcomeUnknown):
+                raise CommandOutcomeUnknown("命令可能已执行，结果未知，请核验现场，禁止自动重试。") from None
+            except Exception as exc:  # noqa: BLE001 - redact SDK exceptions
                 # Keep the SDK exception and request out of the tool/graph state.
                 error = redact_command_text(f"沙箱命令执行失败（{type(exc).__name__}）：{exc}")
             else:

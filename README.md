@@ -8,11 +8,10 @@
 
 当前重点能力：
 
-- 意图只负责识别 `qa / plan / coding`；当前 PR 状态不再改写意图，也不再当写操作闸门。
+- 意图识别覆盖 `qa / plan / coding / review / skill-manager`，当前 PR 状态不改写意图。路由与修改授权分别判断。
 - 三种主形态：`qa`、`plan`、`orchestrate`；coding 挂 planner / coder / reviewer 三个子智能体。
 - 代码任务持久化：每次开始写代码前由主控建立或绑定数据库中的 work task；同一任务的 coder
-  提交、累计摘要、分支与 PR 都归在同一条任务下。明显的新需求必须等当前任务创建并合并 PR
-  后再开始。
+  提交、累计摘要、分支与 PR 都归在同一条任务下。独立需求使用各自的任务工作区。
 - PR 感知：轮首读取最近 10 条 PR 用于记忆，另分页读取全部 open PR；PR 归属、方案关联和
   工作区同步水位持久化在 `pull_requests` 表。
 - 版本化审查：reviewer 的结论独立落库并绑定目标分支 + 工作区 diff 指纹；审查只向用户
@@ -28,11 +27,11 @@
 
 ## 总体架构
 
-- **接口**：FastAPI + SSE。`POST /chat/{session_id}` 起一轮并订阅，`GET /chat/{session_id}/stream?after=<帧号>` 刷新后接回；运行与 HTTP 请求生命周期解耦，终止必须调用 cancel。
+- **接口**采用 FastAPI + SSE。`POST /chat/{session_id}` 起一轮并订阅。刷新后先通过 `GET /chat/{session_id}/snapshot?execution_id=...` 加载当前快照及 `last_seq`，再订阅 `GET /chat/{session_id}/stream?execution_id=...&after=<last_seq>`。断线按已应用帧号续读，游标裁剪后自动重取快照。运行与 HTTP 请求生命周期解耦，终止必须调用 cancel。
 - **模型路由**：按当前用户和智能体角色选择设置页里的模型行。主智能体不缓存，每轮现建，因此模型配置下一轮生效。
 - **意图判定**：分类模型综合本轮请求和最近对话返回意图。无法确定时由 QA 核对上下文，目标明确就交接，仍有歧义才提问。
 - **仓库记忆**：主索引只保留基本信息、语义目录、压缩架构图和记忆目录；功能流程图、时序图、
-  接口/数据契约和历史放在按需加载的子文档中。主索引每轮注入，详情由智能体按路径读取。
+  接口/数据契约和历史放在按需加载的子文档中。按需初始化并注入可信主索引，详情按路径读取。
   主索引路径统一为 `/memories/<platform>/<owner>/<repo>/index.md`。
 - **装配轴**：`agent/profiles.py` 决定主形态挂哪些工具、子智能体和提示词，避免多套分支漂移。
 - **执行进程**：Gateway 接收 HTTP 请求、提交 Redis Stream 任务并转发 SSE。独立 Agent Worker 执行 LangGraph、模型与工具。Multi Worker 不再提供 inline 入口。详见 [Gateway 与 Worker](docs/asgi-worker-split.md)。
@@ -43,7 +42,7 @@
 - **Git 中断审批**：`execute` 中的 Git 命令先规范化再分为 allow / approval / deny。普通开发命令直接执行；`reset --hard`、指定文件 restore/checkout、clean、history rewrite、force-with-lease 等暂停当前 run，前端弹出单项选择器；用户选择后同一 thread、同一 run 原地继续，不创建新的用户轮次。`filter-repo`、reflog expire、`gc --prune=now`、mirror push、受保护分支强推/删除等直接拒绝。审批前的 staged/unstaged patch、status、HEAD 和 clean dry-run 保存到 `.git/harness-recovery/`。
 - **可观测**：日志记录会话、沙箱和智能体生命周期。模型调用记录供应商输入与输出 Token。用 `CONTEXT_COMPACTION` 查阅上下文压缩的轮次、决策、执行结果和实际节省量。
 - **思考展示**：模型思考以 `reasoning` 帧单独下发，主控与子智能体按角色分段显示；它用于当轮前端与 RunHub 帧缓冲，**不进入后续模型请求，也不落业务表**。流式期间正文按纯文本显示，任务结束后一次性 Markdown 化。
-- **文件后端**：CompositeBackend 将普通文件、`/memories/`、`/conversation_history/`、`/large_tool_results/` 路由到沙箱或持久 StoreBackend。
+- **文件后端**：CompositeBackend 将普通文件交给沙箱，将 `/conversation_history/` 和 `/large_tool_results/` 交给 StoreBackend。共享记忆由专用服务核对会话权限和发布状态后读取。
 - **持久化**：PostgreSQL 保存业务数据与 LangGraph checkpoint/store；归档和产物保存在私有 MinIO 桶内。
 - **Redis**：用于任务队列、运行帧回放、会话运行权和共享状态。
 
@@ -51,44 +50,43 @@
 
 | 意图 | 形态 | 主要职责 |
 |---|---|---|
-| `qa` | `qa` | 问答、解释、需求澄清和执行诊断，可受控 clone/fast-forward 代码并保存经过验证的分析记忆 |
-| `plan` | `plan` | 方案讨论、方案落库、步骤设计；不写任务代码 |
-| `coding` | `orchestrate` | 新任务实施与既有 PR 跟进：按当前 work task 决定派 planner、coder 或 reviewer；纯文档可跳过 planner；PR 仅在用户最后授权后由主控创建 |
+| `qa` | `qa` | 现有代码和功能分析、平台执行诊断、技术问答、普通问答，按需读取共享仓库记忆 |
+| `plan` | `plan` | 新需求澄清、补充或变更需求、独立新 Bug 的修复规划和方案管理，仓库保持只读 |
+| `coding` | `orchestrate` | 主控直接诊断目标项目问题，编排已确认方案执行、原任务回归、PR/Review 修复、明确文档修改和 Git 交付，仓库及 Git 写操作交 Coder |
+| `skill-manager` | `skill-creator` | 技能设计、依赖准备、创建、更新、测试、发布和角色分配 |
+
+新功能和独立新 Bug 的修复先进入 Plan。只要求查原因时，Coding 主控诊断后报告。回答「支持」「选 A」只补充原问题，方案确认和实施授权仍需核对。完整边界、用例及分步实施状态见 [意图路由与角色职责](docs/intent-routing.md)。
 
 约束：
 
 - 分类阶段始终看全部真实意图，不按 PR 状态收窄候选。`qa` 在任何 PR 状态下都能执行。
-- 写代码前必须由主控调用 `openWorkTask(relation=same|new|unclear)`。已有 active task 时，
-  同一需求用 `same`；明显的新需求用 `new`，工具会拒绝并提示先完成当前任务、创建并合并 PR。
-- 非本 Harness 登记的 open PR 不自动阻塞编码；它们只作为仓库快照提示。真正是否冲突看当前
-  work task 与用户这轮需求。
-- 当前没有独立 `review` 主形态；reviewer 是 coding 的内部子智能体。
-- `qa` 可写经过代码验证的分析文档；`plan`、planner、coder、reviewer 只读。
-  coding 主控还可写当前缺口和长期约束。
-- **方案执行状态自动恢复**：coding 主控、planner、coder 进入时会把上一轮遗留的
-  `executing` 方案按 PR 状态收口；coder 正常结束也会兜底。存在 PR 时方案记为 `done`，
-  没有 PR 时恢复 `pending`。用户终止或异常未执行 `after_agent` 时，由下一轮
-  `before_agent` 修复。
-- **当前进度只保留一份**：`write_todos` 是当前清单快照，父任务被主控删除后其子清单
-  同步消失；新方案落库会替代最新的 `pending/failed` 方案，旧方案标记为 `superseded`，
-  不再出现在当前方案和聊天回放中。
+- 目标明确时直接用 `openWorkTask(target=...)` 创建或复用任务。目标不明确时先用 `getWorkTask` 查询。单独提交或推送只能复用已有任务。
+- 一轮只能打开一个任务，同任务的多个仓库可以同时访问。基础副本仅同步和只读分析。业务工作区按需准备在 `tasks/{task_id}/{repository_id}`。详见[任务工作区方案](docs/task-workspace-design.md)与[联合验收](docs/task-workspace-design.md#review-03-工作区联合验收)。
+- 方案发布后等待用户确认。后续轮次授权实施时依次确认方案、打开方案任务、启动方案、委派 Coder。`updatePlanStatus` 管理方案状态。失败保留任务和已完成步骤，新消息重新计算失败额度。
+- 首次发布保留一条方案链接。`plan_changed` 按方案编号通知，已打开的可见页面重新查询。替代或删除后原链接仍指向原方案。`write_todos` 独立维护本轮待办。
 - **本轮改动与耗时**：新交付按 `create_pr` 的 base/head、已有 PR 按目标 PR 的 base/head
   在本地代码缓存里计算文件清单；执行耗时写入 assistant 记录，实时与刷新回放都显示同一份。
 - **Coder 与主控分工**：coder 负责修改、验证、commit、push，并回报 `task_id`、commit/head、
-  branch/base、本次摘要、changed_files 与验证结果；主控用 `recordTaskSubmission` 保存不可变
-  submission，并把本次摘要合并到任务累计摘要。`create_pr` 只在主控手里。
+  branch/base、本次摘要、changed_files 与验证结果；系统从 Git 自动登记提交和远端分支 HEAD，主控负责累计摘要。`create_pr` 只在主控手里。
 - **本地审查与交付**：reviewer 调用 `save_review` 持久化审查；review 是建议，不是 PR 门禁。
   主控结合当前 work task、完整对话交付目标和最近结果判断是继续修改还是交付 PR；
   目标明确后从 work task 读取 branch/base 创建或复用 PR，随后 reviewer 可对最终 PR Diff
   再做一次 `stage=pr` 审查。合并仍由用户手工完成。
 - **纯文档直做**：任务只新增 / 修改 `AGENTS.md`、README、`docs/` 或其他 `.md` / `.mdx` /
   `.rst` / `.adoc`，且不涉及源码、测试、配置、依赖或构建文件时，coding 主控只维护任务清单并
-  直接派 coder；不查询或创建方案，不派 planner，但仍派 reviewer 保存本地审查。
-- coder 从 `docs/<主题>` 分支修改文档，校验链接、路径、命令与仓库事实；主控按当前交付目标
-  决定是否创建 PR。
-  若文档必须依赖代码改动才能成立，则停止直做并回到普通 coding 流程。
+  以 `document` 目标打开任务，直接委派 Coder，按用户要求安排审查。
 
-所有主形态都能使用联网工具和 `handoffTask`。handoff 的目标形态由服务端重新判定，不允许当前模型自行指定。
+QA、Plan 和 Coding 可通过 `handoffTask` 转交本轮请求，传递最近对话、证据和授权范围。接手方核对实际状态，转交不增加权限。
+
+需求澄清 Skill 默认分配给 `planner`，独立 Plan 和子 Planner 共用。已有平台绑定通过迁移
+`74c13bd92a60` 从 QA 转到 Planner，支持记录迁移前状态后回退，保留其他角色及已发布版本。
+暂停轮次继续使用原技能快照，新轮次加载更新后的绑定。升级与边界说明见
+[意图路由与角色职责](docs/intent-routing.md)。
+
+主控待办使用稳定 `id`，委派通过 `task.parent_todo_id` 指向本轮成功保存且执行中的主项。
+系统保留原生工具，并校验清单保存结果、父项状态与既有任务授权门禁。执行前关联框架任务 ID
+和模型工具调用 ID，页面、SSE、审批恢复和历史快照均保留主项 ID。清单只在原生工具确认写入后更新，
+同父项多次委派的子清单分别保留，旧无 ID 历史继续读取，详情见 [主待办 ID 与委派校验](docs/intent-routing.md#主待办-id-与委派校验)。
 
 ### 意图澄清弹窗
 
@@ -100,7 +98,7 @@
 
 ## 中间件
 
-`agent/middleware/assembly.py` 中的 `MIDDLEWARE_CONFIG` 按 `profile.form` 配置有序的中间件列表。QA、Plan、Orchestrate、Skill Creator 各有一份配置。Coding 和 Review 共用 Orchestrate，权限由 `review_only` 区分。
+`agent/middleware/assembly.py` 中的 `MIDDLEWARE_CONFIG` 按 `profile.form` 配置有序的中间件列表。QA、Plan、Orchestrate、Skill Creator 各有一份配置。正式审查由 Coding 委派只读 Reviewer，普通 PR 评论查询归 QA。
 
 主控和子智能体各自创建 `MiddlewareContext` 和中间件实例，共用 `SessionManager` 的 `MiddlewareServices`。新增中间件时，在对应形态的列表里注册类。需要按角色或运行环境筛选时实现 `should_load()`，有构造参数时实现 `build()`。第三方中间件和已有工厂通过 `adapters.py` 接入。
 
@@ -130,13 +128,21 @@
 - 每次真实模型调用后用供应商 usage 做在线 EMA 校准。
 - 每次模型调用前，中间件从模型窗口 `max_input_tokens` 中扣除系统提示、工具定义、输出预留和安全余量，得到可用输入预算。模型未声明窗口时使用服务端兜底值，默认 128,000 Token。压缩使用率等于有效历史消息的 Token 数除以可用输入预算。
 - 中间件按可用输入预算的 **25%** 保留最近的原始消息，并按完整消息和工具批次调整切分位置。例如预算为 230,000 Token 时，目标保留 57,500 Token，摘要另计。
-- **普通压缩**仅在每个逻辑轮次（`run_id`）首次调用主模型前检查一次。默认使用率达到 70%、工具批次完整且候选历史预计可净回收至少 4,000 Token 时自动压缩。按默认摘要估算 3,000 Token 计算，候选历史至少要有 7,000 Token。压缩失败或实际收益不足时沿用原上下文。同一轮的工具返回、重试、中断恢复和 Agent 交接不会重复触发普通压缩。
-- **强制压缩**在主智能体和子智能体每次调用模型前检查，默认在使用率达到 85% 时优先触发。输入预算耗尽或模型报告上下文溢出时也会触发。缺少安全切分点、工具批次未完成或强制压缩失败时，系统暂停执行并保留检查点。
+- Coder 优先在最近一次成功的 `recordPlanStep(status="done")` 所属完整工具批次之后切分，保留后续进行中步骤原文。仅请求完成、失败回执和未完成的并行批次均不作为边界。没有可用边界、收益不足或剩余步骤过大时回退到 25% 保留策略。最后一个步骤刚完成时，可以将整个已完成前缀归纳为 Working Context。
+- **普通压缩**在主智能体每个逻辑轮次（`run_id`）首次调用模型前检查一次，Coder、Planner、Reviewer 则在每次调用模型前检查。默认使用率达到 70%、工具批次完整且候选历史预计可净回收至少 4,000 Token 时自动压缩。按默认摘要估算 3,000 Token 计算，候选历史至少要有 7,000 Token。实际净回收也须达到 4,000 Token。普通压缩失败或收益不足时沿用原上下文。
+- **强制压缩**在主智能体每次调用模型前检查，默认达到 85% 时优先触发。三个子智能体使用上述 70% 普通检查，不再单独按 85% 强制触发。所有角色在输入预算耗尽或模型报告上下文溢出时仍启动保护。缺少安全切分点、工具批次未完成或强制压缩失败时，系统暂停执行并保留检查点。
 
 ### 摘要与恢复
 
 - 模型上下文由已有摘要和保留的原始消息构成。恢复旧检查点时继续使用已有摘要，忽略旧的裁剪事件和冷却状态。
-- `CONTEXT_SUMMARY_INPUT_TOKENS` 默认限制摘要调用读取的历史消息为 40,000 Token。超过上限时，更早的内容可能只保存在归档中。
+- 四角色使用各自的压缩提示词，资源位于 `src/ai_coding_harness/agent/compaction_prompts/`。摘要模型接收独立任务、已有 Working Context、待压缩历史及明确关联的数据库快照，输出完整的新版本 Working Context。子智能体原始委派任务在压缩事件中独立保留。
+- `CONTEXT_SUMMARY_INPUT_TOKENS` 默认限制每次摘要请求的总输入为 40,000 Token，包含当前阶段提示词、原始任务、历史片段或下层摘要。最终归并还包含已有 Working Context。该预算同时受模型窗口、输出预留及安全余量约束，全部待压缩内容都会参与摘要，不依赖末尾存在 Human 消息。
+- 分片优先聚合完整轮次，从 Human 消息到不带工具调用的 AI 消息算一轮。单轮超预算时依次参考成功业务回执、阶段转换和完整工具批次。仅当单批或单条记录仍然过大时才进一步拆分，并携带来源、调用 ID 和连续位置。`recordPlanStep`、方案发布、保存审查、任务关闭等切点必须有成功回执。
+- 多片输入在同层独立提取局部证据，再按原始位置有序归并。归并超预算时继续分层，最多 8 层且必须有进展。旧 Working Context 仅在最终角色生成时加入，同层之间不传递前一片摘要。单片能够容纳时直接生成最终结果。中间层保留未完成工作、步骤定义、未解决缺陷及冲突依据。
+- `CONTEXT_SUMMARY_CONCURRENCY` 默认 2，可配置为 1–16，限制单次压缩内的并发摘要请求。多个会话各自计数，该参数不构成服务全局并发上限。同层任一请求失败或取消时会取消并等待其他在途请求，普通压缩沿用原历史，强制压缩保留暂停保护。分层可能增加请求次数，实际耗时、费用和摘要质量需要真实模型验证。
+- `CONTEXT_SUMMARY_OUTPUT_TOKENS` 默认 8,192，是每次摘要生成的输出上限，与策略中用于估算收益的 `summary_tokens` 独立。空摘要、失败占位文本和截断响应不替换现有上下文。
+- `CONTEXT_COMPACTION` 日志通过 `summary_id` 关联一次摘要树。`summary_level` 标记 `extract` 或 `merge` 层，`summary_call_started` 与 `summary_chunk` 记录来源位置、请求序号、已完成数量和耗时。并发完成顺序可能不同于来源序号。`summary_completed` 表示最终摘要生成完成，只有后续归档和收益校验通过后的 `executed` 才表示上下文已成功替换。
+- 数据库快照仅按明确关联的任务、方案及审查 ID 读取，并限定当前会话。数据库暂不可用时明确标记 unavailable，继续依据原历史压缩，不推断数据已保存。凭证脱敏和历史思考剥离发生在摘要数据编码与分段之前。
 - 被逐出的历史写到 `/conversation_history/{thread_id}.md`。
 - 摘要消息里保留历史文件路径，模型需要时可以回读。
 - 思考内容单独流式展示。历史 reasoning / thinking 字段会在新响应进入图状态前及构造后续模型请求时剥离。
@@ -156,18 +162,11 @@
 
 ## PR、仓库记忆与文件变更
 
-- 每轮查询最近 10 条全部状态 PR，并分页查询完整 open PR；不做跨轮接口缓存。
-- `pull_requests` 保存 PR 编号、状态、作者、head/base 分支、远端 `head_sha`、已同步
-  `synced_head_sha`、来源（`agent / legacy_agent / external / unknown`）和产出它的 `plan_id`。
-- `create_pr` 在平台成功后立即写 PR 表；一个方案可以关联一个或多个替代 PR。
-- 当前 work task 已关联 PR，或用户明确写出 `#N` 时，平台先把工作区安全快进到 PR 最新 `head_sha`。
-  工作区脏、远端 force-push 造成分叉或 fetch 失败时直接停止，绝不覆盖用户提交。
-- 新 PR 批量生成摘要后增量写入 `history/changes.md`；已有 PR 只同步变化的状态，并更新主索引头。
-- PR 同步入口只有两个：轮首记忆拦截点、coding 轮末。
-- `save_repo_memory(kind, slug, content, ...)` 按一份语义文档写入；支持 profile、目录、
-  架构、领域、功能、契约、运维、缺口、风险和 ADR。`gaps` / `risks` 必须带代码路径或
-  验证提交作为证据，平台自动更新主索引和领域功能索引。
-- `read_repo_memory(path)` 按主索引路径加载一份文档。主索引已常驻上下文，不提供重复的搜索工具。
+- 每个新用户轮次，QA、Plan、Coding 并行同步已登记的 PR 和检查已初始化仓库的目标分支。审批恢复和同轮交接沿用已有结果。外部 PR 通过用户指定的查询、审查或处理进入登记范围。
+- PR 状态与仓库记忆分别更新。每个仓库独立记录提交、推送和 PR，全仓 PR 合并才将任务置为 `merged`。详见[PR 归属和同步](docs/pull-request-registry.md)。
+- 对话首次需要索引时初始化共享记忆。以配置的 PR 目标分支为基准，留空时读取远端默认分支。提交 SHA 变化时刷新，直接推送也生效。面板的“重新读取”只查询已发布内容。
+- 合并 PR 后可直接说“刷新仓库记忆”。Coding 主控通过 `refreshRepositoryMemory(session_repo_id)` 同步核验，已有版本优先增量，目标未变且发布完整时跳过生成。多仓请指明 `owner/repo`。仅明确要求全量重建时传 `force_rebuild=true`，无需打开任务。
+- 同轮同仓失败后不重试。可在下一条消息重新要求刷新，旧版可用时会提示时效。首次全量默认 300 秒，手动重建 600 秒。配置、回收与升级步骤见[刷新设计](docs/repository-memory-design.md)和[验收清单](docs/repository-memory-acceptance.md)。
 - coding 若创建或更新 PR，本轮文件清单保存到本地代码缓存；刷新或沙箱销毁后仍可查看文件列表和按需 diff。
 
 ## Handoff 内嵌 Run 树
@@ -276,7 +275,8 @@ POST   /model-config/providers/reload
 POST   /chat/{id}
        {"message":"..."}
        {"message":"...", "clarification_id":"...", "choice":0}
-GET    /chat/{id}/stream?after=<frame>
+GET    /chat/{id}/snapshot?execution_id=<execution>
+GET    /chat/{id}/stream?execution_id=<execution>&after=<frame>
 
 GET    /health
 ```
@@ -370,8 +370,8 @@ Windows 的 `start.bat` 是启动监督器，而不是简单串联命令：
 - 任一进程提前退出会立即终止本次启动并返回失败，不再盲目等待健康探测超时；
 - Gateway、Worker 和前端均就绪后才打开浏览器；
 - 双击启动时窗口保留最终状态并等待按键；运行 `stop.bat` 可停止本次服务。
-- `stop.bat` 会先请求后端优雅退出，等待运行任务收尾并保存工作区 recovery 快照；超时后才
-  强制结束进程。coding 重启时若工作区仍在目标 PR head，会保留未提交改动并继续执行。
+- `stop.bat` 会先请求后端优雅退出，超时后才强制结束进程。退出时不保存工作区 Git 快照。
+  重启后复用原持久卷，重新核验任务目录、分支和基线。已准备的任务目录缺失时停止，不自动重建。
 - 每次启动生成独立的 `logs/services/shutdown-<id>.request` 路径，停止命令根据本次启动状态定位并清理请求文件。
 
 `.venv` 是生成目录，不提交到 Git。若在普通终端中 `--check-env` 报项目 Python 无法
@@ -470,6 +470,18 @@ uv run python -m ai_coding_harness.manage generate-session-cache-key
 
 Worker 写各自的 `LOG_DIR/workers/<host>-<pid>.log`，Gateway 写 `api.log` / `agent.log`。请在对应进程所在主机按会话 ID 查看日志；Gateway 不读取 Worker 的日志文件，无需共享挂载。也可为每个 Worker 配置互不重复的 `HARNESS_WORKER_LOG_ID` 复用日志文件名；不再使用的 Worker 日志可由部署侧按需归档。
 
+### 业务工作区持久化与升级
+
+业务沙箱必须将独立、可写的持久卷挂载到 `/ai_coding/project`。配置 `SANDBOX_VOLUME_ENABLED=true`、`SANDBOX_VOLUME_DELETE_ON_TERMINATION=false`，后端可选 `pvc`、`host` 或 `ossfs`。所有 Worker 须使用相同的卷配置，并能通过同一 `workspace_id` 访问原存储。
+
+创建时系统核对卷请求和 Linux 挂载信息，在挂载根目录写入或核验 `.harness-workspace-id`。重连只核验已有标识。升级前已运行的沙箱若没有标识，重连将被拒绝。请先核实原卷及保留策略，再使用原卷创建沙箱。不要复制标识或用空目录替代挂载。进程退出不再保存 Git 快照，危险 Git 命令的审批快照独立保留。
+
+切换版本前备份数据库并暂停旧 Worker 写入。迁移 `b76de94ac102` 为任务仓库增加 `workspace_version`，不移动或删除卷内文件。
+
+- 新记录使用版本 1。升级时已准备的记录也标为 1，仍须通过新路径、仓库和分支核验。
+- 升级时尚未准备的记录标为 0，禁止自动初始化。历史任务保留记录，继续开发需使用新任务。
+- 已准备的 `tasks/{task_id}/{repository_id}` 或其依赖的共享 Git 仓库缺失时，系统阻断使用。先排查挂载和原目录，避免用重新克隆掩盖本地进度缺失。
+
 ## 验证
 
 根目录的回归测试可独立执行，无需同级 Standalone 目录。数据库、迁移和 LangGraph 持久化测试使用独立的 PostgreSQL 数据库。先创建一个以 `_test` 结尾的测试库，授予测试账号建 schema 权限。测试仅读取进程环境中的 `TEST_DATABASE_URL`，不回退到业务库；每次分配独立 schema，测试结束后清理。未配置时会跳过数据库测试，不能视为完整验收。
@@ -496,4 +508,5 @@ npm --prefix frontend run build
 - `docs/context-trim-event.md` 记录旧会话裁剪事件的格式。
 - `docs/workspace-directories.md`：工作区目录与权限。
 - `docs/code-platform-pr-api.md`：Gitee/GitHub PR API 差异。
+- [仓库记忆刷新设计](docs/repository-memory-design.md)与[验收清单](docs/repository-memory-acceptance.md)。
 - `docs/repo-memory-template.md`：仓库记忆模板。

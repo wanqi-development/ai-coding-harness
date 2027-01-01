@@ -119,6 +119,11 @@ class GuardState:
 
     def abort(self, name: str, count: int) -> TurnStop:
         """记下中止并返回异常对象，由守卫抛出。"""
+        if name == "get_user_preferences":
+            return self._stop(
+                f"〔已中止：本轮第 {count} 次无效偏好查询，未读取新章节〕",
+                {"aborted": ABORT_REASON, "tool": name, "repeats": count, "reason": "no_new_preference"},
+            )
         return self._stop(
             LOOP_ABORT_MARKER, {"aborted": ABORT_REASON, "tool": name, "repeats": count},
         )

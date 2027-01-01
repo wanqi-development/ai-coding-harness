@@ -13,7 +13,7 @@ from ai_coding_harness.config import Settings
 from ai_coding_harness.core.interrupts import InterruptKind
 from ai_coding_harness.db import Database
 from ai_coding_harness.db.dao.work_tasks import active_credential_task
-from ai_coding_harness.db.models import SessionRepository, WorkTask
+from ai_coding_harness.db.models import SessionRepository, WorkTask, WorkTaskRepository
 from ai_coding_harness.infra.temporary_credentials import TemporaryCredentials
 from ai_coding_harness.server.interrupts import service as interrupts
 from ai_coding_harness.server.interrupts.handlers import credential_submission_matches
@@ -150,11 +150,11 @@ async def discard_task_credentials(store: TemporaryCredentials, database: Databa
         return
     try:
         async with database.session() as db:
-            repository_id = await db.scalar(select(SessionRepository.repository_id).where(
-                SessionRepository.id == task.session_repo_id, SessionRepository.session_id == task.session_id,
-            ))
+            repository_ids = list(await db.scalars(select(SessionRepository.repository_id).join(
+                WorkTaskRepository, WorkTaskRepository.session_repo_id == SessionRepository.id,
+            ).where(WorkTaskRepository.task_id == task.id, SessionRepository.session_id == task.session_id)))
     except Exception:  # noqa: BLE001 - never expose storage error details
         logger.warning("无法定位待清理的任务凭证，等待 Redis TTL 回收：task_id=%s", task.id)
         return
-    if repository_id is not None:
+    for repository_id in repository_ids:
         await store.discard(store.task_key(task.user_id, task.session_id, repository_id, task.id))

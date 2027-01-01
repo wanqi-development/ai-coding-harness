@@ -3,6 +3,8 @@ import { computed, nextTick, onMounted, onUnmounted, ref, shallowRef, watch } fr
 import {
   cancelChat,
   consumeStream,
+  openExecutionStream,
+  type ExecutionSnapshot,
   createSession,
   bindSessionRepository,
   getSessionRepositories,
@@ -32,7 +34,6 @@ import {
   setUnauthorizedHandler,
   listSessions,
   postChat,
-  subscribeExecution,
   type ChatEvent,
   type ClarificationAnswer,
   type ClarificationInfo,
@@ -46,9 +47,10 @@ import {
   type AuthUser,
   type MyProfile,
 } from './lib/api'
-import { getChatPage, getChatSnapshot, type ChatRecord } from './lib/chatHistory'
+import { chatRecords, getChatPage, getChatSnapshot, type ChatRecord } from './lib/chatHistory'
 import { renderMarkdown } from './lib/markdown'
 import MarkdownContent from './components/MarkdownContent.vue'
+import { markChange, planLink, resourceChangeKey } from './lib/panelChanges'
 import MemoryPanel from './components/panels/MemoryPanel.vue'
 import PrPanel from './components/panels/PrPanel.vue'
 import SessionEnvironmentPanel from './components/SessionEnvironmentPanel.vue'
@@ -69,7 +71,7 @@ import { usePanelWidth } from './lib/splitter'
 import { splitLongText } from './lib/streamblocks'
 import { CREDENTIAL_INPUT_NOTICE, clarificationAnswerLabels, clarificationSteps } from './lib/clarification'
 import { applyRunTrace, createRunTree, handoffNarration, type RunTree } from './lib/runs'
-import { shouldShowTodos } from './lib/todos'
+import { normalizeTodos, shouldShowTodos, todoIdentity } from './lib/todos'
 import { readView, watchView, writeView, type AppView, type SettingsPanel } from './lib/viewState'
 import { draftFor, withDraft, type SessionDrafts } from './lib/sessionDrafts'
 import { selectedRepositoryId, repositoryResource, sessionResourceLink, resourceKey, resourceTitle, type ResourceLink } from './lib/resourceLinks'
@@ -106,12 +108,6 @@ interface Message {
    * （coder 是 1M 窗口），它们的量也算在这一条上。要看压力看输入框上方那条。
    */
   usage?: UsageDetail | null
-  /**
-   * 这一轮改了什么（**建成 PR 才有**）。历史来自记录里的 `changes`，实时来自 SSE 的
-   * `changes` 帧 —— 同一份形状，一条渲染路径。数据是服务端在**本地代码缓存**里算的，
-   * 所以沙箱被回收之后点开某个文件照样看得到 diff。
-   */
-  changes?: ChangesInfo | null
   /**
    * 这一轮从什么时候开始跑的（epoch 毫秒）—— 用来在回复最上面显示 `working… 12s`。
    *
@@ -160,13 +156,15 @@ function toggleUsage(index: number) {
   usageOpen.value[index] = !usageOpen.value[index]
 }
 
-/**
- * 右栏里的「本轮改动」内嵌页：`null` ＝ 没开；有值 ＝ 盖在当前标签页上。
- * 再点同一个角标会关掉它（返回原来的标签）。
- */
+// PR 资源详情的文件差异页，关闭后返回原标签。
 const changesPage = ref<ChangesInfo | null>(null)
 const resourceTabs = ref<{ key: string; link: ResourceLink; title: string }[]>([])
 const activeResource = ref<string | null>(null)
+const panelVersions = ref(new Map<string, number>())
+const seenChanges = new Set<string>()
+const openedMemories = ref(new Set<number>())
+const pageVisible = ref(!document.hidden)
+function updateVisibility() { pageVisible.value = !document.hidden }
 
 function selectResource(key: string) {
   activeResource.value = key
@@ -197,10 +195,6 @@ function closeResource(key: string) {
 
 
 function openChanges(info: ChangesInfo) {
-  if (changesPage.value === info && !panelCollapsed.value) {
-    changesPage.value = null
-    return
-  }
   changesPage.value = info
   panelCollapsed.value = false
 }
@@ -234,20 +228,6 @@ function usageRows(u: UsageDetail): { actor: string; label: string; summary: str
     }
   })
 }
-
-/**
- * 「这一轮改了什么」：摘要那一行的文案 + 文件列表的展开状态。
- *
- * 折叠状态与「看过的 diff」都按**消息下标**记（与 token 明细同一个口径：窗口往前滑时
- * 下标不能跟着变，所以用绝对下标）。
- */
-function changesSummary(info: ChangesInfo): string {
-  const files = info.total ?? info.files.length
-  const added = info.files.reduce((sum, f) => sum + f.added, 0)
-  const deleted = info.files.reduce((sum, f) => sum + f.deleted, 0)
-  return `改动 ${files} 个文件 · +${added} −${deleted}`
-}
-
 
 /**
  * 这一轮跑了多久：`working… 12s` 的依据。
@@ -437,19 +417,8 @@ function groupText(group: TextPart[]): string {
   return group.map((p) => p.content ?? '').join('')
 }
 
-/** 历史里的待办归一化：新记录是 `{content, status, children?}`，老记录只有字符串。 */
-function todoItems(raw: any): TodoItem[] {
-  return (raw ?? []).map((t: any): TodoItem => {
-    if (typeof t === 'string') return { content: t, status: 'pending' }
-    const item: TodoItem = {
-      content: String(t?.content ?? ''),
-      status: String(t?.status ?? 'pending'),
-    }
-    const children = todoItems(t?.children)
-    if (children.length) item.children = children
-    return item
-  })
-}
+/** 历史里的待办归一化，保留稳定 ID。新记录是 `{content, status, children?}`，老记录只有字符串。 */
+const todoItems = normalizeTodos
 
 /**
  * 子任务折叠态：key 认的是「哪条消息里的哪一项」，不是条目文本。
@@ -463,13 +432,9 @@ function todoItems(raw: any): TodoItem[] {
  */
 const todoOpen = ref<Record<string, boolean>>({})
 
-/** 树内一项的折叠 key：消息下标 + 文本 + 「同文本第几次出现」。 */
+/** 折叠状态按消息身份和待办 ID 保存，旧记录兼容文本及同名序号。 */
 function todoKey(m: Message, k: number, msgIndex: number): string {
-  const items = todosPart(m)
-  const item = items[k]
-  let nth = 0
-  for (let i = 0; i < k; i++) if (items[i]?.content === item?.content) nth++
-  return `${msgIndex}:${item?.content ?? ''}#${nth}`
+  return String(m.runId ?? m.recordId ?? msgIndex) + ':' + todoIdentity(todosPart(m), k)
 }
 
 function isTodoOpen(m: Message, k: number, msgIndex: number): boolean {
@@ -1258,7 +1223,6 @@ function recordToMessage(r: ChatRecord): Message {
     parts: partsOf(r),
     at: r.created_at,
     usage: r.usage ?? undefined,
-    changes: (r.extra?.changes as ChangesInfo | undefined) ?? undefined,
     // 旧归档只在 extra 中保存逻辑轮次。
     runId: r.type === 'assistant'
       ? r.run_id ?? (typeof r.extra?.run_id === 'string' ? r.extra.run_id : undefined)
@@ -1522,6 +1486,18 @@ const SUBAGENT_ACTIVITY: Record<string, string> = {
 const activeTab = computed<PanelTab>(
   () => rightTab.value,
 )
+const panelsVisible = computed(() => !panelCollapsed.value && !changesPage.value &&
+  view.value === 'chat' && pageVisible.value)
+const memoryVisible = computed(() => panelsVisible.value && !activeResource.value &&
+  activeTab.value === 'memory' && !repositoryListError.value)
+watch([memoryVisible, selectedRepoId], ([visible, id]) => {
+  if (visible && id) openedMemories.value.add(id)
+}, { immediate: true })
+const memoryPages = computed(() => sessionRepositories.value.filter(row => openedMemories.value.has(row.id)))
+function resourceVersion(link: ResourceLink) {
+  const key = resourceChangeKey(link, sessionRepositories.value)
+  return key ? panelVersions.value.get(key) ?? 0 : 0
+}
 
 /**
  * 右侧标签（竖着排）。
@@ -1540,7 +1516,7 @@ const panelTabs = computed<
 
 /**
  * 点竖标签：切过去并展开；**再点当前标签＝收起**（2026-10-21 用户口径）。
- * 「本轮改动」内嵌页开着时，点任意标签先关掉那一页、再切过去。
+ * PR 差异页开着时，点任意标签先关掉那一页、再切过去。
  */
 function selectTab(tab: PanelTab) {
   if (changesPage.value || activeResource.value) {
@@ -1598,6 +1574,9 @@ watch(panelFullscreen, (on) => {
 
 /** 切会话时把面板与各种「展开态」复位：跳转目标、待办折叠。 */
 function resetPanels() {
+  panelVersions.value.clear()
+  seenChanges.clear()
+  openedMemories.value.clear()
   resourceTabs.value = []
   activeResource.value = null
   changesPage.value = null
@@ -1741,6 +1720,18 @@ function attachStream(msg: Message, isCurrent: () => boolean) {
     flush()
   }
   const onEvent = (ev: ChatEvent) => {
+    if (ev.type === 'plan_changed' || ev.type === 'memory_changed') {
+      markChange(panelVersions.value, seenChanges, ev)
+      if (ev.type === 'plan_changed' && ev.plan_id && ev.record_id &&
+          !messages.value.some(item => item.recordId === ev.record_id)) {
+        const pos = messages.value.indexOf(msg)
+        messages.value.splice(pos < 0 ? messages.value.length : pos, 0, {
+          role: 'assistant', recordId: ev.record_id, at: new Date().toISOString(),
+          parts: [{ kind: 'text', content: planLink(ev.plan_id) }],
+        })
+      }
+      return
+    }
     if (ev.type === 'progress_text' && ev.content) {
       activity.value = '正在处理'
       queue({ kind: 'progress_text', source: `main:${ev.run_id ?? ''}`, content: ev.content })
@@ -1787,9 +1778,6 @@ function attachStream(msg: Message, isCurrent: () => boolean) {
       // —— 它是这条消息的**属性**，不是一段内容（渲染在时间那一行上面）。
       msg.usage = ev.usage ?? null
       if (ev.record_id !== undefined) msg.recordId = ev.record_id
-    } else if (ev.type === 'changes') {
-      // 这一轮改了什么：同样贴在这条消息上（只有建成 PR 的轮次才发这一帧）
-      msg.changes = ev.changes ?? null
     } else if (ev.type === 'clarification') {
       clarification.value = ev.clarification ?? null
       activity.value = '等待确认'
@@ -1805,7 +1793,27 @@ function attachStream(msg: Message, isCurrent: () => boolean) {
       append(`\n[错误] ${ev.error}`)
     }
   }
-  return { onEvent, flush, append, clearTemporary }
+  const replaceSnapshot = (snapshot: ExecutionSnapshot) => {
+    if (!isCurrent()) return
+    if (timer) clearTimeout(timer)
+    timer = 0
+    pending = []
+    msg.parts = []
+    msg.usage = undefined
+    msg.recordId = undefined
+    msg.at = ''
+    msg.elapsedMs = undefined
+    const base = snapshot.record && chatRecords(snapshot.record)[0]
+    if (base?.type === 'assistant') Object.assign(msg, recordToMessage(base))
+    msg.runId = snapshot.run_id
+    if (!snapshot.done) {
+      msg.at = ''
+      msg.elapsedMs = undefined
+    }
+    for (const event of snapshot.events) onEvent(event)
+    flush()
+  }
+  return { onEvent, flush, append, clearTemporary, replaceSnapshot }
 }
 
 /**
@@ -1823,7 +1831,7 @@ async function runStream(
 ) {
   const isCurrent = () =>
     generation === streamGeneration && currentId.value === id
-  const { onEvent, flush, append, clearTemporary } = attachStream(msg, isCurrent)
+  const { onEvent, flush, append, clearTemporary, replaceSnapshot } = attachStream(msg, isCurrent)
   let completed = false
   let receivedCard = false
   let paused = false
@@ -1836,13 +1844,25 @@ async function runStream(
       resp,
       (ev) => {
         if (!isCurrent()) return
-        if (ev.type === 'plan' || ev.type === 'review') receivedCard = true
+        if ((ev.type === 'plan_changed' && ev.record_id) || ev.type === 'review') receivedCard = true
         if (ev.type === 'interrupt' && ev.interrupt) paused = true
         if (ev.type === 'error') failed = true
         if (ev.type === 'done') cancelled = ev.cancelled === true
+        if (ev.type === 'done' && ev.paused) paused = true
         onEvent(ev)
       },
       signal,
+      {
+        onSnapshot: async (snapshot) => {
+          if (!isCurrent()) return
+          receivedCard = snapshot.events.some(ev =>
+            ev.type === 'review' || (ev.type === 'plan_changed' && !!ev.record_id))
+          paused = snapshot.status === 'paused' || snapshot.events.some((ev) => ev.type === 'interrupt')
+          failed = snapshot.events.some((ev) => ev.type === 'error')
+          cancelled = snapshot.status === 'cancelled'
+          replaceSnapshot(snapshot)
+        },
+      },
     )
   } catch (e: any) {
     // 用户点的终止：AbortError 不是故障，那行「错误」不发，收尾标记在下面补
@@ -1850,6 +1870,13 @@ async function runStream(
   } finally {
     cancelled ||= isCurrent() && stopping.value && signal?.aborted === true
     const pausedForApproval = paused && !cancelled && !failed
+    if (pausedForApproval && isCurrent() && !pendingInterrupt.value) {
+      const pending = await getPendingInterrupt(id).catch(() => null)
+      if (isCurrent()) {
+        pendingInterrupt.value = pending
+        pendingInterruptOpen.value = pending !== null
+      }
+    }
     const ended = !pausedForApproval && (completed || cancelled || failed)
     if (cancelled) append(`\n\n${TERMINATED}`)
     if (ended) clearTemporary()
@@ -1879,7 +1906,7 @@ async function runStream(
       append('\n\n[连接在完成帧前中断，本轮可能仍在后台运行。请刷新页面接回。]')
       flush()
     }
-    if (!persisted && ended && receivedCard && !msg.parts.length && !msg.changes && isCurrent()) {
+    if (!persisted && ended && receivedCard && !msg.parts.length && isCurrent()) {
       // 只有卡片事件且没有助手正文时，移除流式占位气泡。
       const at = messages.value.indexOf(msg)
       if (at >= 0) messages.value.splice(at, 1)
@@ -2101,33 +2128,27 @@ async function attachRunning(id: string, executionId: string, expectedRunId?: st
   activity.value = '正在接续本轮'
   const current = () => currentId.value === id && generation === streamGeneration && streamAbort === controller
   let runId = expectedRunId
+  let msg: Message | undefined
   try {
-    const resp = await subscribeExecution(id, executionId, 0, controller.signal)
+    const resp = await openExecutionStream(id, executionId, (snapshot) => {
+      if (!current()) return
+      runId = snapshot.run_id
+      msg = ensureAssistant<Message>(messages.value, runId, () => ({ role: 'assistant', parts: [], at: '' }))
+      const lastUser = [...messages.value].reverse().find((item) => item.role === 'user')
+      const startedAt = lastUser ? Date.parse(lastUser.at) : NaN
+      msg.startedAt ??= Number.isFinite(startedAt) ? startedAt : Date.now()
+      attachStream(msg, current).replaceSnapshot(snapshot)
+    }, controller.signal, expectedRunId)
     if (!current()) return
-    runId = resp.headers.get('X-Run-ID') ?? expectedRunId
-    if (!runId || (expectedRunId && runId !== expectedRunId)) {
-      controller.abort()
-      setNotice('无法确认消息所属轮次，请刷新会话。')
-      return
-    }
-    // 该轮可能早于当前历史分页，也可能尚未写入首个快照。
-    const snapshot = assistantForRun(messages.value, runId)
-      ? undefined
-      : await getChatSnapshot(id, runId).catch(() => undefined)
-    if (!current()) return
-    const msg = ensureAssistant<Message>(messages.value, runId, () =>
-      (snapshot && recordToMessage(snapshot)) ?? { role: 'assistant', parts: [], at: '' },
-    )
-    const lastUser = [...messages.value].reverse().find((item) => item.role === 'user')
-    const startedAt = lastUser ? Date.parse(lastUser.at) : NaN
-    msg.startedAt ??= Number.isFinite(startedAt) ? startedAt : Date.now()
-    msg.at = ''
-    msg.elapsedMs = undefined
-    scrollToBottom()
+    if (!resp || !msg) throw new Error('本轮输出暂不可恢复')
     await runStream(id, resp, msg, generation, controller.signal)
   } catch {
     // 订阅之前流可能已过期，仍可按同一轮次读取数据库中的最终结果。
-    if (!current() || !runId) return
+    if (!current()) return
+    if (!runId) {
+      setNotice('暂时无法接回本轮，请刷新会话。')
+      return
+    }
     const snapshot = await getChatSnapshot(id, runId).catch(() => undefined)
     if (!current()) return
     const saved = snapshot && recordToMessage(snapshot)
@@ -2141,6 +2162,7 @@ async function attachRunning(id: string, executionId: string, expectedRunId?: st
     if (current()) {
       streamAbort = null
       streamSessionId = ''
+      stopping.value = false
       loading.value = false
       activity.value = ''
     }
@@ -2160,6 +2182,7 @@ setUnauthorizedHandler(() => {
 })
 
 onMounted(() => {
+  document.addEventListener('visibilitychange', updateVisibility)
   void bootstrapAuth()
   window.addEventListener('click', closeAccountMenu)
   window.addEventListener('keydown', onAccountMenuKeydown)
@@ -2185,6 +2208,7 @@ watch(loading, (on) => {
 })
 
 onUnmounted(() => {
+  document.removeEventListener('visibilitychange', updateVisibility)
   // 卸载时停掉轮询：定时器持有组件闭包，不停会在切页后继续打接口
   abortCurrentStream()
   stopWorkspacePoll()
@@ -2513,7 +2537,7 @@ onUnmounted(() => {
                  整棵全完成、且这一轮已收尾就不画（见 showsTodos）—— 那份全绿清单只是噪音，
                  没做完才要留着；空列表是「参数还没流完」的中间态，也不占位 -->
             <ul v-if="showsTodos(m)" class="ai-part todos">
-              <li v-for="(t, k) in todosPart(m)" :key="k" :class="statusClass(t.status)">
+              <li v-for="(t, k) in todosPart(m)" :key="todoIdentity(todosPart(m), k)" :class="statusClass(t.status)">
                 <div class="todo-row">
                   <span class="todo-mark"></span>
                   <span class="todo-text">{{ t.content }}</span>
@@ -2529,7 +2553,7 @@ onUnmounted(() => {
                 </div>
                 <!-- 子任务：子智能体自己那份 write_todos -->
                 <ul v-if="t.children?.length && isTodoOpen(m, k, hiddenCount + i)" class="todo-children">
-                  <li v-for="(c, n) in t.children" :key="n" :class="statusClass(c.status)">
+                  <li v-for="(c, n) in t.children" :key="c.id ?? n" :class="statusClass(c.status)">
                     <span class="todo-mark"></span>
                     <span class="todo-text">{{ c.content }}</span>
                   </li>
@@ -2547,20 +2571,6 @@ onUnmounted(() => {
           </div>
           <!-- 本轮消耗：贴在时间那一行上面。默认显示（藏起来等于没做），可在右栏关掉。
                展开态用**绝对**下标（hiddenCount + i）—— 窗口往前滑时下标不能跟着变 -->
-          <div
-            v-if="m.changes && !readOnlyChat"
-            class="msg-changes"
-            :class="{ open: changesPage === m.changes }"
-          >
-            <button
-              class="msg-changes-badge"
-              :title="changesPage === m.changes ? '收起改动' : '在右侧查看本轮改动'"
-              @click="openChanges(m.changes)"
-            >
-              <span class="msg-changes-dot"></span>
-              {{ changesSummary(m.changes) }}
-            </button>
-          </div>
           <div
             v-if="showUsage && m.role === 'assistant' && m.usage"
             class="msg-usage"
@@ -2869,7 +2879,7 @@ onUnmounted(() => {
         </button>
       </nav>
 
-      <div v-if="!panelCollapsed" class="panel-body" @click="onResourceLink">
+      <div v-show="!panelCollapsed" class="panel-body" @click="onResourceLink">
         <nav v-if="resourceTabs.length" class="resource-tabs" aria-label="打开的资源">
           <button v-if="!readOnlyChat" type="button" class="resource-tab"
             :class="{ active: !activeResource && activeTab === 'code' }"
@@ -2884,17 +2894,17 @@ onUnmounted(() => {
         </nav>
         <ResourcePanel v-for="tab in resourceTabs" v-show="!changesPage && activeResource === tab.key"
           :key="tab.key" :session-id="currentId" :link="tab.link"
-          :active="!changesPage && activeResource === tab.key"
+          :active="panelsVisible && activeResource === tab.key" :revision="resourceVersion(tab.link)"
           @title="tab.title = $event" @changes="openChanges" />
 
-        <!-- 本轮改动：从聊天流的角标点进来的内嵌页（盖在当前标签上，不占竖标签） -->
+        <!-- PR 资源详情的文件差异页 -->
         <ChangesPanel
-          v-if="changesPage"
+          v-if="changesPage && !panelCollapsed"
           :session-id="currentId"
           :changes="changesPage"
           @close="changesPage = null"
         />
-        <template v-else-if="!activeResource && ['code', 'memory', 'pulls'].includes(activeTab)">
+        <template v-else-if="!panelCollapsed && !activeResource && ['code', 'memory', 'pulls'].includes(activeTab)">
           <div v-if="sessionRepositories.length > 0" class="repo-bar">
             <select class="repo-branch" aria-label="仓库" :value="selectedRepoId ?? ''"
               @change="selectBrowseRepository(Number(($event.target as HTMLSelectElement).value))">
@@ -2906,19 +2916,24 @@ onUnmounted(() => {
           </div>
           <p v-if="repositoryListError" class="repo-error">{{ repositoryListError }}</p>
           <template v-else-if="selectedRepoId || sessionRepositories.length === 0 && repositoriesLoaded">
-            <component :is="activeTab === 'code' ? RepoPanel : activeTab === 'memory' ? MemoryPanel : PrPanel"
+            <component v-if="activeTab !== 'memory'" :is="activeTab === 'code' ? RepoPanel : PrPanel"
               :key="currentId + ':' + selectedRepoId" :session-id="currentId" :repository-id="selectedRepoId" />
           </template>
         </template>
         <!-- Token：本会话消耗（只读聚合；缺数据的轮次会如实说出来，不显示成 0） -->
-        <SessionEnvironmentPanel v-else-if="!activeResource && activeTab === 'environment'"
+        <SessionEnvironmentPanel v-else-if="!panelCollapsed && !activeResource && activeTab === 'environment'"
           :key="currentId" :session-id="currentId" :repositories="sessionRepositories"
           :repository-error="repositoryListError" />
         <UsagePanel
-          v-else-if="!activeResource && activeTab === 'usage'"
+          v-else-if="!panelCollapsed && !activeResource && activeTab === 'usage'"
           v-model:show-usage="showUsage"
           :session-id="currentId"
         />
+        <MemoryPanel v-for="repo in memoryPages" :key="currentId + ':memory:' + repo.id"
+          v-show="memoryVisible && selectedRepoId === repo.id"
+          :active="memoryVisible && selectedRepoId === repo.id"
+          :revision="panelVersions.get('memory/' + repo.repository_id) ?? 0"
+          :session-id="currentId" :repository-id="repo.id" />
       </div>
     </aside>
 

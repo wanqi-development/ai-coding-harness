@@ -13,7 +13,6 @@ from ai_coding_harness.safety.redact import redact
 from ai_coding_harness.session.context import Session
 from ai_coding_harness.session.manager import SessionManager
 
-from .changes import TurnChanges
 from .clarify import TurnClarifications
 from .execution import TurnExecution
 from .graph_runner import TurnGraphState
@@ -27,18 +26,29 @@ def _elapsed_ms(started_at: float) -> int:
     return max(0, round((time.perf_counter() - started_at) * 1000))
 
 
+def _round_deliveries(context):
+    for binding_id, state in context.repository_pr.items():
+        for (repo_id, number), delivery in state.deliveries.items():
+            binding = context.session.get_repository(binding_id)
+            if binding.repository_id == repo_id:
+                yield {**delivery, "session_repo_id": binding_id, "repository_id": repo_id,
+                       "repository": binding.full_name, "pr_number": number}
+        if state.refs and not state.deliveries:
+            yield {"refs": state.refs, "pr_number": state.number}
+    if context.pr.refs:
+        yield {"refs": context.pr.refs, "pr_number": context.pr.number}
+
+
 class TurnFinalizer:
     def __init__(
         self,
         *,
         manager: SessionManager,
-        changes: TurnChanges,
         clarifications: TurnClarifications,
         records: TurnRecords,
         usage: TurnUsage,
     ) -> None:
         self._manager = manager
-        self._changes = changes
         self._clarifications = clarifications
         self._records = records
         self._usage = usage
@@ -51,7 +61,7 @@ class TurnFinalizer:
         started_at: float,
         exc: Exception | None = None,
         stop: TurnStop | None = None,
-    ) -> dict[str, Any] | None:
+    ) -> None:
         context, intent, terms = execution.context, execution.intent, execution.terms
         session = context.session
         log_turn_calls(context.accounting, interrupted=True)
@@ -63,8 +73,6 @@ class TurnFinalizer:
             session, intent, graph.collector.run_log, accounting=context.accounting,
             interrupted=True, model_role=graph.profile.form,
         )
-        refs = context.pr.refs
-        changes = await self._changes.for_round(session, refs) if refs and (exc is not None or stop is not None) else None
         self._usage.log_cost(session, intent, usage, chars=len(result.text))
         await self._records.record_interrupted(
             session,
@@ -77,10 +85,9 @@ class TurnFinalizer:
             closing=stop.marker if stop is not None else None,
             extra=stop.extra if stop is not None else None,
             usage=usage,
-            changes=changes,
+            deliveries=list(_round_deliveries(context)),
             elapsed_ms=_elapsed_ms(started_at),
         )
-        return changes
 
     async def finish(
         self,
@@ -93,9 +100,7 @@ class TurnFinalizer:
     ) -> AsyncIterator[dict[str, Any]]:
         context, intent, terms = execution.context, execution.intent, execution.terms
         if (stop := context.guard.aborted) is not None:
-            changes = await self.record_interrupted(execution, graph, started_at=started_at, stop=stop)
-            if changes is not None:
-                yield {"type": "changes", "changes": changes}
+            await self.record_interrupted(execution, graph, started_at=started_at, stop=stop)
             yield {"type": "ai", "content": stop.marker}
             return
 
@@ -121,12 +126,8 @@ class TurnFinalizer:
             extra["clarification"] = clarification_frame
         if clarification_frame is None and (parts := result.record_parts(text, terms)):
             extra["parts"] = parts
-        # 「这一轮改了什么」：只有本轮**建过 PR** 才算数（用户口径：这就是「写完 + 提了 PR」的场景）。
-        # 算不出来（本地没缓存过这个仓库 / 缺分支）就整块不出现 —— 宁可不显示，也不显示半份。
-        refs = context.pr.refs
-        changes = await self._changes.for_round(session, refs) if refs else None
-        if changes is not None:
-            extra["changes"] = changes
+        if deliveries := list(_round_deliveries(context)):
+            extra["deliveries"] = deliveries
         if (checkpoint_id := await self._completed_checkpoint_id(graph)) is not None:
             extra["completed_checkpoint_id"] = checkpoint_id
         record_id = await self._records.record(
@@ -136,8 +137,6 @@ class TurnFinalizer:
             yield {"type": "ai", "content": text}
         if clarification_frame is not None:
             yield {"type": "clarification", "clarification": clarification_frame}
-        if changes is not None:
-            yield {"type": "changes", "changes": changes}
         # 最后把这一轮的账推给前端：**落在正文之后**，这样它贴在回复末尾（前端按顺序处理帧），
         # 也不必让用户刷新页面才看到本轮的消耗与上下文压力。落库那份与这一帧同源。
         yield {
@@ -151,18 +150,14 @@ class TurnFinalizer:
         """Use this turn's known state when the main agent emits no visible summary."""
         context = execution.context
         logger.warning("主控未输出可见正文，按本轮状态生成回执", extra={"agent": MAIN_AGENT})
-        if context.binding_failed:
-            return "本轮未能绑定任务工作区，执行已停下。请核对工作区状态后再继续。"
         plan_id = (
-            (context.task.plan_id if context.task else None)
+            (context.task.plan_id if context.task else context.opened_task.get("plan_id"))
             or context.plan.confirmed_plan_id
             or context.plan.plan_id
         )
         plan = None
         if plan_id is not None:
-            plan = graph.last_plan
-            if plan is None or plan.get("plan_id") != plan_id:
-                plan = await self._records.plan_snapshot(context.session, plan_id=plan_id)
+            plan = await self._records.plan_snapshot(context.session, plan_id=plan_id)
         if plan:
             steps = plan.get("steps") or []
             state_text = {
@@ -183,8 +178,12 @@ class TurnFinalizer:
             if running := sum(step.get("status") == "running" for step in steps):
                 result += f" 仍有 {running} 个步骤处于执行中。"
             return result
-        if context.pr.refs and context.pr.number is not None:
-            return f"本轮关联 PR #{context.pr.number}，可查看交付记录。"
+        labels = [
+            f"{item.get('repository', '')} PR #{item['pr_number']}".strip()
+            for item in _round_deliveries(context) if item["pr_number"] is not None
+        ]
+        if labels:
+            return f"本轮关联 {'、'.join(labels)}，可查看交付记录。"
         if latest := next((part.strip() for part in reversed(progress) if part.strip()), ""):
             return "本轮已结束，最后一条可见进展如下。\n\n" + redact(latest, execution.terms)[:800]
         return "本轮已结束，未取得可确认的执行结论。请查看本轮执行记录。"

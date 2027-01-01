@@ -50,15 +50,23 @@ def test_checkpoint_keeps_only_binding_identity_and_does_not_grant_execution():
     )
     context = turn_context(task=task)
     context.plan = plan
-    context.binding_failed = True
+    context.task_id = task.task_id
     snapshot = TurnContinuation.capture(context, collector, ()).to_details()
     encoded = json.dumps(snapshot)
     assert "/old/checkout" not in encoded and "old summary" not in encoded
     assert "work_task_id" not in encoded and "execution_plan_id" not in encoded
     saved = TurnContinuation.from_details(json.loads(encoded))
     assert saved.workspace_checkpoint() == task.checkpoint()
-    assert saved.binding_failed
+    assert "work_target_binding_failed" not in saved.state["runtime_state"]
     resumed = saved.restore_context(context.session, context.runtime, message="continue")
+    assert resumed.binding_version == 2
+    assert saved.state.pop("graph_version") == 2
+    assert saved.state.pop("binding_mode") == "direct"
+    assert saved.workspace_checkpoint() == task.checkpoint()  # phase three snapshot
+    saved.state.pop("binding_version")
+    assert saved.restore_context(context.session, context.runtime, message="continue").binding_version == 2
+    assert resumed.retry_scope == context.retry_scope
+    assert turn_context().retry_scope != context.retry_scope
     assert resumed.plan.plan_id == 88 and not hasattr(resumed, "task_context")
 
 
@@ -157,7 +165,7 @@ def test_approval_snapshot_round_trip_restores_usage_and_replay_state():
     assert guard.note_call("execute", {}, "coder", call_id="resume-call") == 1
     assert guard.should_notify("coder", 1)
     pr.review_snapshot_dirs.add("snapshot")
-    pr.review_targets[2] = PrReviewTarget(2, "main", "base", "feature/test", "head", "snapshot")
+    pr.review_targets[11, 2] = PrReviewTarget(2, "main", "base", "feature/test", "head", "snapshot")
     plan = PlanState(plan_id=7, confirmed_plan_id=6, awaiting_confirmation_id=8)
     plan.record_attempt(6, "S1", 2)
     context.guard, context.plan, context.pr = guard, plan, pr
@@ -225,6 +233,33 @@ def test_publish_interrupt_persists_and_restores_repeat_counts(legacy):
     restored = saved.restore_context(context.session, context.runtime, message="继续").guard
     assert restored.note_call("run_skill_trial", args, "main", input_version="rev-1") == 3
     assert restored.note_call("run_skill_trial", args, "main", input_version="rev-2") == 1
+
+
+async def test_preference_reads_survive_approval_without_storing_contents():
+    from types import SimpleNamespace
+
+    from langgraph.store.memory import InMemoryStore
+
+    from ai_coding_harness.backends.user_preferences import UserPreferenceStore
+
+    store = InMemoryStore()
+    preferences = UserPreferenceStore(store, 1)
+    for i in range(6):
+        await preferences.save(f"git.rule_{i}", "正文" * 200)
+    context = turn_context(session=SimpleNamespace(user_id=1))
+    await context.preferences.load(store, 1)
+    for key in ("git.rule_4", "git.rule_5"):
+        assert context.preferences.lookup(1, key)["status"] == "read"
+    checkpoint = json.dumps(TurnContinuation.capture(context, _collector(), ()).to_details(), ensure_ascii=False)
+    assert "正文" not in checkpoint
+    await preferences.save("git.rule_5", "新版" * 200)
+    resumed = TurnContinuation.from_details(json.loads(checkpoint)).restore_context(
+        context.session, context.runtime, message="继续",
+    )
+    snapshot = await resumed.preferences.load(store, 1)
+    assert snapshot.endswith("未加载的 key:\ngit.rule_5")
+    assert resumed.preferences.lookup(1, "git.rule_4")["status"] == "already_loaded"
+    assert resumed.preferences.lookup(1, "git.rule_5")["status"] == "read"
 
 
 def test_plan_retry_budget_survives_multiple_interrupts_and_legacy_snapshot():

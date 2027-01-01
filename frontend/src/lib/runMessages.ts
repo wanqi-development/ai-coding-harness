@@ -2,6 +2,7 @@
 interface TimelineItem {
   role: string
   runId?: string
+  recordId?: number
 }
 
 export function assistantForRun<T extends TimelineItem>(messages: T[], runId: string): T | undefined {
@@ -22,7 +23,10 @@ export function prependHistory<T extends TimelineItem>(older: T[], current: T[])
   const live = new Map(current.filter((m) => m.role === 'assistant' && m.runId).map((m) => [m.runId, m]))
   const included = new Set<string>()
   const result: T[] = []
+  const records = new Set<number>()
   for (const item of [...older, ...current]) {
+    if (item.recordId && records.has(item.recordId)) continue
+    if (item.recordId) records.add(item.recordId)
     if (item.role !== 'assistant' || !item.runId) {
       result.push(item)
     } else if (!included.has(item.runId)) {

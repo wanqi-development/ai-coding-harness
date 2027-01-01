@@ -1,19 +1,14 @@
 """Server 轮次编排的共享常量与小工具。"""
 
 
-import json
 import logging
-from collections.abc import Mapping
 from typing import Any
 
 from ai_coding_harness.agent.llm import (
     resolve_model,
     resolve_window,
 )
-from ai_coding_harness.agent.profiles import (
-    ORCHESTRATE_FORM,
-    profile_for,
-)
+from ai_coding_harness.agent.profiles import profile_for
 from ai_coding_harness.config import Settings
 from ai_coding_harness.db.dao import structured_plans as structured
 from ai_coding_harness.safety.redact import (
@@ -28,21 +23,6 @@ _TITLE_MAX = 30
 # 代码工作区建不出来时对用户说的话（原始异常只进日志与 sessions.workspace_error）
 WORKSPACE_ERROR_MESSAGE = "代码工作区创建异常，请重试"
 
-# 会改动方案的那几个：跑完就重读一份快照推给前端（幂等，同一状态只推一帧）。
-# ``get_plan`` 不在里面 —— 它只读，读了不该动面板。
-_PLAN_TOOLS = frozenset(
-    {
-        "deletePlan",
-        "create_plan",
-        "updatePlanStatus",
-        "recordPlanStep",
-        "update_step_definition",
-    }
-)
-
-#: 收尾时该给仓库记忆打底的形态 —— 只有 coding 的 orchestrate。
-_MEMORY_WRITE_FORMS: frozenset[str] = frozenset({ORCHESTRATE_FORM})
-
 # 一轮跑到一半炸了时的标记：已经有正文就说明上面是部分输出，一条都没有就是未产出。
 INTERRUPTED_PARTIAL = "〔本轮中断，以上为部分输出〕"
 INTERRUPTED_EMPTY = "〔本轮中断，未产出内容〕"
@@ -51,7 +31,7 @@ CANCELLED_BY_USER = "〔已由用户终止〕"
 
 
 def plan_payload(plan: Any, structured_steps=None) -> dict[str, Any]:
-    """把方案行序列化成前端要的快照（SSE 的 plan 事件与 GET plan 接口共用）。
+    """把方案行序列化成前端要的快照（首发记录与资源接口共用）。
 
     ``steps`` 容忍历史脏数据（整列不是 list、元素不是 dict）：跳掉渲染不了的条目，
     而不是让一个坏步骤把整个面板打挂。
@@ -145,43 +125,21 @@ def _main_model(
 #: 不节流会让同一条消息在一秒内重渲染几十次；0.5 秒对「看着它长」已经足够。
 _USAGE_FRAME_MIN_GAP = 0.5
 
-#: 改动的文件清单最多列这么多条（超出只报总数）：一轮改上百个文件更像事故而不是成果，
-#: 界面上也不该为它铺一屏。
-_CHANGES_MAX_FILES = 200
-
-
-def _pr_refs(raw: Any) -> dict[str, str] | None:
-    """从 ``create_pr`` 的**入参**里取 ``base`` / ``head`` —— 两个都缺就返回 ``None``。
-
-    拿入参而不是去查 PR 列表：这一轮的 PR 是这一轮建的，入参就是它自己的声明（没有歧义，
-    也不用多打一次平台接口）。v3 的工具入参有时是 dict、有时是一段 JSON 字符串
-    （与 ``subagent_name`` 同一个坑），两种都认。
-    """
-    data: Any = raw
-    if isinstance(raw, str):
-        try:
-            data = json.loads(raw)
-        except ValueError:
-            return None
-    if not isinstance(data, Mapping):
-        return None
-    base = str(data.get("base") or "").strip()
-    head = str(data.get("head") or "").strip()
-    return {"base": base, "head": head} if base and head else None
-
-
 def _redacted_todos(items: list[dict], terms: tuple[str, ...]) -> list[dict]:
     """待办树脱敏：主项和它的 children 都得过，漏一层等于没做。
 
-    子项只保留 content / status 两个键（树只有两级，children 不再往下递归）。
+    子项只保留 id / content / status 三个键（树只有两级，children 不再往下递归）。
     """
     safe: list[dict] = []
     for item in items:
         clean: dict[str, Any] = {"content": redact(item["content"], terms), "status": item["status"]}
+        if isinstance(item.get("id"), str):
+            clean["id"] = item["id"]
         children = item.get("children")
         if children:
             clean["children"] = [
-                {"content": redact(kid["content"], terms), "status": kid["status"]}
+                {"content": redact(kid["content"], terms), "status": kid["status"],
+                 **({"id": kid["id"]} if isinstance(kid.get("id"), str) else {})}
                 for kid in children
             ]
         safe.append(clean)

@@ -173,6 +173,8 @@ class SessionManager:
         database: Database,
         circuit_store: CircuitStore | None = None,
         skill_model_for: Callable[[str, int | None], BaseChatModel] | None = None,
+        memory_model_for: Callable[[str, int | None], BaseChatModel] | None = None,
+        memory_fallback_for: Callable[[str, int | None], BaseChatModel | None] | None = None,
         temporary_credentials: TemporaryCredentials | None = None,
     ) -> None:
         self._settings = settings
@@ -186,13 +188,21 @@ class SessionManager:
         self._temporary_credentials = temporary_credentials
         self._provider = build_sandbox_provider(settings)
         self._safety = CommandSafety()
+        from ai_coding_harness.server.repository_memory import RepositoryMemoryService
+
+        self.workspaces = WorkspaceManager(settings=settings, database=database, store=store, safety=self._safety)
+        self.repository_memory = RepositoryMemoryService(
+            database=database, store=store, workspaces=self.workspaces, checkpointer=checkpointer,
+            model_for=memory_model_for or self._model_for, settings_for=self.settings_for,
+            fallback_for=_model_factory(memory_fallback_for or fallback_for), circuit_store=circuit_store,
+        )
         self._middleware_services = MiddlewareServices(
             database=database,
             safety=self._safety,
             circuit_store=circuit_store,
             fallback_model_for=_model_factory(fallback_for),
+            repository_memory=self.repository_memory,
         )
-        self.workspaces = WorkspaceManager(settings=settings, database=database, store=store, safety=self._safety)
         self._runtimes: dict[str, SandboxRuntime] = {}
         self._pending: dict[str, _Pending] = {}
 
@@ -279,12 +289,6 @@ class SessionManager:
         except TimeoutError as exc:
             raise WorkspaceError("等待代码工作区超时") from exc
 
-    async def capture_restart_recovery(self, session: Session) -> str | None:
-        runtime = self._runtimes.get(session.public_id)
-        if runtime is None:
-            return None
-        return await self.workspaces.capture_restart_recovery(session, runtime)
-
     def get_agent(
         self, runtime: SandboxRuntime | Workspace, session: Session, profile: AgentProfile
     ) -> CompiledStateGraph:
@@ -306,7 +310,7 @@ class SessionManager:
             if isinstance(getattr(backend, "default", None), OpenSandboxBackend):
                 backend = build_composite_backend(
                     OpenSandboxBackend(runtime.sandbox, safety=self._safety, cwd=settings.sandbox_project_dir),
-                    self._store, settings.memories_prefix,
+                    self._store,
                 )
             runtime = SandboxRuntime(runtime.sandbox, backend, getattr(runtime, "credential_version", 0))
         main_context = MiddlewareContext(
@@ -322,7 +326,6 @@ class SessionManager:
         main_skill_role = main_context.skill_role
         needs_repository = main_context.needs_repository
         task = workspace_task(runtime)
-        repo_dir = task.repo_dir if task else None
         binding_id = task.session_repo_id if task else None
         script_runner = build_script_runner(settings)
         preference_tools = (
@@ -359,13 +362,12 @@ class SessionManager:
             session,
             runtime,
             form=profile.form,
-            review_only=profile.review_only,
+            repository_memory=getattr(self, "repository_memory", None),
             database=self._db,
             audit_thread_id=SessionManager.thread_id(session),
             audit_checkpointer=self._checkpointer,
             temporary_credentials=getattr(self, "_temporary_credentials", None),
             store=self._store,
-            # 规划阶段由工具注册表排除交接出口。
             handoff=HandoffContext(
                 manager=self,
                 settings=settings,
@@ -384,8 +386,8 @@ class SessionManager:
         if profile.can_deliver or profile.form == QA_FORM:
             main_tools.extend(artifact_tools)
         sandbox_backend = getattr(runtime.backend, "default", None)
-        main_uses_credentials = profile.form in (QA_FORM, ORCHESTRATE_FORM) and not profile.review_only
-        coder_uses_credentials = "coder" in profile.subagents and not profile.review_only
+        main_uses_credentials = profile.form in (QA_FORM, ORCHESTRATE_FORM)
+        coder_uses_credentials = "coder" in profile.subagents
         credential_tools = []
         temporary_credentials = getattr(self, "_temporary_credentials", None)
         if (
@@ -403,8 +405,9 @@ class SessionManager:
                     settings.sandbox_project_dir if profile.form == QA_FORM
                     else workspace_directory(settings, session, runtime)
                 ),
+                qa_read_only=profile.form == QA_FORM,
             ))
-            if temporary_credentials is not None and profile.form == ORCHESTRATE_FORM and not profile.review_only:
+            if temporary_credentials is not None and profile.form == ORCHESTRATE_FORM:
                 main_tools.append(build_invalidate_task_env_tool(
                     database=self._db, session_id=session.db_id, user_id=user_id,
                     session_repo_id=binding_id,
@@ -415,8 +418,8 @@ class SessionManager:
                 role: build_subagent_tools(
                     role, settings, self._web_search, self._fetch_url,
                     session, runtime, database=self._db,
-                    review_only=profile.review_only,
                     store=self._store,
+                    repository_memory=getattr(self, "repository_memory", None),
                     assigned_skill_script=assigned_script_tool(role),
                 ) + preference_tools
                 + (artifact_tools if role in {"coder", "reviewer"} else [])
@@ -425,7 +428,6 @@ class SessionManager:
             },
             model_for=lambda role: self._model_for(role, user_id),
             middleware_for=middleware_for,
-            review_only=profile.review_only,
         )
         agent = build_agent(
             model=main_model,
@@ -436,14 +438,7 @@ class SessionManager:
             system_prompt=build_main_prompt(
                 session.repo_url if not needs_repository else "本轮未指定",
                 form=profile.form, settings=settings,
-                review_only=profile.review_only,
                 session_id=session.public_id,
-            ) + (
-                f"\n本轮唯一可写 Git 工作区：{repo_dir}。"
-                "不要切换到其他目录、仓库或分支；Git 任务与 PR 必须使用本轮绑定的工作区。"
-                if repo_dir else
-                "\n本轮尚未绑定仓库。规划时可列出会话仓库并给步骤指定归属；"
-                "用 listPlanRepositories 获取仓库绑定 ID；需要操作或查看仓库时，用 openWorkTask 绑定对应仓库。" if needs_repository else ""
             ),
             middleware=get_middleware(main_context),
             subagents=subagents,
@@ -556,7 +551,6 @@ class SessionManager:
             backend = build_composite_backend(
                 OpenSandboxBackend(sandbox, safety=self._safety),
                 self._store,
-                self._settings.memories_prefix,
             )
 
             # 回填 sandbox_id / 卷名：既是「下次优先重连」的依据，也是删会话时的回收线索
@@ -612,7 +606,7 @@ class SessionManager:
 
     def _runtime_inputs(
         self, session: Session, *, workspace_id: str
-    ) -> tuple[list[Any] | None, dict[str, str]]:
+    ) -> tuple[list[Any], dict[str, str]]:
         """建/重连沙箱的入参：工作区卷（按 workspace_id 挂载，重建可复用）+ 环境变量。
 
         环境变量里带沙箱 git 凭据：git 经 GIT_ASKPASS 取（脚本由 provider 推入），令牌
@@ -621,19 +615,15 @@ class SessionManager:
         Maven 本地仓库另挂一个缓存卷（``/ai_coding/.m2``）：默认跨会话共享，让「每次构建
         都重新下依赖」变成最多只下一次（见 ``sandbox/volumes.py``）。
         """
-        volumes: list[Any] = []
-        if self._settings.sandbox_volume_enabled:
-            from ai_coding_harness.sandbox.volumes import (
-                build_maven_cache_volume,
-                build_workspace_volume,
-            )
+        from ai_coding_harness.sandbox.volumes import (
+            build_maven_cache_volume,
+            build_workspace_volume,
+        )
 
-            volume = build_workspace_volume(self._settings, workspace_id)
-            if volume is not None:
-                volumes.append(volume)
-            cache = build_maven_cache_volume(self._settings, workspace_id)
-            if cache is not None:
-                volumes.append(cache)
+        volumes = [build_workspace_volume(self._settings, workspace_id)]
+        cache = build_maven_cache_volume(self._settings, workspace_id)
+        if cache is not None:
+            volumes.append(cache)
         env = {
             "GIT_ASKPASS": self._settings.git_askpass_path,
             "GIT_TERMINAL_PROMPT": "0",
@@ -642,7 +632,7 @@ class SessionManager:
         env[self._settings.sandbox_git_token_env] = token
         env[self._settings.sandbox_git_username_env] = username
         env["HARNESS_SESSION_ID"] = workspace_id
-        return (volumes or None), env
+        return volumes, env
 
     async def release_workspace(self, public_id: str, sandbox_id: str | None) -> None:
         """Stop the old sandbox before committing a workspace handoff."""

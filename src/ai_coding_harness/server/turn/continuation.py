@@ -11,6 +11,7 @@ from ai_coding_harness.agent.handoff_state import HandoffState
 from ai_coding_harness.agent.plan_state import PlanState
 from ai_coding_harness.agent.pr_state import PrState
 from ai_coding_harness.agent.skill_snapshot import SkillSnapshot
+from ai_coding_harness.agent.todo_state import TodoBindings
 from ai_coding_harness.agent.turn_context import (
     TurnAccounting,
     TurnContext,
@@ -41,7 +42,7 @@ class TurnContinuation:
             pr_refs=details.get("pr_refs"),
             stream={
                 name: details[name]
-                for name in ("text", "parts", "run_events", "usage")
+                for name in ("text", "parts", "run_events", "usage", "todo_state")
                 if name in details
             },
         )
@@ -52,21 +53,39 @@ class TurnContinuation:
         context: TurnContext,
         collector: TurnStreamCollector,
         terms: tuple[str, ...],
+        *,
+        approval_id: str | None = None,
     ) -> TurnContinuation:
-        task = context.task
+        if approval_id is None:
+            checkpoint = context.task.checkpoint() if context.task else None
+        else:
+            checkpoint = context.approval_checkpoint(approval_id)
         plan, pr = context.plan, context.pr
         result = collector.snapshot()
         guard_fields = context.guard.checkpoint()
         validation_version = guard_fields.pop("validation_version")
         return cls(
             state={
+                "binding_version": context.binding_version,
+                "graph_version": context.binding_version,
+                "binding_mode": "direct",
+                "retry_scope": context.retry_scope,
                 "intent_context": {
                     "previous_intent": context.request.previous_intent,
                     "dialogue": [dict(item) for item in context.request.dialogue],
                 },
                 **plan.checkpoint(),
                 **pr.checkpoint(),
-                "task_context": task.checkpoint() if task else None,
+                "task_context": checkpoint,
+                "opened_task_id": context.task_id,
+                "open_receipts": context.binding_receipts,
+                "pull_sync": context.pull_sync,
+                "repository_pr": {
+                    str(key): {**state.checkpoint(), "refs": state.refs, "runtime_state": {
+                        "review_id": state.review_id, "review_payload": state.review_payload,
+                    }}
+                    for key, state in context.repository_pr.items()
+                },
                 "intent_usage": dict(context.accounting.intent_usage),
                 "calls_by_role": dict(context.accounting.calls_by_role),
                 "counted_tool_calls": sorted(context.accounting.counted_tool_calls),
@@ -77,17 +96,24 @@ class TurnContinuation:
                     "review_payload": pr.review_payload,
                     "expired_credential_names": context.expired_credential_names,
                     "awaiting_plan_confirmation_id": plan.awaiting_confirmation_id,
-                    "work_target_binding_failed": context.binding_failed,
                     "validation_version": validation_version,
                     "skill_snapshot": context.skills.checkpoint(),
+                    "preference_reads": context.preferences.checkpoint(),
+                    "todo_bindings": context.todo_bindings.checkpoint(),
+                    "memory_refresh": context.memory_refresh.checkpoint(),
+                    "manual_memory_target": context.memory_refresh.manual_target,
                 },
             },
             pr_refs=pr.refs,
             stream={
                 "text": result.text,
-                "parts": _redacted_parts(result.parts, terms),
+                "parts": _redacted_parts([
+                    *({"kind": "progress_text", "content": item} for item in getattr(result, "progress", ())),
+                    *result.parts,
+                ], terms),
                 "run_events": result.run_events,
                 "usage": collector.run_log.usage_snapshot(),
+                "todo_state": getattr(collector, "todo_checkpoint", dict)(),
             },
         )
 
@@ -98,36 +124,51 @@ class TurnContinuation:
             **self.stream,
         }
 
-    @property
-    def binding_failed(self) -> bool:
-        return bool((self.state.get("runtime_state") or {}).get("work_target_binding_failed"))
+    def _binding_version(self) -> int:
+        version = self.state.get("binding_version", 2)
+        if type(version) is not int or version != 2:
+            raise ValueError("审批工作区版本不受支持，请重新发起请求。")
+        if "graph_version" in self.state or "binding_mode" in self.state:
+            mode = "direct"
+            graph = self.state.get("graph_version")
+            if type(graph) is not int or graph != version or self.state.get("binding_mode") != mode:
+                raise ValueError("审批图版本与工作区绑定方式不匹配，请重新发起请求。")
+        return version
 
     def workspace_checkpoint(self) -> dict[str, Any]:
         """Return untrusted identifiers, never an executable TaskContext."""
+        version = self._binding_version()
+        if version == 2 and "task_context" not in self.state:
+            raise ValueError("审批缺少工作区快照，请重新发起请求。")
         if "task_context" in self.state:
             checkpoint = self.state["task_context"]
             if checkpoint is None:
                 return {}
             if not isinstance(checkpoint, dict) or not {"session_id", "session_repo_id", "task_id"} <= checkpoint.keys():
                 raise ValueError("审批缺少任务绑定信息。")
+            if version == 2:
+                required = {"operation", "plan_id", "pr_number", "pull_request_id", "branch", "base_ref"}
+                if checkpoint.get("operation") == "repair":
+                    required.update({"review_id", "submission_id", "reviewed_sha", "progress_sha"})
+                if not required <= checkpoint.keys():
+                    raise ValueError("审批工作区快照不完整，请重新发起请求。")
             return dict(checkpoint)
-        # Older approvals split the binding between runtime_state and the tool response.
-        runtime = self.state.get("runtime_state") or {}
-        payload = self.state.get("work_task_payload") or {}
-        if not isinstance(runtime, dict) or not isinstance(payload, dict):
-            raise ValueError("审批任务信息无效。")
-        result = {key: payload[key] for key in (
-            "session_id", "session_repo_id", "task_id", "plan_id", "pull_request_id", "branch", "base_ref",
-        ) if key in payload}
-        for key, old in (("task_id", "work_task_id"), ("session_repo_id", "execution_session_repo_id"),
-                         ("plan_id", "execution_plan_id"), ("pr_number", "execution_pr_number")):
-            if runtime.get(old) is not None:
-                if key in result and result[key] != runtime[old]:
-                    raise ValueError("审批任务信息不一致。")
-                result[key] = runtime[old]
-        if result:
-            result["operation"] = "deliver" if runtime.get("delivery_only") else "resume"
-        return result
+        return {}
+
+    def repository_states(self, session: Session) -> dict[int, PrState]:
+        states = {
+            int(key): PrState.restore(value, value.get("refs"))
+            for key, value in self.state.get("repository_pr", {}).items()
+        }
+        for key, state in states.items():
+            repository_id = session.get_repository(key).repository_id
+            if any(rid != repository_id for rid, _ in (
+                state.review_targets.keys() | state.reports.keys() | state.deliveries.keys()
+            )):
+                raise ValueError("审查或交付仓库已变化。")
+            if state.reports.keys() - state.review_targets.keys():
+                raise ValueError("缺少对应审查快照。")
+        return states
 
     def restore_context(
         self, session: Session, runtime: SandboxRuntime | Workspace, *, message: str,
@@ -146,15 +187,32 @@ class TurnContinuation:
         request = TurnRequest(**(saved.get("intent_context") or {}))
         request.message = message
         context = TurnContext(session, runtime, request, accounting)
+        context.binding_version = self._binding_version()
+        context.retry_scope = saved.get("retry_scope") or context.retry_scope
         context.expired_credential_names = {
             key: list(names) for key, names in runtime_state.get("expired_credential_names", {}).items()
         }
-        context.binding_failed = self.binding_failed
+        opened_id = saved.get("opened_task_id")
+        if opened_id is not None:
+            if type(opened_id) is not int or opened_id <= 0 or context.task_id not in (None, opened_id):
+                raise ValueError("审批对应任务编号不一致。")
+            context.task_id = opened_id
+        context.binding_receipts = dict(saved.get("open_receipts", {}))
+        context.pull_sync = {int(rid): result for rid, result in saved.get("pull_sync", {}).items()}
         context.guard = GuardState.restore({
             **saved, "validation_version": runtime_state.get("validation_version", ""),
         })
         context.handoff = HandoffState.restore(saved)
         context.plan = PlanState.restore(saved)
         context.pr = PrState.restore(saved, self.pr_refs)
+        context.repository_pr = self.repository_states(session)
         context.skills = SkillSnapshot.restore(runtime_state.get("skill_snapshot"))
+        context.preferences.restore(runtime_state.get("preference_reads"))
+        context.todo_bindings = TodoBindings.restore(runtime_state.get("todo_bindings"))
+        manual_target = runtime_state.get("manual_memory_target")
+        if runtime_state.get("memory_refresh") or manual_target is not None:
+            repositories = {binding.repository_id for binding in session.repositories.values()}
+            context.memory_refresh.restore(runtime_state.get("memory_refresh"), repositories)
+            if type(manual_target) is int and manual_target in repositories:
+                context.memory_refresh.manual_target = manual_target
         return context

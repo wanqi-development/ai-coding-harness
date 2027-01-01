@@ -6,7 +6,7 @@ from sqlalchemy import select
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from ai_coding_harness.db.models import RepositoryIdentity, SessionRepository
+from ai_coding_harness.db.models import AgentSession, RepositoryIdentity, SessionRepository, User
 
 
 @dataclass(frozen=True)
@@ -25,6 +25,23 @@ class RepositoryBinding:
     @property
     def checkout_subdir(self) -> str:
         return f"repos/repo-{self.repository_id}"
+
+
+async def has_repository_access(db, session, binding, *, lock=False):
+    query = (
+        select(SessionRepository.id)
+        .join(AgentSession, AgentSession.id == SessionRepository.session_id)
+        .join(User, User.id == AgentSession.user_id)
+        .join(RepositoryIdentity, RepositoryIdentity.id == SessionRepository.repository_id)
+        .where(
+            AgentSession.id == session.db_id, AgentSession.user_id == session.user_id,
+            AgentSession.status == "active", User.is_active.is_(True), SessionRepository.id == binding.id,
+            SessionRepository.repository_id == binding.repository_id,
+            RepositoryIdentity.platform == binding.platform,
+            RepositoryIdentity.owner_key == binding.owner, RepositoryIdentity.name_key == binding.name,
+        )
+    )
+    return await db.scalar(query.with_for_update(read=True) if lock else query) is not None
 
 
 def repository_index(bindings: tuple[RepositoryBinding, ...]) -> dict[int, RepositoryBinding]:

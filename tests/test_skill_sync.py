@@ -195,7 +195,7 @@ async def test_main_graphs_share_one_batch_and_only_expose_assigned_skills(monke
     entries, _ = json.loads(sandbox.write_file.call_args.args[1])
     assert len(entries) == 3 and entries[-1][1].endswith("/drafts/work/draft")
     for role, expected in [("qa", ["read"]), ("coder", ["build"]), ("planner", [])]:
-        state = await RoleSkillsMiddleware(None, "/skills", role).abefore_agent({}, runtime, {})
+        state = await RoleSkillsMiddleware(None, "/skills", role, database=None).abefore_agent({}, runtime, {})
         assert [item["name"] for item in state["skills_metadata"]] == expected
 
 
@@ -239,7 +239,7 @@ async def test_resume_failure_clears_stale_checkpoint_prompt_and_does_not_retry(
     assert any(record.exc_info and "Skill 同步失败" in record.message for record in caplog.records)
     assert not turn.skills.versions and turn.skills.initialized
     request = ModelRequest(model=None, messages=[], runtime=runtime, state={"skills_metadata": old})
-    prompt = RoleSkillsMiddleware(None, "/skills", "qa").modify_request(request).system_message.text
+    prompt = RoleSkillsMiddleware(None, "/skills", "qa", database=None).modify_request(request).system_message.text
     assert "当前没有可用技能" in prompt and "removed" not in prompt
 
 

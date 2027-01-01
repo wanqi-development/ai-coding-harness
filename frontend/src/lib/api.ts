@@ -326,19 +326,9 @@ export interface FileChange {
   added: number
   deleted: number
   status: string
-  /** 点开之后才有：这个文件的 diff 正文（服务端已脱敏，可能被截断） */
-  diff?: string
-  /** 加载状态或失败原因（没点开过就是空） */
-  diffState?: string
-  diffTruncated?: boolean
 }
 
-/**
- * 这一轮改了什么（**建成 PR 才有**）。
- *
- * 数据源是宿主机上那份代码缓存（`repo_cache`），`base...head` 两支来自 `create_pr` 的入参 ——
- * 与沙箱是否还在无关，所以沙箱被回收之后这些 diff 照样点得开。
- */
+/** PR 资源详情返回的文件差异。 */
 export interface ChangesInfo {
   session_repo_id?: number
   base: string
@@ -381,12 +371,7 @@ export interface PlanInfo {
   title: string | null
   status: string
   steps: PlanStep[]
-  /**
-   * 方案全文（Markdown）：聊天里那条「方案」链接点开就地展开的就是它。
-   *
-   * 后端把它同时放进 SSE 的 `plan` 帧与 `type='plan'` 的记录里，所以实时与刷新后
-   * 拿到的是同一份数据，前端不必再补一次请求。
-   */
+  /** 最新方案接口返回的 Markdown 正文。 */
   content?: string | null
   updated_at: string
 }
@@ -425,15 +410,8 @@ export interface ReviewInfo {
   findings: ReviewFinding[]
 }
 
-/**
- * 仓库记忆（StoreBackend 上那份 Markdown）。
- *
- * `content` 为 null ＝ 这个仓库**还没写过**记忆 —— 与「写过一个空文件」是两件事，
- * 面板据此显示空态而不是一片空白。
- */
-export interface MemorySnapshot {
-  path: string
-  content: string | null
+/** 只读发布快照。无正文时结合 status 和 notice 区分空态、冲突和暂不可用。 */
+export interface MemorySnapshot extends MemoryDocumentSnapshot {
   documents: MemoryDocumentRef[]
 }
 
@@ -445,7 +423,12 @@ export interface MemoryDocumentRef {
 
 export interface MemoryDocumentSnapshot {
   path: string
-  content: string
+  status: 'empty' | 'initializing' | 'ready' | 'refreshing' | 'stale' | 'conflict' | 'unavailable'
+  notice: string
+  base_ref: string | null
+  commit_sha: string | null
+  refreshed_at: string | null
+  content: string | null
 }
 
 /** 一条 PR（平台差异后端已归一）。`state` 是状态码，中文标签由前端映射。 */
@@ -469,6 +452,7 @@ export interface PullList {
 
 /** 一条待办：文本 + 状态（pending | in_progress | completed）。 */
 export interface TodoItem {
+  id?: string
   content: string
   status: string
   /** 子任务（子智能体自己那份清单），只有主项才有 */
@@ -574,11 +558,10 @@ export interface ChatEvent {
     | 'progress_text'
     | 'tool'
     | 'todos'
-    | 'plan'
-    | 'plan_closed'
+    | 'plan_changed'
+    | 'memory_changed'
     | 'review'
     | 'usage'
-    | 'changes'
     | 'clarification'
     | 'interrupt'
     | 'run'
@@ -587,6 +570,7 @@ export interface ChatEvent {
   content?: string
   run_id?: string
   cancelled?: boolean
+  paused?: boolean
   name?: string
   /**
    * `reasoning` 帧：产出这段思考的角色（`main` / `planner` / `coder` / `reviewer`）。
@@ -596,7 +580,8 @@ export interface ChatEvent {
   /** `todos` 帧：**整棵**待办树的全量内容（每次都是整体替换，不是增量） */
   items?: TodoItem[]
   error?: string
-  plan?: PlanInfo
+  change_id?: string
+  repository_id?: number
   plan_id?: number
   review?: ReviewInfo
   clarification?: ClarificationInfo
@@ -609,11 +594,6 @@ export interface ChatEvent {
    */
   usage?: UsageDetail
   record_id?: number
-  /**
-   * `changes` 帧：这一轮**建成 PR** 时下发的「改了哪些文件」（在本地那份代码缓存里算的）。
-   * 与 `usage` 一样贴在回复末尾：一条消息的**属性**，不是一段内容。
-   */
-  changes?: ChangesInfo
   /** `run` 帧：handoff 内层事件，用 run_id / parent_run_id 挂在 run 树上。 */
   run?: RunTrace
 }
@@ -811,10 +791,11 @@ export async function getMemoryDocument(
   id: string,
   path: string,
   repositoryId?: number,
-): Promise<MemoryDocumentSnapshot> {
+): Promise<MemoryDocumentSnapshot | null> {
   const query = new URLSearchParams({ path })
   if (repositoryId !== undefined) query.set('session_repo_id', String(repositoryId))
   const r = await fetch(`/sessions/${id}/memory/document?${query}`)
+  if (r.status === 404) return null
   if (!r.ok) throw new Error(await errorDetail(r, `记忆文档加载失败：${r.status}`))
   return r.json()
 }
@@ -1223,24 +1204,19 @@ export async function subscribeExecution(
 ): Promise<Response> {
   const params = new URLSearchParams({ after: String(after), execution_id: executionId })
   for (;;) {
-    const resp = await fetch(`/chat/${id}/stream?${params}`, { signal })
+    signal?.throwIfAborted()
+    const resp = await fetchStream(`/chat/${id}/stream?${params}`, signal)
     if (resp.status === 425) {
-      await new Promise<void>((resolve, reject) => {
-        const abort = () => {
-          clearTimeout(timer)
-          reject(new DOMException('Aborted', 'AbortError'))
-        }
-        const timer = setTimeout(() => {
-          signal?.removeEventListener('abort', abort)
-          resolve()
-        }, 2000)
-        if (signal?.aborted) abort()
-        else signal?.addEventListener('abort', abort, { once: true })
-      })
+      await streamDelay(2000, signal)
       continue
     }
     if (resp.status === 410) throw new StreamExpired()
-    if (!resp.ok || !resp.body) throw new Error(`接回本轮失败：${resp.status}`)
+    if (!resp.ok || !resp.body) throw new StreamRequestError(resp.status)
+    const responseExecutionId = resp.headers.get('X-Execution-ID')
+    if (responseExecutionId && responseExecutionId !== executionId) {
+      await resp.body.cancel()
+      throw new Error('输出流所属执行不匹配')
+    }
     return resp
   }
 }
@@ -1443,18 +1419,138 @@ export async function getRepoFile(id: string, ref: string, path: string, repoId?
  */
 class StreamExpired extends Error {}
 
+class StreamRequestError extends Error {
+  readonly status: number
+  constructor(status: number) {
+    super(`接回本轮失败：${status}`)
+    this.status = status
+  }
+  get retryable() { return this.status === 0 || this.status >= 500 || this.status === 425 || this.status === 429 }
+}
+
+export interface ExecutionSnapshot {
+  run_id: string
+  execution_id: string
+  last_seq: number | null
+  status: string
+  done: boolean
+  record: RecordItem | null
+  events: ChatEvent[]
+}
+
+type SnapshotHandler = (snapshot: ExecutionSnapshot) => void | Promise<void>
+
+function retryableStreamError(error: unknown): boolean {
+  return error instanceof StreamRequestError && error.retryable
+}
+
+async function fetchStream(url: string, signal?: AbortSignal): Promise<Response> {
+  try {
+    const response = await fetch(url, { signal, cache: 'no-store' })
+    signal?.throwIfAborted()
+    return response
+  } catch (error) {
+    if (error instanceof TypeError && !signal?.aborted) throw new StreamRequestError(0)
+    throw error
+  }
+}
+
+function streamDelay(milliseconds: number, signal?: AbortSignal): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const abort = () => {
+      clearTimeout(timer)
+      signal?.removeEventListener('abort', abort)
+      reject(new DOMException('Aborted', 'AbortError'))
+    }
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', abort)
+      resolve()
+    }, milliseconds)
+    if (signal?.aborted) abort()
+    else signal?.addEventListener('abort', abort, { once: true })
+  })
+}
+
+/** Load an aligned snapshot before subscribing. A durable-only snapshot is polled until the run ends. */
+export async function openExecutionStream(
+  id: string,
+  executionId: string,
+  onSnapshot: SnapshotHandler,
+  signal?: AbortSignal,
+  expectedRunId?: string | null,
+  retryMilliseconds = 500,
+): Promise<Response | null> {
+  let attempt = 0
+  for (;;) {
+    signal?.throwIfAborted()
+    try {
+      const result = await fetchStream(`/chat/${id}/snapshot?execution_id=${encodeURIComponent(executionId)}`, signal)
+      if (result.status === 410) return null
+      if (!result.ok) throw new StreamRequestError(result.status)
+      const snapshot = await result.json().catch((error) => {
+        if (error instanceof TypeError && !signal?.aborted) throw new StreamRequestError(0)
+        throw error
+      }) as ExecutionSnapshot
+      if (snapshot.execution_id !== executionId || !snapshot.run_id ||
+          (expectedRunId && snapshot.run_id !== expectedRunId) ||
+          (snapshot.last_seq !== null && (!Number.isSafeInteger(snapshot.last_seq) || snapshot.last_seq < 0))) {
+        throw new Error('快照与当前执行不匹配')
+      }
+      expectedRunId ??= snapshot.run_id
+      signal?.throwIfAborted()
+      await onSnapshot(snapshot)
+      signal?.throwIfAborted()
+      const headers = new Headers({ 'X-Run-ID': snapshot.run_id, 'X-Execution-ID': executionId,
+        'X-Stream-After': String(snapshot.last_seq ?? 0) })
+      if (snapshot.done) {
+        const paused = snapshot.status === 'paused' || snapshot.events.some((event) =>
+          event.type === 'interrupt' || (event.type === 'done' && event.paused))
+        const cancelled = snapshot.status === 'cancelled' ||
+          snapshot.events.some((event) => event.type === 'done' && event.cancelled)
+        return new Response(`data: ${JSON.stringify({ type: 'done', paused,
+          cancelled })}\n\n`, { headers })
+      }
+      if (snapshot.last_seq === null) {
+        await streamDelay(Math.max(retryMilliseconds, 2000), signal)
+        continue
+      }
+      const response = await subscribeExecution(id, executionId, snapshot.last_seq, signal)
+      const responseRunId = response.headers.get('X-Run-ID')
+      if (responseRunId && responseRunId !== snapshot.run_id) {
+        await response.body?.cancel()
+        throw new Error('输出流与快照所属轮次不匹配')
+      }
+      const responseHeaders = new Headers(response.headers)
+      headers.forEach((value, key) => responseHeaders.set(key, value))
+      return new Response(response.body, { status: response.status, headers: responseHeaders })
+    } catch (error) {
+      if (signal?.aborted) throw error
+      if (!(error instanceof StreamExpired) && !retryableStreamError(error)) throw error
+      await streamDelay(Math.min(retryMilliseconds * 2 ** Math.min(attempt++, 4), 5000), signal)
+    }
+  }
+}
+
 async function readStream(
   resp: Response,
   onEvent: (ev: ChatEvent) => void,
   cursor: { last: number },
+  signal?: AbortSignal,
 ): Promise<boolean> {
   const reader = resp.body!.getReader()
+  const abort = () => { void reader.cancel().catch(() => {}) }
+  signal?.addEventListener('abort', abort, { once: true })
   const decoder = new TextDecoder()
   let buf = ''
   let sawDone = false
   try {
     for (;;) {
-      const { done, value } = await reader.read()
+      signal?.throwIfAborted()
+      const { done, value } = await reader.read().catch((error) => {
+        if (error instanceof TypeError && !signal?.aborted) throw new StreamRequestError(0)
+        throw error
+      })
+      signal?.throwIfAborted()
       if (done) break
       buf += decoder.decode(value, { stream: true })
       // SSE 换行可能是 \n 或 \r\n（sse-starlette 默认 \r\n），两者都兼容
@@ -1471,15 +1567,16 @@ async function readStream(
         }
         if (!dataLines.length) continue
         if (eventName === 'stream_expired') throw new StreamExpired()
+        if (eventName === 'stream_unavailable') throw new StreamRequestError(503)
         if (id && id <= cursor.last) continue
-        if (id) cursor.last = id
+        if (id && id !== cursor.last + 1) throw new StreamExpired()
         const raw = dataLines.join('\n')
         if (!raw) continue
         let obj: any
         try {
           obj = JSON.parse(raw)
         } catch {
-          continue
+          throw new StreamExpired()
         }
         if (eventName === 'error') onEvent({ type: 'error', error: obj.error ?? 'unknown' })
         else {
@@ -1487,9 +1584,13 @@ async function readStream(
           if (ev.type === 'done') sawDone = true
           onEvent(ev)
         }
+        if (id) cursor.last = id
+        if (sawDone) return true
       }
     }
   } finally {
+    signal?.removeEventListener('abort', abort)
+    await reader.cancel().catch(() => {})
     reader.releaseLock()
   }
   return sawDone
@@ -1499,48 +1600,66 @@ async function readStream(
  * 读一条流；只有收到 `done` 才算成功结束。审批暂停结束的是当前订阅，等用户确认后由新的流继续。
  *
  * 长任务可能被代理或连接层以**正常 EOF** 截断。此时 `reader.read()` 不会抛错，
- * 但本轮并没有完成；必须带着游标再接一次。两次都拿不到 `done` 时返回 false，
- * 由调用方用持久化记录兜底，不能把半截流当完成。
+ * 但本轮并没有完成。按最后成功应用的帧号重连，缺帧则重新取得快照。
  */
 export async function consumeStream(
   id: string,
   first: Response,
   onEvent: (ev: ChatEvent) => void,
   signal?: AbortSignal,
+  options: { onSnapshot?: SnapshotHandler; retryMilliseconds?: number } = {},
 ): Promise<boolean> {
-  const cursor = { last: 0 }
+  const cursor = { last: Number(first.headers.get('X-Stream-After')) || 0 }
   const executionId = first.headers.get('X-Execution-ID')
+  const runId = first.headers.get('X-Run-ID')
   let resp = first
   let awaitingInterrupt = false
   const handleEvent = (event: ChatEvent) => {
     if (event.type === 'interrupt' && event.interrupt) awaitingInterrupt = true
     onEvent(event)
   }
-  const resume = async () => {
-    if (!executionId) return null
+  let expired = false
+  let attempt = 0
+  for (;;) {
+    signal?.throwIfAborted()
     try {
-      return await subscribeExecution(id, executionId, cursor.last, signal)
-    } catch (error) {
-      if (error instanceof StreamExpired) return null
-      throw error
-    }
-  }
-  for (let attempt = 0; ; attempt++) {
-    try {
-      if (await readStream(resp, handleEvent, cursor)) return true
+      const before = cursor.last
+      if (await readStream(resp, handleEvent, cursor, signal)) return true
+      if (cursor.last > before) attempt = 0
     } catch (e) {
-      if (e instanceof StreamExpired || awaitingInterrupt) return false
-      // 用户自己点的终止：本地主动断的，不是传输故障 —— 再重连一次就白跑一个请求
       if (signal?.aborted) throw e
-      if (attempt >= 1) throw e
-      const next = await resume()
-      if (!next) return false
-      resp = next
-      continue
+      if (awaitingInterrupt) return false
+      expired = e instanceof StreamExpired
+      if (!expired && !retryableStreamError(e)) throw e
     }
-    if (awaitingInterrupt || attempt >= 1) return false
-    const next = await resume()
-    if (!next) return false
-    resp = next
+    if (awaitingInterrupt || !executionId || (expired && !options.onSnapshot)) return false
+    for (;;) {
+      signal?.throwIfAborted()
+      try {
+        if (expired && options.onSnapshot) {
+          const next = await openExecutionStream(id, executionId, options.onSnapshot, signal, runId,
+            options.retryMilliseconds)
+          if (!next) return false
+          cursor.last = Number(next.headers.get('X-Stream-After')) || 0
+          resp = next
+          expired = false
+        } else {
+          await streamDelay(Math.min((options.retryMilliseconds ?? 500) * 2 ** Math.min(attempt++, 4), 5000), signal)
+          resp = await subscribeExecution(id, executionId, cursor.last, signal)
+          const responseRunId = resp.headers.get('X-Run-ID')
+          if (runId && responseRunId && responseRunId !== runId) {
+            await resp.body?.cancel()
+            throw new Error('输出流所属轮次不匹配')
+          }
+        }
+        break
+      } catch (error) {
+        if (signal?.aborted) throw error
+        if (error instanceof StreamExpired) {
+          if (!options.onSnapshot) return false
+          expired = true
+        } else if (!retryableStreamError(error)) throw error
+      }
+    }
   }
 }

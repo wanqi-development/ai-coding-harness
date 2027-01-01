@@ -6,11 +6,12 @@ import uuid
 from contextlib import asynccontextmanager
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
-from ai_coding_harness.agent.turn_context import TurnRequest
+from ai_coding_harness.agent.turn_context import TurnAccounting, TurnRequest
 from ai_coding_harness.config import Settings
 from ai_coding_harness.db import Base, dao
 from ai_coding_harness.db.models import (
@@ -155,6 +156,35 @@ async def test_default_intent_context_includes_the_sixth_complete_round(
     assert "[助手] 方案 #10 执行到第 2 步时中断" in prompt
     assert "[助手] 回答 7" in prompt
     assert "本轮消息：按之前说的从第 2 步继续" in prompt
+
+
+async def test_retry_uses_only_last_safe_progress_for_classification(tmp_path, monkeypatch):
+    async with _database(tmp_path) as (db, session_id):
+        goal = "windows现在是正常的，PR也已经合并了"
+        await _add(db, session_id, "user", goal)
+        await _add(db, session_id, "assistant", "异常正文", extra={
+            "intent": "qa", "partial": True,
+            "error": {"type": "GraphRecursionError", "message": "异常详情"},
+            "parts": [
+                {"kind": "progress_text", "content": "早期进度"},
+                {"kind": "progress_text", "content": "核对 PR #3 并登记验收 example-private " + "补" * 410},
+                {"kind": "tool", "content": "工具正文"},
+            ],
+        })
+        service = TurnIntent(settings=Settings(_env_file=None, intent_llm_enabled=False), database=db)
+        context = await service.load_context(SimpleNamespace(db_id=session_id), terms=("example-private",))
+    classify = AsyncMock()
+    monkeypatch.setattr("ai_coding_harness.server.turn.intent.detect_intent", classify)
+    await service.detect("重试", context, accounting=TurnAccounting())
+    kwargs = classify.await_args.kwargs
+    assert kwargs["previous_intent"] == "qa"
+    assert context.dialogue == [{"role": "user", "content": goal}]
+    assert len(context.failed_progress) == 400
+    prompt = _user_prompt("重试", dialogue=kwargs["dialogue"])
+    assert goal in prompt and "核对 PR #3 并登记验收" in prompt
+    assert "GraphRecursionError" in prompt and "不代表完成或授权" in prompt
+    for hidden in ("example-private", "异常正文", "异常详情", "工具正文", "早期进度"):
+        assert hidden not in prompt
 
 
 async def test_turn_context_shares_session_and_recovers_after_one_failed_query(monkeypatch):

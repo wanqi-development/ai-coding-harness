@@ -13,7 +13,7 @@ from langchain.tools import ToolRuntime
 from langchain_core.messages import AIMessage
 from langchain_core.runnables.config import var_child_runnable_config
 
-from ai_coding_harness.agent.profiles import QA_FORM
+from ai_coding_harness.agent.profiles import ORCHESTRATE_FORM, QA_FORM, profile_for
 from ai_coding_harness.agent.turn_context import TurnContext, TurnRequest
 from ai_coding_harness.config import Settings
 from ai_coding_harness.tools.handoff import (
@@ -457,6 +457,53 @@ class TestFinalText:
         assert final_text({"messages": [_NotAi()]}) == ""
 
 
+async def test_handoff_retains_other_paused_workspace_across_rebuild(ambient, monkeypatch):
+    import json
+
+    from langgraph.errors import GraphInterrupt
+    from langgraph.types import Interrupt
+
+    from ai_coding_harness.agent.handoff_state import HandoffState
+    from ai_coding_harness.session.task_context import TaskContext
+
+    pauses = [Interrupt({"approval_id": key}, id=key) for key in ("a", "b")]
+
+    class Stream:
+        async def __aiter__(self):
+            for event in []:
+                yield event
+
+        async def interrupts(self):
+            return pauses
+
+    class Inner(_StreamingInner):
+        async def astream_events(self, *args, **kwargs):
+            return Stream()
+
+    def pause(payload):
+        if payload["approval_id"] == "a" and len(pauses) == 1:
+            return "allow"
+        raise GraphInterrupt((pauses[0],))
+
+    monkeypatch.setattr("ai_coding_harness.tools.handoff.interrupt", pause)
+    tool = build_handoff_tools(_context(Inner([], [])))[0]
+    context = ambient(TurnRequest(message="code"))
+    context.approval_tasks = {
+        key: TaskContext(1, index, f"/repo/{index}", task_id=3, operation="execute")
+        for index, key in enumerate(("a", "b"), 1)
+    }
+    with pytest.raises(GraphInterrupt):
+        await _call(tool, runtime=_runtime([]))
+    saved = json.loads(json.dumps(context.handoff.checkpoint()))
+    pauses.pop(0)
+    rebuilt = ambient(TurnRequest(message="code"))
+    rebuilt.handoff = HandoffState.restore(saved)
+    with pytest.raises(GraphInterrupt):
+        await _call(tool, runtime=_runtime([]))
+    assert rebuilt.approval_checkpoint("b")["session_repo_id"] == 2
+    assert rebuilt.approval_checkpoint("a") is None
+
+
 async def test_resume_nested_approval_replays_previous_answers_on_original_thread(ambient, monkeypatch):
     context = ambient(TurnRequest(message="继续"))
     context.handoff.count = 1
@@ -495,13 +542,98 @@ async def test_configured_handoff_limit_allocates_separate_threads(ambient):
     ]
 
 
-async def test_handoff_to_skill_manager_reuses_initialized_skills(ambient):
-    context = ambient(TurnRequest(message="管理技能"))
-    context.skills.initialized = True
-    inner = _Inner([AIMessage("已完成")])
-    ctx = _context(inner)
+async def test_handoff_excludes_skill_manager(ambient):
+    from pydantic import ValidationError
 
-    await _call(build_handoff_tools(ctx)[0], target_intent="skill-manager")
+    ctx = _context(_Inner([AIMessage("已完成")]))
+    with pytest.raises(ValidationError):
+        await _call(build_handoff_tools(ctx)[0], target_intent="skill-manager")
 
-    assert inner.context.skills is context.skills
-    assert inner.context.skills.initialized
+
+@pytest.mark.parametrize("streaming", [False, True])
+@pytest.mark.parametrize(("source", "target", "message", "notes"), [
+    pytest.param(
+        QA_FORM, "plan", "想做退款功能，支持哪些渠道还没确定",
+        "目标为新增退款。尚无方案和实施授权。待确认渠道。", id="qa-new-requirement",
+    ),
+    pytest.param(
+        QA_FORM, "coding", "退款接口返回 500，查原因，先别改",
+        "证据为退款接口 500。仓库 repo-1，只授权诊断，禁止修改和提交。", id="qa-project-diagnosis",
+    ),
+    pytest.param(
+        ORCHESTRATE_FORM, "plan", "修复吧",
+        "已定位独立新 Bug，尚无方案。复现为重复退款，先规划，不提交。", id="coding-new-bug",
+    ),
+    pytest.param(
+        ORCHESTRATE_FORM, "plan", "原方案 #84 增加部分退款验收",
+        "目标为方案 #84，任务 #16，分支 feature/refund，新增验收尚待确认。", id="coding-new-acceptance",
+    ),
+    pytest.param(
+        ORCHESTRATE_FORM, "qa", "为什么 Agent 没领取步骤，只解释原因",
+        "查询方案 #84 的平台执行记录，不重试、不修改步骤。", id="coding-platform-diagnosis",
+    ),
+])
+async def test_role_handoff_preserves_context_and_does_not_grant_task_binding(
+    ambient, streaming, source, target, message, notes,
+):
+    request = TurnRequest(
+        message=message,
+        dialogue=[{"role": "assistant", "content": "只处理当前目标，其他操作等待确认"}],
+    )
+    context = ambient(request)
+    inner = _StreamingInner([AIMessage("已核对当前目标")], []) if streaming else _Inner(
+        [AIMessage("已核对当前目标")],
+    )
+    ctx = _context(inner, form=source)
+    assert context.task is None
+
+    await _call(
+        build_handoff_tools(ctx)[0], target_intent=target,
+        reason="本轮目标属于目标形态职责", notes=notes,
+    )
+
+    assert ctx.manager.profiles == [profile_for(target)]
+    assert len(inner.payloads) == 1
+    text = inner.payloads[0]["messages"][0]["content"]
+    for required in (message, notes, request.dialogue[0]["content"]):
+        assert required in text
+    for required in (
+        "任务状态和权限以真实绑定及工具回执为准",
+        "交接不新增实施或交付授权",
+        "不派发仓库修改",
+        "独立新 Bug 修复须先规划",
+        "完成后收尾",
+    ):
+        assert required in text
+    assert context.task is None and inner.context.task is None
+    assert inner.context.request is request
+    assert context.handoff.count == 1
+
+async def test_handoff_restores_confirmed_todo_tree_and_rebuilds_runtime_aliases(ambient, monkeypatch):
+    from ai_coding_harness.core.stream import V3Translator
+    from ai_coding_harness.server.output_run_context import current_logical_run
+    from tests.test_todo_binding_stream import bind, child, feed
+
+    context = ambient(TurnRequest(message="继续"))
+    token = current_logical_run.set("run-1")
+    try:
+        trace = V3Translator(run_id="run-1")
+        feed(trace, bind(), child(text="先前委派"))
+        context.handoff.count = 1
+        context.handoff.approval = {
+            "tool_call_id": "handoff-call", "ordinal": 1, "intent": "coding",
+            "payload": {"approval_id": "first"}, "interrupt_id": "interrupt-1",
+            "todo_state": trace.checkpoint(),
+        }
+        monkeypatch.setattr("ai_coding_harness.tools.handoff.interrupt", lambda payload: "approved")
+        inner = _StreamingInner([AIMessage("已完成")], [
+            bind("call-b", "resumed-runtime"), child("resumed-runtime", "后续委派", "completed"),
+        ])
+        events = []
+        await _call(build_handoff_tools(_context(inner))[0], runtime=_runtime(events))
+        trees = [item["data"]["items"] for item in events if item["node_kind"] == "todos"]
+        kids = trees[-1][1]["children"]
+        assert [item["content"] for item in kids] == ["先前委派", "后续委派"]
+        assert len({item["id"] for item in kids}) == 2
+    finally:
+        current_logical_run.reset(token)

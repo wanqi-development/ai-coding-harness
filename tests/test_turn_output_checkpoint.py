@@ -4,11 +4,34 @@ from unittest.mock import AsyncMock, Mock, call
 
 import pytest
 
-from ai_coding_harness.server.output_run_context import current_logical_run
+from ai_coding_harness.server.output_run_context import current_logical_run, current_notice_writer
+from ai_coding_harness.server.run_frame_writer import QueuedRunOutput, RunFrameWriter
 from ai_coding_harness.server.turn.collector import TurnStreamCollector
 from ai_coding_harness.server.turn.output_checkpoint import TurnOutputCheckpoint
 from tests.turn_context import turn_context
 from tests.v3_events import text
+
+
+@pytest.mark.parametrize("saved", [7, None])
+async def test_workspace_notice_requires_persistence_and_live_flush(saved):
+    save = AsyncMock(return_value=saved)
+    checkpoint, context, _ = make_checkpoint(save=save)
+    checkpoint._interval = 60
+    buffer = SimpleNamespace(append=AsyncMock())
+    output = QueuedRunOutput(RunFrameWriter(buffer, "key", max_chars=100, flush_seconds=30))
+    token = current_notice_writer.set(output.notice)
+    checkpoint.start()
+    try:
+        assert await context.events.workspace_notice("notice") is bool(saved)
+        assert {"kind": "progress_text", "content": "notice"} in save.await_args.args[3]["parts"]
+        if saved:
+            buffer.append.assert_awaited_once_with("key", {"type": "progress_text", "content": "notice"})
+        else:
+            buffer.append.assert_not_awaited()
+    finally:
+        await checkpoint.stop()
+        current_notice_writer.reset(token)
+        await output.finish()
 
 
 def make_checkpoint(*, run_id="run-1", save, snapshot=None):
@@ -46,7 +69,7 @@ async def test_checkpoint_retries_unsaved_draft_and_forces_pause_after_deduplica
         for _ in range(3):
             await asyncio.wait_for(ticks.get(), timeout=2)
         assert save.await_args_list == [call(original_session, "run-1", "draft", extra, status="partial")] * 2
-        context.bind_workspace(rebound_session, context.runtime)
+        context.session = rebound_session
         await checkpoint.save_paused()
     finally:
         await checkpoint.stop()

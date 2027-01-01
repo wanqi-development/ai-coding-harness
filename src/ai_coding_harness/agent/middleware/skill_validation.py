@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 from collections.abc import Awaitable, Callable
 from typing import Any
 
@@ -14,6 +13,7 @@ from langgraph.types import Command
 from pydantic import ValidationError
 
 from ai_coding_harness.agent.middleware.base import MiddlewareProvider
+from ai_coding_harness.core.tool_errors import invalid_arguments
 from ai_coding_harness.tools.skill_args import SkillToolArgs
 
 
@@ -35,22 +35,8 @@ class SkillToolValidationMiddleware(AgentMiddleware, MiddlewareProvider):
         try:
             schema.model_validate(args)
         except ValidationError as exc:
-            fields = []
-            for error in exc.errors(
-                include_url=False, include_context=False, include_input=False
-            )[:8]:
-                location = error["loc"]
-                field = location[0] if location and location[0] in schema.model_fields else None
-                message = (
-                    "移除工具参数定义中未声明的字段"
-                    if error["type"] == "extra_forbidden" else error["msg"]
-                )
-                fields.append({"field": field, "message": message})
             return ToolMessage(
-                content=json.dumps(
-                    {"error": "Skill 工具参数校验失败，请修正参数后重试", "fields": fields},
-                    ensure_ascii=False,
-                ),
+                content=invalid_arguments(exc),
                 name=call["name"],
                 tool_call_id=call["id"],
                 status="error",

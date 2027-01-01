@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 from collections.abc import AsyncIterator
 from typing import TYPE_CHECKING, Any
 
@@ -25,13 +26,16 @@ from ai_coding_harness.session.sandbox_runtime import SandboxRuntime
 from ai_coding_harness.session.workspace import Workspace
 
 from .approvals import ApprovalStore
+from .binding_service import WorkspaceBindingService
 from .common import WORKSPACE_ERROR_MESSAGE
 from .continuation import TurnContinuation
 from .records import TurnRecords
-from .task_target import WorkTarget, bind_work_target
 
 if TYPE_CHECKING:
     from .runner import TurnExecutor
+
+
+logger = logging.getLogger(__name__)
 
 
 class ResumeTurn:
@@ -57,36 +61,9 @@ class ResumeTurn:
     async def _restore_workspace(
         self, session: Session, runtime: SandboxRuntime, execution: dict[str, Any],
     ) -> tuple[Session, SandboxRuntime | Workspace]:
-        """Only reopen the saved target. Never choose another task or confirm a plan."""
-        if not execution:
-            return session, runtime
-        plan_id = execution.get("plan_id")
-        binding_id = execution.get("session_repo_id")
-        pr_number = execution.get("pr_number")
-        task_id = execution.get("task_id")
-        ids = (plan_id, binding_id, pr_number, task_id, execution.get("session_id"), execution.get("pull_request_id"))
-        kind = "PR " if pr_number is not None else "方案" if plan_id is not None else "仓库"
-        try:
-            if execution.get("session_id", session.db_id) != session.db_id:
-                raise ValueError("invalid approval session")
-            if binding_id is None and (task_id is None or "session_repo_id" in execution):
-                raise ValueError("missing approval repository")
-            if task_id is None and execution.get("pull_request_id") is not None:
-                raise ValueError("missing approval task")
-            if any(type(value) is not int or value <= 0 for value in ids if value is not None):
-                raise ValueError("invalid approval target")
-            if (plan_id is not None or pr_number is not None) and (binding_id is None or task_id is None):
-                raise ValueError("incomplete approval target")
-            target = WorkTarget(
-                task_id=task_id, session_repo_id=binding_id, requirement="",
-                operation=execution.get("operation") or "resume",
-            ).model_copy(update={"plan_id": plan_id, "pr_number": pr_number})
-            return await bind_work_target(
-                self._manager, self._db, self._records, session, runtime,
-                target, saved=execution,
-            )
-        except ValueError as exc:
-            raise ValueError(f"无法核对审批对应的{kind}工作区，未执行 Git 操作。") from exc
+        return await WorkspaceBindingService(
+            manager=self._manager, database=self._db, records=self._records,
+        ).restore(session, runtime, execution)
 
     async def resume(
         self, session: Session, approval_id: str, choice: str
@@ -148,11 +125,25 @@ class ResumeTurn:
             yield {"type": "error", "error": WORKSPACE_ERROR_MESSAGE}
             yield {"type": "done"}
             return
+        base_workspace = (session, runtime)
         continuation = TurnContinuation.from_details(turn)
         try:
             execution = continuation.workspace_checkpoint()
-            session, runtime = await self._restore_workspace(session, runtime, execution)
+            continuation.repository_states(session)
+            opened_id = continuation.state.get("opened_task_id")
+            opened = None
+            if opened_id is not None:
+                if (type(opened_id) is not int or opened_id <= 0
+                        or execution.get("task_id") not in (None, opened_id)):
+                    raise ValueError("审批对应任务编号不一致。")
+                opened = await WorkspaceBindingService(
+                    manager=self._manager, database=self._db, records=self._records,
+                ).snapshot(session, opened_id)
+            restored = await self._restore_workspace(session, runtime, execution)
+            if not opened and execution and "repository_id" not in execution:
+                session, runtime = restored
         except ValueError as exc:
+            logger.warning("workspace_restore_failed session_id=%s", session.db_id)
             yield {"type": "error", "error": str(exc)}
             yield {"type": "done"}
             return
@@ -194,6 +185,14 @@ class ResumeTurn:
         detector = credential_detector(terms)
         message = redact_credentials(message, detector)
         context = continuation.restore_context(session, runtime, message=message)
+        context.base_workspace = base_workspace
+        if opened:
+            context.opened_task = opened
+        if execution and (opened or "repository_id" in execution):
+            key = execution["task_id"], execution["session_repo_id"]
+            context.resources[key] = restored
+            if execution.get("source_sha"):
+                context.resumed_source = key, execution["source_sha"]
         context.request.dialogue = [
             {**item, "content": redact_credentials(item["content"], detector)}
             for item in context.request.dialogue

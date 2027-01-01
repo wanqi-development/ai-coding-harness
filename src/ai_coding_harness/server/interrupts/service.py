@@ -112,7 +112,10 @@ async def bind_pause(
     db: AsyncSession, *, row: TurnInterrupt, graph_interrupt_id: str,
     thread_id: str, continuation: dict[str, Any],
 ) -> None:
-    row.thread_id = thread_id
+    if row.graph_interrupt_id is None:
+        row.thread_id = thread_id
+    elif row.thread_id != thread_id:
+        raise InterruptConflict("审批对应的图线程已变化")
     await dao.bind_checkpoint(
         db, session_id=row.session_id, interrupt_id=row.id, graph_interrupt_id=graph_interrupt_id,
         continuation=continuation,
@@ -165,6 +168,30 @@ async def begin_resume(db: AsyncSession, *, row: TurnInterrupt, choice: str) -> 
         raise InterruptConflict("中断已由其他执行恢复")
     return {"approval_id": row.id, "choice": response["decision"],
             **({"credential_ref": response["credential_ref"]} if "credential_ref" in response else {})}
+
+
+async def consume_git_approval(
+    db: AsyncSession, *, session_id: int, approval_id: str, thread_id: str, tool_call_id: str,
+    command: str, risk: str, fingerprint: str,
+) -> bool:
+    """A later credential interrupt replays the Git decision within the same command."""
+    if not tool_call_id or not thread_id or not fingerprint:
+        return False
+    run_id, _ = execution_scope(thread_id)
+    row = await dao.lock_git_approval(
+        db, session_id=session_id, interrupt_id=approval_id, run_id=run_id, tool_call_id=tool_call_id,
+    )
+    if row is None or decision_for(row) != "allow":
+        return False
+    # Handoff binds the outer graph thread on the row. The approval records the issuing thread.
+    details = details_for(row)
+    if (row.payload.get("action") == "recoverTaskBranch" or row.payload.get("command") != command
+            or row.payload.get("risk") != risk or details.get("thread_id") != thread_id
+            or details.get("fingerprint") != fingerprint):
+        return False
+    if response_consumed(row):
+        return row.status in (InterruptStatus.RESUMING, InterruptStatus.COMPLETED) and row.expires_at > datetime.now(UTC)
+    return await consume_decision(db, row=row, decision="allow")
 
 
 async def consume_decision(db: AsyncSession, *, row: TurnInterrupt, decision: str) -> bool:

@@ -1,18 +1,16 @@
 """会话沙箱的可用性代理 —— 每次调用前探活，失效先重连、再重建。
 
 沙箱会被 OpenSandbox 侧回收（空闲、超时、节点故障），而进程内的会话仍持有旧句柄，
-于是后续工具调用抛出 `SandboxConnectionException`。本代理把「探活 + 恢复」收拢在一处：
-所有沙箱调用经它转发，探活失败或调用抛传输层异常时自动恢复，调用方无感。
-调用方可通过 allow_replay=False 禁止请求发出后的自动重发，探活恢复仍在首次调用前进行。
+因此代理在发送请求前探活并按需恢复。命令发出后连接中断时，结果未知，禁止自动重发。
+文件 API 遇到可恢复的异常时仍可恢复并重试一次。
 
 恢复分两级，代价差很多：
 
 - **重连**（`SandboxProvider.reconnect`）：沙箱还在，只是连接废了 → 容器与容器内状态保留；
 - **重建**（`SandboxProvider.create`）：沙箱真被回收了 → 挂同一工作区卷新建（clone 的仓库在卷里，不丢）。
 
-传输层之外的失败（命令非 0 退出、参数错误等）不触发恢复 —— 那是业务结果，不是故障。
-例外是「沙箱句柄失效」的 API 错误（404/410 已被回收、502/503 网关瞬时故障）：它与传输层
-失败同义，同样走恢复；而 429 限流及其余 4xx 不恢复，重建解决不了还会白白丢掉容器。
+404/410 表示沙箱已被回收，502/503 表示网关瞬时故障，按传输异常处理。
+命令非零退出、429 限流及其余 4xx 不触发恢复。
 
 **续期**（``renew_if_due``）：沙箱有 TTL（建时传 ``SANDBOX_TIMEOUT_MINUTES``），到期就被
 OpenSandbox 侧回收。到期后再调用虽然也能恢复，但重建会丢容器里非卷的内容，代价不小；
@@ -113,6 +111,11 @@ class OpenSandboxProxy:
         }
 
     @property
+    def generation(self) -> int:
+        """Changes when recovery replaces the live client, even for the same sandbox ID."""
+        return self._generation
+
+    @property
     def id(self) -> str:
         return self._client.id
 
@@ -125,12 +128,16 @@ class OpenSandboxProxy:
         cwd: str | None = None,
         timeout: timedelta | None = None,
         envs: dict[str, str] | None = None,
-        allow_replay: bool = True,
     ) -> CommandResult:
-        return await self._call(
-            lambda c: c.run(command, cwd=cwd, timeout=timeout, envs=envs),
-            allow_replay=allow_replay,
-        )
+        await self._ensure_alive()
+        try:
+            async with self._renewing():
+                return await self._client.run(command, cwd=cwd, timeout=timeout, envs=envs)
+        except Exception as exc:
+            if not (_is_recoverable(exc) or isinstance(exc, (TimeoutError, ConnectionError))):
+                raise
+            self._checked_at = float("-inf")
+            raise CommandOutcomeUnknown("沙箱响应中断，命令可能已执行，结果未知。请先核对现场，禁止自动重试。") from exc
 
     async def write_file(self, path: str, content: str | bytes, *, mode: int | None = None) -> None:
         if mode is None:
@@ -177,7 +184,8 @@ class OpenSandboxProxy:
 
     # -- 内部：探活与恢复 --------------------------------------------------
 
-    async def _call(self, op: Callable[[SandboxClient], Awaitable[T]], *, allow_replay: bool = True) -> T:
+    async def _call(self, op: Callable[[SandboxClient], Awaitable[T]]) -> T:
+        """Recover and retry a file API request only."""
         await self._ensure_alive()
         generation = self._generation
         try:
@@ -188,9 +196,6 @@ class OpenSandboxProxy:
         except Exception as exc:
             if not _is_recoverable(exc):
                 raise
-            if not allow_replay:
-                self._checked_at = 0.0
-                raise CommandOutcomeUnknown("沙箱连接中断，命令可能已执行，请核对结果后再重试。") from exc
             logger.warning(
                 "沙箱调用失败，触发恢复：public_id=%s sandbox=%s err=%s",
                 self._public_id,

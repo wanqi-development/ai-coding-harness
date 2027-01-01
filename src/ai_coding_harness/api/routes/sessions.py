@@ -16,13 +16,11 @@ from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 
-from ai_coding_harness.agent.middleware.repo_memory_pack import document_entries
 from ai_coding_harness.api.routes.repository_catalog import registered_urls
 from ai_coding_harness.api.schemas import (
     BindRepositoryRequest,
     ClarificationInfo,
     CreateSessionRequest,
-    MemoryDocumentRef,
     MemoryDocumentSnapshot,
     MemorySnapshot,
     PlanInfo,
@@ -45,11 +43,6 @@ from ai_coding_harness.api.session_lookup import (
     is_session_admin,
     resolve_session,
 )
-from ai_coding_harness.backends.composite import (
-    memory_path,
-    read_memory,
-    read_memory_document,
-)
 from ai_coding_harness.db import dao
 from ai_coding_harness.db.dao.execution_runs import ACTIVE
 from ai_coding_harness.db.dao.session_repositories import (
@@ -59,6 +52,7 @@ from ai_coding_harness.db.dao.session_repositories import (
     list_bindings,
 )
 from ai_coding_harness.db.dao.structured_plans import STRUCTURED_FORMAT
+from ai_coding_harness.db.dao.work_tasks import close_locked_task
 from ai_coding_harness.db.models import AgentSession, ExecutionRun, SessionArchive
 from ai_coding_harness.infra.temporary_credentials import TemporaryCredentials
 from ai_coding_harness.observability.run_log import account_key
@@ -69,6 +63,7 @@ from ai_coding_harness.server.archive_storage import (
 )
 from ai_coding_harness.server.gateway_runs import GatewayRunHub
 from ai_coding_harness.server.interrupts import service as interrupts
+from ai_coding_harness.server.pull_tracking import refresh_task_pulls
 from ai_coding_harness.server.service import WORKSPACE_ERROR_MESSAGE
 from ai_coding_harness.server.session_archive import (
     ArchiveConflict,
@@ -313,12 +308,13 @@ async def get_records(
             content = det.content if det else None
             extra = det.extra if det else None
             # An in-place revision keeps the original chat record and its timeline position.
-            if (
-                rec.type == "plan" and rec.ref_id is not None and isinstance(extra, dict)
-                and extra.get("format_version") == STRUCTURED_FORMAT
-            ):
+            if rec.type == "plan" and rec.ref_id is not None:
+                extra = {**(extra if isinstance(extra, dict) else {}), "plan_id": rec.ref_id}
                 plan = await dao.get_plan(s, session_id=session.db_id, plan_id=rec.ref_id)
-                if plan is not None:
+                if plan is None or plan.status == "closed":
+                    content = None
+                    extra = {"plan_id": rec.ref_id, "status": "closed", "steps": []}
+                elif plan.format_version == STRUCTURED_FORMAT:
                     snapshot = await load_plan_payload(s, plan)
                     summary = snapshot["title"] or summary
                     content = snapshot["content"]
@@ -431,7 +427,8 @@ async def archive_preflight(session_id: str, request: Request) -> ArchivePreflig
             task_version=archive_task_version(tasks),
             tasks=[ArchiveTaskItem(
                 task_id=task.id, title=task.title, summary=task.current_summary or task.requirement_summary,
-                repository=f"{task.owner}/{task.repo}", branch=task.branch, status=task.status,
+                repository="、".join(f"{r.identity.owner_key}/{r.identity.name_key}" for r in task.repositories),
+                branch="、".join(r.branch or "未绑定分支" for r in task.repositories), status=task.status,
             ) for task in tasks],
         )
 
@@ -449,6 +446,18 @@ async def archive_session(
     session_id = str(source.public_id)
     if source.status == "archived":
         return await get_archive(session_id, request)
+    if abandon:
+        session = await resolve_session(request, session_id)
+        async with state.database.session() as db:
+            candidates = await unfinished_session_tasks(db, session_id=source.id, user_id=source.user_id)
+            if not candidates or archive_task_version(candidates) != abandon:
+                raise HTTPException(409, "未完成任务已变化，请重新确认归档。")
+        try:
+            for candidate in candidates:
+                await refresh_task_pulls(state.database, session, task_id=candidate.id,
+                                         factory=state.manager.workspaces.pull_tracker)
+        except ValueError as exc:
+            raise HTTPException(409, str(exc)) from exc
     async with session_mutation(request, session_id) as db:
         source = await db.get(AgentSession, source.id, with_for_update=True)
         if source is None or source.status != "active" or source.user_id != current_user_id(request):
@@ -491,8 +500,10 @@ async def archive_session(
                 source.sandbox_id = None
             else:
                 for task in tasks:
-                    task.status = "cancelled"
-                    task.finished_at = datetime.now().astimezone()
+                    try:
+                        await close_locked_task(db, task)
+                    except ValueError as exc:
+                        raise ArchiveConflict(str(exc)) from exc
             await db.flush()
         except Exception as exc:
             # Only discard on a known rollback, never on an ambiguous commit.
@@ -610,7 +621,7 @@ async def download_archive(session_id: str, request: Request):
 async def get_plan(session_id: str, request: Request) -> PlanInfo | None:
     """该会话最新方案的快照；没有方案返回 null。
 
-    给「打开历史会话 / 刷新页面」还原进度面板用 —— SSE 的 plan 事件只在对话进行中推。
+    指定方案的展示和刷新使用按 ID 查询的资源接口。
     """
     session = await resolve_session(request, session_id)
     db = request.app.state.database
@@ -810,72 +821,32 @@ async def get_usage(session_id: str, request: Request) -> UsageSnapshot:
     return _aggregate_usage(rows)
 
 
+def _memory_binding_id(session, session_repo_id):
+    if session_repo_id is None and len(session.repositories) == 1:
+        return next(iter(session.repositories))
+    return _target_binding(session, session_repo_id).id
+
+
 @router.get("/{session_id}/memory", response_model=MemorySnapshot)
 async def get_memory(session_id: str, request: Request, session_repo_id: int | None = None) -> MemorySnapshot:
-    """仓库记忆主索引和按需文档目录（**只读**）。
-
-    记忆原先只活在系统提示词里 —— 模型看得到、用户看不到。这里把它显示出来（右栏「记忆」
-    标签）：读的是 StoreBackend 上那一份，与中间件读写的是**同一个 key**。
-
-    **不提供写入、也不提供手动刷新**：QA 可写经过代码验证的分析文档，coding 主控可写
-    缺口和长期约束；平台维护 PR 头。界面只读，要更新就走对话。
-    """
+    """只读最新发布的主索引。面板访问不触发初始化或刷新。"""
     session = await resolve_session(request, session_id)
-    repo = _target_repo(session, session_repo_id)
-    prefix = request.app.state.settings.memories_prefix
-    content = await read_memory(
-        request.app.state.store,
-        repo.platform.value,
-        repo.owner,
-        repo.repo,
-        prefix,
-    )
-    return MemorySnapshot(
-        path=memory_path(repo.platform.value, repo.owner, repo.repo, prefix),
-        content=content,
-        documents=[
-            MemoryDocumentRef(
-                path=entry.path,
-                summary=entry.summary,
-                keywords=list(entry.keywords),
-            )
-            for entry in document_entries(content)
-        ],
-    )
+    key = _memory_binding_id(session, session_repo_id)
+    result = await request.app.state.manager.repository_memory.read_index(session, key)
+    return MemorySnapshot.model_validate(result, from_attributes=True)
 
 
-@router.get(
-    "/{session_id}/memory/document",
-    response_model=MemoryDocumentSnapshot,
-)
+@router.get("/{session_id}/memory/document", response_model=MemoryDocumentSnapshot)
 async def get_memory_document(
     session_id: str, path: str, request: Request, session_repo_id: int | None = None,
 ) -> MemoryDocumentSnapshot:
-    """读取主索引「记忆目录」中的一份详情文档。"""
+    """详情只允许读取当前主索引列出的文档。"""
     session = await resolve_session(request, session_id)
-    repo = _target_repo(session, session_repo_id)
-    prefix = request.app.state.settings.memories_prefix
-    index = await read_memory(
-        request.app.state.store,
-        repo.platform.value,
-        repo.owner,
-        repo.repo,
-        prefix,
-    )
-    allowed = {entry.path for entry in document_entries(index)}
-    if path not in allowed:
-        raise HTTPException(status_code=404, detail="记忆文档不在主索引目录中。")
-    content = await read_memory_document(
-        request.app.state.store,
-        repo.platform.value,
-        repo.owner,
-        repo.repo,
-        path,
-        prefix,
-    )
-    if content is None:
-        raise HTTPException(status_code=404, detail="记忆文档尚未生成。")
-    return MemoryDocumentSnapshot(path=path, content=content)
+    key = _memory_binding_id(session, session_repo_id)
+    result = await request.app.state.manager.repository_memory.read_document(session, key, path)
+    if result.missing:
+        raise HTTPException(status_code=404, detail=result.notice)
+    return MemoryDocumentSnapshot.model_validate(result, from_attributes=True)
 
 
 @router.post("/{session_id}/cancel")

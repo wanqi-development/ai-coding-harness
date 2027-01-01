@@ -18,6 +18,11 @@ from opensandbox.models.sandboxes import NetworkPolicy, Volume
 from ai_coding_harness.config import Settings
 from ai_coding_harness.constants import paths
 from ai_coding_harness.sandbox.client import SandboxClient, build_connection_config
+from ai_coding_harness.sandbox.volumes import (
+    WorkspaceMountError,
+    build_workspace_volume,
+    verify_workspace_mount,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -43,8 +48,9 @@ def _read_asset(path: Path) -> str:
 class SandboxProvider:
     """Creates and destroys per-session OpenSandbox sandboxes."""
 
-    def __init__(self, settings: Settings) -> None:
+    def __init__(self, settings: Settings, *, persistent_projects: bool = True) -> None:
         self._settings = settings
+        self._persistent_projects = persistent_projects
         self._connection_config = build_connection_config(settings)
 
     async def create(
@@ -62,7 +68,12 @@ class SandboxProvider:
         hooks，故镜像的初始化逻辑改由**创建后经 `execute` 执行 setup 脚本**
         （``sandbox_setup_command``，读沙箱内 ``$GIT_TOKEN`` 写 ``.secrets``）完成。
         """
-        del session_id
+        workspace_id = session_id or (env or {}).get("HARNESS_SESSION_ID", "")
+        if self._persistent_projects:
+            expected = build_workspace_volume(self._settings, workspace_id)
+            mounted = [v for v in volumes or () if v.name == "workspace" or v.mount_path == expected.mount_path]
+            if mounted != [expected]:
+                raise WorkspaceMountError("沙箱请求未绑定指定工作区卷")
         sandbox = await Sandbox.create(
             self._settings.sandbox_image,
             connection_config=self._connection_config,
@@ -73,6 +84,8 @@ class SandboxProvider:
         )
         client = SandboxClient(sandbox)
         try:
+            if self._persistent_projects:
+                await verify_workspace_mount(client, self._settings, workspace_id, creating=True)
             if initialize:
                 await self.initialize(client)
         except Exception:
@@ -93,7 +106,7 @@ class SandboxProvider:
         重连比重建便宜得多：容器与容器内文件系统原样保留。但容器若被重启过，
         ``.secrets`` 等非卷内容会丢失，故重连成功后仍重跑一次初始化（幂等）。
         """
-        del session_id
+        workspace_id = session_id or (env or {}).get("HARNESS_SESSION_ID", "")
         client = None
         try:
             sandbox = await Sandbox.connect(
@@ -102,9 +115,14 @@ class SandboxProvider:
                 skip_health_check=initialize,
             )
             client = SandboxClient(sandbox)
+            if self._persistent_projects:
+                await verify_workspace_mount(client, self._settings, workspace_id, creating=False)
             if initialize:
                 await self.initialize(client, env=env)
-        # 重连是「尽力而为」：任何失败（含认证、初始化）都退回 None，由调用方重建一个新容器
+        except WorkspaceMountError:
+            await client.close()
+            raise
+        # 挂载核验失败不得回退到新容器。其他重连故障沿用原重建逻辑。
         except Exception:  # noqa: BLE001
             if client is not None:
                 await client.close()
@@ -248,7 +266,6 @@ class SandboxProvider:
 
     async def _init_working_dirs(self, client: SandboxClient) -> None:
         dirs = [
-            self._settings.sandbox_project_dir,
             self._settings.sandbox_policies_dir,
             self._settings.sandbox_skills_dir,
             self._settings.sandbox_maven_dir,

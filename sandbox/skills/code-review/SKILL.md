@@ -1,9 +1,9 @@
 ---
 name: code-review
 description: >
-  基于本地 git diff 的代码审查。查看工作区改动，按代码规则与通用质量维度
+  基于本地 git diff 的代码审查。查看固定提交范围内的改动，按代码规则与通用质量维度
   逐项审查（含 SOLID/架构、删除候选、安全与并发、代码质量），问题按 P0-P3
-  分级，输出审查报告并评论到 PR。当用户要求代码审查、PR review、评审 diff
+  分级，保存审查报告并交给主控。当用户要求代码审查、PR review、评审 diff
   或审查 Pull Request 时使用。只读审查，不改代码。
   Triggers on: 代码审查, code review, PR review, 评审 diff, review diff,
   审查 Pull Request, review pull request.
@@ -49,31 +49,27 @@ ls / find / head / tail / grep / rg / sed -n / awk（只打印）
 ## 适用场景
 
 - 用户要求代码审查、PR review、评审 diff、审查 Pull Request。
-- 对工作区未提交的改动做检查。
+- 仅审查已提交代码。未提交的改动请用户先 commit，不代为提交。
 
 ## 执行步骤
 
 ### 1. 取改动范围
 
-```bash
-cd /ai_coding/project/<repo>
-git status                 # 改动文件清单
-git diff --stat            # 改动规模
-git diff --numstat         # 各文件增删行数（评估是否分批）
-```
+本地先调用 prepare_local_review 固定起止提交，PR 先调用 prepare_pr_review 获取快照。
+使用工具返回的仓库目录和提交范围执行 git diff，按需加 --stat 或 --numstat。无法固定版本时停止。
 
 ### 2. 评估规模，决定是否分批
 
-- **改动小**（不超过 10 个文件且不超过 500 行）→ 直接 `git diff` 全量审查。
-- **改动大**（超过上述阈值）→ 先用 `git diff --stat` 出一份**文件级摘要**，再按模块/功能分批 `git diff -- <path>` 逐块审查，避免一次读入超长 diff 撑爆上下文。
+- **改动小**（不超过 10 个文件且不超过 500 行）→ 按固定范围全量审查。
+- **改动大**（超过上述阈值）→ 先按固定范围用 `git diff --stat` 出一份**文件级摘要**，再按模块和文件路径逐块审查，避免一次读入超长 diff 撑爆上下文。
 - **改动跨多个不相关关注点** → 按**功能**归类输出，不要按文件顺序平铺。
-- **`git diff` 为空** → 不要臆造审查结论。改查 `git diff --cached`，或向用户确认要审的 commit range；仍为空就明确告知「无改动可审」。
+- **`git diff` 为空** → 不要臆造审查结论。向用户确认要审的 commit range；仍为空就明确告知「无改动可审」。
 
 ### 3. 逐项审查
 
 **读码边界（成本纪律）**：
 
-- 改动块是主材料：`git diff <base>..<head> -- <path>` 看 hunk；`read_file` 只补被改函数、
+- 改动块是主材料：`git diff <base>..<head> -- <path>` 看 hunk；用 `git show <结束SHA>:<路径>` 只补被改函数、
   直接调用点与相关测试，不顺着文件通读。
 - 同一文件同一范围本轮不重读；用不同 offset 把同一文件从头扫到尾也算重读，已有结论直接用。
 - 看 hunk + 调用点能定性的，不再通读整个文件；覆盖率不等于读完所有文件。
@@ -115,7 +111,11 @@ P3 低   —— 风格、命名、轻微建议。可选改进。
 
 ### 6. 输出报告
 
-写报告到 `/ai_coding/review/`（如 `review-<时间戳或PR号>.md`），并调用 `comment_pr` 工具把结论与关键问题评论到 PR。
+调用 `save_review` 保存完整报告和结构化 findings，传入准备审查时的 `session_repo_id`。
+本地审查使用 `stage="local"` 和已固定的 `base_sha`、`head_sha`。PR 审查使用 `stage="pr"` 和对应的 `pull_request_number`。
+将 `review_id`、审查版本和结论交给主控。本地审查不发布评论。
+
+仅当用户明确要求发布 PR 审查结论时，由主控调用 `comment_pr`。若返回 `REVIEW_VERSION_MISMATCH`，主控告知用户评论未发布，列出审查提交和 PR 最新提交，询问是否重新审查。无法核验时说明已知版本和原因，停止发布。
 
 ## 审查维度（检查清单）
 

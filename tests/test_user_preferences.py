@@ -74,9 +74,12 @@ async def test_tools_use_bound_account_and_validate_writes(monkeypatch):
     assert await theirs.get(_KEY) is None
 
     get = tools["get_user_preferences"]
-    assert (await get.ainvoke({"key": _KEY}))["entries"] == [
-        {"key": _KEY, "content": _RULE, "updated_at": result["updated_at"]}
-    ]
+    assert (await get.ainvoke({"key": _KEY}))["status"] == "unavailable"
+    context = turn_context(session=SimpleNamespace(user_id=1))
+    monkeypatch.setattr("ai_coding_harness.tools.user_preferences.current_turn", lambda: context)
+    assert _RULE in await context.preferences.load(store, 1)
+    assert (await get.ainvoke({"key": _KEY}))["status"] == "already_loaded"
+    assert all(field.description for tool in tools.values() for field in tool.args_schema.model_fields.values())
     assert "error" in await save.ainvoke({"key": "../2/preference.md", "content": _RULE})
     assert "error" in await save.ainvoke({"key": _KEY, "content": "\nA\nB"})
     monkeypatch.setattr(
@@ -100,11 +103,49 @@ async def test_markdown_full_view_and_bounded_snapshot():
     entries = await preferences.list()
     assert len(entries) == 101
     assert "第 100 条规则" in render_preferences(entries)
-    snapshot = render_preferences(entries, max_chars=PREFERENCE_CONTEXT_MAX_CHARS)
-    assert len(snapshot) <= PREFERENCE_CONTEXT_MAX_CHARS
-    assert "get_user_preferences" in snapshot
-    assert "第 100 条规则" not in snapshot and "## 需求协作" not in snapshot
-    assert all(line.endswith("。") for line in snapshot.splitlines() if line.startswith("- "))
+    snapshot = await turn_context().preferences.load(preferences.store, 1)
+    body, directory = snapshot.split("\n\n未加载的 key:\n")
+    assert len(body) <= PREFERENCE_CONTEXT_MAX_CHARS < len(snapshot)
+    assert "第 100 条规则" not in body
+    for entry in entries:
+        assert (f"{entry.key}:\n{entry.content}" in body) != (entry.key in directory.splitlines())
+
+
+async def test_priority_and_overflow_use_one_account_snapshot(monkeypatch):
+    store = InMemoryStore()
+    mine = UserPreferenceStore(store, 1)
+    other = UserPreferenceStore(store, 2)
+    await store.aput(mine.namespace, "git.a", {"content": "旧条目", "updated_at": "old"})
+    assert not (await mine.get("git.a")).common
+    tools = {t.name: t for t in build_user_preference_tools(mine)}
+    save = tools["save_user_preference"]
+    get = tools["get_user_preferences"]
+    for i in range(8):
+        await mine.save(f"git.rule_{i}", str(i) * 400)
+    await save.ainvoke({"key": "git.z", "content": "常用", "common": True})
+    await save.ainvoke({"key": "git.z", "content": "继续常用"})
+    await mine.save("git.y", "剩余预算能装下")
+    await mine.save(LEGACY_PLAN_REVISION_KEY, "true")
+    context = turn_context(session=SimpleNamespace(user_id=1))
+    monkeypatch.setattr("ai_coding_harness.tools.user_preferences.current_turn", lambda: context)
+    snapshot = await context.preferences.load(store, 1)
+    assert snapshot.startswith("git.z:\n继续常用\ngit.a:\n旧条目")
+    assert "git.y:\n剩余预算能装下" in snapshot and LEGACY_PLAN_REVISION_KEY not in snapshot
+    unread = [f"git.rule_{i}" for i in range(4, 8)]
+    assert (await get.ainvoke({})) == {"status": "directory", "keys": unread, "entries": []}
+    assert (await get.ainvoke({"key": "git.z"}))["status"] == "already_loaded"
+    assert (await get.ainvoke({"key": "git.guess"}))["status"] == "unknown"
+    assert (await get.ainvoke({"key": LEGACY_PLAN_REVISION_KEY}))["status"] == "unknown"
+    assert (await build_user_preference_tools(other)[0].ainvoke({"key": unread[0]}))["status"] == "unavailable"
+    await mine.save(unread[0], "新版本")
+    results = await asyncio.gather(*(get.ainvoke({"key": unread[0]}) for _ in range(2)))
+    assert sorted(r["status"] for r in results) == ["already_loaded", "read"]
+    assert [e["content"] for r in results for e in r["entries"]] == ["4" * 400]
+    assert (await get.ainvoke({}))["keys"] == unread[1:]
+    assert (await context.preferences.load(store, 1)).endswith("\n".join(unread[1:]))
+    await save.ainvoke({"key": "git.z", "content": "改普通", "common": False})
+    fresh = await turn_context().preferences.load(store, 1)
+    assert fresh.startswith("git.a:") and "新版本" in fresh
 
 
 async def test_markdown_endpoint_reads_only_current_account():
@@ -171,7 +212,7 @@ async def test_preference_load_failure_is_cached_only_for_current_turn(monkeypat
     for _ in range(2):
         assert "get_user_preferences" in await context.preferences.load(store, 1)
     lookup.assert_awaited_once()
-    assert await turn_context().preferences.load(store, 1) == ""
+    assert (await turn_context().preferences.load(store, 1)).endswith("未加载的 key:\n（无）")
 
 
 def test_all_roles_receive_tools_only_for_identified_sessions(monkeypatch):
@@ -221,7 +262,7 @@ def test_credential_execute_is_registered_for_qa_coder_and_coding_main(monkeypat
     def credential_tool(agent):
         return next((tool for tool in agent["tools"] if getattr(tool, "name", None) == "execute"), None)
 
-    for intent in ("qa", "coding", "plan", "review"):
+    for intent in ("qa", "coding", "plan"):
         assembly = manager.get_agent(runtime, session, profile_for(intent))
         main_tool = credential_tool(assembly)
         assert (main_tool is not None) == (intent in {"qa", "coding"})

@@ -13,8 +13,9 @@ from contextlib import suppress
 from typing import Any
 from uuid import uuid4
 
-from fastapi import APIRouter, HTTPException, Request
+from fastapi import APIRouter, HTTPException, Request, Response
 from redis.exceptions import ConnectionError as RedisConnectionError
+from redis.exceptions import RedisError
 from redis.exceptions import TimeoutError as RedisTimeoutError
 from sse_starlette.sse import EventSourceResponse
 
@@ -28,6 +29,7 @@ from ai_coding_harness.server import job_delivery
 from ai_coding_harness.server.chat_submission import build_chat_payload
 from ai_coding_harness.server.gateway_runs import GatewayRunHub
 from ai_coding_harness.server.interrupts import service as interrupts
+from ai_coding_harness.server.output_snapshot import assistant_record
 from ai_coding_harness.server.run_store import RunCursorExpired, RunInProgress
 
 
@@ -44,6 +46,8 @@ def _sse(seq: int, event: dict[str, Any]) -> dict[str, str]:
     ``id`` 是帧号，客户端拿它当续传游标（重连时回传 ``after``）。让服务端编号而不是让
     客户端自己数：某帧 JSON 解析失败被跳过时，本地计数会错位、重连后重复渲染一段。
     """
+    if event.get("type") == "stream_reset":
+        return {"event": "stream_expired", "data": "{}"}
     if event.get("type") == "approval" and event.get("approval"):
         info = InterruptInfo.from_pending(event["approval"])
         event = {"type": "interrupt", "interrupt": info.model_dump(mode="json")}
@@ -63,8 +67,12 @@ async def _stream(
         kwargs = {"run_id": execution_id} if execution_id else {}
         async for seq, event in runs.subscribe(session_id, after, **kwargs):
             yield _sse(seq, event)
-    except (RunCursorExpired, RedisConnectionError, RedisTimeoutError):
+            if event.get("type") == "stream_reset":
+                return
+    except RunCursorExpired:
         yield {"event": "stream_expired", "data": "{}"}
+    except (RedisConnectionError, RedisTimeoutError):
+        yield {"event": "stream_unavailable", "data": "{}"}
 
 
 async def _wait_for_delivery(database, runs, session_id: str, execution_id: str):
@@ -77,7 +85,7 @@ async def _wait_for_delivery(database, runs, session_id: str, execution_id: str)
                     yield event
                 return
             except (RedisConnectionError, RedisTimeoutError):
-                yield {"event": "stream_expired", "data": "{}"}
+                yield {"event": "stream_unavailable", "data": "{}"}
                 return
         await asyncio.sleep(0.5)
 
@@ -126,6 +134,59 @@ async def chat(
         if queued else _wait_for_delivery(state.database, runs, session_id, execution_id),
         headers={"X-Run-ID": run_id, "X-Execution-ID": execution_id},
     )
+
+
+@router.get("/{session_id}/snapshot")
+async def output_snapshot(
+    session_id: str, request: Request, execution_id: str, response: Response,
+) -> dict[str, Any]:
+    """Return a coherent display snapshot and its exclusive SSE replay cursor."""
+    response.headers["Cache-Control"] = "no-store"
+    session = await resolve_session(request, session_id, allow_admin_read=True)
+    if not re.fullmatch(r"[0-9a-f]{32}", execution_id):
+        raise HTTPException(400, "invalid execution_id")
+    state = request.app.state
+    async with state.database.session() as db:
+        execution = await db.get(ExecutionRun, execution_id)
+    if execution is None or execution.session_id != session.db_id:
+        raise HTTPException(410, "输出流已过期，请重新加载聊天记录")
+    terminal = execution.status not in ACTIVE
+    try:
+        snapshot = await state.runs.snapshot(session.public_id, execution_id)
+        stream_exists = snapshot is None and await state.runs.has_run(session.public_id, execution_id)
+    except RedisError:
+        if not terminal:
+            raise HTTPException(503, "输出快照暂不可用，请稍后重试") from None
+        snapshot, stream_exists = None, False
+    if snapshot is None or terminal:
+        record = await assistant_record(state.database, session.db_id, execution.run_id)
+        extra = record.get("extra", {}) if record else {}
+        # A terminal physical execution must never expose a later resumed run's output.
+        same_execution = extra.get("execution_id") == execution_id
+        if terminal and same_execution and extra.get("output_snapshot_status") in {"final", "paused"}:
+            snapshot = {"record": record, "events": [], "last_seq": None}
+        elif snapshot is None:
+            snapshot = {
+                "record": record if same_execution or not terminal else None, "events": [],
+                "last_seq": None if stream_exists or terminal or same_execution else 0,
+            }
+    events = snapshot["events"]
+    # The worker commits the terminal status after draining its output queue.
+    # A lost final done frame must not send the client into a resubscribe loop.
+    done = terminal
+    converted = []
+    for event in events:
+        if event.get("type") == "done":
+            done = True
+        # Match the live SSE approval conversion, including credential filtering.
+        converted.append(
+            {"type": "error", "error": event.get("error")}
+            if event.get("type") == "error" else json.loads(_sse(0, event)["data"])
+        )
+    return {
+        **snapshot, "events": converted, "run_id": execution.run_id,
+        "execution_id": execution_id, "status": execution.status, "done": done,
+    }
 
 
 @router.get("/{session_id}/stream")

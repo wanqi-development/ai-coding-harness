@@ -83,6 +83,8 @@ def build_execution_checkpoint_tool(
         run_id: UUID, before_id: str | None = None, limit: int = 3,
     ) -> dict:
         """Inspect saved graph state when execution events leave a gap in the evidence."""
+        if checkpointer is None:
+            return {"error": "检查点存储尚未连接。"}
         key = str(run_id)
         recorder = current_recorder()
         async with database.session() as db:

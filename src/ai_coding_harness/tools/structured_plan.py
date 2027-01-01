@@ -17,9 +17,10 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ai_coding_harness.agent.plan_scheduler import Schedule, schedule
-from ai_coding_harness.agent.turn_context import current_plan, current_task
+from ai_coding_harness.agent.turn_context import current_plan, current_task, current_turn
 from ai_coding_harness.config import Settings
 from ai_coding_harness.core.interrupts import InterruptKind
+from ai_coding_harness.core.tool_errors import invalid_arguments, tool_error
 from ai_coding_harness.db import Database, dao
 from ai_coding_harness.db.dao import structured_plans as structured
 from ai_coding_harness.db.dao.plan_conflicts import count_overlapping_plans, count_plan_overlaps
@@ -32,11 +33,20 @@ from ai_coding_harness.db.models import AgentSession, Plan, PlanCheckout, PlanSt
 from ai_coding_harness.server.interrupts import service as interrupts
 from ai_coding_harness.server.output_run_context import current_logical_run
 from ai_coding_harness.server.plan_delivery import list_repository_stages, next_repository_stage
+from ai_coding_harness.server.pull_tracking import needs_pull_check
 from ai_coding_harness.session.context import Session
 from ai_coding_harness.session.task_context import TaskContext
-from ai_coding_harness.tools.context import get_thread_id
+from ai_coding_harness.tools.context import get_configurable, get_thread_id
 
 logger = logging.getLogger(__name__)
+
+def notify_plan_changed(plan_id, record_id=None):
+    """Call after the write transaction exits, including subagent and resumed calls."""
+    turn = current_turn()
+    events = turn.events if turn else get_configurable("turn_events")
+    if events is not None:
+        events.plan_changed(plan_id, record_id)
+
 
 DRAFT_TOOLS = ("listPlanRepositories", "create_plan", "get_plan", "updatePlanStatus")
 PLANNER_TOOLS = (*DRAFT_TOOLS, "deletePlan")
@@ -86,10 +96,13 @@ class CreatePlanArgs(BaseModel):
     remove_step_ids: list[str] | None = Field(default=None, description="仅草稿可显式删除指定步骤。")
 
 
+PlanAction = Literal["publish"]
+
+
 class PlanStatusArgs(BaseModel):
     model_config = ConfigDict(extra="forbid")
     plan_id: int = Field(gt=0, description="目标方案编号。")
-    action: Literal["publish", "confirm", "start", "complete", "fail"] = Field(description="状态机动作：发布、确认、开始、完成或失败。")
+    action: PlanAction = Field(description="发布草稿并提请用户确认。")
     replaces_plan_id: int | None = Field(default=None, gt=0, description="仅发布时可传。用户明确要求替代旧方案时指定其编号，需弹窗确认。修订原方案时禁止传入。")
 
     @model_validator(mode="before")
@@ -123,6 +136,10 @@ class AdjustStepArgs(BaseModel):
 
 
 class RecordPlanStepArgs(BaseModel):
+    commit_sha: str | None = Field(
+        default=None, pattern=r"^(?:[0-9a-f]{40}|[0-9a-f]{64})$",
+        description="步骤验证通过后的本地提交 SHA，done 时提供并同时列入产物。历史调用可省略。",
+    )
     requires_replan: bool = Field(
         default=False, description="仅 failed 可用。已确认方案有误且当前步骤无法通过重试解决时设为 true，并说明原因。",
     )
@@ -174,7 +191,7 @@ def _apply_step_revisions(
         raise ValueError(f"方案不存在这些步骤：{', '.join(sorted(missing))}。")
     if plan.status != "draft":
         if running := [row.step_id for row in rows if row.status == "running"]:
-            raise ValueError(f"方案仍有 running 步骤，请等待当前批次结束：{', '.join(running)}。")
+            raise ValueError(f"方案仍有 running 步骤：{', '.join(running)}。")
         if unknown := patches.keys() - existing.keys():
             raise ValueError(f"已确认方案只能修改现有步骤：{', '.join(sorted(unknown))}。")
         if protected := [key for key in patches if existing[key].status not in ("pending", "failed")]:
@@ -234,18 +251,28 @@ async def _check_repository_order(db: AsyncSession, plan: Plan, rows: list[PlanS
 def _schedule(plan: Plan, index: list[dict], settings: Settings, binding: int | None) -> Schedule:
     limit = min(settings.plan_max_parallelism, plan.max_parallelism or settings.plan_max_parallelism)
     return schedule(index, limit=limit if plan.parallel_execution else 1,
-                    max_retries=settings.plan_step_max_retries, binding=binding)
+                    max_retries=(settings.plan_step_max_failures - 1), binding=binding)
 
 
-async def _refresh_execution(
-    db: AsyncSession, plan: Plan, settings: Settings, binding: int | None,
-) -> None:
-    """Re-evaluate after changing results or dependencies under the same plan lock."""
+async def _refresh_execution(db: AsyncSession, plan: Plan, settings: Settings) -> None:
+    """Only an unfiltered snapshot can decide a plan-wide terminal state."""
     await db.flush()
-    decision = _schedule(plan, await structured.step_index(db, plan.id), settings, binding)
-    if decision.stalled:
-        plan.status = "failed"
+    decision = _schedule(plan, await structured.step_index(db, plan.id), settings, None)
+    if decision.complete or decision.stalled:
+        plan.status = "done" if decision.complete else "failed"
         plan.finished_at = datetime.now(UTC)
+        plan.updated_at = plan.finished_at
+
+
+def _execution_changed(plan_id, status, version):
+    turn = current_turn()
+    if turn and turn.opened_task.get("plan_id") == plan_id:
+        turn.opened_task["plan_status"] = status
+        if turn.plan.confirmed_plan_id == plan_id:
+            turn.plan.pending_versions[plan_id] = version
+            if status in {"done", "failed"}:
+                turn.plan.bind(plan_id, delivery_only=True)
+    notify_plan_changed(plan_id)
 
 
 def _version(plan: Plan) -> str:
@@ -263,7 +290,7 @@ async def can_resume_step(
 ) -> bool:
     """Check the workspace and, when stored, the identity of the claiming task."""
     if (
-        bound is None or bound.delivery_only
+        bound is None or bound.plan_read_only
         or bound.session_id != session_id or bound.plan_id != step.plan_id
     ):
         return False
@@ -290,8 +317,8 @@ async def format_manifest(db, plan: Plan, *, settings: Settings) -> str:
         "plan_id": plan.id, "version": _version(plan),
         "status": plan.status, "title": plan.title, "summary": plan.summary or plan.title,
         "parallel_execution": plan.parallel_execution, "max_parallelism": decision.limit,
-        "max_step_retries": settings.plan_step_max_retries,
-        "steps": index, "active_session_repo_id": binding,
+        "max_step_retries": (settings.plan_step_max_failures - 1),
+        "steps": index,
         "missing": await structured.missing_step_details(db, plan.id),
         "ready": decision.ready, "retryable": decision.retryable,
     })
@@ -330,18 +357,18 @@ def build_structured_plan_tools(
     ) -> str:
         """创建或保存草稿，或按原编号修订待确认、待执行、执行中或失败的方案。修订前须等运行中的步骤结束。"""
         if summary is not None and not summary.strip():
-            return "方案概要不能留空。"
+            return tool_error("INVALID_PLAN", "方案概要不能留空。")
         if (title is not None and not title.strip()) or (content is not None and not content.strip()):
-            return "方案标题和全局说明不能留空。"
+            return tool_error("INVALID_PLAN", "方案标题和全局说明不能留空。")
         if plan_id is None and (title is None or content is None):
-            return "创建草稿需要标题和全局说明。"
+            return tool_error("INVALID_PLAN", "创建草稿需要标题和全局说明。")
         steps = steps or []
         removed = set(remove_step_ids or [])
         ids = {step.step_id for step in steps}
         if len(ids) != len(steps) or len(removed) != len(remove_step_ids or []):
-            return "步骤 ID 重复。"
+            return tool_error("INVALID_PLAN", "步骤 ID 重复。")
         if ids & removed:
-            return "同一步骤不能同时修改和移除。"
+            return tool_error("INVALID_PLAN", "同一步骤不能同时修改和移除。")
 
         state = current_plan()
         try:
@@ -364,14 +391,14 @@ def build_structured_plan_tools(
                         db, session_id=session.db_id, plan_id=plan_id,
                         statuses=("draft", *_REPLACEABLE_PLAN_STATUSES), touch=False,
                     ):
-                        return "仅可保存本会话草稿或修正待确认、待执行、执行中或失败的方案。请核对原编号，勿新建替代。"
+                        return tool_error("INVALID_PLAN", "仅可保存本会话草稿或修正待确认、待执行、执行中或失败的方案。")
                     plan = await db.get(Plan, plan_id)
                     rows = await structured.list_plan_steps(db, plan_id)
 
                 repairing = plan.status != "draft"
                 bound = current_task()
                 if repairing and bound and (
-                    bound.delivery_only or bound.session_id != session.db_id or bound.plan_id not in (None, plan.id)
+                    bound.plan_read_only or bound.session_id != session.db_id or bound.plan_id not in (None, plan.id)
                 ):
                     raise ValueError("当前任务不允许修正该方案。")
                 if repairing and state is not None and state.confirmed_plan_id not in (None, plan.id):
@@ -426,10 +453,9 @@ def build_structured_plan_tools(
                         if global_fix or row.step_id in updated:
                             structured.reset_failed_step(row, reset_at=now.isoformat())
                             reset.append(row.step_id)
-                    if plan.status == "failed" and (reset or not failures):
-                        plan.status = "pending"
-                        plan.started_at = None
-                        plan.finished_at = None
+                    if plan.status == "pending":
+                        # The original confirmation covered the previous revision only.
+                        plan.status = structured.AWAITING_CONFIRMATION
                     plan.parallel_validation = None
                 await db.flush()
                 current = await structured.list_plan_steps(db, plan.id)
@@ -438,6 +464,9 @@ def build_structured_plan_tools(
                         await _check_repository_order(db, plan, current)
                     else:
                         await sync_plan_repositories(db, plan=plan, steps=current, binding_ids={b.id for b in bindings})
+                if repairing and plan.status == "executing":
+                    await _refresh_execution(db, plan, settings)
+                version = _version(plan)
                 result = {
                     "plan_id": plan.id, "status": plan.status, "updated_steps": updated,
                     "reset_steps": reset, "removed_steps": sorted(removed),
@@ -452,11 +481,13 @@ def build_structured_plan_tools(
                 if overlap:
                     result["conflict_warning"] = f"同仓库有 {overlap} 个其他活动方案可能重叠，请复核范围。"
         except ValueError as exc:
-            return str(exc)
+            return tool_error("INVALID_PLAN", str(exc))
 
+        if repairing:
+            _execution_changed(result["plan_id"], result["status"], version)
         if repairing and state is not None:
             if result["status"] == structured.AWAITING_CONFIRMATION:
-                state.plan_id = state.awaiting_confirmation_id = result["plan_id"]
+                state.published_for_confirmation(result["plan_id"])
             else:
                 state.repaired(result["plan_id"], reset)
         return _json(result)
@@ -464,10 +495,10 @@ def build_structured_plan_tools(
     async def request_replacement(plan_id: int, previous_id: int, call_id: str | None) -> TurnInterrupt | str:
         """Persist the exact pair before pausing. Never hold a transaction across interrupt()."""
         if previous_id == plan_id:
-            return "不能用方案替代它自己。"
+            return tool_error("PUBLISH_BLOCKED", "不能用方案替代它自己。")
         thread_id = get_thread_id()
         if not thread_id or not call_id:
-            return "替代方案需要用户确认，请在会话中发起。"
+            return tool_error("PUBLISH_BLOCKED", "替代方案需要用户确认。")
         identity = (thread_id, call_id, "replacePlan", previous_id, plan_id)
         request_hash = hashlib.sha256(repr(identity).encode()).hexdigest()
         async with database.session() as db:
@@ -479,12 +510,12 @@ def build_structured_plan_tools(
                 draft = await dao.get_plan(db, session_id=session.db_id, plan_id=plan_id)
                 previous = await dao.get_plan(db, session_id=session.db_id, plan_id=previous_id)
                 if draft is None or draft.status != "draft" or draft.format_version != structured.STRUCTURED_FORMAT:
-                    return "未找到可发布的草稿。"
+                    return tool_error("PUBLISH_BLOCKED", "未找到可发布的草稿。")
                 if (previous is None or previous.format_version != structured.STRUCTURED_FORMAT
                         or previous.status not in _REPLACEABLE_PLAN_STATUSES):
-                    return "指定方案当前状态不支持替代。"
+                    return tool_error("PUBLISH_BLOCKED", "指定方案当前状态不支持替代。")
                 if (await structured.progress(db, previous_id))["running"]:
-                    return "旧方案仍有运行中的步骤，请等待当前批次结束。"
+                    return tool_error("PUBLISH_BLOCKED", "旧方案仍有运行中的步骤。")
                 approval = await interrupts.create_request(
                     db, session_id=session.db_id, kind=InterruptKind.PLAN_CLOSE, thread_id=thread_id,
                     request_hash=request_hash, tool_call_id=call_id, action="replacePlan", risk="plan_replace",
@@ -506,7 +537,7 @@ def build_structured_plan_tools(
                 )
             payload = interrupts.graph_payload(approval)
         if interrupt(payload) != {"approval_id": payload["approval_id"], "choice": "allow"}:
-            return f"已保留方案 #{previous_id}，草稿 #{plan_id} 未发布。"
+            return tool_error("PUBLISH_BLOCKED", f"已保留方案 #{previous_id}，草稿 #{plan_id} 未发布。")
         return approval
 
     async def publish_plan(plan_id: int, replaces_plan_id: int | None, call_id: str | None) -> str:
@@ -516,15 +547,19 @@ def build_structured_plan_tools(
             approval = await request_replacement(plan_id, replaces_plan_id, call_id)
             if isinstance(approval, str):
                 return approval
+        published = False
+        record_id = None
         async with database.session() as db:
-            await db.scalar(
-                select(AgentSession.id).where(AgentSession.id == session.db_id).with_for_update()
-            )
+            owner = await db.scalar(select(AgentSession.id).where(
+                AgentSession.id == session.db_id, AgentSession.user_id == session.user_id,
+            ).with_for_update())
+            if owner is None:
+                return tool_error("PLAN_NOT_FOUND", "未找到本会话的方案。")
             if not await structured.lock_structured_plan(
                 db, session_id=session.db_id, plan_id=plan_id,
                 statuses=("draft",) if approval else ("draft", structured.AWAITING_CONFIRMATION), touch=False,
             ):
-                return "未找到可发布的草稿。"
+                return tool_error("PUBLISH_BLOCKED", "未找到可发布的草稿。")
             plan = await db.get(Plan, plan_id)
             assert plan is not None
             if plan.status == "draft":
@@ -533,13 +568,13 @@ def build_structured_plan_tools(
                     row.step_id for row in rows if not row.content_md or not row.done_criteria
                 ]
                 if missing:
-                    return f"仍缺正文或验收标准：{', '.join(missing)}。"
+                    return tool_error("PUBLISH_BLOCKED", f"仍缺正文或验收标准：{', '.join(missing)}。")
                 try:
                     structured.validate_dependencies({row.step_id: row.depends_on for row in rows})
                     bindings = await list_bindings(db, session.db_id)
                     await sync_plan_repositories(db, plan=plan, steps=rows, binding_ids={b.id for b in bindings})
                 except ValueError as exc:
-                    return str(exc)
+                    return tool_error("INVALID_PLAN_DEPENDENCIES", str(exc))
                 if approval is not None and replaces_plan_id is not None:
                     previous = await dao.get_plan(
                         db, session_id=session.db_id, plan_id=replaces_plan_id, for_update=True,
@@ -554,7 +589,7 @@ def build_structured_plan_tools(
                         or details["_previous_version"] != _version(previous)
                         or details["_draft_version"] != _version(plan)
                     ):
-                        return "原方案或草稿已变化，请重新核对后发起替代确认。"
+                        return tool_error("PUBLISH_BLOCKED", "原方案或草稿已变化。")
                     running = await db.scalar(
                         select(PlanStep.step_id)
                         .where(
@@ -564,83 +599,47 @@ def build_structured_plan_tools(
                         .limit(1)
                     )
                     if running is not None:
-                        return f"替代方案仍有运行中的步骤 {running}，请等待当前批次结束。"
+                        return tool_error("PUBLISH_BLOCKED", f"替代方案仍有运行中的步骤 {running}。")
                     if not await interrupts.consume_decision(db, row=approval, decision="allow"):
-                        return "替代确认已失效，未发布草稿。"
+                        return tool_error("PUBLISH_BLOCKED", "替代确认已失效，未发布草稿。")
                     await dao.set_plan_status(
                         db, previous.id, "superseded", session_id=session.db_id
                     )
                     plan.replaces_plan_id = previous.id
                 plan.status = structured.AWAITING_CONFIRMATION
+                published = True
+                # The session and draft are locked. The first link and publication commit together.
+                if not await dao.plan_record_exists(db, session_id=session.db_id, plan_id=plan.id):
+                    record = await dao.add_record(
+                        db, session_id=session.db_id, type="plan", summary=plan.title or "实施方案",
+                        ref_id=plan.id, content=structured.plan_document(plan, rows),
+                        extra={"plan_id": plan.id, "status": plan.status, "format_version": plan.format_version},
+                    )
+                    record_id = record.id
+        if published:
+            if replaces_plan_id is not None:
+                notify_plan_changed(replaces_plan_id)
+            notify_plan_changed(plan_id, record_id)
         state = current_plan()
         if state is not None:
-            state.plan_id = plan_id
-            state.awaiting_confirmation_id = plan_id
+            state.published_for_confirmation(plan_id)
         return f"方案 #{plan_id} 已发布。请用户查看后回复「确认实施 #{plan_id}」。"
 
     @tool(args_schema=PlanStatusArgs)
     async def updatePlanStatus(
-        plan_id: int, action: Literal["publish", "confirm", "start", "complete", "fail"],
+        plan_id: int, action: PlanAction,
         replaces_plan_id: int | None = None,
         runtime: ToolRuntime = None,  # type: ignore[assignment]
     ) -> str:
-        """按方案当前状态执行明确的状态机动作。"""
-        if action == "publish":
-            if not can_publish:
-                return "请由独立 Plan 或 Planner 发布方案。"
-            return await publish_plan(plan_id, replaces_plan_id, getattr(runtime, "tool_call_id", None))
-        if replaces_plan_id is not None:
-            return "replaces_plan_id 仅可用于发布动作。"
-        state = current_plan()
-        bound = current_task()
-        if bound and (bound.session_id != session.db_id or bound.plan_id not in (None, plan_id)):
-            return "不能修改其他工作区的方案状态。"
-        if bound and bound.delivery_only:
-            return "本轮仅验证或交付，不能更改方案执行状态。"
-        if state and state.confirmed_plan_id not in (None, plan_id):
-            return "只能修改本轮已确认方案的状态。"
-        if action == "confirm" and (state is None or state.confirmed_plan_id != plan_id):
-            return "请由用户确认实施该方案。"
-        transition = {
-            "confirm": (structured.AWAITING_CONFIRMATION, "pending"),
-            "start": ("pending", "executing"),
-            "complete": ("executing", "done"),
-            "fail": ("executing", "failed"),
-        }
-        expected, status = transition[action]
-        async with database.session() as db:
-            plan = await dao.get_plan(db, session_id=session.db_id, plan_id=plan_id, for_update=True)
-            if plan is None:
-                return "未找到本会话的方案。"
-            if plan.status == status:
-                return f"方案 {plan_id} 已处于 {status} 状态。"
-            if plan.status != expected:
-                return "当前方案状态不允许此操作，请先确认方案或核对执行状态。"
-            if plan.format_version == structured.STRUCTURED_FORMAT:
-                if action == "complete":
-                    remaining = await db.scalar(select(PlanStep.step_id).where(
-                        PlanStep.plan_id == plan_id, PlanStep.status != "done",
-                    ).limit(1))
-                    if remaining is not None:
-                        return f"还有步骤未验收（{remaining}），无法完成方案。"
-                    stages = await list_repository_stages(db, session_id=session.db_id, plan_id=plan_id)
-                    if len(stages) > 1 and any(not stage.delivered for stage in stages):
-                        return "还有仓库未登记与最新提交匹配的 PR，不能完成整个多仓方案。"
-                if action == "fail":
-                    running = await db.scalar(select(PlanStep.step_id).where(
-                        PlanStep.plan_id == plan_id, PlanStep.status == "running",
-                    ).limit(1))
-                    if running is not None:
-                        return f"请先记录正在执行的步骤 {running} 的结果和失败原因。"
-                    index = await structured.step_index(db, plan_id)
-                    binding = bound.session_repo_id if bound and bound.plan_id == plan_id else None
-                    decision = _schedule(plan, index, settings, binding)
-                    if decision.ready or decision.retryable:
-                        return "仍有可执行或可重试步骤，不能直接标记方案失败。"
-            await dao.set_plan_status(db, plan_id, status, session_id=session.db_id)
-        if state is not None:
-            state.plan_id = plan_id
-        return f"方案 {plan_id} 状态已更新为 {status}。"
+        """发布已补齐的方案草稿，等待用户确认。"""
+        turn = current_turn()
+        if turn and (getattr(turn.session, "db_id", None), getattr(turn.session, "user_id", None)) != (
+            session.db_id, session.user_id,
+        ):
+            return tool_error("SESSION_MISMATCH", "当前用户或会话与方案不匹配。")
+        if not can_publish or action != "publish":
+            return tool_error("PUBLISH_FORBIDDEN", "仅允许规划角色发布方案草稿。")
+        return await publish_plan(plan_id, replaces_plan_id, getattr(runtime, "tool_call_id", None))
 
     @tool(args_schema=GetPlanDeliveryArgs)
     async def getPlanDelivery(plan_id: int) -> str:
@@ -648,15 +647,23 @@ def build_structured_plan_tools(
         async with database.session() as db:
             plan = await dao.get_plan(db, session_id=session.db_id, plan_id=plan_id)
             if plan is None:
-                return "未找到本会话的方案。"
+                return tool_error("PLAN_NOT_FOUND", "未找到本会话的方案。")
             try:
                 stages = await list_repository_stages(db, session_id=session.db_id, plan_id=plan_id)
             except ValueError as exc:
-                return str(exc)
+                return tool_error("DELIVERY_UNAVAILABLE", str(exc))
             next_stage = next_repository_stage(stages)
+            turn = current_turn()
+            repositories = []
+            for stage in stages:
+                item = stage.payload()
+                result = turn.pull_sync.get(stage.binding.repository_id) if turn else None
+                if result and result["reason"] and (not stage.pull or needs_pull_check(result, stage.pull.id)):
+                    item["sync_warning"] = {"reason": result["reason"], "checked_at": result["checked_at"]}
+                repositories.append(item)
             return _json({
                 "plan_id": plan_id,
-                "repositories": [stage.payload() for stage in stages],
+                "repositories": repositories,
                 "next_session_repo_id": next_stage.binding.id if next_stage else None,
             })
 
@@ -668,24 +675,24 @@ def build_structured_plan_tools(
     ) -> str:
         """仅在已绑定的实施任务中调整未开始步骤的技术依赖或读写范围。必须说明原因。"""
         bound = current_task()
-        if not bound or bound.delivery_only or bound.plan_id != plan_id or bound.session_id != session.db_id:
-            return "只能调整当前绑定的实施方案。"
+        if not bound or bound.plan_read_only or bound.plan_id != plan_id or bound.session_id != session.db_id:
+            return tool_error("STEP_UPDATE_BLOCKED", "只能调整当前绑定的实施方案。")
         state = current_plan()
         if state and state.confirmed_plan_id not in (None, plan_id):
-            return "方案编号与本轮授权不一致。"
+            return tool_error("STEP_UPDATE_BLOCKED", "方案编号与本轮授权不一致。")
         try:
             async with database.session() as db:
                 if not await structured.lock_structured_plan(
                     db, session_id=session.db_id, plan_id=plan_id, statuses=("executing",), touch=False,
                 ):
-                    return "未找到本会话正在执行的分步方案。"
+                    return tool_error("STEP_UPDATE_BLOCKED", "未找到本会话正在执行的分步方案。")
                 plan = await db.get(Plan, plan_id)
                 if expected_version != _version(plan):
-                    return "版本已变化，请重新读取步骤目录。"
+                    return tool_error("STEP_UPDATE_BLOCKED", "版本已变化。")
                 rows = await structured.list_plan_steps(db, plan_id)
                 step = next((row for row in rows if row.step_id == step_id), None)
                 if not step or step.session_repo_id != bound.session_repo_id or step.status != "pending":
-                    return "只能调整当前仓库的 pending 步骤。"
+                    return tool_error("STEP_UPDATE_BLOCKED", "只能调整当前仓库的 pending 步骤。")
                 patch = {k: v for k, v in {
                     "depends_on": depends_on, "read_scope": read_scope, "write_scope": write_scope,
                 }.items() if v is not None}
@@ -697,12 +704,13 @@ def build_structured_plan_tools(
                 evidence = step.evidence or {}
                 change = {"reason": reason, "before": before, "after": patch, "at": _version(plan)}
                 step.evidence = {**evidence, "revisions": [*evidence.get("revisions", []), change]}
-                await _refresh_execution(db, plan, settings, bound.session_repo_id)
+                await _refresh_execution(db, plan, settings)
                 result = {
                     "plan_id": plan_id, "step_id": step_id, "version": _version(plan), "plan_status": plan.status,
                 }
         except ValueError as exc:
-            return str(exc)
+            return tool_error("STEP_UPDATE_BLOCKED", str(exc))
+        _execution_changed(plan_id, result["plan_status"], result["version"])
         return _json(result)
 
     @tool(args_schema=RecordPlanStepArgs)
@@ -714,19 +722,30 @@ def build_structured_plan_tools(
         artifacts: list[str] | None = None,
         failure_reason: str | None = None, execution_token: str | None = None,
         requires_replan: bool = False,
+        commit_sha: str | None = None,
     ) -> str:
         """用 running 领取待执行步骤。续跑已有 running 步骤时用 resume 恢复原令牌。done/failed 回传令牌，done 需要逐项证据。"""
         bound = current_task()
         if requires_replan and status != "failed":
-            return "只有 failed 可以声明需要修订方案。"
-        if bound and bound.delivery_only:
-            return "本轮仅交付现有改动，不修改方案步骤状态。"
+            return tool_error("INVALID_ARGUMENTS", "只有 failed 可以声明需要修订方案。")
         overlap = 0
+        resumed = False
+        changed = True
+        turn = current_turn()
         async with database.session() as db:
+            task = None
+            if turn and turn.opened_task:
+                if (turn.session.db_id != session.db_id or turn.task_closed or not bound or not turn.task_id
+                        or bound.task_id != turn.task_id or turn.opened_task.get("task_id") != turn.task_id
+                        or turn.opened_task.get("plan_id") != plan_id):
+                    return tool_error("TASK_MISMATCH", "步骤与本轮打开的任务不一致。")
+                task = await dao.get_task_by_id(db, session=turn.session, task_id=turn.task_id, lock=True)
+                if not task or task.status not in dao.ACTIVE_TASK_STATUSES or task.plan_id != plan_id:
+                    return tool_error("TASK_MISMATCH", "任务已结束或与方案不匹配。")
             if not await structured.lock_structured_plan(
-                db, session_id=session.db_id, plan_id=plan_id, statuses=("executing",), touch=False
+                db, session_id=session.db_id, plan_id=plan_id, statuses=("pending", "executing", "done", "failed"), touch=False
             ):
-                return "未找到本会话正在执行的分步方案。"
+                return tool_error("STEP_CLAIM_BLOCKED", "未找到本会话正在执行的分步方案。")
             plan = await db.get(Plan, plan_id)
             state = current_plan()
             if (
@@ -734,101 +753,130 @@ def build_structured_plan_tools(
                 and state.confirmed_plan_id is not None
                 and state.confirmed_plan_id != plan_id
             ):
-                return "只能回报主 Agent 本轮指定方案的步骤。"
+                return tool_error("STEP_CLAIM_BLOCKED", "只能回报主 Agent 本轮指定方案的步骤。")
             step = await db.get(PlanStep, (plan_id, step_id))
             if step is None:
-                return "未找到指定步骤。"
+                return tool_error("STEP_CLAIM_BLOCKED", "未找到指定步骤。")
             if bound and (bound.session_id != session.db_id or bound.plan_id not in (None, plan_id)):
-                return "步骤目标与本轮方案工作区不匹配。"
+                return tool_error("STEP_CLAIM_BLOCKED", "步骤目标与本轮方案工作区不匹配。")
             target_id = step.session_repo_id
             if target_id is None and bound is not None and bound.plan_id is not None:
                 targets = await list_plan_repository_ids(db, session_id=session.db_id, plan_id=plan_id)
                 if len(targets) != 1:
-                    return f"步骤 {step_id} 缺少明确的方案仓库绑定。"
+                    return tool_error("STEP_CLAIM_BLOCKED", f"步骤 {step_id} 缺少明确的方案仓库绑定。")
                 target_id = targets[0]
             if target_id is not None and (bound is None or (bound.plan_id, bound.session_repo_id) != (plan_id, target_id)):
-                return "步骤目标与本轮方案工作区不匹配，请按方案编号重新进入执行。"
+                return tool_error("STEP_CLAIM_BLOCKED", "步骤目标与本轮方案工作区不匹配。")
             evidence = dict(step.evidence or {})
             attempts = evidence.get("attempts")
             # Never mutate the nested list attached to the ORM's original JSONB value.
             attempts = list(attempts) if isinstance(attempts, list) else []
+            if status in {"done", "failed"} and step.status == status and attempts:
+                last = attempts[-1]
+                receipt = {
+                    "execution_token": execution_token, "status": status,
+                    "checks": [check.model_dump() for check in checks or []],
+                    "artifacts": artifacts or [], "commit_sha": commit_sha,
+                    "failure_reason": failure_reason if status == "failed" else None,
+                    "requires_replan": requires_replan,
+                    "task_id": bound.task_id if bound else None,
+                }
+                if (execution_token and isinstance(last, dict)
+                        and all(last.get(key) == value for key, value in receipt.items())):
+                    return _json({"plan_id": plan_id, "step_id": step_id, "status": status,
+                                  "plan_status": plan.status, "idempotent": True})
+                return tool_error("STEP_CLAIM_BLOCKED", "结果或执行令牌与已完成尝试不一致，不能覆盖步骤回执。")
+            if bound and bound.plan_read_only:
+                return tool_error("PLAN_READ_ONLY", "本轮仅交付现有改动，不修改方案步骤状态。")
+            starting = plan.status in ("pending", "failed") and status == "running"
+            if starting:
+                if (task is None or state is None or state.confirmed_plan_id != plan_id
+                        or plan_id not in state.pending_versions
+                        or plan_id in state.published or state.awaiting_confirmation_id is not None):
+                    return tool_error("STEP_CLAIM_BLOCKED", "需用户授权后按方案编号打开原任务。")
+                if state.version_changed(plan):
+                    return tool_error("PLAN_CHANGED", "方案版本已变化，本轮授权不适用。")
+            elif plan.status != "executing":
+                return tool_error("STEP_CLAIM_BLOCKED", "方案当前未执行，不能领取或修改步骤。")
+            if task is not None:
+                keys = await list_plan_repository_ids(db, session_id=session.db_id, plan_id=plan.id)
+                if target_id not in keys or set(keys) != {row.session_repo_id for row in task.repositories}:
+                    return tool_error("PLAN_REPOSITORY_MISMATCH", "任务与方案仓库范围不一致。")
             attempt_count = len(attempts)
             claim = _claim_identity(step)
             run_id = current_logical_run.get()
+            failure_scope = structured.failure_scope()
+            failures = evidence.get("failures", 0) if evidence.get("failure_run") == failure_scope else 0
             owner = claim.get("task_id")
             if step.status == "running" and owner is not None and (bound is None or owner != bound.task_id):
-                return "该步骤由其他执行任务领取。"
+                return tool_error("STEP_CLAIM_BLOCKED", "该步骤由其他执行任务领取。")
             if status == "resume" and step.status != "running":
-                return "只有已领取并处于 running 的步骤可以恢复。"
+                return tool_error("STEP_CLAIM_BLOCKED", "只有已领取并处于 running 的步骤可以恢复。")
             if step.status == "running" and status in ("running", "resume"):
                 if execution_token is not None and execution_token != step.execution_token:
-                    return "执行令牌已失效，不能恢复该步骤。"
-                if step.execution_token is None and status == "running" and bound is None:
-                    # Keep legacy, unbound pre-token steps compatible with the original claim flow.
-                    step.execution_token = uuid4().hex
-                    plan.updated_at = datetime.now(UTC)
-                    return _json({"plan_id": plan_id, "step_id": step_id, "status": "running",
-                                  "execution_token": step.execution_token})
+                    return tool_error("STEP_CLAIM_BLOCKED", "执行令牌已失效，不能恢复该步骤。")
+                legacy = step.execution_token is None and status == "running" and bound is None
                 recover = (
-                    status == "resume" or execution_token is not None
+                    legacy or status == "resume" or execution_token is not None
                     or (bound is not None and bound.operation == "resume" and run_id is not None
                         and claim.get("run_id") != run_id)
                 )
                 if not recover:
-                    return "步骤已被领取。核对工作区与证据后，用 status=resume 恢复原令牌。"
-                if bound is None or bound.task_id is None or bound.plan_id != plan_id:
-                    return "只有该步骤绑定的执行任务可以恢复令牌。"
-                if step.execution_token is None:
+                    return tool_error("STEP_CLAIM_BLOCKED", "步骤已被领取。")
+                if not legacy and (bound is None or bound.task_id is None or bound.plan_id != plan_id):
+                    return tool_error("STEP_CLAIM_BLOCKED", "只有该步骤绑定的执行任务可以恢复令牌。")
+                changed = step.execution_token is None
+                if changed:
                     step.execution_token = uuid4().hex
-                claim = {"task_id": bound.task_id, "run_id": run_id}
-                if evidence.get("claim") != claim:
-                    step.evidence = {**evidence, "claim": claim}
-                    plan.updated_at = datetime.now(UTC)
-                if state is not None:
-                    state.record_attempt(plan_id, step_id, attempt_count)
-                return _json({
-                    "plan_id": plan_id, "step_id": step_id, "status": "running",
-                    "execution_token": step.execution_token, "resumed": True,
-                    "attempts_used": attempt_count,
-                })
-            if status == "running":
+                if not legacy:
+                    claim = {"task_id": bound.task_id, "run_id": run_id}
+                    if evidence.get("claim") != claim:
+                        step.evidence = {**evidence, "claim": claim}
+                        changed = True
+                resumed, status, attempt_number = True, "running", attempt_count
+            elif status == "running":
                 if execution_token is not None:
-                    return "领取步骤不能携带旧执行令牌。"
+                    return tool_error("STEP_CLAIM_BLOCKED", "领取步骤不能携带旧执行令牌。")
                 if step.status not in ("pending", "failed"):
-                    return "只有待执行或待重试步骤可以开始。"
-                decision = _schedule(plan, await structured.step_index(db, plan_id), settings, target_id)
+                    return tool_error("STEP_CLAIM_BLOCKED", "只有待执行或待重试步骤可以开始。")
+                index = await structured.step_index(db, plan_id)
+                if starting:
+                    if any(row["session_repo_id"] not in keys for row in index):
+                        return tool_error("PLAN_REPOSITORY_MISMATCH", "方案步骤缺少有效的仓库绑定。")
+                    if any(row["status"] == "running" for row in index):
+                        return tool_error("STEP_CLAIM_BLOCKED", "方案仍有运行中的步骤。")
+                    try:
+                        structured.validate_dependencies({row["step_id"]: row["depends_on"] for row in index})
+                        await _check_repository_order(db, plan, await structured.list_plan_steps(db, plan_id))
+                    except ValueError:
+                        return tool_error("INVALID_PLAN_DEPENDENCIES", "步骤依赖或仓库交付顺序无效。")
+                decision = _schedule(plan, index, settings, target_id)
                 eligibility = decision.states[step_id]
                 logger.info("plan=%s step=%s claim=%s limit=%s", plan_id, step_id, eligibility, decision.limit)
                 if eligibility == "failed":
-                    return _json({
-                        "plan_id": plan_id,
-                        "step_id": step_id,
-                        "status": step.status,
-                        "retry_available": False,
-                        "attempts_used": attempt_count,
-                        "max_retries": settings.plan_step_max_retries,
-                    })
+                    return tool_error(
+                        "STEP_BLOCKED", "步骤不满足本轮重试条件。", plan_id=plan_id, step_id=step_id,
+                        attempts_used=failures, requires_replan=bool((step.evidence or {}).get("requires_replan")),
+                    )
                 if eligibility not in ("ready", "retryable"):
-                    return {
-                        "waiting_resource": "读写范围与正在执行的步骤冲突，请等待资源释放。",
-                        "waiting_capacity": "已达到方案并发上限，请先结束正在执行的步骤。",
+                    reason = {
+                        "waiting_resource": "读写范围与正在执行的步骤冲突。",
+                        "waiting_capacity": "已达到方案并发上限。",
                         "blocked": "前置步骤尚未验收，存在失败依赖。",
                     }.get(eligibility, "前置步骤尚未验收。")
-                attempt_number = attempt_count + 1
-                step.execution_token = uuid4().hex
+                    return tool_error("STEP_BLOCKED", reason, step_id=step_id)
                 overlap = await count_overlapping_plans(
                     db, plan_id=plan_id, session_id=session.db_id, paths=step.write_scope,
                     session_repo_id=target_id,
                 )
-                attempts.append({"attempt": attempt_number, "status": "running"})
-                if bound is not None and bound.task_id is not None:
-                    evidence["claim"] = {"task_id": bound.task_id, "run_id": run_id}
-                step.evidence = {**evidence, "attempts": attempts}
+                attempt_number = structured.start_attempt(
+                    plan, step, task_id=bound.task_id if bound else None, run_id=run_id,
+                )
             else:
                 if step.status != "running":
-                    return "只能结束正在执行的步骤。"
+                    return tool_error("STEP_CLAIM_BLOCKED", "只能结束正在执行的步骤。")
                 if not execution_token or execution_token != step.execution_token:
-                    return "执行令牌缺失或已失效，不能回写该步骤。"
+                    return tool_error("STEP_CLAIM_BLOCKED", "执行令牌缺失或已失效，不能回写该步骤。")
                 checks = checks or []
                 if status == "done":
                     expected = set(range(1, len(step.done_criteria) + 1))
@@ -837,9 +885,9 @@ def build_structured_plan_tools(
                         or {check.criterion for check in checks} != expected
                         or any(not check.observation.strip() for check in checks)
                     ):
-                        return "每项验收标准须恰好有一条通过证据。"
+                        return tool_error("INVALID_ARGUMENTS", "每项验收标准须恰好有一条通过证据。")
                 elif not (failure_reason or "").strip():
-                    return "失败步骤需要提供失败原因。"
+                    return tool_error("INVALID_ARGUMENTS", "失败步骤需要提供失败原因。")
                 checks_data = [check.model_dump() for check in checks]
                 artifacts_data = artifacts or []
                 attempt_number = attempt_count or 1
@@ -848,6 +896,10 @@ def build_structured_plan_tools(
                     "status": status,
                     "checks": checks_data,
                     "artifacts": artifacts_data,
+                    "execution_token": execution_token,
+                    "task_id": bound.task_id if bound else None,
+                    "commit_sha": commit_sha,
+                    "requires_replan": requires_replan,
                     **({"failure_reason": failure_reason} if status == "failed" else {}),
                 }
                 if attempts and isinstance(attempts[-1], dict) and attempts[-1].get("status") == "running":
@@ -855,46 +907,58 @@ def build_structured_plan_tools(
                 else:
                     attempts.append(attempt_result)
                 evidence.pop("claim", None)
+                evidence.pop("commit_sha", None)
                 step.evidence = {
                     **evidence,
                     "checks": checks_data,
                     "artifacts": artifacts_data,
                     "attempts": attempts,
+                    **({"commit_sha": commit_sha} if commit_sha else {}),
                 }
                 if requires_replan:
                     step.evidence["requires_replan"] = True
                 if status == "failed":
-                    step.evidence["failure_reason"] = failure_reason
+                    failures += 1
+                    step.evidence.update(failure_reason=failure_reason, failure_run=failure_scope, failures=failures)
                 else:
                     step.evidence.pop("failure_reason", None)
                 step.execution_token = None
-            step.status = status
-            plan.updated_at = datetime.now(UTC)
+                step.status = status
+            if changed:
+                plan.updated_at = datetime.now(UTC)
             if status != "running":
-                await _refresh_execution(db, plan, settings, target_id)
+                await _refresh_execution(db, plan, settings)
                 logger.info("plan=%s step=%s result=%s plan_status=%s", plan_id, step_id, status, plan.status)
-            plan_status = plan.status
+            plan_status, version = plan.status, _version(plan)
+        if changed:
+            _execution_changed(plan_id, plan_status, version)
         if status == "running" and state is not None:
             state.record_attempt(plan_id, step_id, attempt_number)
         result = {"plan_id": plan_id, "step_id": step_id, "status": status, "plan_status": plan_status}
         if status == "running":
             result["execution_token"] = step.execution_token
+            if resumed:
+                result.update(resumed=True, attempts_used=failures)
         if overlap:
             result["conflict_warning"] = (
                 f"同仓库有 {overlap} 个其他活动方案可能重叠，请复核写入范围和执行顺序。"
             )
         if status == "failed":
-            used = attempt_number
+            used = failures
             result.update({
                 "attempts_used": used,
-                "max_retries": settings.plan_step_max_retries,
-                "retries_remaining": 0 if requires_replan else max(0, settings.plan_step_max_retries - used + 1),
-                "retry_available": not requires_replan and used <= settings.plan_step_max_retries,
+                "failures_this_turn": used,
+                "max_retries": (settings.plan_step_max_failures - 1),
+                "retries_remaining": 0 if requires_replan else max(0, (settings.plan_step_max_failures - 1) - used + 1),
+                "retry_available": not requires_replan and used <= (settings.plan_step_max_failures - 1),
                 "requires_replan": requires_replan,
             })
         return _json(result)
 
-    return [
+    tools = [
         build_list_plan_repositories_tool(session), create_plan, updatePlanStatus, getPlanDelivery, recordPlanStep,
         *([update_step_definition] if can_adjust else []),
     ]
+    for item in tools:
+        item.handle_validation_error = invalid_arguments
+    return tools

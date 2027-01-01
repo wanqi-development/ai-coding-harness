@@ -10,10 +10,11 @@ from pathlib import Path
 import pytest
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
-from ai_coding_harness.core.interrupts import InterruptKind
+from ai_coding_harness.core.interrupts import InterruptKind, InterruptStatus
 from ai_coding_harness.db import Base
 from ai_coding_harness.db.models import AgentSession
 from ai_coding_harness.server.interrupts import service as interrupts
+from ai_coding_harness.server.output_run_context import current_logical_run
 from tests.interrupt_helpers import submit_choice
 from tests.postgres_database import postgres_url
 
@@ -55,7 +56,7 @@ OPTIONS = [
 
 
 @pytest.mark.asyncio
-async def test_approval_is_one_shot_and_resolution_is_persisted(
+async def test_shared_consumer_is_one_shot_and_resolution_is_persisted(
     tmp_path: Path,
 ) -> None:
     async with _database(tmp_path) as (db, session_id), db.session() as session:
@@ -94,6 +95,52 @@ async def test_approval_is_one_shot_and_resolution_is_persisted(
         assert not await interrupts.consume_decision(session, row=row, decision="allow")
         await interrupts.finish_request(session, row=row)
         assert await interrupts.pending_request(session, session_id=session_id) is None
+
+
+async def test_git_replay_requires_the_same_allowed_command_and_live_approval(tmp_path):
+    async with _database(tmp_path) as (db, session_id), db.session() as session:
+        command = {
+            "session_id": session_id, "thread_id": "inner", "tool_call_id": "call",
+            "command": "git clean -fd", "risk": "delete_untracked",
+        }
+        row = await interrupts.create_request(
+            session, **command, kind=InterruptKind.GIT_APPROVAL, request_hash="e" * 64,
+            action="clean", options=OPTIONS, details={"thread_id": "inner", "fingerprint": "original"},
+            expires_at=datetime.now(UTC) + timedelta(minutes=10),
+        )
+        await interrupts.bind_pause(session, row=row, graph_interrupt_id="pause", thread_id="outer", continuation={})
+        args = {**command, "approval_id": row.id, "fingerprint": "original"}
+        assert not await interrupts.consume_git_approval(session, **args)
+        await submit_choice(session, row, "allow")
+        assert not await interrupts.consume_git_approval(session, **args)
+        await interrupts.begin_resume(session, row=row, choice="allow")
+        assert await interrupts.consume_git_approval(session, **args)
+        await session.refresh(row)
+        consumed_at = row.consumed_at
+        assert consumed_at and await interrupts.consume_git_approval(session, **args)
+        await interrupts.finish_request(session, row=row)
+        assert await interrupts.consume_git_approval(session, **args)
+        assert row.consumed_at == consumed_at
+        for change in (
+            {"session_id": session_id + 1}, {"approval_id": "other"}, {"tool_call_id": "another"},
+            {"command": "git clean -fdx"}, {"risk": "different"}, {"fingerprint": "changed"},
+            {"thread_id": "outer"},
+        ):
+            assert not await interrupts.consume_git_approval(session, **{**args, **change})
+        token = current_logical_run.set("other-run")
+        try:
+            assert not await interrupts.consume_git_approval(session, **args)
+        finally:
+            current_logical_run.reset(token)
+        row.status = InterruptStatus.FAILED
+        assert not await interrupts.consume_git_approval(session, **args)
+        row.status = InterruptStatus.COMPLETED
+        row.response = {"decision": "deny"}
+        assert not await interrupts.consume_git_approval(session, **args)
+        row.response = {"decision": "allow"}
+        row.expires_at = datetime.now(UTC) - timedelta(seconds=1)
+        assert not await interrupts.consume_git_approval(session, **args)
+        assert row.consumed_at == consumed_at
 
 
 @pytest.mark.asyncio

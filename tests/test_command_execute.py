@@ -124,12 +124,14 @@ async def test_coder_execute_resolves_bound_repository_and_redacts_sdk_output(tm
         tools = node(web.id)
         response = await invoke(tools, "pytest", required_env=["TEST_TOKEN", "PIN", "TEST_TOKEN"])
         assert response.status == "success"
+        assert response.artifact == {"exit_code": 0}
         assert calls == [("pytest", "/worktree/web", {"TEST_TOKEN": web_secret, "PIN": short_secret})]
         assert response.content.count("[已脱敏]") == 2
         assert web_secret not in response.content and short_secret not in response.content
 
         missing = await invoke(tools, "pytest", required_env=["MISSING"])
         assert missing.status == "error" and "MISSING" in missing.content
+        assert missing.artifact is None
         invalid = await invoke(node(foreign.id), "pytest", required_env=["TEST_TOKEN"])
         assert invalid.status == "error"
         assert len(calls) == 1
@@ -160,6 +162,46 @@ async def test_coder_execute_resolves_bound_repository_and_redacts_sdk_output(tm
             assert value not in caplog.text
     finally:
         await database.dispose()
+
+
+@pytest.mark.asyncio
+async def test_same_execute_tool_uses_backend_from_current_turn_context():
+    from ai_coding_harness.agent.turn_context import TurnContext, TurnRequest
+    from ai_coding_harness.session.task_context import TaskContext
+    from ai_coding_harness.session.workspace import Workspace
+
+    initial_backend = SimpleNamespace(aexecute=AsyncMock(
+        return_value=SimpleNamespace(output="stale", exit_code=0, truncated=False),
+    ))
+    bound_backend = SimpleNamespace(aexecute=AsyncMock(
+        return_value=SimpleNamespace(output="current workspace", exit_code=0, truncated=False),
+    ))
+    session = SimpleNamespace(db_id=1, public_id="dynamic-execute", target_binding=None)
+    turn = TurnContext(session, SimpleNamespace(backend=initial_backend, sandbox=None), TurnRequest())
+    tool = build_execute_tool(
+        backend=initial_backend, sandbox_backend=initial_backend, database=None,
+        settings=Settings(_env_file=None), session_id=1, user_id=1,
+        session_repo_id=None, cwd="/ai_coding/project",
+    )
+    graph = StateGraph(MessagesState).add_node("tools", ToolNode([tool])).add_edge(START, "tools").compile()
+
+    async def invoke():
+        result = await graph.ainvoke({"messages": [AIMessage(content="", tool_calls=[{
+            "name": "execute", "id": "dynamic-call", "args": {"command": "pwd"},
+        }])]}, context=turn)
+        return result["messages"][-1]
+
+    refused = await invoke()
+    assert refused.status == "error" and "尚未绑定" in refused.content
+    scoped = SimpleNamespace(db_id=1, public_id="dynamic-execute", target_binding=object())
+    turn.bind_workspace(
+        scoped,
+        Workspace(None, bound_backend, TaskContext(1, 8, "/ai_coding/project/repos/repo-8", task_id=31)),
+    )
+    result = await invoke()
+    assert "current workspace" in result.content
+    initial_backend.aexecute.assert_not_awaited()
+    bound_backend.aexecute.assert_awaited_once_with("pwd")
 
 
 @pytest.mark.asyncio
@@ -209,8 +251,10 @@ async def test_invalidate_task_env_is_scoped_idempotent_and_preserves_ttl(tmp_pa
         backend = OpenSandboxBackend(sandbox, cwd="/worktree/web")
 
         def graph(session_repo_id):
-            scope = dict(database=database, session_id=session.id, user_id=1,
-                         session_repo_id=session_repo_id, temporary_credentials=credentials)
+            scope = {
+                "database": database, "session_id": session.id, "user_id": 1,
+                "session_repo_id": session_repo_id, "temporary_credentials": credentials,
+            }
             tools = [
                 build_invalidate_task_env_tool(**scope),
                 build_execute_tool(**scope, settings=settings, backend=backend,
@@ -218,24 +262,27 @@ async def test_invalidate_task_env_is_scoped_idempotent_and_preserves_ttl(tmp_pa
             ]
             return StateGraph(MessagesState).add_node("tools", ToolNode(tools)).add_edge(START, "tools").compile()
 
-        async def invoke(agent, tool_name, **args):
+        async def invoke(agent, tool_name, *, binding_id=web.id, **args):
             message = AIMessage(content="", tool_calls=[{
                 "id": "command", "name": tool_name, "args": args,
             }])
             from ai_coding_harness.session.task_context import TaskContext
             from tests.turn_context import turn_context
 
-            context = turn_context(task=TaskContext(session.id, web.id, "/worktree/web", task_id=current.id))
+            context = turn_context(
+                task=TaskContext(session.id, binding_id, "/worktree/web", task_id=current.id),
+                session=SimpleNamespace(db_id=session.id, user_id=1),
+            )
             result = await agent.ainvoke({"messages": [message]}, context=context)
             return result["messages"][-1].content
 
-        refused = await invoke(graph(primary.id), "invalidateTaskEnv", name="API_TOKEN")
+        agent = graph(None)
+        refused = await invoke(agent, "invalidateTaskEnv", binding_id=primary.id, name="API_TOKEN")
         assert "当前任务不属于" in refused
-        refused = await invoke(graph(other_web.id), "invalidateTaskEnv", name="API_TOKEN")
+        refused = await invoke(agent, "invalidateTaskEnv", binding_id=other_web.id, name="API_TOKEN")
         assert "无法核验" in refused
         assert await credentials.read(target_key) == {"API_TOKEN": "temporary-token", "KEEP": "keep-value"}
 
-        agent = graph(web.id)
         removed = await invoke(agent, "invalidateTaskEnv", name="API_TOKEN")
         duplicate = await invoke(agent, "invalidateTaskEnv", name="API_TOKEN")
         assert "已清除" in removed and "没有可清除" in duplicate

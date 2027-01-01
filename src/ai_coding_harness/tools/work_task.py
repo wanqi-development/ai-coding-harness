@@ -3,56 +3,56 @@
 from __future__ import annotations
 
 import json
-from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, Literal
+import logging
+from dataclasses import dataclass, replace
+from pathlib import PurePosixPath
+from typing import TYPE_CHECKING, Any
 
 from langchain_core.tools import BaseTool, tool
-from langgraph.types import interrupt
-from pydantic import BaseModel, Field
+from langgraph.prebuilt import ToolRuntime
+from pydantic import BaseModel, ConfigDict, Field, PositiveInt, model_validator
 
-from ai_coding_harness.agent.pr_state import PrState
-from ai_coding_harness.agent.turn_context import current_pr, current_task, current_turn
+from ai_coding_harness.agent.turn_context import TurnContext, current_task, current_turn
+from ai_coding_harness.core.tool_errors import invalid_arguments, tool_error
 from ai_coding_harness.db import Database, dao
-from ai_coding_harness.db.models import (
-    Plan,
-    PullRequest,
-    SessionRepository,
-    TaskSubmission,
-    WorkTask,
-)
+from ai_coding_harness.db.dao.session_repositories import has_repository_access
+from ai_coding_harness.db.models import WorkTask
 from ai_coding_harness.infra.temporary_credentials import TemporaryCredentials
-from ai_coding_harness.server.pr_workspace import pull_head, pull_refs
-from ai_coding_harness.server.pull_tracking import PullTracker
+from ai_coding_harness.server.output_run_context import current_execution_id
+from ai_coding_harness.server.plan_worktree import PlanWorktree
+from ai_coding_harness.server.pull_tracking import refresh_task_pulls
 from ai_coding_harness.session.context import Session
 from ai_coding_harness.session.task_context import TaskContext
 from ai_coding_harness.tools.command_credentials import discard_task_credentials
-from ai_coding_harness.tools.pr_client import PrLookupError
 
 if TYPE_CHECKING:
     from ai_coding_harness.session.workspace import Workspace
 
-WORK_TARGET_INTERRUPT = "bind_work_target"
-
-TASK_RELATION = Literal["same", "new", "unclear"]
-_CurrentTask = tuple[WorkTask, list[TaskSubmission]]
-_PullTarget = tuple[dict, PullRequest]
-_TERMINAL_PULL_STATES = {"merged", "closed"}
+logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
 class WorkTaskContext:
     database: Database
     session: Session
-    pulls: PullTracker | None = None
     repo_dir: str | None = None
     temporary_credentials: TemporaryCredentials | None = None
-    bind_worktree: bool = False
     repository_only: bool = False
     workspace: Workspace | None = None
+    settings: Any = None
+    qa_read_only: bool = False
 
-    @property
-    def needs_repository(self) -> bool:
-        return self.task is None and self.session.target_binding is None
+    def active(self) -> WorkTaskContext | None:
+        turn = current_turn()
+        if not isinstance(turn, TurnContext):
+            return None if self.settings is not None else self
+        if turn.session.db_id != self.session.db_id:
+            return None
+        if (self.session.user_id is not None
+                and turn.session.user_id != self.session.user_id):
+            return None
+        return replace(self, session=turn.session, workspace=turn.workspace,
+                       repo_dir=turn.task.repo_dir if turn.task else None)
 
     @property
     def task(self) -> TaskContext | None:
@@ -92,94 +92,11 @@ class WorkTaskContext:
         bound = current_task()
         if bound is not None and bound is not task:
             return False
-        return task is None or task.task_id in (None, task_id)
+        return task is not None and task.task_id == task_id
 
 
 def _json(payload: Any) -> str:
     return json.dumps(payload, ensure_ascii=False, indent=2)
-
-
-async def _repository_tasks(db, ctx: WorkTaskContext) -> list[WorkTask]:
-    if ctx.plan_id is not None:
-        task = await dao.get_task_by_plan(
-            db,
-            session=ctx.session,
-            session_repo_id=ctx.session_repo_id,
-            plan_id=ctx.plan_id,
-        )
-        return [task] if task else []
-    return await dao.list_repository_tasks(
-        db, session=ctx.session, session_repo_id=ctx.session_repo_id
-    )
-
-
-async def _candidates(ctx: WorkTaskContext, *, pr_number: int | None = None) -> list[WorkTask]:
-    async with ctx.database.session() as db:
-        tasks = await _repository_tasks(db, ctx)
-        if pr_number is None:
-            return tasks
-        matches = []
-        for task in tasks:
-            pull = (
-                await db.get(PullRequest, task.pull_request_id)
-                if task.pull_request_id is not None
-                else None
-            )
-            if pull is not None and pull.number == pr_number:
-                matches.append(task)
-        return matches
-
-
-async def _with_submissions(ctx: WorkTaskContext, task: WorkTask) -> _CurrentTask:
-    async with ctx.database.session() as db:
-        return task, await dao.submissions_for(db, task.id)
-
-
-def _task_choices(tasks: list[WorkTask]) -> str:
-    return _json(
-        {
-            "message": "有多个活跃任务，请明确指定 task_id。",
-            "tasks": dao.work_task_candidates(tasks),
-        }
-    )
-
-
-def _task_payload(current: _CurrentTask) -> dict[str, Any]:
-    task, submissions = current
-    return dao.work_task_payload(task, submissions)
-
-
-async def _lookup_linked_pull(
-    ctx: WorkTaskContext,
-    pull_id: int,
-    *,
-    pr_number: int | None = None,
-) -> _PullTarget:
-    if ctx.pulls is None:
-        raise PrLookupError("当前工作区无法核对任务绑定的 PR。")
-    binding = ctx.session.get_repository(ctx.session_repo_id)
-    async with ctx.database.session() as db:
-        pull = await db.get(PullRequest, pull_id)
-        if (
-            pull is None
-            or pull.platform != binding.platform
-            or pull.repo_owner.casefold() != binding.owner.casefold()
-            or pull.repo_name.casefold() != binding.name.casefold()
-        ):
-            raise PrLookupError("无法确认当前任务绑定的 PR，请核对任务。")
-        number = pull.number
-    if pr_number is not None and pr_number != number:
-        raise PrLookupError(f"当前任务绑定的是 PR #{number}；请先确认要处理的任务。")
-    return await ctx.pulls.lookup(number)
-
-
-def _pull_branches(raw: dict) -> tuple[str, str]:
-    head, _ = pull_head(raw)
-    base = raw.get("base")
-    destination = str(base.get("ref") or "").strip() if isinstance(base, dict) else ""
-    if not head or not destination or head == destination:
-        raise PrLookupError(f"PR #{raw.get('number')} 的源分支或目标分支不可用。")
-    return head, destination
 
 
 def _set_task(ctx: WorkTaskContext, payload: dict) -> None:
@@ -191,6 +108,14 @@ def _set_task(ctx: WorkTaskContext, payload: dict) -> None:
     previous = ctx.task
     if context.task is not None and previous is not context.task:
         return  # A tool assembled for a different workspace cannot replace the active binding.
+    if "repositories" in payload:
+        if not previous or previous.task_id != payload["task_id"]:
+            return
+        selected = next((row for row in payload["repositories"]
+                         if row["session_repo_id"] == previous.session_repo_id), None)
+        if selected is None:
+            return
+        payload = {**payload, **selected}
     directory = previous.repo_dir if previous else ctx.repo_dir
     if not directory:
         return
@@ -200,559 +125,274 @@ def _set_task(ctx: WorkTaskContext, payload: dict) -> None:
         pull_request_id=payload["pull_request_id"], branch=payload["branch"] or None,
         base_ref=payload["base_ref"] or None, operation=previous.operation if previous else None,
         pr_number=previous.pr_number if previous else payload.get("pr_number"),
+        source_sha=previous.source_sha if previous and previous.pull_request_id == payload["pull_request_id"] else None,
     )
+    if previous and previous.operation == "repair":
+        task = previous  # The last Coding receipt can predate a verified source fast-forward.
     workspace = context.workspace or Workspace(context.runtime.sandbox, context.runtime.backend, task)
     context.bind_workspace(ctx.session, workspace.with_task(task, payload))
 
 
-async def _bind(
-    ctx: WorkTaskContext,
-    state: PrState | None,
-    payload: dict,
-    target: _PullTarget | None,
-) -> dict | str:
-    if ctx.branch is not None and target is not None:
-        if _pull_branches(target[0]) != (ctx.branch, ctx.base_ref):
-            return "PR 不属于当前方案工作区的固定分支，拒绝切换。"
-        payload.update(pr_number=target[1].number, pr_head_sha=pull_head(target[0])[1])
-        if state is not None:
-            state.refs = pull_refs(target[0])
-    elif target is not None and ctx.pulls is not None:
-        if state is not None:
-            if context := current_turn():
-                context.binding_failed = True
-            state.refs = None
-        result = await ctx.pulls.sync_workspace(target[0], target[1].id)
-        if not result.ok:
-            return result.message
-        payload.update(
-            pr_number=target[1].number,
-            pr_head_sha=pull_head(target[0])[1],
-            local_head_sha=result.local_head_sha,
-        )
-        if state is not None:
-            state.refs = pull_refs(target[0])
-    if state is not None:
-        _set_task(ctx, payload)
-        if target is None:
-            state.refs = None
-    return payload
+class DocumentTarget(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+    session_repo_ids: list[PositiveInt] = Field(min_length=1, description="本次文档修改涉及的会话仓库编号")
+    requirement: str = Field(min_length=1, description="用户明确要求的独立文档变更")
 
 
-async def _update_task_branches(
-    ctx: WorkTaskContext,
-    current: _CurrentTask,
-    *,
-    base_ref: str,
-    branch: str | None = None,
-) -> _CurrentTask:
-    async with ctx.database.session() as db:
-        task = await dao.update_work_task(
-            db,
-            session=ctx.session,
-            session_repo_id=ctx.session_repo_id,
-            plan_id=ctx.plan_id,
-            task_id=current[0].id,
-            branch=branch,
-            base_ref=base_ref,
-        )
-        if task is None:
-            return current
-        return task, await dao.submissions_for(db, task.id)
+class _OpenTarget(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
 
 
-async def _repair_base_ref_from_submission(
-    ctx: WorkTaskContext,
-    current: _CurrentTask,
-    proposed_base: str,
-) -> _CurrentTask | str:
-    task, submissions = current
-    branch = (task.branch or "").strip()
-    base = (task.base_ref or "").strip()
-    if not submissions or not branch or (base and base != branch):
-        return current
-    # Use the latest pushed submission to recover a missing or self-referential base.
-    repair_base = (submissions[-1].base_ref or "").strip()
-    if not repair_base or repair_base == branch:
-        return current
-    if proposed_base and proposed_base != repair_base:
-        return (
-            f"任务 #{task.id} 的 base_ref 与最新 submission 冲突："
-            f"调用方给 {proposed_base!r}，submission 是 {repair_base!r}。"
-        )
-    return await _update_task_branches(ctx, current, base_ref=repair_base)
+class ExistingTaskTarget(_OpenTarget):
+    task_id: PositiveInt = Field(description="要复用的已有任务编号")
 
 
-async def _resume_current_task(
-    ctx: WorkTaskContext,
-    state: PrState | None,
-    current: _CurrentTask,
-    *,
-    base_ref: str,
-    pr_number: int | None,
-) -> dict | str:
-    task = current[0]
-    if task.pull_request_id is None:
-        if pr_number is not None:
-            return "当前已有进行中的任务，请先核对它与指定 PR 的关系。"
-        repaired = await _repair_base_ref_from_submission(ctx, current, base_ref.strip())
-        if isinstance(repaired, str):
-            return repaired
-        return await _bind(ctx, state, _task_payload(repaired), None)
-
-    target = await _lookup_linked_pull(ctx, task.pull_request_id, pr_number=pr_number)
-    raw, pull = target
-    if pull.state in _TERMINAL_PULL_STATES:
-        await _candidates(ctx)  # Reconcile the task status from the refreshed local PR mirror.
-        return f"PR #{pull.number} 已合并或关闭，无法继续修改这份 PR。"
-    branch, destination = _pull_branches(raw)
-    if ctx.branch is not None and (branch, destination) != (ctx.branch, ctx.base_ref):
-        return "PR 已偏离方案工作区的固定分支，拒绝续接。"
-    if (task.branch, task.base_ref) != (branch, destination):
-        current = await _update_task_branches(ctx, current, branch=branch, base_ref=destination)
-    return await _bind(ctx, state, _task_payload(current), target)
+class PlanTaskTarget(_OpenTarget):
+    plan_id: PositiveInt = Field(description="用户已授权实施或重试的方案编号")
 
 
-async def _refresh_current_task_for_new(
-    ctx: WorkTaskContext,
-    current: WorkTask,
-) -> list[WorkTask]:
-    pull_id = current.pull_request_id
-    if pull_id is None or ctx.pulls is None:
-        return [current]
-    _, pull = await _lookup_linked_pull(ctx, pull_id)
-    if pull.state in _TERMINAL_PULL_STATES:
-        return await _candidates(ctx)
-    return [current]
+class PullRequestTaskTarget(_OpenTarget):
+    session_repo_id: PositiveInt = Field(description="指定 PR 所属的会话仓库编号")
+    pr_number: PositiveInt = Field(description="需要处理的 PR 编号")
 
 
-async def _create_and_bind_task(
-    ctx: WorkTaskContext,
-    state: PrState | None,
-    *,
-    requirement: str,
-    title: str,
-    base_ref: str = "",
-    target: _PullTarget | None = None,
-) -> dict | str:
-    branch = ctx.branch or ""
-    resolved_base = ctx.base_ref or base_ref.strip()
-    resolved_title = title.strip()
-    pull_request_id = None
-    status = "active"
-    if target is not None:
-        raw, pull = target
-        branch, resolved_base = _pull_branches(raw)
-        resolved_title = resolved_title or pull.title
-        pull_request_id = pull.id
-        status = "pr_open"
-
-    async with ctx.database.session() as db:
-        if ctx.plan_id is not None:
-            await db.get(Plan, ctx.plan_id, with_for_update=True)
-        else:
-            await db.get(SessionRepository, ctx.session_repo_id, with_for_update=True)
-        existing = await _repository_tasks(db, ctx)
-        if len(existing) > 1:
-            return _task_choices(existing)
-        if existing:
-            return f"当前仓库已有进行中的任务 #{existing[0].id}。请重新确认这次需求与该任务的关系。"
-        task = await dao.create_work_task(
-            db,
-            session=ctx.session,
-            session_repo_id=ctx.session_repo_id,
-            plan_id=ctx.plan_id,
-            title=resolved_title or requirement[:80],
-            requirement_summary=requirement,
-            base_ref=resolved_base,
-            branch=branch,
-            pull_request_id=pull_request_id,
-            status=status,
-        )
-        payload = dao.work_task_payload(task, await dao.submissions_for(db, task.id))
-    return await _bind(ctx, state, payload, target)
+class DocumentTaskTarget(_OpenTarget):
+    document: DocumentTarget = Field(description="独立文档变更，仅在创建新文档任务时传入")
 
 
-async def _resume_pull_without_task(
-    ctx: WorkTaskContext,
-    state: PrState | None,
-    *,
-    pr_number: int | None,
-    requirement: str,
-    title: str,
-) -> dict | str:
-    if pr_number is None:
-        return '当前没有可续接的活跃任务。请指定 PR 编号，或用 relation="new" 开始新任务。'
-    if ctx.pulls is None:
-        return "当前工作区无法查询指定 PR。"
-    target = await ctx.pulls.lookup(pr_number)
-    if target[1].state != "open":
-        return f"PR #{pr_number} 已合并或关闭，无法继续修改这份 PR。"
-    return await _create_and_bind_task(
-        ctx, state, requirement=requirement, title=title, target=target
-    )
+# Required keys and extra="forbid" make the four JSON Schema alternatives disjoint.
+WorkTaskTarget = ExistingTaskTarget | PlanTaskTarget | PullRequestTaskTarget | DocumentTaskTarget
 
 
-class OpenWorkTaskArgs(BaseModel):
-    requirement_summary: str = Field(description="本轮需求摘要，说明要做的工作、范围和授权边界。")
-    relation: TASK_RELATION = Field(
-        description="same 续接当前任务或指定 PR，new 开始新任务。有活跃任务且关系不明时用 unclear。",
-    )
-    task_id: int | None = Field(
-        default=None,
-        gt=0,
-        description="续接本会话指定的活跃任务 ID，使用 relation=same。",
-    )
-    title: str = Field(
-        default="", description="新建任务的简短标题，可省略。续接已有任务时沿用原标题。"
-    )
-    base_ref: str = Field(
-        default="",
-        description="任务的基准分支，也是 PR 的合并目标分支，如 main 或 master。"
-        "新建任务时填写已确认的分支，省略则留空。续接已有 PR 时采用平台返回的 base.ref。",
-    )
-    pr_number: int | None = Field(
-        default=None,
-        description="要续接的本仓库 PR 编号，为正整数，仅与 relation=same 一起使用。"
-        "有活跃任务且该任务已绑定 PR 时可以省略。",
-    )
-    plan_id: int | None = Field(
-        default=None,
-        description="本轮要实施、续跑、验收或交付的方案编号；与 PR 二选一。",
-    )
-    session_repo_id: int | None = Field(
-        default=None, gt=0,
-        description="目标会话仓库绑定 ID。只指定 PR 编号或绑定普通仓库任务时必填；方案或任务 ID 已能确定仓库时可省略。",
-    )
-    operation: Literal["execute", "resume", "verify", "deliver"] = Field(
-        default="verify",
-        description=(
-            "首次实施或用户已确认重试 failed 方案用 execute，按 task_id 续接也一样。"
-            "resume 仅续跑未失败的方案。仅验收用 verify，交付用 deliver。"
-        ),
-    )
+class DispatchArgs(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    @model_validator(mode="before")
+    @classmethod
+    def without_runtime(cls, values):
+        if isinstance(values, dict) and isinstance(values.get("runtime"), ToolRuntime):
+            return {key: value for key, value in values.items() if key != "runtime"}
+        return values
 
 
-class RecordSubmissionArgs(BaseModel):
-    task_id: int = Field(description="openWorkTask 返回的任务 ID。")
-    commit_sha: str = Field(description="本次提交的完整 Git SHA。")
-    head_sha: str = Field(description="推送后核验到的远端任务分支 HEAD SHA，须与 commit_sha 相同。")
-    branch: str = Field(description="已推送的任务分支名，即 PR 的源分支。")
-    base_ref: str = Field(description="PR 的合并目标分支，须与任务基准一致且与 branch 不同。")
-    summary: str = Field(description="本次提交的改动摘要。")
-    merged_summary: str = Field(description="合并此前提交与本次改动后的整个任务摘要。")
-    changed_files: list[str] | None = Field(
-        default=None,
-        description="本次提交涉及的仓库相对文件路径。",
-    )
-    verification: list[str] | None = Field(
-        default=None,
-        description="已完成的测试、构建或其他核验及其结果。",
-    )
+class OpenWorkTaskArgs(DispatchArgs):
+    target: WorkTaskTarget = Field(description="创建或复用任务，已有任务、方案、PR、独立文档四选一，不混用字段")
+
+
+class GetWorkTaskArgs(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    task_id: PositiveInt | None = Field(None, description="任务编号")
+    plan_id: PositiveInt | None = Field(None, description="关联的方案编号")
+    session_repo_id: PositiveInt | None = Field(None, description="按会话仓库筛选，查询 PR 时必填")
+    pr_number: PositiveInt | None = Field(None, description="该仓库下的 PR 编号")
+
+
+class RecoverTaskBranchArgs(DispatchArgs):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    task_id: PositiveInt = Field(description="本轮已打开的活跃任务编号")
+    session_repo_id: PositiveInt = Field(description="任务中需要切回原分支的会话仓库编号")
 
 
 class UpdateWorkTaskArgs(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+
     task_id: int = Field(description="要更新的代码任务 ID。")
     current_summary: str | None = Field(default=None, description="更新后的任务累计摘要。")
     title: str | None = Field(default=None, description="更新后的任务标题。")
-    status: str | None = Field(
-        default=None,
-        description="更新后的任务状态，可填 active、pr_open、merged、closed 或 cancelled。",
-    )
+
+    @model_validator(mode="after")
+    def validate_metadata(self):
+        if not (self.title or self.current_summary) or "" in (self.title, self.current_summary):
+            raise ValueError("请提供非空的标题或任务摘要。")
+        return self
 
 
-async def open_repository_task(
-    ctx: WorkTaskContext,
-    state: PrState | None,
-    *,
-    relation: TASK_RELATION,
-    requirement: str,
-    title: str,
-    base_ref: str,
-    task_id: int | None = None,
-    pr_number: int | None = None,
-) -> dict | str:
-    """Resolve a repository task once, outside the graph's interrupt replay."""
-    tasks = await _candidates(ctx, pr_number=pr_number)
-    selected_id = (
-        task_id
-        if task_id is not None
-        else (ctx.task.task_id if ctx.task and relation == "same" else None)
-    )
-    if selected_id is not None:
-        tasks = [task for task in tasks if task.id == selected_id]
-        if not tasks:
-            return f"当前工作区没有匹配的活跃任务 #{selected_id}。"
-    if len(tasks) > 1:
-        return _task_choices(tasks)
-    current = await _with_submissions(ctx, tasks[0]) if tasks else None
-    if (turn := current_turn()) and turn.plan.confirmed_plan_id is not None and ctx.plan_id is None:
-        return "本轮尚未绑定方案工作区，请按方案编号重新进入执行。"
-    if ctx.branch is not None:
-        if base_ref.strip() and base_ref.strip() != ctx.base_ref:
-            return "base_ref 与方案工作区固定的目标分支不一致。"
-        if current is None and pr_number is not None:
-            return "不能把其他任务的 PR 绑定到本方案；只能续接本方案已经绑定的 PR。"
-        if current is not None and (current[0].branch, current[0].base_ref) != (
-            ctx.branch,
-            ctx.base_ref,
-        ):
-            return "任务分支与方案工作区不一致，拒绝绑定。"
-    if pr_number is not None and (pr_number <= 0 or relation != "same"):
-        return '续接指定 PR 时，请传入正整数编号并使用 relation="same"。'
+class CloseWorkTaskArgs(BaseModel):
+    task_id: int = Field(gt=0, description="用户明确要求关闭的本会话任务编号。")
+    reason: str = Field(min_length=1, max_length=1000, description="关闭原因，记录用户授权和关闭目的。")
+
+
+async def _settle_closed_task(ctx: WorkTaskContext, task: WorkTask, payload: dict) -> bool:
+    """Revoke this turn's bound task and retry only that task's credential cleanup."""
+    turn = current_turn()
+    if turn and turn.task_id == task.id:
+        _set_task(ctx, payload)
+        turn.task_closed = True
+        turn.opened_task["status"] = task.status
+        turn.plan.confirmed_plan_id = None
+        turn.pr.refs = None
+        turn.pr.deliveries.clear()
+        for state in turn.repository_pr.values():
+            state.refs = None
+            state.deliveries.clear()
+    if ctx.temporary_credentials is None:
+        return True
     try:
-        if current is not None:
-            if (
-                relation == "same"
-                and ctx.bind_worktree
-                and ctx.branch is None
-                and current[0].pull_request_id is not None
-            ):
-                return "该任务已关联 PR，请使用 pr_number 绑定对应的 PR 工作区。"
-            if ctx.branch is not None and ctx.task and ctx.task.task_id == current[0].id:
-                # The router has already bound the exact target before agent construction.
-                return await _resume_current_task(
-                    ctx,
-                    state,
-                    current,
-                    base_ref=base_ref,
-                    pr_number=pr_number,
-                )
-            if relation == "same":
-                return await _resume_current_task(
-                    ctx,
-                    state,
-                    current,
-                    base_ref=base_ref,
-                    pr_number=pr_number,
-                )
-            if relation == "unclear":
-                return (
-                    f"当前已有任务 #{current[0].id}。先确认这次需求是继续当前任务，"
-                    "还是一个需要等当前任务合并后再开始的新任务。"
-                )
-            remaining = await _refresh_current_task_for_new(ctx, current[0])
-            if len(remaining) > 1:
-                return _task_choices(remaining)
-            if remaining:
-                task = remaining[0]
-                return (
-                    f"当前任务 #{task.id} 尚未结束"
-                    f"（状态 {task.status}，分支 {task.branch or '-'}）。"
-                    "当前工作区不能开始新的写代码任务；请先完成当前任务、创建并合并 PR。"
-                    "问答或新任务方案仍可继续。"
-                )
-        if relation == "same":
-            return await _resume_pull_without_task(
-                ctx,
-                state,
-                pr_number=pr_number,
-                requirement=requirement,
-                title=title,
-            )
-        return await _create_and_bind_task(
-            ctx,
-            state,
-            requirement=requirement,
-            title=title,
-            base_ref=base_ref,
-        )
-    except PrLookupError as exc:
-        return str(exc)
+        await discard_task_credentials(ctx.temporary_credentials, ctx.database, task)
+    except Exception:  # noqa: BLE001 - cleanup failure must preserve the committed terminal state
+        logger.warning("Task credential cleanup deferred: task_id=%s", task.id)
+        return False
+    return True
 
 
 def build_work_task_tools(ctx: WorkTaskContext) -> list[BaseTool]:
-    @tool
-    async def getActiveWorkTask() -> str:
-        """Read the active task or list candidates when the current repository has several."""
-        if ctx.needs_repository:
-            return "请先指定会话仓库。"
-        tasks = await _candidates(ctx)
-        tasks = [task for task in tasks if ctx.matches(task.id)]
-        if not tasks:
-            return "当前没有进行中的代码任务。"
-        if len(tasks) > 1:
-            return _task_choices(tasks)
-        return _json(_task_payload(await _with_submissions(ctx, tasks[0])))
+    def snapshot() -> WorkTaskContext | None:
+        return ctx.active()
+
+    async def dispatch(runtime, **values):
+        from ai_coding_harness.tools.context import get_redact_terms
+
+        turn = current_turn()
+        if (turn is None or turn.binding_service is None or turn.session.db_id != ctx.session.db_id
+                or not turn.session.user_id or turn.session.user_id != ctx.session.user_id):
+            return tool_error("WORKSPACE_UNAVAILABLE", "缺少当前用户的工作区服务，未执行操作。")
+        if ctx.repository_only and ("target" in values or values.get("task_id")):
+            return tool_error("READ_ONLY", "当前形态只能查询任务和只读分析仓库。")
+        return await turn.binding_service.bind_tool(
+            turn, values, call_id=getattr(runtime, "tool_call_id", None), terms=get_redact_terms(),
+        )
+
+    description = (
+        "只读查询当前会话有权限的任务，包括 active、merged、closed。worktree 为已准备的候选目录，实际状态需读取核验。"
+        if ctx.qa_read_only else "只读查询本会话任务和仓库明细。无条件列出活跃任务，找不到返回空列表。"
+    )
+
+    @tool(args_schema=GetWorkTaskArgs, description=description)
+    async def getWorkTask(task_id: int | None = None, plan_id: int | None = None,
+                          session_repo_id: int | None = None, pr_number: int | None = None) -> str:
+        turn = current_turn()
+        if ctx.database is None or not ctx.session.user_id or (turn and (
+                turn.session.db_id != ctx.session.db_id or turn.session.user_id != ctx.session.user_id)):
+            return tool_error("SESSION_MISMATCH", "无法核对当前用户或会话。")
+        if pr_number and not session_repo_id:
+            return tool_error("INVALID_ARGUMENTS", "查询 PR 必须指定会话仓库。")
+        async with ctx.database.session() as db:
+            tasks = await dao.list_work_tasks(
+                db, session=ctx.session, task_id=task_id, plan_id=plan_id,
+                session_repo_id=session_repo_id, pr_number=pr_number, include_finished=ctx.qa_read_only,
+            )
+            if not ctx.qa_read_only:
+                return _json([dao.work_task_payload(task, await dao.submissions_for(db, task.id)) for task in tasks])
+
+            root = PurePosixPath(ctx.settings.sandbox_project_dir)
+            allowed = {key: binding.repository_id for key, binding in ctx.session.repositories.items()
+                       if await has_repository_access(db, ctx.session, binding)}
+            candidates = []
+            for task in tasks:
+                payload = dao.work_task_payload(task, await dao.submissions_for(db, task.id))
+                rows = []
+                for row in payload["repositories"]:
+                    if allowed.get(row["session_repo_id"]) != row["repository_id"]:
+                        continue
+                    tree = PlanWorktree(root, task.id, row["repository_id"])
+                    row["worktree"] = str(tree.checkout) if row["prepared"] else None
+                    rows.append(row)
+                if rows and (session_repo_id is None or session_repo_id in {r["session_repo_id"] for r in rows}):
+                    candidates.append({**payload, "repositories": rows})
+            return _json(candidates)
 
     @tool(args_schema=OpenWorkTaskArgs)
-    async def openWorkTask(
-        requirement_summary: str,
-        relation: TASK_RELATION,
-        task_id: int | None = None,
-        title: str = "",
-        base_ref: str = "",
-        pr_number: int | None = None,
-        plan_id: int | None = None,
-        session_repo_id: int | None = None,
-        operation: Literal["execute", "resume", "verify", "deliver"] = "verify",
-    ) -> str:
-        """Bind this turn to a code task before dispatching coder.
+    async def openWorkTask(target: WorkTaskTarget, runtime: ToolRuntime = None) -> str:
+        """唯一创建或复用并绑定任务的入口。仅获用户授权实施或重试时按 plan_id 打开，待确认方案转 pending。查询用 getWorkTask，交付用 task_id。"""
+        return await dispatch(runtime, target=target.model_dump())
 
-        For an existing active task use ``same``. For a new request use ``new``;
-        a linked PR is refreshed before deciding whether that task has ended.
-        To continue a particular PR without an active task, pass its number and
-        ``same``. For a bound PR, ``pr_head_sha`` is the verified remote head and
-        ``local_head_sha`` is the checked-out commit, which may be ahead.
-        """
-        requirement = requirement_summary.strip()
-        if not requirement:
-            return "创建/绑定任务失败：requirement_summary 不能为空。"
-        state = current_pr()
-        if task_id is not None and (
-            relation != "same" or plan_id is not None or pr_number is not None
-        ):
-            return '指定 task_id 时请使用 relation="same"，并省略方案和 PR 编号。'
-        if task_id is not None and not ctx.matches(task_id):
-            return "本轮已绑定其他任务，请沿用当前任务。"
-        if ctx.repository_only and (
-            session_repo_id is None
-            or any(value is not None for value in (plan_id, pr_number, task_id))
-        ):
-            return "请只指定本轮要查看的会话仓库 ID。"
-        if ctx.needs_repository and all(
-            value is None for value in (plan_id, pr_number, session_repo_id, task_id)
-        ):
-            return "请明确指定本轮的方案、PR 或会话仓库 ID。"
-        # Consume the same interrupt on replay, even when the rebuilt agent is already scoped.
-        if ctx.bind_worktree:
-            if pr_number is not None and session_repo_id is None and ctx.task is None:
-                return "PR 编号只在仓库内唯一，请同时指定会话仓库绑定 ID。"
-            if session_repo_id is None and ctx.task is not None and (pr_number is not None or all(
-                value is None for value in (task_id, plan_id)
-            )):
-                session_repo_id = ctx.session_repo_id
-            if plan_id is not None and (plan_id <= 0 or pr_number is not None):
-                return "请指定一个正整数方案编号，不要同时指定方案和 PR。"
-            if pr_number is not None and (pr_number <= 0 or relation != "same"):
-                return '续接指定 PR 时，请传入正整数编号并使用 relation="same"。'
-            result = interrupt(
-                {
-                    "kind": WORK_TARGET_INTERRUPT,
-                    "plan_id": plan_id,
-                    "pr_number": pr_number,
-                    "task_id": task_id,
-                    "session_repo_id": session_repo_id,
-                    "operation": operation,
-                    "requirement": requirement,
-                    "relation": None if ctx.repository_only else relation,
-                    "title": title,
-                    "base_ref": base_ref.strip(),
-                }
-            )
-            return result if isinstance(result, str) else _json(result)
-        if session_repo_id is not None and session_repo_id != ctx.session_repo_id:
-            return "目标仓库与本轮工作区不一致。"
-        if plan_id is not None:
-            if plan_id <= 0 or pr_number is not None:
-                return "请指定一个正整数方案编号，不要同时指定方案和 PR。"
-            if plan_id != ctx.plan_id:
-                return "该方案未绑定到本轮工作区，不能在当前目录执行或交付。"
-        result = await open_repository_task(
-            ctx,
-            state,
-            relation=relation,
-            requirement=requirement,
-            title=title,
-            base_ref=base_ref,
-            task_id=task_id,
-            pr_number=pr_number,
-        )
-        return result if isinstance(result, str) else _json(result)
-
-    @tool(args_schema=RecordSubmissionArgs)
-    async def recordTaskSubmission(
-        task_id: int,
-        commit_sha: str,
-        head_sha: str,
-        branch: str,
-        base_ref: str,
-        summary: str,
-        merged_summary: str,
-        changed_files: list[str] | None = None,
-        verification: list[str] | None = None,
-    ) -> str:
-        """Persist coder's commit/push result and update the cumulative task summary."""
-        if not ctx.matches(task_id):
-            return "提交记录未保存：任务与本轮绑定不一致。"
-        values = {
-            "commit_sha": commit_sha.strip(),
-            "head_sha": head_sha.strip(),
-            "branch": branch.strip(),
-            "summary": summary.strip(),
-            "merged_summary": merged_summary.strip(),
-        }
-        missing = [key for key, value in values.items() if not value]
-        if missing:
-            return "提交记录未保存：缺少 " + "、".join(missing)
-        if ctx.branch is not None and (values["branch"], base_ref.strip()) != (
-            ctx.branch,
-            ctx.base_ref,
-        ):
-            return "提交记录与本轮方案工作区的分支不一致。"
-        if values["commit_sha"] != values["head_sha"]:
-            return (
-                "提交记录未保存：commit_sha 与已推送 head_sha 不一致。请先确认 push 成功后再记录。"
-            )
+    @tool(args_schema=RecoverTaskBranchArgs)
+    async def recoverTaskBranch(task_id: int, session_repo_id: int, runtime: ToolRuntime = None) -> str:
+        """单独申请安全切回已登记的任务分支。系统检查现场并要求用户确认，不清理或重建工作区。"""
+        turn = current_turn()
+        if (ctx.repository_only or not turn or not turn.binding_service or not ctx.session.user_id
+                or turn.session.db_id != ctx.session.db_id or turn.session.user_id != ctx.session.user_id):
+            return tool_error("TASK_MISMATCH", "无法核验当前用户和任务。")
         try:
-            async with ctx.database.session() as db:
-                result = await dao.append_task_submission(
-                    db,
-                    session=ctx.session,
-                    session_repo_id=ctx.session_repo_id,
-                    plan_id=ctx.plan_id,
-                    task_id=task_id,
-                    commit_sha=values["commit_sha"],
-                    head_sha=values["head_sha"],
-                    branch=values["branch"],
-                    base_ref=base_ref.strip(),
-                    summary=values["summary"],
-                    merged_summary=values["merged_summary"],
-                    changed_files=changed_files or [],
-                    verification=verification or [],
-                )
-                if result is None:
-                    return f"提交记录未保存：当前仓库没有任务 #{task_id}。"
-                task, _ = result
-                payload = dao.work_task_payload(task, await dao.submissions_for(db, task.id))
+            branch = await turn.binding_service.recover(
+                turn, task_id, session_repo_id, getattr(runtime, "tool_call_id", None),
+            )
         except ValueError as exc:
-            return f"提交记录未保存：{exc}"
-        _set_task(ctx, payload)
-        return _json(payload)
+            return tool_error("RECOVERY_BLOCKED", str(exc))
+        except (OSError, RuntimeError):
+            return tool_error("RECOVERY_BLOCKED", "无法核实切回结果，请检查现场。")
+        return _json({"ok": True, "task_id": task_id, "session_repo_id": session_repo_id, "branch": branch})
 
     @tool(args_schema=UpdateWorkTaskArgs)
     async def updateWorkTask(
         task_id: int,
         current_summary: str | None = None,
         title: str | None = None,
-        status: str | None = None,
     ) -> str:
-        """Update the main-owned task summary, title, or lifecycle status."""
-        if not ctx.matches(task_id):
-            return "任务未更新：任务与本轮绑定不一致。"
-        allowed = {"active", "pr_open", "merged", "closed", "cancelled"}
-        if status is not None and status not in allowed:
-            return "任务未更新：status 只能是 active / pr_open / merged / closed / cancelled。"
-        async with ctx.database.session() as db:
-            task = await dao.update_work_task(
-                db,
-                session=ctx.session,
-                session_repo_id=ctx.session_repo_id,
-                plan_id=ctx.plan_id,
-                task_id=task_id,
-                current_summary=current_summary,
-                title=title,
-                status=status,
-            )
-            if task is None:
-                return f"任务未更新：当前仓库没有任务 #{task_id}。"
-            payload = dao.work_task_payload(task, await dao.submissions_for(db, task.id))
-        if status in {"merged", "closed", "cancelled"} and ctx.temporary_credentials is not None:
-            await discard_task_credentials(ctx.temporary_credentials, ctx.database, task)
+        """Update the main-owned task summary or title only."""
+        active = snapshot()
+        if active is None:
+            return tool_error("WORKSPACE_REQUIRED", "任务未更新：当前轮次未绑定目标仓库。")
+        ctx = active
+        turn = current_turn()
+        opened = turn and not turn.task_closed and turn.task_id == task_id and not ctx.repository_only
+        if not ctx.matches(task_id) and not opened:
+            return tool_error("TASK_MISMATCH", "任务未更新：任务与本轮绑定不一致。")
+        try:
+            async with ctx.database.session() as db:
+                task = await dao.update_work_task(
+                    db, session=ctx.session,
+                    task_id=task_id,
+                    current_summary=current_summary,
+                    title=title,
+                )
+                if task is None:
+                    return tool_error("TASK_NOT_FOUND", f"任务未更新：当前仓库没有任务 #{task_id}。")
+                payload = dao.work_task_payload(task, await dao.submissions_for(db, task.id))
+        except ValueError as exc:
+            return tool_error("TASK_STATE_BLOCKED", str(exc), task_id=task_id)
         _set_task(ctx, payload)
         return _json(payload)
 
-    return [getActiveWorkTask, openWorkTask, recordTaskSubmission, updateWorkTask]
+    @tool(args_schema=CloseWorkTaskArgs)
+    async def closeWorkTask(task_id: int, reason: str) -> str:
+        """Close the user's explicitly numbered task without binding a code workspace.
+
+        Call alone after the user authorizes closure. Close unfinished plans and preserve completed plans, PRs and files.
+        Interpret authorization from the conversation before calling this tool.
+        The tool checks persisted ownership and lifecycle state.
+        """
+        active = snapshot()
+        if active is None:
+            return tool_error("TASK_STATE_BLOCKED", "当前轮次会话不匹配。")
+        ctx = active
+        if ctx.repository_only:
+            return tool_error("TASK_STATE_BLOCKED", "当前形态不能关闭工作任务。")
+        if not reason.strip():
+            return tool_error("INVALID_CLOSE_REQUEST", "关闭原因不能为空。")
+        try:
+            links = await refresh_task_pulls(ctx.database, ctx.session, task_id=task_id,
+                                             settings=ctx.settings, turn=current_turn())
+            changed_plans = []
+            async with ctx.database.session() as db:
+                task = await dao.close_work_task(
+                    db, session=ctx.session, task_id=task_id, execution_id=current_execution_id.get(),
+                    expected_links=links, changed_plans=changed_plans,
+                )
+                if task is None:
+                    raise ValueError("当前用户及会话下未找到该任务。")
+            if turn := current_turn():
+                for plan_id in changed_plans:
+                    turn.events.plan_changed(plan_id)
+            # Confirm the committed result before reporting closure or revoking the binding.
+            async with ctx.database.session() as db:
+                task = await dao.get_task_by_id(db, session=ctx.session, task_id=task_id)
+                if task is None or task.status in dao.ACTIVE_TASK_STATUSES or task.finished_at is None:
+                    raise ValueError("未能确认任务终态。")
+                payload = dao.work_task_payload(task, await dao.submissions_for(db, task.id))
+        except ValueError as exc:
+            return tool_error("TASK_STATE_BLOCKED", str(exc), task_id=task_id)
+        cleanup = await _settle_closed_task(ctx, task, payload)
+        return _json({
+            "ok": True, **payload, "reason": reason.strip(),
+            "actor_user_id": ctx.session.request_actor_id or ctx.session.user_id,
+            "credentials_cleanup_requested": cleanup,
+        })
+
+    tools = [getWorkTask, openWorkTask, recoverTaskBranch, updateWorkTask, closeWorkTask]
+    for item in tools:
+        item.handle_validation_error = invalid_arguments
+    return tools
 
 
 __all__ = ["WorkTaskContext", "build_work_task_tools"]

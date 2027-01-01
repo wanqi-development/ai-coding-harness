@@ -47,7 +47,7 @@ def _fake(name: str) -> SimpleNamespace:
     return SimpleNamespace(name=name)
 
 
-def _main_tools(form: str, *, review_only: bool = False) -> list[str]:
+def _main_tools(form: str) -> list[str]:
     handoff = HandoffContext(
         manager=SimpleNamespace(),  # type: ignore[arg-type]
         settings=Settings(),
@@ -62,7 +62,6 @@ def _main_tools(form: str, *, review_only: bool = False) -> list[str]:
         form=form,
         database=object(),  # type: ignore[arg-type]
         handoff=handoff,
-        review_only=review_only,
     )
     return [tool.name for tool in tools]
 
@@ -76,10 +75,7 @@ class TestIntentToProfile:
     def test_qa_and_plan_run_without_subagents(self) -> None:
         assert profiles_module.profile_for("qa").subagents == ()
         assert profiles_module.profile_for("plan").subagents == ()
-        review = profiles_module.profile_for("review")
-        assert review.form == ORCHESTRATE_FORM
-        assert review.subagents == ("reviewer",)
-        assert review.review_only and not review.can_deliver
+        assert "review" not in profiles_module.TASK_TYPES
         assert profiles_module.profile_for("coding").subagents == (
             "planner",
             "coder",
@@ -110,26 +106,24 @@ class TestMiddlewareAssembly:
             pass
 
         monkeypatch.setitem(MIDDLEWARE_CONFIG, ORCHESTRATE_FORM, (Second, First))
-        for intent, role in (("coding", "main"), ("coding", "coder"), ("review", "reviewer")):
+        for intent, role in (("coding", "main"), ("coding", "coder"), ("coding", "reviewer")):
             context = middleware_context(role, SimpleNamespace(), intent=intent)
             assert [type(item) for item in get_middleware(context)] == [Second, First]
         qa = middleware_context("main", SimpleNamespace(), intent="qa")
         assert not any(isinstance(item, (First, Second)) for item in get_middleware(qa))
 
     @pytest.mark.parametrize(
-        ("intent", "role", "policy_name", "memory_writable"),
+        ("intent", "role", "policy_name"),
         [
-            ("qa", "main", "qa", True),
-            ("plan", "main", "planning", False),
-            ("review", "main", "planning", False),
-            ("review", "reviewer", "reviewer", True),
-            ("coding", "main", "orchestrate", True),
-            ("coding", "planner", "planner", False),
-            ("coding", "coder", "coder", True),
-            ("coding", "reviewer", "reviewer", True),
+            ("qa", "main", "qa"),
+            ("plan", "main", "planning"),
+            ("coding", "main", "orchestrate"),
+            ("coding", "planner", "planner"),
+            ("coding", "coder", "coder"),
+            ("coding", "reviewer", "reviewer"),
         ],
     )
-    def test_order_and_policy_per_intent(self, intent, role, policy_name, memory_writable):
+    def test_order_and_policy_per_intent(self, intent, role, policy_name):
         profile = profiles_module.profile_for(intent)
         context = middleware_context(
             role, SimpleNamespace(), profile=profile,
@@ -142,13 +136,19 @@ class TestMiddlewareAssembly:
             "ExecutionAuditMiddleware", "ToolCallLimitMiddleware", "ToolBudgetMiddleware", "BoundaryMiddleware",
             "MemoryMiddleware", "ReadGuardMiddleware",
         ]
+        if role == "main" and intent == "coding":
+            expected.append("WorkTaskBindingMiddleware")
         if role == "main" and intent in ("coding", "review"):
             expected.append("DelegationGateMiddleware")
+        if role == "coder":
+            expected.append("CoderSourceMiddleware")
         expected.extend([
             "LoopGuardMiddleware", "ToolCallIdMiddleware", "PromptContextMiddleware",
             "PIIMiddleware", "RedactionMiddleware", "SkillToolValidationMiddleware", "ModelRedactionMiddleware",
             *(["SkillSyncMiddleware"] if role == "main" else []),
-            "HistoryRepairMiddleware", "RoleSkillsMiddleware",
+            "HistoryRepairMiddleware",
+            *(["TodoBindingMiddleware"] if role == "main" else ["TodoUpdatesMiddleware"]),
+            "RoleSkillsMiddleware",
             "ReasoningHistoryMiddleware", "StreamUsageMiddleware", "ExecutionModelAuditMiddleware",
             "LoggingMiddleware", "ModelRetryMiddleware",
         ])
@@ -161,7 +161,7 @@ class TestMiddlewareAssembly:
         expected_root = context.settings.sandbox_project_dir if intent == "qa" else context.runtime.task.repo_dir
         assert boundary._approval.repo_dir == boundary._policy.project_root == expected_root
         assert boundary._approval.backend is context.runtime.backend
-        assert memory._persist_migration is memory_writable
+        assert memory._persist_migration is False
         [skills] = [mw for mw in stack if isinstance(mw, RoleSkillsMiddleware)]
         assert skills._role == ("planner" if intent == "plan" else context.model_role)
 
@@ -182,16 +182,19 @@ class TestMiddlewareAssembly:
         with pytest.raises(ValueError, match="coder"):
             get_middleware(middleware_context("coder", SimpleNamespace(), intent="plan"))
 
-    def test_unbound_session_keeps_repository_tools_hidden(self):
+    def test_unbound_session_exposes_repository_tools_for_lazy_access(self):
         context = middleware_context(
             "main", SimpleNamespace(), settings=Settings(_env_file=None, context_summary_enabled=False),
         )
         context = replace(context, runtime=SandboxRuntime(None, SimpleNamespace()))
         stack = get_middleware(context)
         assert context.needs_repository
-        assert {"execute", "read_file", "create_pr"} <= stack[3]._policy.hidden_tools
-        assert stack[3]._policy.write_roots == ()
-        assert not any(type(item).__name__ == "MemoryMiddleware" for item in stack)
+        assert not {"execute", "read_file"} & stack[3]._policy.hidden_tools
+        assert "create_pr" not in stack[3]._policy.hidden_tools
+        assert any(type(item).__name__ == "WorkTaskBindingMiddleware" for item in stack)
+        assert not stack[3]._policy.writes_project
+        memory = next(item for item in stack if type(item).__name__ == "MemoryMiddleware")
+        assert memory._dynamic is True
 
     def test_skill_creator_without_workspace_only_uses_session_skill_paths(self):
         context = middleware_context(
@@ -211,7 +214,8 @@ class TestMiddlewareAssembly:
             "BoundaryMiddleware", "ReadGuardMiddleware", "DelegationGateMiddleware",
             "LoopGuardMiddleware", "ToolCallIdMiddleware", "PromptContextMiddleware",
             "PIIMiddleware", "RedactionMiddleware", "SkillToolValidationMiddleware",
-            "ModelRedactionMiddleware", "SkillSyncMiddleware", "HistoryRepairMiddleware", "ReasoningHistoryMiddleware",
+            "ModelRedactionMiddleware", "SkillSyncMiddleware", "HistoryRepairMiddleware",
+            "TodoBindingMiddleware", "ReasoningHistoryMiddleware",
             "StreamUsageMiddleware", "ExecutionModelAuditMiddleware", "LoggingMiddleware",
             "ModelRetryMiddleware",
         ]
@@ -241,7 +245,10 @@ class TestMiddlewareAssembly:
             settings=Settings(_env_file=None, context_summary_enabled=False),
         )
         get_middleware(replace(context, runtime=SandboxRuntime(None, SimpleNamespace())))
-        memory.assert_not_called()
+        if intent == "coding":
+            memory.assert_called_once()
+        else:
+            memory.assert_not_called()
         summary.assert_not_called()
 
     def test_adapters_preserve_limits_retry_behavior_and_role_logging(self):
@@ -286,18 +293,20 @@ class TestMiddlewareAssembly:
         qa = manager.get_agent(runtime, session, profiles_module.profile_for("qa"))
         tools = {tool.name: tool for tool in qa["tools"]}
         assert {"handoffTask", "listPlanRepositories", "execute"} <= tools.keys()
-        assert not {"openWorkTask", "sync_repo_code", "getActiveWorkTask"} & tools.keys()
+        assert not {"openWorkTask", "sync_repo_code", "startTaskWork"} & tools.keys()
         listing = json.loads(await tools["listPlanRepositories"].ainvoke({}))["repositories"]
         assert [(r["session_repo_id"], r["repository_id"], r["checkout_subdir"]) for r in listing] == [
             (17, 2, "repos/repo-2"), (18, 3, "repos/repo-3"),
         ]
+        assert "merged" in tools["getWorkTask"].description
+        assert "git -C" in tools["execute"].description
         prompt = qa["system_prompt"]
         assert "/session/project/" in prompt and "openWorkTask" not in prompt
         assert "唯一可写" not in prompt and "sync_repo_code" not in prompt
         boundary = next(item for item in qa["middleware"] if isinstance(item, BoundaryMiddleware))
         policy = boundary._policy
         assert policy.execution_cwd == policy.project_root == boundary._approval.repo_dir == "/session/project"
-        for directory in ("repos/repo-2", "repos/repo-3", "plans/plan-84/repo-2", "pulls/repo-2/pr-39"):
+        for directory in ("repos/repo-2", "repos/repo-3", "tasks/84/2", "tasks/39/2"):
             path = f"/session/project/{directory}"
             for name in ("ls", "grep", "glob", "read_file"):
                 assert policy.check_tool(name, {"path": path, "file_path": f"{path}/file"}) is None
@@ -313,7 +322,14 @@ class TestMiddlewareAssembly:
         assert session.target_binding == (first if from_coding else None)
 
     async def test_manager_uses_one_independent_skill_catalog_per_role(self, monkeypatch):
+        import deepagents.middleware.skills as skills_module
+
         from tests.turn_context import turn_context
+
+        async def no_filesystem_skills(_backend, _source_path):
+            return [], None
+
+        monkeypatch.setattr(skills_module, "_alist_skills_with_errors", no_filesystem_skills)
 
         monkeypatch.setattr(manager_module, "build_agent", lambda **kwargs: kwargs)
         settings = Settings(
@@ -343,17 +359,19 @@ class TestMiddlewareAssembly:
 
 
 class TestMainTools:
-    def test_qa_can_write_analysis_memory_but_no_pr_or_plan_writes(self) -> None:
+    def test_qa_can_read_memory_but_has_no_memory_pr_or_plan_writes(self) -> None:
         names = _main_tools(QA_FORM)
 
         assert "get_pr_info" in names
         assert "list_pr_comments" in names
         assert "read_repo_memory" in names
-        assert "save_repo_memory" in names
+        assert "save_repo_memory" not in names
+        assert "refreshRepositoryMemory" not in names
         assert "listPlanRepositories" in names
         for name in (
             "sync_repo_code",
             "openWorkTask",
+            "recoverTaskBranch",
             "comment_pr",
             "close_pr",
             "create_pr",
@@ -366,33 +384,31 @@ class TestMainTools:
     def test_independent_plan_has_planning_but_no_execution_tools(self) -> None:
         assert set(_main_tools(PLAN_FORM)) == {
             "web_search_tool", "fetch_url_tool", "get_pr_info", "list_pr_comments",
-            "getPlanReference", "read_repo_memory", "save_repo_memory",
-            "openWorkTask", "create_plan", "get_plan",
-            "deletePlan", "updatePlanStatus", "getExecutionEnvironment", "listPlanRepositories",
+            "getPlanReference", "read_repo_memory",
+            "getWorkTask", "create_plan", "get_plan",
+            "handoffTask", "getReview", "deletePlan", "updatePlanStatus", "getExecutionEnvironment", "listPlanRepositories",
         }
 
     def test_orchestrate_has_the_full_crew_tools(self) -> None:
         names = _main_tools(ORCHESTRATE_FORM)
 
-        assert "save_repo_memory" in names
+        assert "save_repo_memory" not in names
+        assert "refreshRepositoryMemory" in names
         assert "comment_pr" in names
         assert "close_pr" in names
         assert "create_pr" in names
         assert "getPlanReference" in names
         assert "planExists" not in names
         for name in (
-            "getActiveWorkTask",
+            "getWorkTask",
             "openWorkTask",
-            "recordTaskSubmission",
+            "recoverTaskBranch",
             "updateWorkTask",
         ):
             assert name in names
 
-    def test_review_main_has_only_review_and_comment_tools(self) -> None:
-        assert set(_main_tools(ORCHESTRATE_FORM, review_only=True)) == {
-            "web_search_tool", "fetch_url_tool", "get_pr_info", "list_pr_comments",
-            "openWorkTask", "latestReview", "comment_pr", "read_repo_memory",
-        }
+    def test_coding_includes_review_tools(self) -> None:
+        assert {"getReview", "comment_pr"} <= set(_main_tools(ORCHESTRATE_FORM))
 
     @pytest.mark.parametrize("form", [QA_FORM, ORCHESTRATE_FORM])
     def test_every_form_can_hand_off(self, form: str) -> None:
@@ -404,14 +420,12 @@ class TestPrompts:
         assert set(profiles_module.PROFILED_INTENTS) == {
             "qa",
             "plan",
-            "review",
             "coding",
             "skill-manager",
         }
         assert set(profiles_module._PROFILES) == {
             "qa",
             "plan",
-            "review",
             "coding",
             "skill-manager",
         }
@@ -431,10 +445,11 @@ class TestPrompts:
         assert "https://gitee.com/o/r.git" in prompt
 
     def test_review_prompt_delegates_without_defining_an_implementation_flow(self) -> None:
-        prompt = build_main_prompt("https://gitee.com/o/r.git", review_only=True)
+        prompt = build_main_prompt("https://gitee.com/o/r.git")
         assert "委派 reviewer" in prompt
         assert "用户明确要求" in prompt and "comment_pr" in prompt
-        assert "openWorkTask" not in prompt
+        assert "REVIEW_VERSION_MISMATCH" in prompt and "不得自动重审" in prompt
+        assert "openWorkTask" in prompt
 
     def test_orchestrate_reviews_and_fixes_through_the_same_crew(self) -> None:
         prompt = build_main_prompt("https://gitee.com/o/r.git")
@@ -449,7 +464,7 @@ class TestPrompts:
         assert "## 你的职责" in prompt
         assert "## 编码形态工作流程" not in prompt
         assert "openWorkTask" in prompt
-        assert "recordTaskSubmission" in prompt
+        assert "recordTaskSubmission" not in prompt
         assert "本轮意图：" not in prompt
 
     def test_subagent_prompts_remain_distinct(self) -> None:

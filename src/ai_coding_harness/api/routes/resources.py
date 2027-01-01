@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-
 import asyncio
 import codecs
 import hashlib
@@ -19,7 +18,10 @@ from fastapi.responses import FileResponse, Response, StreamingResponse
 from pydantic import BaseModel
 
 from ai_coding_harness.api.routes.sessions import (
-    _archive_source, _target_binding, get_memory, get_memory_document,
+    _archive_source,
+    _target_binding,
+    get_memory,
+    get_memory_document,
 )
 from ai_coding_harness.api.session_lookup import current_user_id, resolve_session
 from ai_coding_harness.db import dao
@@ -33,8 +35,6 @@ from ai_coding_harness.infra.repo_cache import (
 )
 from ai_coding_harness.safety.redact import redact, secret_terms
 from ai_coding_harness.server.pull_tracking import PullTracker
-from ai_coding_harness.server.turn.common import WORKSPACE_ERROR_MESSAGE
-from ai_coding_harness.session.manager import WorkspaceError
 from ai_coding_harness.server.resources import (
     IMAGE_TYPES,
     PREVIEW_BYTES,
@@ -48,12 +48,17 @@ from ai_coding_harness.server.resources import (
     relative_path,
     workspace_path,
 )
-from ai_coding_harness.server.turn.common import _CHANGES_MAX_FILES, load_plan_payload
+from ai_coding_harness.server.turn.common import (
+    WORKSPACE_ERROR_MESSAGE,
+    load_plan_payload,
+)
+from ai_coding_harness.session.manager import WorkspaceError
 from ai_coding_harness.tools.git import build_git_client
-from ai_coding_harness.tools.pr_client import pull_summary
+from ai_coding_harness.tools.pr_client import PrLookupError, pull_summary
 
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/sessions", tags=["resources"])
+_CHANGES_MAX_FILES = 200
 _CACHE_HEADERS = {"Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff"}
 
 
@@ -301,6 +306,16 @@ async def _repo_resource(settings, session, name, ref, linked):
     )
 
 
+def plan_progress(payload):
+    labels = {"awaiting_confirmation": "待确认", "pending": "待执行", "executing": "执行中",
+              "failed": "执行失败", "done": "已完成", "superseded": "已被新方案替代"}
+    status = labels.get(payload["status"], payload["status"])
+    steps = payload["steps"]
+    if steps:
+        status += f" · 步骤已完成 {sum(item['status'] == 'done' for item in steps)}/{len(steps)}"
+    return status
+
+
 @router.get("/{session_id}/resources/{resource_ref:path}", response_model=ResourcePreview)
 async def read_resource(
     session_id: str, resource_ref: str, request: Request,
@@ -327,12 +342,15 @@ async def read_resource(
         if kind == "plan":
             async with db.session() as sql:
                 plan = await dao.get_plan(sql, session_id=session.db_id, plan_id=_number(name))
-                if plan is None:
+                if plan is None or plan.status == "draft":
                     raise ResourceError("本会话中没有这份方案。", 404)
+                if plan.status == "closed":
+                    return ResourcePreview(title=f"方案 #{plan.id}", format="markdown",
+                                           message="方案已关闭，已从可执行方案中删除。")
                 payload = await load_plan_payload(sql, plan)
             return ResourcePreview(
                 title=payload["title"] or f'方案 #{payload["plan_id"]}',
-                format="markdown", content=payload["content"],
+                format="markdown", content=payload["content"], message=plan_progress(payload),
             )
         if kind == "review":
             async with db.session() as sql:
@@ -349,20 +367,24 @@ async def read_resource(
             return ResourcePreview(title=f"评审 #{review.id}", format="markdown", content=body)
         if kind == "memory":
             if name in {"", "index.md"}:
-                index = await get_memory(session_id, request, session_repo_id)
-                return ResourcePreview(title="仓库记忆", format="markdown", content=index.content or "")
-            document = await get_memory_document(session_id, relative_path(name), request, session_repo_id)
-            return ResourcePreview(title=name, format="markdown", content=document.content)
+                snapshot = await get_memory(session_id, request, session_repo_id)
+                title = "仓库记忆"
+            else:
+                snapshot = await get_memory_document(session_id, relative_path(name), request, session_repo_id)
+                title = snapshot.path or "仓库记忆"
+            content = "\n\n".join(part for part in (snapshot.notice, snapshot.content) if part)
+            return ResourcePreview(title=title, format="markdown", content=content)
         if kind == "pr":
             number = _number(name)
             client = build_git_client(settings, session.repo)
-            raw = await client.get_pull(owner=session.repo.owner, repo=session.repo.repo, number=number)
-            if not isinstance(raw, dict) or raw.get("error"):
-                raise ResourceError("无法读取该 PR。", 502)
-            await PullTracker(
+            tracker = PullTracker(
                 settings, db, session.repo, session.db_id, client,
                 store=getattr(request.app.state, "store", None),
-            ).observe(raw)
+            )
+            try:
+                raw, _ = await tracker.lookup(number)
+            except PrLookupError as exc:
+                raise ResourceError(str(exc), 502) from exc
             pull = pull_summary(raw)
             base, head = raw.get("base") or {}, raw.get("head") or {}
             base_sha, head_sha = base.get("sha"), head.get("sha")

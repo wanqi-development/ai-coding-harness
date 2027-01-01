@@ -29,3 +29,28 @@ export function shouldShowTodos(items: TodoItem[], finished: boolean): boolean {
   if (!items.length) return false
   return !finished || !todosAllDone(items)
 }
+
+/** 兼容旧字符串清单，保留新事件与历史快照的稳定 ID。 */
+export function normalizeTodos(raw: unknown): TodoItem[] {
+  if (!Array.isArray(raw)) return []
+  return raw.map((value): TodoItem => {
+    if (typeof value === 'string') return { content: value, status: 'pending' }
+    const item = value as Partial<TodoItem> | null
+    const result: TodoItem = {
+      content: String(item?.content ?? ''),
+      status: String(item?.status ?? 'pending'),
+    }
+    if (typeof item?.id === 'string' && item.id) result.id = item.id
+    const children = normalizeTodos(item?.children)
+    if (children.length) result.children = children
+    return result
+  })
+}
+
+/** 每条消息内部优先使用稳定 ID，旧记录沿用文本与同名序号。 */
+export function todoIdentity(items: TodoItem[], index: number): string {
+  const item = items[index]
+  if (item?.id) return item.id
+  const nth = items.slice(0, index).filter((other) => other.content === item?.content).length
+  return String(item?.content ?? '') + '#' + nth
+}

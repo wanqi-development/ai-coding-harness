@@ -1,4 +1,4 @@
-"""把已查询的 PR 增量同步到仓库记忆。"""
+"""只维护 PR 变更历史。正式仓库记忆由独立发布流程维护。"""
 
 from __future__ import annotations
 
@@ -12,7 +12,6 @@ from deepagents.backends.protocol import BackendProtocol
 from ai_coding_harness.agent.middleware.memory_reconcile import (
     Reconciled,
     memory_pull_state,
-    newest_recorded_pull,
     reconcile,
     recorded_pull_numbers,
     strip_legacy,
@@ -58,18 +57,18 @@ def _number(pull: Mapping[str, Any]) -> int | None:
 def new_pulls(
     text: str, pulls: Sequence[Mapping[str, Any]]
 ) -> tuple[dict[str, Any], ...]:
-    """比记忆水印更新的 PR；首次同步只取最新 8 个，避免一次吞整段历史。"""
-    watermark = newest_recorded_pull(text)
+    """历史中尚未记录的 PR；首次同步只取最新 8 个，避免一次吞整段历史。"""
+    recorded = recorded_pull_numbers(text)
     numbered = [
         (number, dict(pull))
         for pull in pulls
         if (number := _number(pull)) is not None
     ]
     numbered.sort(key=lambda item: item[0])
-    if watermark is None:
+    if not recorded:
         numbered = numbered[-8:]
     else:
-        numbered = [(number, pull) for number, pull in numbered if number > watermark]
+        numbered = [(number, pull) for number, pull in numbered if str(number) not in recorded]
     return tuple(pull for _number_value, pull in numbered)
 
 
@@ -107,7 +106,6 @@ async def sync_repo_memory(
     backend: BackendProtocol,
     path: str,
     *,
-    index_path: str | None = None,
     owner: str,
     repo: str,
     pulls: Sequence[Mapping[str, Any]],
@@ -115,7 +113,7 @@ async def sync_repo_memory(
     summarize: PrSummaryFn | None = None,
     partial: bool = False,
 ) -> MemorySyncResult:
-    """把 PR 摘要写入历史子文档，并同步主索引的 PR 头行。"""
+    """把 PR 摘要写入历史子文档，不修改正式索引或合并处理进度。"""
     old = await _read_text(backend, path)
     base = (
         old
@@ -164,18 +162,6 @@ async def sync_repo_memory(
     changed = result.changed or bool(added) or old is None
     if changed:
         await _write_text(backend, path, old, result.text)
-    if index_path is not None:
-        index_old = await _read_text(backend, index_path)
-        if index_old is not None:
-            index_result = reconcile(index_old, pulls, now=now, partial=partial)
-            if index_result.changed:
-                await _write_text(
-                    backend,
-                    index_path,
-                    index_old,
-                    index_result.text,
-                )
-                changed = True
     return MemorySyncResult(
         text=result.text,
         changed=changed,

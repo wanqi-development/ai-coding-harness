@@ -6,7 +6,7 @@ from collections.abc import Callable
 from typing import Any
 
 from langchain_core.runnables import Runnable
-from langchain_core.tools import BaseTool
+from langchain_core.tools import BaseTool, StructuredTool
 from langgraph.checkpoint.base import BaseCheckpointSaver
 from langgraph.store.base import BaseStore
 
@@ -17,21 +17,20 @@ from ai_coding_harness.agent.profiles import (
     SKILL_CREATOR_FORM,
 )
 from ai_coding_harness.config import Settings
+from ai_coding_harness.core.tool_errors import invalid_arguments, tool_error
 from ai_coding_harness.db import Database
 from ai_coding_harness.infra.temporary_credentials import TemporaryCredentials
-from ai_coding_harness.server.pull_tracking import PullTracker
 from ai_coding_harness.session.context import Session
 from ai_coding_harness.session.sandbox_runtime import SandboxRuntime
 from ai_coding_harness.session.workspace import Workspace, workspace_directory, workspace_task
 from ai_coding_harness.tools.environment import build_environment_tools
 from ai_coding_harness.tools.execution_audit import build_execution_audit_tools
-from ai_coding_harness.tools.git import build_git_client, build_pr_tools
+from ai_coding_harness.tools.git import build_pr_tools
 from ai_coding_harness.tools.handoff import HandoffContext, build_handoff_tools
 from ai_coding_harness.tools.memory import (
-    QA_KINDS,
-    SAVE_KINDS,
     MemoryContext,
     build_memory_tools,
+    build_refresh_memory_tool,
 )
 from ai_coding_harness.tools.plan import build_plan_tools
 from ai_coding_harness.tools.review import ReviewContext, build_review_tools
@@ -51,14 +50,11 @@ from ai_coding_harness.tools.work_task import WorkTaskContext, build_work_task_t
 # 那里定「挂哪些子智能体」、这里定「给哪些主工具」、``prompts._MAIN_PROMPTS`` 定「用哪套
 # 角色段」—— 三处必须同时改，只改一处就会配出「有工具但提示词不让用」这类错配。
 _FORM_TOOLS: dict[str, tuple[str, ...]] = {
-    # 问答：可写经过代码验证的仓库分析文档，但不能写 PR、方案或 coding 任务状态。
-    # QA 的 save_repo_memory 还会按 allowed_kinds 限制：可写有证据的 gaps / risks，
-    # 但不能写 decision。
+    # 对话仅按需读取已发布的记忆。
     QA_FORM: (
         "get_pr_info",
         "list_pr_comments",
         "read_repo_memory",
-        "save_repo_memory",
         "listPlanRepositories",
         "get_skill",
         "list_skill_versions",
@@ -77,13 +73,12 @@ _FORM_TOOLS: dict[str, tuple[str, ...]] = {
         "getPlanReference",
         "getPlanDelivery",
         "get_plan",
-        "updatePlanStatus",
-        "save_repo_memory",
+        "refreshRepositoryMemory",
         "read_repo_memory",
-        "getActiveWorkTask",
         "openWorkTask",
-        "recordTaskSubmission",
+        "recoverTaskBranch",
         "updateWorkTask",
+        "closeWorkTask",
     ),
 }
 
@@ -92,18 +87,24 @@ _PLAN_MAIN_TOOLS = (
     "list_pr_comments",
     "getPlanReference",
     "read_repo_memory",
-    "save_repo_memory",
     *DRAFT_TOOLS,
     "deletePlan",
     "getExecutionEnvironment",
 )
-_REVIEWING_TOOLS = (
-    "get_pr_info",
-    "list_pr_comments",
-    "read_repo_memory",
-    "latestReview",
-    "comment_pr",
-)
+
+
+def _require(tools: list[BaseTool], available: bool, message: str) -> list[BaseTool]:
+    """Keep model-visible names and schemas identical when a dependency is absent."""
+    if available:
+        return tools
+
+    async def unavailable(**kwargs: Any) -> str:
+        return tool_error("SERVICE_UNAVAILABLE", message)
+
+    return [StructuredTool.from_function(
+        name=item.name, description=item.description, args_schema=item.args_schema, coroutine=unavailable,
+        handle_validation_error=invalid_arguments,
+    ) for item in tools]
 
 
 def _by_name(tools: list[BaseTool], name: str) -> list[BaseTool]:
@@ -120,19 +121,19 @@ def build_main_tools(
     form: str = ORCHESTRATE_FORM,
     database: Database | None = None,
     handoff: HandoffContext | None = None,
-    review_only: bool = False,
     store: BaseStore | None = None,
     skill_context: SkillToolContext | None = None,
     assigned_skill_script: BaseTool | None = None,
     audit_thread_id: str | None = None,
     audit_checkpointer: BaseCheckpointSaver | None = None,
     temporary_credentials: TemporaryCredentials | None = None,
+    repository_memory=None,
 ) -> list[BaseTool | Callable[[Callable[..., Any] | Runnable[Any, Any]], BaseTool]]:
     """主智能体工具：联网 + 该形态该有的那几个（表见 ``_FORM_TOOLS``）。
 
-    仓库记忆由主控写入。独立 Plan 直接使用现有规划工具。
+    仓库记忆由系统发布，Coding 主控可按用户要求刷新或强制重建。独立 Plan 直接使用现有规划工具。
 
-    交接工具由 ``handoff`` 提供。规划阶段保留本轮只读边界，关闭交接出口。
+    交接工具由 ``handoff`` 提供。交接保留原授权范围。
     """
     online = [web_search_tool, fetch_url_tool]
     user_id = session.user_id
@@ -146,52 +147,30 @@ def build_main_tools(
     repo = session.repo
     backend = runtime.backend
     repo_dir = workspace_directory(settings, session, runtime)
-    needs_repository = session.target_binding is None
-    if review_only:
-        wanted = _REVIEWING_TOOLS
-    elif form == PLAN_FORM:
-        wanted = _PLAN_MAIN_TOOLS
-    else:
-        wanted = _FORM_TOOLS[form]
-    if form != QA_FORM and (needs_repository or handoff is not None) and "openWorkTask" not in wanted:
-        # The tool must still exist when a bound graph replays its interrupt.
-        wanted = (*wanted, "openWorkTask")
-    if needs_repository and "listPlanRepositories" not in wanted:
-        wanted = (*wanted, "listPlanRepositories")
-    review_ctx = (
-        ReviewContext(
-            database=database,
-            session_id=session.db_id,
-            platform=repo.platform.value,
-            owner=repo.owner,
-            repo=repo.repo,
-            repo_dir=repo_dir,
-            backend=backend,
-            plan_id=task.plan_id if task else None,
-        )
-        if form != QA_FORM and database is not None and repo is not None
-        else None
+    wanted = _PLAN_MAIN_TOOLS if form == PLAN_FORM else _FORM_TOOLS[form]
+    wanted = tuple(dict.fromkeys((*wanted, "listPlanRepositories", "getReview", "getWorkTask")))
+    review_ctx = ReviewContext(
+        database=database,
+        session_id=session.db_id,
+        platform=repo.platform.value if repo else "",
+        owner=repo.owner if repo else "",
+        repo=repo.repo if repo else "",
+        repo_dir=repo_dir,
+        backend=backend,
+        plan_id=task.plan_id if task else None,
+        settings=settings,
+        dynamic=True,
+        user_id=user_id,
+        coding=form == ORCHESTRATE_FORM,
     )
-    pulls = (
-        PullTracker(
-            settings, database, repo, session.db_id, build_git_client(settings, repo),
-            store=store, runtime=runtime,
-            repo_url=f"{repo.web_url}.git", repo_dir=repo_dir,
-        )
-        if form != QA_FORM and database is not None and repo is not None else None
-    )
-    work_task_ctx = (
-        WorkTaskContext(
-            database,
-            session,
-            pulls=pulls,
-            workspace=runtime if isinstance(runtime, Workspace) else None,
-            temporary_credentials=temporary_credentials,
-            bind_worktree=needs_repository or handoff is not None,
-            repository_only=form != ORCHESTRATE_FORM or review_only,
-        )
-        if form != QA_FORM and database is not None and user_id is not None
-        else None
+    work_task_ctx = WorkTaskContext(
+        database,
+        session,
+        workspace=runtime if isinstance(runtime, Workspace) else None,
+        temporary_credentials=temporary_credentials,
+        repository_only=form != ORCHESTRATE_FORM,
+        qa_read_only=form == QA_FORM,
+        settings=settings,
     )
 
     pool: dict[str, BaseTool] = {
@@ -202,28 +181,26 @@ def build_main_tools(
             database=database,
             session_id=session.db_id,
             work_task_ctx=work_task_ctx,
-            review_only=review_only,
-            pull_tracker=pulls,
+            dynamic=True,
+            user_id=user_id,
         )
-    } if repo is not None else {}
-    memory_kinds = (
-        QA_KINDS
-        if form in (QA_FORM, PLAN_FORM)
-        else SAVE_KINDS
-        if form == ORCHESTRATE_FORM
-        else frozenset()
-    )
+    }
+    if form == ORCHESTRATE_FORM:
+        refresh = build_refresh_memory_tool(session, repository_memory, role=form)
+        pool[refresh.name] = refresh
     memory_tools = build_memory_tools(
         MemoryContext(
-            platform=repo.platform.value,
-            owner=repo.owner,
-            repo=repo.repo,
+            platform=repo.platform.value if repo is not None else "",
+            owner=repo.owner if repo is not None else "",
+            repo=repo.repo if repo is not None else "",
             backend=backend,
             prefix=settings.memories_prefix,
-            allowed_kinds=memory_kinds,
-            persist_migration=form != PLAN_FORM and not review_only,
-        )
-    ) if repo is not None else []
+            persist_migration=False,
+            dynamic=True,
+            session_id=session.db_id,
+            user_id=user_id,
+        ), service=repository_memory, model_role=form,
+    )
     pool.update({tool.name: tool for tool in memory_tools})
     if form in (ORCHESTRATE_FORM, PLAN_FORM):
         reader = "planner" if form == PLAN_FORM else "coding"
@@ -231,26 +208,27 @@ def build_main_tools(
     if "listPlanRepositories" in wanted and "listPlanRepositories" not in pool:
         tool = build_list_plan_repositories_tool(session)
         pool[tool.name] = tool
-    if form == PLAN_FORM:
-        pool.update({t.name: t for t in build_environment_tools(backend, repo_dir)})
-    if review_ctx is not None:
-        pool.update({t.name: t for t in build_review_tools(review_ctx)})
-    if work_task_ctx is not None:
-        pool.update({t.name: t for t in build_work_task_tools(work_task_ctx)})
-    elif review_ctx is not None:
-        pool.pop("create_pr", None)
-    if form == QA_FORM and database is not None:
+    if form == PLAN_FORM or form == QA_FORM:
+        pool.update({t.name: t for t in build_environment_tools(
+            backend, repo_dir, dynamic=True, qa_read_only=form == QA_FORM,
+            session_id=session.db_id, user_id=user_id,
+        )})
+    pool.update({t.name: t for t in build_review_tools(review_ctx)})
+    pool.update({t.name: t for t in build_work_task_tools(work_task_ctx)})
+    if form == QA_FORM:
         pool.update({tool.name: tool for tool in build_skill_queries(database)})
-        if audit_thread_id is not None:
-            pool.update({
-                tool.name: tool for tool in build_execution_audit_tools(
-                    database, session_id=session.db_id, thread_id=audit_thread_id,
-                    checkpointer=audit_checkpointer,
-                )
-            })
+        audit = build_execution_audit_tools(
+            database, session_id=session.db_id, thread_id=audit_thread_id or "", checkpointer=audit_checkpointer,
+        )
+        pool.update({t.name: t for t in _require(audit, bool(audit_thread_id), "缺少当前会话的执行线程。")})
+    if database is None:
+        db_tools = [t for name, t in pool.items() if name not in {
+            "listPlanRepositories", "getExecutionEnvironment", "read_repo_memory",
+        }]
+        pool.update({t.name: t for t in _require(db_tools, False, "数据库未连接，无法核对当前会话或任务。")})
     handoff_tools = (
         build_handoff_tools(handoff)
-        if handoff is not None and form != PLAN_FORM and not review_only
+        if handoff is not None
         else []
     )
     skills = [assigned_skill_script] if assigned_skill_script is not None else []
@@ -266,13 +244,13 @@ def build_subagent_tools(
     runtime: SandboxRuntime | Workspace,
     *,
     database: Database | None = None,
-    review_only: bool = False,
     store: BaseStore | None = None,
     assigned_skill_script: BaseTool | None = None,
+    repository_memory=None,
 ) -> list[BaseTool]:
     """子智能体工具：
 
-    - planner: 方案草稿、查询与维护工具，以及有证据的仓库记忆读写
+    - planner: 方案草稿、查询与维护工具，以及仓库记忆读取
     - coder: get_plan + recordPlanStep + update_step_definition + list_pr_comments
       （**只读**评论；写代码、commit、push 归 coder，建 PR 归主控）
     - reviewer: list_pr_comments + get_pr_info + 本地审查记录工具
@@ -281,56 +259,59 @@ def build_subagent_tools(
     repo = session.repo
     backend = runtime.backend
     repo_dir = workspace_directory(settings, session, runtime)
-    pulls = (
-        PullTracker(settings, database, repo, session.db_id, build_git_client(settings, repo), store)
-        if database is not None and repo is not None else None
-    )
     pr_tools = build_pr_tools(
         settings,
         repo,
         database=database,
         session_id=session.db_id,
-        pull_tracker=pulls,
-    ) if repo is not None else []
-    plan_tools = (build_plan_tools(database, session, settings, reader="coder" if role == "coder" else "planner")
-                  if database is not None else [])
+        dynamic=True,
+        user_id=session.user_id,
+    )
+    plan_tools = _require(
+        build_plan_tools(database, session, settings, reader="coder" if role == "coder" else "planner"),
+        database is not None, "数据库未连接，无法读取或保存方案。",
+    )
     review_tools = (
         build_review_tools(
             ReviewContext(
                 database=database,
                 session_id=session.db_id,
-                platform=repo.platform.value,
-                owner=repo.owner,
-                repo=repo.repo,
+                platform=repo.platform.value if repo is not None else "",
+                owner=repo.owner if repo is not None else "",
+                repo=repo.repo if repo is not None else "",
                 repo_dir=repo_dir,
                 backend=backend,
                 plan_id=task.plan_id if task else None,
-                pr_client=build_git_client(settings, repo) if review_only else None,
-                pull_tracker=pulls,
+                settings=settings,
+                dynamic=True,
+                user_id=session.user_id,
             )
         )
-        if repo is not None and database is not None and backend is not None and role == "reviewer"
+        if role == "reviewer"
         else []
     )
+    review_tools = _require(review_tools, database is not None and backend is not None, "数据库或工作区后端尚未就绪。")
     memory_tools = (
         build_memory_tools(
             MemoryContext(
-                platform=repo.platform.value,
-                owner=repo.owner,
-                repo=repo.repo,
+                platform=repo.platform.value if repo is not None else "",
+                owner=repo.owner if repo is not None else "",
+                repo=repo.repo if repo is not None else "",
                 backend=backend,
                 prefix=settings.memories_prefix,
-                allowed_kinds=QA_KINDS if role == "planner" else frozenset(),
                 persist_migration=False,
-            )
+                dynamic=True,
+                session_id=session.db_id,
+                user_id=session.user_id,
+            ), service=repository_memory, model_role=role,
         )
-        if backend is not None and repo is not None
-        else []
     )
     memory_reads = _by_name(memory_tools, "read_repo_memory")
     environment_tools = (
-        build_environment_tools(backend, repo_dir)
-        if backend is not None and role in {"planner", "coder"}
+        build_environment_tools(
+            backend, repo_dir, dynamic=True, session_id=session.db_id, user_id=session.user_id,
+        )
+        if role in {"planner", "coder"}
         else []
     )
 
@@ -340,7 +321,6 @@ def build_subagent_tools(
             [web_search_tool, fetch_url_tool]
             + [plan_tool for plan_tool in plan_tools if plan_tool.name in PLANNER_TOOLS]
             + memory_reads
-            + _by_name(memory_tools, "save_repo_memory")
             + environment_tools
             + skills
         )
